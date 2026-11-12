@@ -3,7 +3,7 @@
 //! weighted lowering (terms and guards) equals the forced generic lane.
 use super::rational_weighted::{Lane, compare};
 use super::*;
-use crate::scalar_numerator::weighted::polynomial::testing::observed;
+use crate::scalar_numerator::weighted::polynomial::testing::{observed, opaque_calls};
 use std::collections::HashMap;
 
 struct Setup {
@@ -80,12 +80,12 @@ fn grouped_physical_prefactors_match_generic_in_two_three_and_five_loops() {
             (Atom::one(), Lane::Grouped),
             (Atom::num(3) / Atom::num(2), Lane::Grouped),
             (symbol("grouped_physical_m").to_atom().pow(2), Lane::Grouped),
-            // Product masses keep the generic lane (review R7GL-2).
+            // Product masses use the exact field after the grouped lane declines.
             (
                 Atom::num(2)
                     * symbol("grouped_physical_m").to_atom()
                     * symbol("grouped_physical_n").to_atom().pow(2),
-                Lane::Generic,
+                Lane::Exact,
             ),
         ] {
             let result = compare(&service, &numerator, &s.base(), &mass, lane);
@@ -140,7 +140,7 @@ fn grouped_lane_refuses_dependent_leaves_and_inhomogeneous_products() {
         ),
     ];
     for (numerator, mass) in generic {
-        compare(&service, &numerator, &s.base(), &mass, Lane::Generic);
+        compare(&service, &numerator, &s.base(), &mass, Lane::Exact);
     }
     // The same inhomogeneous sum is exact with a numeric mass.
     let numerator = &x * (s.dot(0, 0) * s.dot(1, 1) + s.dot(0, 1)) * (s.dot(0, 0) + s.dot(1, 1));
@@ -179,20 +179,32 @@ fn differential(
     base: &IntegralKey,
     mass: &Atom,
 ) -> bool {
-    let (fast, _, _, grouped) = observed(false, || service.lower_weighted(numerator, base, mass));
+    let ((fast, opaque), _, _, grouped, exact) = observed(false, || {
+        let result = service.lower_weighted(numerator, base, mass);
+        (result, opaque_calls())
+    });
     let (generic, ..) = observed(true, || service.lower_weighted(numerator, base, mass));
     match (fast, generic) {
         (Ok(fast), Ok(generic)) => {
-            assert_eq!(
-                fast.terms(),
-                generic.terms(),
-                "{numerator} with mass {mass}"
-            );
-            assert_eq!(
-                fast.nonzero_conditions(),
-                generic.nonzero_conditions(),
-                "{numerator} with mass {mass}"
-            );
+            if exact == 1 || opaque == 1 {
+                super::exact_weighted::assert_exact_weights(&fast, &generic);
+                super::exact_weighted::assert_exact_guards(
+                    &fast,
+                    &generic,
+                    &service.input_nonzero_conditions(numerator, mass).unwrap(),
+                );
+            } else {
+                assert_eq!(
+                    fast.terms(),
+                    generic.terms(),
+                    "{numerator} with mass {mass}"
+                );
+                assert_eq!(
+                    fast.nonzero_conditions(),
+                    generic.nonzero_conditions(),
+                    "{numerator} with mass {mass}"
+                );
+            }
         }
         (Err(fast), Err(generic)) => assert_eq!(fast.to_string(), generic.to_string()),
         other => panic!("lanes disagree for {numerator} with mass {mass}: {other:?}"),
@@ -238,7 +250,7 @@ fn grouped_bare_sum_prefactors_match_generic_in_several_symbol_orders() {
             &(&shared * s.dot(0, 0).pow(2) + &shared * s.dot(0, 0) + &pole),
             &base,
             &Atom::one(),
-            Lane::Generic,
+            Lane::Exact,
         );
         let difference = a - Atom::num(2) * w;
         compare(
@@ -246,7 +258,7 @@ fn grouped_bare_sum_prefactors_match_generic_in_several_symbol_orders() {
             &(&difference * s.dot(0, 1).pow(2) * s.dot(1, 1) + &difference * s.dot(0, 0) + &pole),
             &base,
             &(Atom::num(3) / Atom::num(2)),
-            Lane::Generic,
+            Lane::Exact,
         );
         // Contributions that cancel are contributions too (the generic lane
         // cancels `P - P` only by its statistical zero test).
@@ -255,7 +267,7 @@ fn grouped_bare_sum_prefactors_match_generic_in_several_symbol_orders() {
             &(&shared * s.dot(0, 0) - &shared * s.dot(1, 1) + &pole),
             &base,
             &Atom::one(),
-            Lane::Generic,
+            Lane::Exact,
         );
         // One term: one contribution per monomial, the grouped lane is exact.
         compare(
@@ -273,7 +285,7 @@ fn grouped_bare_sum_prefactors_match_generic_in_several_symbol_orders() {
             &(&p * (s.dot(1, 1) - s.dot(0, 0)) + &p / &m * (&m * s.dot(0, 0) + &m * s.dot(1, 1))),
             &base,
             &m,
-            Lane::Generic,
+            Lane::Exact,
         );
         // A bare-sum prefix ahead of two sums: the lane depends on the
         // factor order the generic lane multiplies in; the result never does.
@@ -311,7 +323,7 @@ fn grouped_lane_refuses_product_masses() {
             Atom::num(2) * &m * n.clone().pow(2),
         ),
     ] {
-        compare(&service, &numerator, &s.base(), &mass, Lane::Generic);
+        compare(&service, &numerator, &s.base(), &mass, Lane::Exact);
     }
 }
 
@@ -343,7 +355,7 @@ fn grouped_independence_proof_accepts_independent_leaves() {
     compare(&service, &large, &s.base(), &Atom::one(), Lane::Grouped);
     // Dependent leaves are still refused.
     let dependent = &g * s.dot(0, 0) + &h * s.dot(0, 1) + (&g + &h) * s.dot(1, 1);
-    compare(&service, &dependent, &s.base(), &Atom::one(), Lane::Generic);
+    compare(&service, &dependent, &s.base(), &Atom::one(), Lane::Exact);
 }
 
 struct Lcg(u64);

@@ -12,7 +12,9 @@ use crate::reduction::Reducer;
 
 use super::*;
 
+mod exact_weighted;
 mod grouped_weighted;
+mod opaque_weighted;
 mod rational_weighted;
 mod scoped;
 mod weighted;

@@ -331,3 +331,93 @@ fn weighted_mass_and_collection_resources_fail_closed() {
         })
     ));
 }
+
+#[test]
+fn weighted_parameter_setup_keeps_unused_parameters_function_heads_and_poles() {
+    let artifact = derive_one_loop_unit_mass_tadpole().unwrap();
+    let context = artifact.coefficient_context();
+    let head = dot_head();
+    let k = symbol("weighted_parameter_setup_k").to_atom();
+    let inverse = dot(head, k.clone(), k.clone()) - Atom::one();
+    let service =
+        FamilyScalarNumeratorService::try_new(artifact.family(), head, vec![k], Default::default())
+            .unwrap();
+    let d = context.parameter("d").unwrap().to_expression();
+    let x = symbol("weighted_parameter_setup_x").to_atom();
+    let x_pole = &x - Atom::one();
+    // collect_num extracts -1 from x-1, leaving 1-x in the spectator.
+    // The numeric sign belongs to the base coefficient in the legacy split too.
+    let spectator_x_pole = Atom::one() - &x;
+    let d_pole = &d - Atom::one();
+    let plain_function = symbol("weighted_parameter_setup_f").call(x.clone());
+    let function_of_d = symbol("weighted_parameter_setup_f").call(d.clone());
+    // A declared parameter symbol used as a function head remains a spectator:
+    // rational conversion must still reject its extra whole-function variable.
+    let parameter_head = d.get_symbol().unwrap().call(Atom::one());
+    let cases = [
+        // The family declares d, but this complete coefficient does not use it.
+        (
+            &plain_function / &x_pole,
+            context.integer(-1),
+            &plain_function / &spectator_x_pole,
+            x_pole.clone(),
+        ),
+        (
+            &parameter_head / &x_pole,
+            context.integer(-1),
+            &parameter_head / &spectator_x_pole,
+            x_pole,
+        ),
+        (
+            &function_of_d * (d.clone().pow(2) - Atom::one()) / &d_pole,
+            context.coefficient_fixture("d+1"),
+            function_of_d,
+            d_pole.clone(),
+        ),
+        (
+            &parameter_head / &d_pole,
+            context.coefficient_fixture("1/(d-1)"),
+            parameter_head,
+            d_pole,
+        ),
+    ];
+    for (prefactor, coefficient, spectator, pole) in cases {
+        let numerator = &prefactor * inverse.clone().pow(2);
+        let input_conditions = service
+            .input_nonzero_conditions(&numerator, &Atom::one())
+            .unwrap();
+        let result = service
+            .lower_weighted(
+                &numerator,
+                &IntegralKey::try_new([3]).unwrap(),
+                &Atom::one(),
+            )
+            .unwrap();
+        assert_eq!(result.terms().len(), 1);
+        let term = &result.terms()[0];
+        assert_eq!(term.integral().powers(), [1]);
+        assert_eq!(term.coefficient(), &coefficient);
+        assert!(context.contains(term.coefficient()));
+        assert!((term.scalar_spectator() - &spectator).together().is_zero());
+        assert!(
+            input_conditions
+                .iter()
+                .all(|condition| result.nonzero_conditions().contains(condition))
+        );
+        // Collection can add the opposite spelling of a denominator; both
+        // signs impose the same nonzero condition, and originals stay visible.
+        assert!(result.nonzero_conditions().iter().all(|condition| {
+            input_conditions
+                .iter()
+                .any(|original| condition == original || condition == &(-original))
+        }));
+        assert!(result.nonzero_conditions().contains(&pole));
+        assert_eq!(
+            weights(&result),
+            BTreeMap::from([(
+                vec![1],
+                (coefficient.to_expression() * spectator).together(),
+            )]),
+        );
+    }
+}

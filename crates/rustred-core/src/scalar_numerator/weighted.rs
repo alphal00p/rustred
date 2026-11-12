@@ -5,8 +5,8 @@ mod grouped;
 pub(super) mod polynomial;
 
 use std::collections::{BTreeMap, BTreeSet};
-use symbolica::atom::{Atom, AtomCore, AtomView};
-use symbolica::prelude::{CoefficientView, Q, Rational, Z};
+use symbolica::atom::{Atom, AtomCore, AtomView, Symbol};
+use symbolica::prelude::{CoefficientView, PolyVariable, Q, Rational, Z};
 
 use super::error::{ScalarNumeratorError as Error, check_limit, checked_add};
 use super::model::{
@@ -204,7 +204,10 @@ pub(super) fn lower_weighted_in_request(
         work,
         &mut comparisons,
     )?;
-    let polynomial = polynomial::collect(prepared, &translated, mass_squared)?;
+    let polynomial::Collected {
+        polynomial,
+        canonical_coefficients,
+    } = polynomial::collect(prepared, &translated, mass_squared)?;
     check_limit(
         "weighted denominator polynomial terms",
         polynomial.coefficients.len(),
@@ -245,6 +248,16 @@ pub(super) fn lower_weighted_in_request(
         )?;
         weights.insert(integral, sum);
     }
+    // CoefficientContext admits only plain parameter symbols. Read its
+    // complete declared set once, including parameters unused by this input.
+    let parameter_symbols = context
+        .variables()
+        .iter()
+        .map(|variable| match variable {
+            PolyVariable::Symbol(symbol) => *symbol,
+            _ => unreachable!("coefficient context contains only parameter symbols"),
+        })
+        .collect::<BTreeSet<_>>();
     let mut terms = Vec::new();
     let mut output_nodes = 0;
     for (integral, weight) in weights {
@@ -254,9 +267,13 @@ pub(super) fn lower_weighted_in_request(
             work.set_diagnostic_phase("common-factor collection");
         }
         work.preflight_collection(weight.as_view())?;
-        let weight = native("weighted common-factor collection", || {
-            weight.collect_factors()
-        })?;
+        let weight = if canonical_coefficients {
+            weight
+        } else {
+            native("weighted common-factor collection", || {
+                weight.collect_factors()
+            })?
+        };
         census_atom(
             weight.as_view(),
             "weighted collected-factor nodes",
@@ -271,7 +288,11 @@ pub(super) fn lower_weighted_in_request(
         #[cfg(test)]
         work.set_diagnostic_phase("rational collection");
         work.preflight(weight.as_view())?;
-        let weight = native("weighted rational collection", || weight.together())?;
+        let weight = if canonical_coefficients {
+            weight
+        } else {
+            native("weighted rational collection", || weight.together())?
+        };
         census_atom(
             weight.as_view(),
             "weighted lowering collected nodes",
@@ -284,7 +305,8 @@ pub(super) fn lower_weighted_in_request(
         }
         #[cfg(test)]
         work.set_diagnostic_phase("base coefficient extraction");
-        let (coefficient, scalar_spectator) = split_coefficient(context, weight, limits, work)?;
+        let (coefficient, scalar_spectator) =
+            split_coefficient(context, &parameter_symbols, weight, limits, work)?;
         if coefficient.is_zero() {
             continue;
         }
@@ -342,6 +364,7 @@ pub(super) fn lower_weighted_in_request(
 
 fn split_coefficient(
     context: &CoefficientContext,
+    symbols: &BTreeSet<Symbol>,
     weight: Atom,
     limits: ScalarNumeratorLimits,
     work: &mut bounds::Work,
@@ -359,17 +382,6 @@ fn split_coefficient(
         AtomView::Mul(product) => product.iter().collect::<Vec<_>>(),
         factor => vec![factor],
     };
-    let symbols = context
-        .parameter_names()
-        .iter()
-        .flat_map(|name| {
-            context
-                .parameter(name)
-                .unwrap()
-                .to_expression()
-                .get_all_symbols(true)
-        })
-        .collect::<BTreeSet<_>>();
     let mut coefficient = context.one();
     let mut spectator = Atom::one();
     for factor in factors {

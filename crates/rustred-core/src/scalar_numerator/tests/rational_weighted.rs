@@ -10,6 +10,7 @@ pub(super) enum Lane {
     Rational,
     Grouped,
     Generic,
+    Exact,
 }
 
 pub(super) fn compare(
@@ -19,25 +20,43 @@ pub(super) fn compare(
     mass: &Atom,
     lane: Lane,
 ) -> WeightedScalarNumeratorLowering {
-    let (fast, rational_calls, generic_calls, grouped_calls) =
+    let (fast, rational_calls, generic_calls, grouped_calls, exact_calls) =
         observed(false, || service.lower_weighted(numerator, base, mass));
-    let (ordinary, forced_rational, forced_generic, forced_grouped) =
+    let (ordinary, forced_rational, forced_generic, forced_grouped, forced_exact) =
         observed(true, || service.lower_weighted(numerator, base, mass));
     let fast = fast.unwrap();
     let ordinary = ordinary.unwrap();
     assert_eq!(
-        (rational_calls, generic_calls, grouped_calls),
+        (rational_calls, generic_calls, grouped_calls, exact_calls),
         (
             usize::from(lane == Lane::Rational),
             usize::from(lane == Lane::Generic),
-            usize::from(lane == Lane::Grouped)
+            usize::from(lane == Lane::Grouped),
+            usize::from(lane == Lane::Exact)
         ),
         "{numerator} with mass {mass}"
     );
-    assert_eq!((forced_rational, forced_generic, forced_grouped), (0, 1, 0));
+    assert_eq!(
+        (
+            forced_rational,
+            forced_generic,
+            forced_grouped,
+            forced_exact
+        ),
+        (0, 1, 0, 0)
+    );
     assert_eq!(fast.family_fingerprint(), ordinary.family_fingerprint());
-    assert_eq!(fast.terms(), ordinary.terms());
-    assert_eq!(fast.nonzero_conditions(), ordinary.nonzero_conditions());
+    if exact_calls == 1 {
+        super::exact_weighted::assert_exact_weights(&fast, &ordinary);
+        super::exact_weighted::assert_exact_guards(
+            &fast,
+            &ordinary,
+            &service.input_nonzero_conditions(numerator, mass).unwrap(),
+        );
+    } else {
+        assert_eq!(fast.terms(), ordinary.terms());
+        assert_eq!(fast.nonzero_conditions(), ordinary.nonzero_conditions());
+    }
     fast
 }
 
@@ -98,7 +117,7 @@ fn rational_weighted_mixed_denominator_powers_match_generic_in_two_three_and_fiv
 }
 
 #[test]
-fn rational_weighted_opaque_complex_and_parameter_coefficients_keep_generic_lane() {
+fn rational_weighted_coefficients_select_exact_or_generic_arithmetic() {
     let artifact = derive_one_loop_unit_mass_tadpole().unwrap();
     let k = symbol("rational_fallback_k").to_atom();
     let head = dot_head();
@@ -120,14 +139,14 @@ fn rational_weighted_opaque_complex_and_parameter_coefficients_keep_generic_lane
         Atom::i(),
         Atom::num(2).sqrt(),
     ];
-    // Plain rational leaves are rebuilt exactly; functions, complex and
+    // Formal functions and Gaussian rationals use exact coefficients;
     // irrational numbers keep the generic lane.
     let lanes = [
         Lane::Grouped,
-        Lane::Generic,
+        Lane::Exact,
         Lane::Grouped,
         Lane::Grouped,
-        Lane::Generic,
+        Lane::Exact,
         Lane::Generic,
     ];
     let base = IntegralKey::try_new([4]).unwrap();
@@ -170,9 +189,9 @@ fn rational_weighted_zero_cancellation_and_original_poles_are_identical() {
         .unwrap()
         .to_expression();
     let pole = &d - Atom::one();
-    // The leaves (d²-1)/(d-1), d and 1 are linearly dependent: generic lane.
+    // Dependent leaves are reduced exactly in the rational coefficient field.
     let numerator = (d.clone().pow(2) - Atom::one()) / &pole - &d - Atom::one();
-    let result = compare(&service, &numerator, &base, &Atom::one(), Lane::Generic);
+    let result = compare(&service, &numerator, &base, &Atom::one(), Lane::Exact);
     assert!(result.is_zero());
     assert!(result.nonzero_conditions().contains(&pole));
 }
