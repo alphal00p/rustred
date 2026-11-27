@@ -31,6 +31,10 @@ pub struct LearnOptions {
     pub max_level: usize,
     /// At most this many seeds in one sector.
     pub max_seeds: usize,
+    /// The smallest seed box of any sector (dots, rank, dots + rank), whatever its demand: a sector's masters are
+    /// the non-pivot integrals of excess at most `master_excess` once at least this box is seeded, so that a dotted
+    /// or numerator integral that IBP reduces to the corner is not taken for a master (default (1, 2, 3)).
+    pub floor: (u32, u32, u32),
     /// Progress lines on stderr.
     pub verbose: bool,
 }
@@ -43,6 +47,7 @@ impl Default for LearnOptions {
             preferred: Vec::new(),
             max_level: 6,
             max_seeds: 5_000_000,
+            floor: (1, 2, 3),
             verbose: false,
         }
     }
@@ -337,18 +342,15 @@ impl SectorLearn<'_> {
         Ok(())
     }
 
-    /// Back-substitute the demand: (open count, first open integral, visited pivot rows, masters used).
-    fn closure(&mut self, demand: &[Key]) -> (usize, Option<Key>, Vec<u32>, BTreeSet<Key>) {
-        let mut open = 0usize;
-        let mut first = None;
+    /// Back-substitute `demand`: (the integrals that still reach a non-master, visited pivot rows, masters used).
+    fn closure(&mut self, demand: &[Key]) -> (Vec<Key>, Vec<u32>, BTreeSet<Key>) {
+        let mut open = Vec::new();
         let mut visited = Vec::new();
         let mut masters = BTreeSet::new();
         for x in demand {
-            match self.ids.get(x).copied() {
+            let ok = match self.ids.get(x).copied() {
                 Some(cx) => {
-                    let pos = std::mem::take(&mut self.pos);
-                    let residual = self.ech.back(cx, &pos, Some(&mut visited));
-                    self.pos = pos;
+                    let residual = self.ech.back(cx, &self.pos, Some(&mut visited));
                     let mut ok = true;
                     for (c, _) in residual {
                         let k = self.keys[c as usize];
@@ -358,22 +360,21 @@ impl SectorLearn<'_> {
                             ok = false;
                         }
                     }
-                    if !ok {
-                        open += 1;
-                        first.get_or_insert(*x);
-                    }
+                    ok
                 }
                 None => {
-                    if self.master_like(x) {
+                    let ok = self.master_like(x);
+                    if ok {
                         masters.insert(*x);
-                    } else {
-                        open += 1;
-                        first.get_or_insert(*x);
                     }
+                    ok
                 }
+            };
+            if !ok {
+                open.push(*x);
             }
         }
-        (open, first, visited, masters)
+        (open, visited, masters)
     }
 }
 
@@ -483,8 +484,14 @@ pub fn learn(
             rm = rm.max(b);
             em = em.max(a + b);
         }
+        dm = dm.max(options.floor.0);
+        rm = rm.max(options.floor.1);
+        em = em.max(options.floor.2);
         let symmetry = symmetry_for(options.symmetry, mask, top);
         let mut level = 0usize;
+        // integrals still open; a closed one stays closed when rows are added (a new pivot on a master-like column
+        // is expressed through columns below it, which are master-like too), so each level re-checks only these
+        let mut open_list: Vec<Key> = dem.clone();
         let (visited, masters) = loop {
             let (xd, xr, xe) = WIDEN[level.min(WIDEN.len() - 1)];
             let seeds = keys_in_box(mask, n, dm + xd, rm + xr, em + xe);
@@ -504,7 +511,9 @@ pub fn learn(
                 });
             }
             sl.add_seeds(&seeds, symmetry)?;
-            let (open, first, visited, masters) = sl.closure(&dem);
+            open_list = sl.closure(&open_list).0;
+            let open = open_list.len();
+            let first = open_list.first().copied();
             if options.verbose {
                 eprintln!(
                     "[direct] sector {} ({} lines) demand {} level {level} box ({},{},{}) seeds {} rows {} cols {} U {} open {open}",
@@ -521,6 +530,7 @@ pub fn learn(
                 );
             }
             if open == 0 {
+                let (_, visited, masters) = sl.closure(&dem);
                 break (visited, masters);
             }
             if level >= options.max_level.min(WIDEN.len() - 1) {

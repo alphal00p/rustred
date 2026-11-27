@@ -89,6 +89,10 @@ fn sunset_numerators_match_the_independent_laporta() {
     }
     let (_, sol, _) = learn(&sys, &targets, point, &options(SymmetryMode::None), &never, None).unwrap();
     for (i, t) in targets.iter().enumerate() {
+        if *t == key(&[1, 1, 1, 0, 0]) {
+            assert_eq!(coefficient_map(&sol, i, 5), BTreeMap::from([("I(1,1,1,0,0)".to_string(), 1)]));
+            continue;
+        }
         let want = independent_top(SUNSET, &t.to_vec(5), &[vec![1, 1, 1, 0, 0]], Q { n: -11, d: 5 }, ENGINE_PRIME);
         assert_eq!(coefficient_map(&sol, i, 5), want, "target {t:?}");
     }
@@ -224,29 +228,25 @@ fn kite_equals_a_global_laporta_and_replays() {
 }
 
 #[test]
-fn kite_symmetry_rows_make_images_equal_on_the_top_sector() {
-    let sys = system(KITE, true);
-    let p = Point::rational(19, 13, ENGINE_PRIME).unwrap();
-    // k1 <-> k2: slots 0<->1, 2<->3; and k -> q - k: slots 0<->2, 1<->3
+fn sunset_symmetry_rows_agree_with_plain_ibp() {
+    // k1 <-> k2: slots 0<->1 and 3<->4 (line 2 is fixed)
     let pairs = [
-        (key(&[2, 1, 1, 1, 1]), key(&[1, 2, 1, 1, 1])),
-        (key(&[2, 1, 1, 1, 1]), key(&[1, 1, 2, 1, 1])),
-        (key(&[1, 1, 3, 1, 1]), key(&[1, 1, 1, 3, 1])),
-        (key(&[2, 1, 1, 1, 2]), key(&[1, 1, 1, 2, 2])),
+        (key(&[1, 1, 1, -1, 0]), key(&[1, 1, 1, 0, -1])),
+        (key(&[2, 1, 1, 0, 0]), key(&[1, 2, 1, 0, 0])),
+        (key(&[2, 1, 1, -2, 0]), key(&[1, 2, 1, 0, -2])),
+        (key(&[1, 3, 1, -1, -1]), key(&[3, 1, 1, -1, -1])),
     ];
     let targets: Vec<Key> = pairs.iter().flat_map(|(a, b)| [*a, *b]).collect();
-    let (_, sol, _) = learn(&sys, &targets, p, &options(SymmetryMode::Top), &never, None).unwrap();
-    let top = sys.top();
-    for (i, _) in pairs.iter().enumerate() {
-        let part = |j: usize| -> BTreeMap<Key, u64> {
-            family_map(&sol, j)
-                .into_iter()
-                .filter(|(k, _)| k.support(5) == top)
-                .collect()
-        };
-        assert!(!part(2 * i).is_empty());
-        assert_eq!(part(2 * i), part(2 * i + 1), "pair {i}");
+    let p = Point::rational(19, 13, ENGINE_PRIME).unwrap();
+    let plain = learn(&system(SUNSET, false), &targets, p, &options(SymmetryMode::None), &never, None).unwrap().1;
+    let sys = system(SUNSET, true);
+    assert!(!sys.actions(sys.top()).is_empty(), "the sunset has automorphisms");
+    let (plan, sym, _) = learn(&sys, &targets, p, &options(SymmetryMode::All), &never, None).unwrap();
+    assert_eq!(sym, plain);
+    for i in 0..pairs.len() {
+        assert_eq!(sym.coefficients[2 * i], sym.coefficients[2 * i + 1], "pair {i}");
     }
+    let _ = plan;
 }
 
 /// Serves sub-sectors by a separate solve of the same family: the served result must equal the unserved one.
@@ -318,7 +318,7 @@ fn a_bound_names_the_sector_and_the_integral() {
     let sys = system(KITE, false);
     let p = Point::engine();
     let o = LearnOptions {
-        max_level: 0,
+        max_seeds: 3,
         symmetry: SymmetryMode::None,
         ..Default::default()
     };
