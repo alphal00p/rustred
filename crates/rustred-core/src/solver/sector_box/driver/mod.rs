@@ -90,6 +90,10 @@ pub struct BoxLaportaSession<const N: usize> {
     /// Ordinals (into `seeds`) of tube seeds: they carry no automorphism
     /// rows.
     tube_ids: std::collections::HashSet<u32>,
+    /// solve-core: explicit seeds queued by [`Self::add_explicit_seeds`], inserted by the next seeding round
+    /// once the demand's down-closure is known; and how many were skipped (outside the closure).
+    explicit_pending: Vec<[i16; N]>,
+    explicit_skipped: usize,
     /// Sub-tubes by (sector, halo, extra dots, tube-target fingerprint).
     subtubes: std::sync::Mutex<SubtubeCache<N>>,
     /// Growth steps per sector: `(dots, s)`.
@@ -373,6 +377,8 @@ impl<const N: usize> BoxLaportaSession<N> {
             boxes: BTreeMap::new(),
             tube_seeds: BTreeMap::new(),
             tube_ids: std::collections::HashSet::new(),
+            explicit_pending: Vec::new(),
+            explicit_skipped: 0,
             subtubes: std::sync::Mutex::new(HashMap::new()),
             growth: BTreeMap::new(),
             demand: BTreeSet::new(),
@@ -589,31 +595,60 @@ impl<const N: usize> BoxLaportaSession<N> {
         self.truncate
     }
 
-    /// Explicit seeds (any sectors, solve-core): their IBP rows and the router's automorphism rows are generated
-    /// and inserted as one batch, beside whatever the seeding options plan, so that a seeding policy can live
-    /// outside the box generators. Seeds already present are skipped; a later rebuild or preferred-set change
+    /// Explicit seeds (any sectors, solve-core): queued, and inserted by the next seeding round (in
+    /// [`Self::extend`]) together with the planned seeds, once the down-closure of the demand is known; a seed whose
+    /// sector's representative lies outside that closure is skipped and counted ([`Self::explicit_skipped`]).
+    /// Their IBP rows and the router's automorphism rows are generated like any seed's, so a seeding policy can
+    /// live outside the box generators. Seeds already present are skipped; a rebuild or a preferred-set change
     /// re-inserts them with every other seed. Combine with the smallest boxes (for example
-    /// `Seeding::KiraBox { r: lines, s: 0, d: 0 }`: one corner seed per sector) so that the explicit set
-    /// dominates. Returns the number of seeds added.
+    /// `Seeding::KiraBox { r: lines, s: 0, d: 0 }`: corner seeds only) so that the explicit set dominates.
+    /// Returns the number queued.
     pub fn add_explicit_seeds(&mut self, seeds: &[[i16; N]]) -> Result<usize, SolverError> {
         if self.restored {
             return Err(SolverError::InvalidInput(
                 "a session decoded from a checkpoint is materialise-only; explicit seeds need the row space".into(),
             ));
         }
-        let mut known: std::collections::HashSet<[i16; N]> = self.seeds.iter().copied().collect();
-        let mut batch = Vec::new();
         for seed in seeds {
             self.check_powers(seed)?;
-            if known.insert(*seed) {
-                let id = self.push_seed(*seed, false)?;
-                batch.push((id, *seed));
+        }
+        self.explicit_pending.extend_from_slice(seeds);
+        Ok(self.explicit_pending.len())
+    }
+
+    /// Explicit seeds skipped so far because their sector lies outside the demand's down-closure.
+    pub fn explicit_skipped(&self) -> usize {
+        self.explicit_skipped
+    }
+
+    /// The queued explicit seeds inside the current down-closure, pushed as seeds (the others counted as skipped).
+    fn take_explicit_seeds(&mut self) -> Result<Vec<(u32, [i16; N])>, SolverError> {
+        if self.explicit_pending.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut known: std::collections::HashSet<[i16; N]> = self.seeds.iter().copied().collect();
+        let queued = std::mem::take(&mut self.explicit_pending);
+        let mut batch = Vec::new();
+        let mut skipped = 0usize;
+        for seed in queued {
+            if !known.insert(seed) {
+                continue;
             }
+            let inside = self
+                .factory
+                .representative_bits(integral_bits(&seed))
+                .is_some_and(|bits| self.visited.contains(&bits));
+            if !inside {
+                skipped += 1;
+                continue;
+            }
+            let id = self.push_seed(seed, false)?;
+            batch.push((id, seed));
         }
-        if !batch.is_empty() {
-            self.insert_level("explicit", &batch)?;
-        }
-        Ok(batch.len())
+        self.explicit_skipped += skipped;
+        let (added, total) = (batch.len(), self.explicit_skipped);
+        self.note(|| format!("explicit seeds: {added} added, {skipped} outside the down-closure skipped ({total} in all)"));
+        Ok(batch)
     }
 
     /// Modular reduced row of `target` at the first sample: `(integral,
@@ -1174,6 +1209,16 @@ impl<const N: usize> BoxLaportaSession<N> {
                 }
             } else {
                 pending.extend(seeds);
+            }
+        }
+        if !self.plan_only {
+            let explicit = self.take_explicit_seeds()?;
+            if top_down {
+                if !explicit.is_empty() {
+                    self.insert_level(&format!("{label}/explicit"), &explicit)?;
+                }
+            } else {
+                pending.extend(explicit);
             }
         }
         if self.plan_only {

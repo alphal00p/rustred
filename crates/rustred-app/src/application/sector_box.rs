@@ -1321,7 +1321,7 @@ fn run_phases<const N: usize>(
                     .map_err(engine("explicit seeds"))?;
                 out.set(
                     "explicit_seeds",
-                    json!({"given": seeds.len(), "added": added, "seconds": clock.elapsed().as_secs_f64()}),
+                    json!({"given": seeds.len(), "queued": added, "seconds": clock.elapsed().as_secs_f64()}),
                 );
             }
             let (report, final_targets, closure) = match modular_phase(
@@ -1344,6 +1344,9 @@ fn run_phases<const N: usize>(
                 Err(PhaseError::Other(error)) => return Err(error),
             };
             let mut modular = modular_json(&report, clock.elapsed().as_secs_f64());
+            if !spec.explicit_seeds.is_empty() || spec.explicit_seeds_file.is_some() {
+                modular["explicit_seeds_skipped"] = json!(session.explicit_skipped());
+            }
             modular["closure"] = json!(closure);
             if let Some(first) = pass_one {
                 modular["two_pass"] = first;
