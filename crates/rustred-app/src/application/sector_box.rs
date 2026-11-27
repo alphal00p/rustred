@@ -257,6 +257,14 @@ pub struct SectorBoxReduceSpec {
     /// parameter. For oracle comparisons at one numeric point (no reconstruction).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub explicit_points: Vec<ExplicitPointSpec>,
+    /// solve-core: explicit seeds (one index list per seed, any sectors), inserted before the first modular round,
+    /// beside the planned boxes ([`BoxLaportaSession::add_explicit_seeds`]); with `explicit_seeds_file` (a JSON
+    /// array of index lists, or one index list per line) as well. Use the smallest boxes (`kira-box` with `s = 0`,
+    /// `d = 0`) to let the explicit set dominate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explicit_seeds: Vec<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_seeds_file: Option<PathBuf>,
 }
 
 /// One explicit sample point: an odd prime below 2^63 (default 2^61 - 1) and every parameter's value
@@ -1281,6 +1289,40 @@ fn run_phases<const N: usize>(
                         started.elapsed().as_secs_f64()
                     );
                 });
+            }
+            if !spec.explicit_seeds.is_empty() || spec.explicit_seeds_file.is_some() {
+                let mut seeds: Vec<[i16; N]> = spec
+                    .explicit_seeds
+                    .iter()
+                    .map(|values| powers::<N>(values, arity))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let Some(path) = &spec.explicit_seeds_file {
+                    let text = std::fs::read_to_string(path).map_err(|e| {
+                        AppError::input(format!("explicit_seeds_file {}: {e}", path.display()))
+                    })?;
+                    let lists: Vec<Vec<i64>> = match serde_json::from_str::<Vec<Vec<i64>>>(&text) {
+                        Ok(lists) => lists,
+                        Err(_) => text
+                            .lines()
+                            .filter(|line| !line.trim().is_empty())
+                            .map(|line| serde_json::from_str::<Vec<i64>>(line))
+                            .collect::<Result<_, _>>()
+                            .map_err(|e| {
+                                AppError::input(format!("explicit_seeds_file {}: {e}", path.display()))
+                            })?,
+                    };
+                    for values in &lists {
+                        seeds.push(powers::<N>(values, arity)?);
+                    }
+                }
+                let clock = Instant::now();
+                let added = session
+                    .add_explicit_seeds(&seeds)
+                    .map_err(engine("explicit seeds"))?;
+                out.set(
+                    "explicit_seeds",
+                    json!({"given": seeds.len(), "added": added, "seconds": clock.elapsed().as_secs_f64()}),
+                );
             }
             let (report, final_targets, closure) = match modular_phase(
                 &mut session,

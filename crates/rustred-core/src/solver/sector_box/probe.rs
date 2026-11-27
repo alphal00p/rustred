@@ -695,17 +695,22 @@ pub(crate) fn probe_explicit<const N: usize>(
             _ => BoxPhase::Replay,
         },
     };
+    let clock = std::time::Instant::now();
     let compiled = request
         .compile(prime)
         .ok_or(SolverError::UnluckyBoxSample {
             phase: BoxPhase::Conditions,
         })?;
+    let compile_seconds = clock.elapsed().as_secs_f64();
     let field = compiled.field().clone();
+    let clock = std::time::Instant::now();
     let kernel = compiled
         .probe_points::<1, N>(&request.system, &[field.zero()], 0)
         .pop()
         .expect("one point")
         .map_err(unlucky)?;
+    let kernel_seconds = clock.elapsed().as_secs_f64();
+    let clock = std::time::Instant::now();
     let point: Vec<Zp> = request
         .fixed
         .iter()
@@ -715,6 +720,12 @@ pub(crate) fn probe_explicit<const N: usize>(
             phase: BoxPhase::Conditions,
         })?;
     let reference = reference_probe(request, &field, &point).map_err(unlucky)?;
+    if std::env::var_os("RUSTRED_SB_PROGRESS").is_some() {
+        eprintln!(
+            "[sector-box] explicit sample at prime {prime}: compile {compile_seconds:.2}s, kernel (one point) {kernel_seconds:.2}s, reference elimination {:.2}s",
+            clock.elapsed().as_secs_f64()
+        );
+    }
     if kernel != reference {
         return Err(SolverError::Certification(format!(
             "explicit sample at prime {prime}: bunch kernel and reference probe disagree"

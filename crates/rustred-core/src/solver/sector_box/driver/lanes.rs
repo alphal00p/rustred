@@ -130,7 +130,14 @@ impl<const N: usize> BoxLaportaSession<N> {
         targets: &[[i16; N]],
         sample: &ExplicitSample,
     ) -> Result<ExplicitTable<N>, SolverError> {
+        let clock = std::time::Instant::now();
         let (request, masters) = self.lane_request(targets, &sample.point)?;
+        if std::env::var_os("RUSTRED_SB_PROGRESS").is_some() {
+            eprintln!(
+                "[sector-box] explicit sample: lane request (selected rows over Q from provenance) {:.2}s",
+                clock.elapsed().as_secs_f64()
+            );
+        }
         let values = probe::probe_explicit(&request, sample.prime)?;
         Ok(ExplicitTable {
             sample: sample.clone(),
