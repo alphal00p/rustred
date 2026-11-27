@@ -59,6 +59,13 @@
 //!                  (EC-15, read-only: per key the engine's own decision without reducing: in_sector, zero sector, master,
 //!                   the rule find_rule selects with its rule point, rejection counts, ambiguity markers; schema
 //!                   rustred.domaincheck.v1, node::domaincheck; exit 0 ok / 3 internal / 41 input / 51 io)
+//! rr_node direct   --family F.sym (--keys 'K;..' | --keys-file FILE | --targets-box DOTS,RANK)... [--d D] [--prime P]
+//!                  [--d2 D2 [--prime2 P2]] [--masters 'K;..'] [--symmetry none|top|all] [--excess E] [--max-level L]
+//!                  [--max-seeds S] [--plan-out PLAN.jsonl] [--plan-in PLAN.jsonl] [--out OUT.json] [--verbose]
+//!                  (solve-core: the direct solver of a target set at one numeric point, rustred::direct; prints per target
+//!                   `target TAB master TAB coefficient mod P`; D = integer or n/m mod P, default the probe d0 and 2^61-1;
+//!                   --plan-in replays a plan with no search; --d2 replays the learned plan at a second point AND solves
+//!                   there afresh, exit 1 when they differ)
 //! rr_node --capabilities   (JSON list of verbs and the domaincheck options)
 //! rr_node job RUN/job.json   (child-job contract rustred.child-job.v1: one generate job described by a job spec;
 //!                  exit codes of the contract 0/10/20/21/22/30/40/41/42/50/51/70; node::childjob)
@@ -1717,6 +1724,187 @@ fn write_json(path: &str, v: &serde_json::Value) {
         .unwrap_or_else(|e| die(&format!("{path}: {e}")));
 }
 
+/// `d` given as an integer or `n/m`, modulo `prime`.
+fn point_arg(text: Option<String>, prime: u64) -> rustred::direct::Point {
+    use rustred::direct::Point;
+    let p = match text {
+        None => Point::new(rustred::direct::ENGINE_D0, prime),
+        Some(t) => match t.split_once('/') {
+            Some((n, m)) => Point::rational(
+                n.trim().parse().unwrap_or_else(|_| die(&format!("--d {t}"))),
+                m.trim().parse().unwrap_or_else(|_| die(&format!("--d {t}"))),
+                prime,
+            ),
+            None => match t.trim().parse::<u64>() {
+                Ok(v) => Point::new(v, prime),
+                Err(_) => Point::rational(
+                    t.trim().parse().unwrap_or_else(|_| die(&format!("--d {t}"))),
+                    1,
+                    prime,
+                ),
+            },
+        },
+    };
+    p.unwrap_or_else(|e| die(&e.to_string()))
+}
+
+/// `rr_node direct` (solve-core): see the header. Learn (or replay) the plan of a target set at one point.
+fn cmd_direct(mut a: Args) -> i32 {
+    use rustred::direct::{
+        self, Key, LearnOptions, Plan, SymmetryMode, SymmetrySource, System, keys_in_box,
+    };
+    let family_path = a.need("--family");
+    let text = read(&family_path);
+    let family = rustred::node::driver::compile_family(&text).unwrap_or_else(|e| die(&e));
+    let lines = rustred::node::order::physical_slots(&text);
+    let n = lines.len();
+    let symmetry = match a.take("--symmetry").as_deref().unwrap_or("all") {
+        "none" => SymmetryMode::None,
+        "top" => SymmetryMode::Top,
+        "all" => SymmetryMode::All,
+        other => die(&format!("--symmetry {other}: none|top|all")),
+    };
+    let source = if symmetry == SymmetryMode::None {
+        SymmetrySource::None
+    } else {
+        SymmetrySource::FamilyText(text.clone())
+    };
+    let name = Path::new(&family_path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let t_sys = std::time::Instant::now();
+    let system = System::new(&family, &lines, &name, source).unwrap_or_else(|e| die(&e.to_string()));
+    let parse = |t: &str| Key::parse(t).unwrap_or_else(|e| die(&e.to_string()));
+    let mut targets: Vec<Key> = Vec::new();
+    for k in a.take_all("--keys") {
+        targets.extend(k.split(';').filter(|x| !x.trim().is_empty()).map(|x| parse(x.trim())));
+    }
+    for f in a.take_all("--keys-file") {
+        for line in read(&f).lines() {
+            let t = line.split('\t').next().unwrap_or("").trim();
+            if !t.is_empty() && !t.starts_with('#') {
+                targets.push(parse(t));
+            }
+        }
+    }
+    for bx in a.take_all("--targets-box") {
+        let v: Vec<u32> = bx
+            .split(',')
+            .map(|x| x.trim().parse().unwrap_or_else(|_| die(&format!("--targets-box {bx}"))))
+            .collect();
+        if v.len() != 2 {
+            die("--targets-box DOTS,RANK");
+        }
+        targets.extend(keys_in_box(system.top(), n, v[0], v[1], v[0] + v[1]));
+    }
+    let mut seen = std::collections::HashSet::new();
+    targets.retain(|k| seen.insert(*k));
+    let prime: u64 = a.parse("--prime").unwrap_or(direct::ENGINE_PRIME);
+    let point = point_arg(a.take("--d"), prime);
+    let d2 = a.take("--d2");
+    let prime2: u64 = a.parse("--prime2").unwrap_or(prime);
+    let point2 = d2.map(|t| point_arg(Some(t), prime2));
+    let mut options = LearnOptions {
+        symmetry,
+        ..Default::default()
+    };
+    if let Some(m) = a.take("--masters") {
+        options.preferred = m.split(';').filter(|x| !x.trim().is_empty()).map(|x| parse(x.trim())).collect();
+    }
+    if let Some(e) = a.parse("--excess") {
+        options.master_excess = e;
+    }
+    if let Some(l) = a.parse("--max-level") {
+        options.max_level = l;
+    }
+    if let Some(s) = a.parse("--max-seeds") {
+        options.max_seeds = s;
+    }
+    options.verbose = a.flag("--verbose");
+    let plan_out = a.take("--plan-out");
+    let plan_in = a.take("--plan-in");
+    let out = a.take("--out");
+    a.done();
+    let sys_seconds = t_sys.elapsed().as_secs_f64();
+    let none = |id: u32| format!("ext{id}");
+    let never = |_: u32| false;
+    let mut report = serde_json::json!({
+        "family": family_path, "arity": n, "source_rows": system.source_rows(), "system_seconds": sys_seconds,
+        "point": {"d": point.d.to_string(), "prime": point.prime.to_string()},
+    });
+    let mut code = 0;
+    let plan = if let Some(path) = plan_in {
+        let f = std::fs::File::open(&path).unwrap_or_else(|e| die(&format!("{path}: {e}")));
+        let plan = Plan::read(std::io::BufReader::new(f)).unwrap_or_else(|e| die(&e.to_string()));
+        let (sol, stats) = direct::replay(&system, &plan, point, None).unwrap_or_else(|e| die(&e.to_string()));
+        print!("{}", direct::solution_tsv(&sol, n, &none));
+        eprintln!(
+            "direct replay: {} targets, {} blocks, {} rows, {:.3} s, peak {:.3} GB",
+            sol.targets.len(),
+            stats.blocks,
+            stats.rows,
+            stats.seconds,
+            stats.peak_rss as f64 / 1e9
+        );
+        report["replay"] = direct::replay_stats_json(&stats);
+        report["solution"] = direct::solution_json(&sol, n, &none);
+        plan
+    } else {
+        if targets.is_empty() {
+            die("no targets (--keys, --keys-file or --targets-box)");
+        }
+        let (plan, sol, stats) = direct::learn(&system, &targets, point, &options, &never, None)
+            .unwrap_or_else(|e| die(&e.to_string()));
+        print!("{}", direct::solution_tsv(&sol, n, &none));
+        let js = direct::learn_stats_json(&stats, n);
+        eprintln!(
+            "direct learn: {} targets, {} sectors, {} seeds, {} rows generated, {} kept, nnz {} -> {}, top-down {:.3} s, replay {:.3} s, peak {:.3} GB",
+            targets.len(),
+            js["sectors"],
+            js["seeds"],
+            js["rows_generated"],
+            js["rows_kept"],
+            js["nnz_in"],
+            js["nnz_u"],
+            stats.seconds_top_down,
+            stats.replay.seconds,
+            stats.peak_rss as f64 / 1e9
+        );
+        report["learn"] = js;
+        report["solution"] = direct::solution_json(&sol, n, &none);
+        plan
+    };
+    if let Some(path) = plan_out {
+        let mut f = std::io::BufWriter::new(
+            std::fs::File::create(&path).unwrap_or_else(|e| die(&format!("{path}: {e}"))),
+        );
+        plan.write(&mut f).unwrap_or_else(|e| die(&e.to_string()));
+    }
+    if let Some(p2) = point2 {
+        let (replayed, rs) = direct::replay(&system, &plan, p2, None).unwrap_or_else(|e| die(&e.to_string()));
+        let (_, fresh, fs) = direct::learn(&system, &plan.targets, p2, &options, &never, None)
+            .unwrap_or_else(|e| die(&e.to_string()));
+        let equal = replayed == fresh;
+        eprintln!(
+            "direct second point d={} p={}: replay {:.3} s, fresh learn {:.3} s + {:.3} s; replay == fresh: {equal}",
+            p2.d, p2.prime, rs.seconds, fs.seconds_top_down, fs.replay.seconds
+        );
+        report["second_point"] = serde_json::json!({
+            "d": p2.d.to_string(), "prime": p2.prime.to_string(), "replay": direct::replay_stats_json(&rs),
+            "fresh_learn": direct::learn_stats_json(&fs, n), "replay_equals_fresh": equal,
+            "solution": direct::solution_json(&replayed, n, &none),
+        });
+        if !equal {
+            code = 1;
+        }
+    }
+    if let Some(path) = out {
+        write_json(&path, &report);
+    }
+    code
+}
+
 /// `rr_node laporta` (t266-10): independent IBP-only Laporta of ONE target in the top sector of MASK modulo
 /// subsectors (node::mastermap::laporta), at every --dims value and the first --primes primes; seeds: lines >= 1 with at
 /// most DOTS dots, ISP rank <= RANK. Prints/writes per (d, p): status ("ok" = target eliminated onto BASIS + the other
@@ -2369,7 +2557,7 @@ fn main() {
     let mut items: Vec<String> = std::env::args().skip(1).collect();
     if items.is_empty() {
         die(
-            "usage: rr_node generate|probe|variants|descent|replay|cover-index|obligations|join|predict|oracle|affine|witness|locus-rank|symmetry|first-match|solve-recipe|reduce|mastermap|mapcheck|symmasters|laporta|domaincheck|tadic|job|version|--capabilities ... (see the source header)",
+            "usage: rr_node generate|probe|variants|descent|replay|cover-index|obligations|join|predict|oracle|affine|witness|locus-rank|symmetry|first-match|solve-recipe|reduce|mastermap|mapcheck|symmasters|laporta|direct|domaincheck|tadic|job|version|--capabilities ... (see the source header)",
         );
     }
     let cmd = items.remove(0);
@@ -2395,6 +2583,7 @@ fn main() {
         "symmasters" => cmd_symmasters(a),
         "symface" => cmd_symface(a),
         "laporta" => cmd_laporta(a),
+        "direct" => cmd_direct(a),
         "symmetry" => cmd_symmetry(a),
         "solve-recipe" => cmd_solve_recipe(a),
         "first-match" => cmd_first_match(a),
