@@ -1,12 +1,12 @@
 //! LEARN (top-down demand, per-sector seeds and pruning) and REPLAY (bottom-up numbers).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::time::Instant;
 
 use super::elim::Echelon;
 use super::plan::{PLAN_VERSION, Plan, PlanBlock, PlanRow};
 use super::system::{ModRows, System};
-use super::{DirectError, Fe, Fp, Key, MAX_ARITY, Point, mask_text, peak_rss_bytes};
+use super::{DirectError, Fe, Fp, FxMap, FxSet, Key, MAX_ARITY, Point, mask_text, peak_rss_bytes};
 
 /// Which sectors get symmetry rows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -35,6 +35,8 @@ pub struct LearnOptions {
     /// the non-pivot integrals of excess at most `master_excess` once at least this box is seeded, so that a dotted
     /// or numerator integral that IBP reduces to the corner is not taken for a master (default (1, 2, 3)).
     pub floor: (u32, u32, u32),
+    /// How seeds follow the demand (default the staircase).
+    pub seeds: SeedMode,
     /// Progress lines on stderr.
     pub verbose: bool,
 }
@@ -48,6 +50,7 @@ impl Default for LearnOptions {
             max_level: 6,
             max_seeds: 5_000_000,
             floor: (1, 2, 3),
+            seeds: SeedMode::Staircase,
             verbose: false,
         }
     }
@@ -124,6 +127,71 @@ pub struct ReplayStats {
     pub seconds: f64,
     pub seconds_served: f64,
     pub peak_rss: u64,
+}
+
+/// How a sector's seeds follow its demand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeedMode {
+    /// The bounding box of the demand (its largest dots, rank and dots + rank), widened by [`WIDEN`].
+    Box,
+    /// The demand's staircase: every (dots, rank) cell below a demanded cell shifted by [`STAIR`] (starting one dot
+    /// and one rank below: an IBP row at a seed reaches one more dot and one more rank).
+    Staircase,
+}
+
+/// Staircase widening steps: offsets (dots, rank) added to every demanded cell.
+const STAIR: [(i32, i32); 8] = [(-1, -1), (0, 0), (1, 0), (1, 1), (2, 1), (2, 2), (3, 2), (3, 3)];
+
+/// The (dots, rank) cells of the seeds at one staircase level: the down-closure of the demanded cells shifted by
+/// `shift` (clamped at 0), and of the floor box.
+fn staircase_cells(demand: &[(u32, u32)], shift: (i32, i32), floor: (u32, u32, u32)) -> Vec<(u32, u32)> {
+    let mut tops: Vec<(u32, u32)> = demand
+        .iter()
+        .map(|&(d, r)| ((d as i32 + shift.0).max(0) as u32, (r as i32 + shift.1).max(0) as u32))
+        .collect();
+    tops.sort_unstable();
+    tops.dedup();
+    let dmax = tops.iter().map(|c| c.0).max().unwrap_or(0).max(floor.0);
+    let rmax = tops.iter().map(|c| c.1).max().unwrap_or(0).max(floor.1);
+    let mut cells = Vec::new();
+    for d in 0..=dmax {
+        for r in 0..=rmax {
+            let in_floor = d <= floor.0 && r <= floor.1 && d + r <= floor.2;
+            if in_floor || tops.iter().any(|&(td, tr)| d <= td && r <= tr) {
+                cells.push((d, r));
+            }
+        }
+    }
+    cells
+}
+
+/// Every key with support exactly `mask`, exactly `dots` dots over its lines and exactly `rank` over the other slots.
+pub fn keys_in_cell(mask: u32, n: usize, dots: u32, rank: u32) -> Vec<Key> {
+    fn rec(slot: usize, n: usize, mask: u32, left: (u32, u32), cur: &mut Key, out: &mut Vec<Key>) {
+        if slot == n {
+            if left == (0, 0) {
+                out.push(*cur);
+            }
+            return;
+        }
+        let (d, r) = left;
+        if mask >> slot & 1 == 1 {
+            for extra in 0..=d {
+                cur.0[slot] = 1 + extra as i8;
+                rec(slot + 1, n, mask, (d - extra, r), cur, out);
+            }
+        } else {
+            for extra in 0..=r {
+                cur.0[slot] = -(extra as i8);
+                rec(slot + 1, n, mask, (d, r - extra), cur, out);
+            }
+        }
+        cur.0[slot] = 0;
+    }
+    let mut out = Vec::new();
+    let mut cur = Key::default();
+    rec(0, n, mask, (dots, rank), &mut cur, &mut out);
+    out
 }
 
 /// Seed-box widening steps (extra dots, extra rank, extra dots + rank) over the demand's own box.
@@ -218,13 +286,13 @@ struct SectorLearn<'a> {
     preferred: HashSet<Key>,
     strict: bool,
     excess: u32,
-    ids: HashMap<Key, u32>,
+    ids: FxMap<Key, u32>,
     keys: Vec<Key>,
     pos: Vec<u32>,
     ech: Echelon,
     specs: Vec<PlanRow>,
-    seeds: HashSet<Key>,
-    sym_pairs: HashSet<(Key, Key)>,
+    seeds: FxSet<Key>,
+    sym_pairs: FxSet<(Key, Key)>,
     rows_generated: usize,
     nnz_in: u64,
 }
@@ -396,8 +464,8 @@ pub fn learn(
     let t0 = Instant::now();
     let preferred_all: HashSet<Key> = options.preferred.iter().copied().collect();
     // demand per sector, insertion ordered
-    let mut demand: BTreeMap<u32, (Vec<Key>, HashSet<Key>)> = BTreeMap::new();
-    let add_demand = |demand: &mut BTreeMap<u32, (Vec<Key>, HashSet<Key>)>, k: Key| {
+    let mut demand: BTreeMap<u32, (Vec<Key>, FxSet<Key>)> = BTreeMap::new();
+    let add_demand = |demand: &mut BTreeMap<u32, (Vec<Key>, FxSet<Key>)>, k: Key| {
         let s = k.support(n);
         let e = demand.entry(s).or_default();
         if e.1.insert(k) {
@@ -467,47 +535,69 @@ pub fn learn(
             strict: !preferred.is_empty(),
             preferred,
             excess: options.master_excess,
-            ids: HashMap::new(),
+            ids: FxMap::default(),
             keys: Vec::new(),
             pos: Vec::new(),
             ech: Echelon::new(fp.clone(), true),
             specs: Vec::new(),
-            seeds: HashSet::new(),
-            sym_pairs: HashSet::new(),
+            seeds: FxSet::default(),
+            sym_pairs: FxSet::default(),
             rows_generated: 0,
             nnz_in: 0,
         };
         let (mut dm, mut rm, mut em) = (0u32, 0u32, 0u32);
+        let mut cells: Vec<(u32, u32)> = Vec::new();
         for k in &dem {
             let (a, b) = k.dots_rank(n);
             dm = dm.max(a);
             rm = rm.max(b);
             em = em.max(a + b);
+            cells.push((a, b));
         }
+        cells.sort_unstable();
+        cells.dedup();
         dm = dm.max(options.floor.0);
         rm = rm.max(options.floor.1);
         em = em.max(options.floor.2);
         let symmetry = symmetry_for(options.symmetry, mask, top);
         let mut level = 0usize;
+        let levels = match options.seeds {
+            SeedMode::Box => WIDEN.len(),
+            SeedMode::Staircase => STAIR.len(),
+        };
         // integrals still open; a closed one stays closed when rows are added (a new pivot on a master-like column
         // is expressed through columns below it, which are master-like too), so each level re-checks only these
         let mut open_list: Vec<Key> = dem.clone();
         let (visited, masters) = loop {
-            let (xd, xr, xe) = WIDEN[level.min(WIDEN.len() - 1)];
-            let seeds = keys_in_box(mask, n, dm + xd, rm + xr, em + xe);
+            let (seeds, shape) = match options.seeds {
+                SeedMode::Box => {
+                    let (xd, xr, xe) = WIDEN[level];
+                    (
+                        keys_in_box(mask, n, dm + xd, rm + xr, em + xe),
+                        format!("box ({},{},{})", dm + xd, rm + xr, em + xe),
+                    )
+                }
+                SeedMode::Staircase => {
+                    let shift = STAIR[level];
+                    let cs = staircase_cells(&cells, shift, options.floor);
+                    let mut seeds = Vec::new();
+                    for &(d, r) in &cs {
+                        seeds.extend(keys_in_cell(mask, n, d, r));
+                        if seeds.len() > options.max_seeds {
+                            break;
+                        }
+                    }
+                    let maxd = cs.iter().map(|c| c.0).max().unwrap_or(0);
+                    let maxr = cs.iter().map(|c| c.1).max().unwrap_or(0);
+                    (seeds, format!("staircase shift {shift:?} ({} cells, dots <= {maxd}, rank <= {maxr})", cs.len()))
+                }
+            };
             if seeds.len() > options.max_seeds {
                 return Err(DirectError::NotClosed {
                     sector: mask_text(mask, n),
-                    integral: dem.first().map(|k| k.text(n)).unwrap_or_default(),
-                    open: dem.len(),
-                    bound: format!(
-                        "max_seeds {} (box dots {} rank {} dots+rank {} has {} seeds)",
-                        options.max_seeds,
-                        dm + xd,
-                        rm + xr,
-                        em + xe,
-                        seeds.len()
-                    ),
+                    integral: open_list.first().map(|k| k.text(n)).unwrap_or_default(),
+                    open: open_list.len(),
+                    bound: format!("max_seeds {} ({shape} has more seeds)", options.max_seeds),
                 });
             }
             sl.add_seeds(&seeds, symmetry)?;
@@ -516,35 +606,27 @@ pub fn learn(
             let first = open_list.first().copied();
             if options.verbose {
                 eprintln!(
-                    "[direct] sector {} ({} lines) demand {} level {level} box ({},{},{}) seeds {} rows {} cols {} U {} open {open}",
+                    "[direct] sector {} ({} lines) demand {} (dots <= {dm}, rank <= {rm}) level {level} {shape} seeds {} rows {} cols {} U {} open {open} {:.2} s",
                     mask_text(mask, n),
                     mask.count_ones(),
                     dem.len(),
-                    dm + xd,
-                    rm + xr,
-                    em + xe,
                     sl.seeds.len(),
                     sl.rows_generated,
                     sl.keys.len(),
-                    sl.ech.nnz()
+                    sl.ech.nnz(),
+                    ts.elapsed().as_secs_f64()
                 );
             }
             if open == 0 {
                 let (_, visited, masters) = sl.closure(&dem);
                 break (visited, masters);
             }
-            if level >= options.max_level.min(WIDEN.len() - 1) {
+            if level + 1 >= levels.min(options.max_level + 1) {
                 return Err(DirectError::NotClosed {
                     sector: mask_text(mask, n),
                     integral: first.map(|k| k.text(n)).unwrap_or_default(),
                     open,
-                    bound: format!(
-                        "widening level {level} (box dots {} rank {} dots+rank {}, {} seeds)",
-                        dm + xd,
-                        rm + xr,
-                        em + xe,
-                        sl.seeds.len()
-                    ),
+                    bound: format!("widening level {level}: {shape}, {} seeds", sl.seeds.len()),
                 });
             }
             level += 1;
@@ -653,7 +735,7 @@ pub fn replay(
     let d = fp.element(point.d);
     let preferred: HashSet<Key> = plan.preferred.iter().copied().collect();
     let mut stats = ReplayStats::default();
-    let mut sols: HashMap<Key, Vec<(MasterRef, Fe)>> = HashMap::new();
+    let mut sols: FxMap<Key, Vec<(MasterRef, Fe)>> = FxMap::default();
     let mut buf: Vec<(Key, Fe)> = Vec::new();
     for block in &plan.blocks {
         stats.blocks += 1;
@@ -683,14 +765,14 @@ pub fn replay(
             continue;
         }
         // local columns: sector integrals, then masters of the sub-sectors
-        let mut sids: HashMap<Key, u32> = HashMap::new();
+        let mut sids: FxMap<Key, u32> = FxMap::default();
         let mut skeys: Vec<Key> = Vec::new();
-        let mut mids: HashMap<MasterRef, u32> = HashMap::new();
+        let mut mids: FxMap<MasterRef, u32> = FxMap::default();
         let mut mrefs: Vec<MasterRef> = Vec::new();
         // rows in two id spaces first (sector ids, master ids tagged with the high bit)
         const MBIT: u32 = 1 << 31;
         let mut rows: Vec<Vec<(u32, Fe)>> = Vec::with_capacity(block.rows.len());
-        let mut acc: HashMap<u32, Fe> = HashMap::new();
+        let mut acc: FxMap<u32, Fe> = FxMap::default();
         for row in &block.rows {
             buf.clear();
             match row {

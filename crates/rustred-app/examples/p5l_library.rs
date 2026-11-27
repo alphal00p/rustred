@@ -41,7 +41,7 @@
 //!     exactly (modular_polynomial = exact in Q(d) by reconstruction).
 //! p5l_library direct <package dir> <top name> (--keys 'K;..' | --keys-file F | --targets-box D,R)... [--d D] [--prime P]
 //!     [--d2 D2 [--prime2 P2]] [--serve none|closed|all] [--symmetry none|top|all] [--masters 'K;..'] [--excess E]
-//!     [--max-level L] [--plan-out PLAN.jsonl] [--out OUT.json] [--threads T] [--verbose] [--no-compare]
+//!     [--max-level L] [--seeds box|staircase] [--plan-out PLAN.jsonl] [--out OUT.json] [--threads T] [--verbose] [--no-compare]
 //!     solve-core: the direct solver (rustred::direct) on the top presentation of <top name>, keys in that presentation's
 //!     slots, at d = D (integer or n/m) modulo P (default the probe point d0, 2^61-1). --serve: sectors whose integrals
 //!     are served by this library at the same point instead of seeds (closed = every owner lane but custom and scheme).
@@ -1697,6 +1697,7 @@ fn direct_cli(args: &[String]) {
     let excess = take("--excess").pop();
     let max_level = take("--max-level").pop();
     let plan_out = take("--plan-out").pop();
+    let seeds_mode = take("--seeds").pop();
     let out = take("--out").pop();
     let threads: usize = take("--threads").pop().map_or(1, |v| v.parse().unwrap());
     let verbose = !take("--verbose").is_empty();
@@ -1755,6 +1756,12 @@ fn direct_cli(args: &[String]) {
     }
     if let Some(l) = max_level {
         options.max_level = l.parse().unwrap();
+    }
+    if let Some(m) = seeds_mode {
+        options.seeds = match m.as_str() {
+            "box" => direct::SeedMode::Box,
+            _ => direct::SeedMode::Staircase,
+        };
     }
     // which sectors the library serves
     let census = library.census();

@@ -61,7 +61,7 @@
 //!                   rustred.domaincheck.v1, node::domaincheck; exit 0 ok / 3 internal / 41 input / 51 io)
 //! rr_node direct   --family F.sym (--keys 'K;..' | --keys-file FILE | --targets-box DOTS,RANK)... [--d D] [--prime P]
 //!                  [--d2 D2 [--prime2 P2]] [--masters 'K;..'] [--symmetry none|top|all] [--excess E] [--max-level L]
-//!                  [--max-seeds S] [--plan-out PLAN.jsonl] [--plan-in PLAN.jsonl] [--out OUT.json] [--verbose]
+//!                  [--max-seeds S] [--seeds box|staircase] [--floor D,R,E] [--plan-out PLAN.jsonl] [--plan-in PLAN.jsonl] [--out OUT.json] [--verbose]
 //!                  (solve-core: the direct solver of a target set at one numeric point, rustred::direct; prints per target
 //!                   `target TAB master TAB coefficient mod P`; D = integer or n/m mod P, default the probe d0 and 2^61-1;
 //!                   --plan-in replays a plan with no search; --d2 replays the learned plan at a second point AND solves
@@ -1822,6 +1822,20 @@ fn cmd_direct(mut a: Args) -> i32 {
         options.max_seeds = s;
     }
     options.verbose = a.flag("--verbose");
+    if let Some(m) = a.take("--seeds") {
+        options.seeds = match m.as_str() {
+            "box" => direct::SeedMode::Box,
+            "staircase" => direct::SeedMode::Staircase,
+            other => die(&format!("--seeds {other}: box|staircase")),
+        };
+    }
+    if let Some(f) = a.take("--floor") {
+        let v: Vec<u32> = f.split(',').map(|x| x.trim().parse().unwrap_or_else(|_| die("--floor D,R,E"))).collect();
+        if v.len() != 3 {
+            die("--floor D,R,E");
+        }
+        options.floor = (v[0], v[1], v[2]);
+    }
     let plan_out = a.take("--plan-out");
     let plan_in = a.take("--plan-in");
     let out = a.take("--out");

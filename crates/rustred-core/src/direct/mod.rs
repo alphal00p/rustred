@@ -34,8 +34,8 @@ use symbolica::domains::{Field, Ring, RingOps};
 
 pub use plan::{PLAN_SCHEMA, PLAN_VERSION, Plan, PlanBlock, PlanRow};
 pub use solve::{
-    BlockStats, LearnOptions, LearnStats, MasterRef, ReplayStats, SectorServer, Solution,
-    SymmetryMode, keys_in_box, learn, replay,
+    BlockStats, LearnOptions, LearnStats, MasterRef, ReplayStats, SectorServer, SeedMode, Solution,
+    SymmetryMode, keys_in_box, keys_in_cell, learn, replay,
 };
 pub use report::{learn_stats_json, replay_stats_json, solution_json, solution_tsv};
 pub use system::{SymmetrySource, System};
@@ -276,6 +276,44 @@ impl fmt::Debug for Key {
         write!(f, "K({})", self.text(end))
     }
 }
+
+/// A fast hasher for keys and ids (FxHash multiply-rotate; not for untrusted input).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut w = [0u8; 8];
+            w[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(w));
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, v: u64) {
+        self.0 = (self.0.rotate_left(5) ^ v).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    #[inline]
+    fn write_u32(&mut self, v: u32) {
+        self.write_u64(u64::from(v));
+    }
+    #[inline]
+    fn write_u8(&mut self, v: u8) {
+        self.write_u64(u64::from(v));
+    }
+    #[inline]
+    fn write_usize(&mut self, v: usize) {
+        self.write_u64(v as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+pub(crate) type FxMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+pub(crate) type FxSet<K> = std::collections::HashSet<K, std::hash::BuildHasherDefault<FxHasher>>;
 
 /// Text of a sector mask over `n` slots (slot 0 first).
 pub fn mask_text(mask: u32, n: usize) -> String {

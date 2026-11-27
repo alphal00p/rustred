@@ -221,6 +221,13 @@ fn kite_equals_a_global_laporta_and_replays() {
     let (replayed, _) = replay(&sys, &back, p2, None).unwrap();
     let (_, fresh, _) = learn(&sys, &targets, p2, &options(SymmetryMode::None), &never, None).unwrap();
     assert_eq!(replayed, fresh);
+    // the bounding-box seeds give the same masters and coefficients
+    let boxed = LearnOptions {
+        seeds: SeedMode::Box,
+        ..options(SymmetryMode::None)
+    };
+    let (_, fresh_box, _) = learn(&sys, &targets, p2, &boxed, &never, None).unwrap();
+    assert_eq!(fresh_box, fresh);
     let reference2 = global_laporta(&sys, &targets, p2, 4, 2);
     for i in 0..targets.len() {
         assert_eq!(family_map(&replayed, i), reference2[i]);

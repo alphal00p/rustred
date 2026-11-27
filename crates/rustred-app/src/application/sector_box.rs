@@ -31,7 +31,8 @@ use rustred::family::IntegralFamily;
 use rustred::sector::CutConstraint;
 use rustred::solver::SolverError;
 use rustred::solver::sector_box::{
-    BoxLaportaSession, BoxLimits, BoxOptions, CensusRouter, ColumnOrder, FfOptions, IdentityRouter,
+    BoxLaportaSession, BoxLimits, BoxOptions, CensusRouter, ColumnOrder, DEFAULT_PRIME, ExplicitSample,
+    FfOptions, IdentityRouter,
     MasterCheckMode, ModularReport, Route, SectorRouter, Seeding, SlotPriority, TubeOptions,
 };
 use serde::{Deserialize, Serialize};
@@ -242,6 +243,22 @@ pub struct SectorBoxReduceSpec {
     /// Stop after the modular phase (masters and selection only).
     #[serde(default)]
     pub modular_only: bool,
+    /// solve-core: explicit sample points after the modular phase (also with `modular_only`): the selected rows
+    /// eliminated at each point modulo its prime ([`BoxLaportaSession::probe_explicit`]); every
+    /// `(target, master)` value is written to `out_dir/explicit-<i>.json`. A point must give every family
+    /// parameter. For oracle comparisons at one numeric point (no reconstruction).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explicit_points: Vec<ExplicitPointSpec>,
+}
+
+/// One explicit sample point: an odd prime below 2^63 (default 2^61 - 1) and every parameter's value
+/// (`"p/q"` or an integer of any size).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExplicitPointSpec {
+    #[serde(default)]
+    pub prime: Option<u64>,
+    pub values: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -1226,6 +1243,41 @@ fn run_phases<const N: usize>(
     };
     out.set("targets", json!(final_targets.len()));
     out.set("modular", modular);
+    if !spec.explicit_points.is_empty() {
+        let mut summaries = Vec::new();
+        for (i, point) in spec.explicit_points.iter().enumerate() {
+            let clock = Instant::now();
+            let mut values = Vec::new();
+            for (name, text) in &point.values {
+                values.push((name.clone(), parse_rational(text)?));
+            }
+            let sample = ExplicitSample {
+                prime: point.prime.unwrap_or(DEFAULT_PRIME),
+                point: values,
+            };
+            let table = session
+                .probe_explicit(&final_targets, &sample)
+                .map_err(engine("explicit point"))?;
+            let rules: Vec<Value> = table
+                .targets
+                .iter()
+                .zip(&table.values)
+                .map(|(t, row)| {
+                    json!({"target": t[..arity].to_vec(), "terms": table.masters.iter().zip(row)
+                        .filter(|(_, v)| **v != 0)
+                        .map(|(m, v)| json!([m[..arity].to_vec(), v.to_string()])).collect::<Vec<_>>()})
+                })
+                .collect();
+            let file = spec.out_dir.join(format!("explicit-{i}.json"));
+            let body = json!({"schema": "rustred.sector-box-explicit.v1", "prime": sample.prime.to_string(),
+                "point": point.values, "masters": table.masters.iter().map(|m| m[..arity].to_vec()).collect::<Vec<_>>(),
+                "rules": rules});
+            write_atomic(&file, body.to_string().as_bytes())?;
+            summaries.push(json!({"file": file, "prime": sample.prime.to_string(), "point": point.values,
+                "seconds": clock.elapsed().as_secs_f64()}));
+        }
+        out.set("explicit", json!(summaries));
+    }
     if spec.modular_only {
         out.set("status", json!("modular-only"));
         out.write()?;
