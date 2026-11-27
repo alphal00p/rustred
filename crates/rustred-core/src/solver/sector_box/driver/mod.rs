@@ -589,6 +589,33 @@ impl<const N: usize> BoxLaportaSession<N> {
         self.truncate
     }
 
+    /// Explicit seeds (any sectors, solve-core): their IBP rows and the router's automorphism rows are generated
+    /// and inserted as one batch, beside whatever the seeding options plan, so that a seeding policy can live
+    /// outside the box generators. Seeds already present are skipped; a later rebuild or preferred-set change
+    /// re-inserts them with every other seed. Combine with the smallest boxes (for example
+    /// `Seeding::KiraBox { r: lines, s: 0, d: 0 }`: one corner seed per sector) so that the explicit set
+    /// dominates. Returns the number of seeds added.
+    pub fn add_explicit_seeds(&mut self, seeds: &[[i16; N]]) -> Result<usize, SolverError> {
+        if self.restored {
+            return Err(SolverError::InvalidInput(
+                "a session decoded from a checkpoint is materialise-only; explicit seeds need the row space".into(),
+            ));
+        }
+        let mut known: std::collections::HashSet<[i16; N]> = self.seeds.iter().copied().collect();
+        let mut batch = Vec::new();
+        for seed in seeds {
+            self.check_powers(seed)?;
+            if known.insert(*seed) {
+                let id = self.push_seed(*seed, false)?;
+                batch.push((id, *seed));
+            }
+        }
+        if !batch.is_empty() {
+            self.insert_level("explicit", &batch)?;
+        }
+        Ok(batch.len())
+    }
+
     /// Modular reduced row of `target` at the first sample: `(integral,
     /// coefficient)` with `target = sum coefficient * integral` over the
     /// current system's non-pivot columns. Diagnostic only (ModularOnly).

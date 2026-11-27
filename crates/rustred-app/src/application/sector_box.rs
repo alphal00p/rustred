@@ -108,6 +108,14 @@ pub struct SectorBoxReduceSpec {
     /// generator; the two fields are exclusive. Requires `router = "identity"`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut_generators: Vec<Vec<usize>>,
+    /// solve-core: with `cut_lines` / `cut_generators`, keep a symmetry router (`"census-top"` or `"census"`):
+    /// its automorphism rows and sector routes are projected onto the cut (terms in sectors outside the cut are
+    /// dropped; a cut sector whose representative lies outside the cut is zero on the cut). The projection onto the
+    /// masters of the cut sectors is linear, so every projected relation holds; the basis is the router's
+    /// representatives, the same on every cut, so cut results with the same router merge. Off by default (then cuts
+    /// require the identity router, as before).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_symmetry: bool,
     /// Maximal closure rounds after the first modular phase (default 8); an
     /// unclosed demand after them is an error.
     #[serde(default)]
@@ -495,11 +503,17 @@ pub fn sector_box_reduce(spec: &SectorBoxReduceSpec) -> Result<SectorBoxReduceOu
     dispatch!(3, 5, 6, 9, 10, 14, 15, 20)
 }
 
-/// Identity routing restricted to a cut quotient: a sector is non-zero iff it
-/// contains every line of at least one generator (one generator = the
-/// `cut_lines` cut); every non-zero sector is its own representative.
+/// Routing restricted to a cut quotient: a sector is non-zero iff it contains every line of at least one
+/// generator (one generator = the `cut_lines` cut). With the identity router every non-zero sector is its own
+/// representative; with a symmetry router (`cut_symmetry`) its routes and automorphism rows are projected onto the
+/// cut (terms outside it dropped) and a sector whose representative is outside the cut is zero on the cut.
+enum CutInner {
+    Identity(Arc<IdentityRouter>),
+    Census(Arc<CensusRouter>),
+}
+
 struct CutRouter {
-    inner: Arc<IdentityRouter>,
+    inner: CutInner,
     generators: Vec<u64>,
     fingerprint: [u8; 32],
 }
@@ -508,33 +522,74 @@ impl CutRouter {
     fn keeps(&self, bits: u64) -> bool {
         self.generators.iter().any(|&g| g & !bits == 0)
     }
+
+    fn sector_bits<const N: usize>(sector: &[bool; N]) -> u64 {
+        (0..N).filter(|&slot| sector[slot]).map(|slot| 1u64 << slot).sum()
+    }
+
+    fn integral_bits<const N: usize>(n: &[i16; N]) -> u64 {
+        (0..N).filter(|&slot| n[slot] > 0).map(|slot| 1u64 << slot).sum()
+    }
+
+    /// The terms of `route` inside the cut.
+    fn project<const N: usize>(&self, route: Route<N>) -> Route<N> {
+        route
+            .into_iter()
+            .filter(|(n, _)| self.keeps(Self::integral_bits(n)))
+            .collect()
+    }
 }
 
 impl<const N: usize> SectorRouter<N> for CutRouter {
     fn representative(&self, sector: &[bool; N]) -> Option<[bool; N]> {
-        let bits: u64 = (0..N)
-            .filter(|&slot| sector[slot])
-            .map(|slot| 1u64 << slot)
-            .sum();
-        if !self.keeps(bits) {
+        if !self.keeps(Self::sector_bits(sector)) {
             return None;
         }
-        <IdentityRouter as SectorRouter<N>>::representative(&self.inner, sector)
+        let representative = match &self.inner {
+            CutInner::Identity(inner) => {
+                <IdentityRouter as SectorRouter<N>>::representative(inner, sector)
+            }
+            CutInner::Census(inner) => <CensusRouter as SectorRouter<N>>::representative(inner, sector),
+        }?;
+        self.keeps(Self::sector_bits(&representative))
+            .then_some(representative)
     }
 
     fn route(&self, n: &[i16; N]) -> Result<Route<N>, SolverError> {
-        let bits: u64 = (0..N)
-            .filter(|&slot| n[slot] > 0)
-            .map(|slot| 1u64 << slot)
-            .sum();
-        if !self.keeps(bits) {
+        if !self.keeps(Self::integral_bits(n)) {
             return Ok(Vec::new());
         }
-        <IdentityRouter as SectorRouter<N>>::route(&self.inner, n)
+        Ok(match &self.inner {
+            CutInner::Identity(inner) => <IdentityRouter as SectorRouter<N>>::route(inner, n)?,
+            CutInner::Census(inner) => {
+                self.project(<CensusRouter as SectorRouter<N>>::route(inner, n)?)
+            }
+        })
     }
 
-    fn automorphism_rows(&self, _n: &[i16; N]) -> Result<Vec<Route<N>>, SolverError> {
-        Ok(Vec::new())
+    fn automorphism_rows(&self, n: &[i16; N]) -> Result<Vec<Route<N>>, SolverError> {
+        match &self.inner {
+            CutInner::Identity(_) => Ok(Vec::new()),
+            CutInner::Census(inner) => {
+                if !self.keeps(Self::integral_bits(n)) {
+                    return Ok(Vec::new());
+                }
+                Ok(<CensusRouter as SectorRouter<N>>::automorphism_rows(inner, n)?
+                    .into_iter()
+                    .map(|row| self.project(row))
+                    .filter(|row| !row.is_empty())
+                    .collect())
+            }
+        }
+    }
+
+    fn automorphism_bound(&self, sector: &[bool; N]) -> usize {
+        match &self.inner {
+            CutInner::Identity(_) => 0,
+            CutInner::Census(inner) => {
+                <CensusRouter as SectorRouter<N>>::automorphism_bound(inner, sector)
+            }
+        }
     }
 
     fn fingerprint(&self) -> [u8; 32] {
@@ -542,7 +597,7 @@ impl<const N: usize> SectorRouter<N> for CutRouter {
     }
 
     fn is_identity(&self) -> bool {
-        true
+        matches!(self.inner, CutInner::Identity(_))
     }
 }
 
@@ -879,15 +934,11 @@ fn run_phases<const N: usize>(
         );
     }
     let census_mask: [bool; N] = std::array::from_fn(|slot| top >> slot & 1 == 1);
-    let router: Arc<dyn SectorRouter<N>> = match spec.router.as_deref() {
-        None | Some("census-top") => Arc::new(
-            CensusRouter::discover(family.clone(), &census_mask).map_err(engine("census"))?,
-        ),
-        Some("census") => {
-            Arc::new(CensusRouter::discover(family.clone(), &[true; N]).map_err(engine("census"))?)
-        }
-        Some("identity") => IdentityRouter::shared(&family).map_err(engine("router"))?,
-        Some(other) => return Err(AppError::input(format!("unknown router {other:?}"))),
+    let census = |all: bool| -> Result<Arc<CensusRouter>, AppError> {
+        let mask = if all { [true; N] } else { census_mask };
+        Ok(Arc::new(
+            CensusRouter::discover(family.clone(), &mask).map_err(engine("census"))?,
+        ))
     };
     if !spec.cut_lines.is_empty() && !spec.cut_generators.is_empty() {
         return Err(AppError::input(
@@ -899,14 +950,34 @@ fn run_phases<const N: usize>(
     } else {
         vec![spec.cut_lines.clone()]
     };
+    if spec.cut_symmetry && generator_lists.is_empty() {
+        return Err(AppError::input(
+            "cut_symmetry needs cut_lines or cut_generators",
+        ));
+    }
     let router: Arc<dyn SectorRouter<N>> = if generator_lists.is_empty() {
-        router
-    } else {
-        if spec.router.as_deref() != Some("identity") {
-            return Err(AppError::input(
-                "cut_lines / cut_generators require router \"identity\" (symmetry maps need not preserve the cut)",
-            ));
+        match spec.router.as_deref() {
+            None | Some("census-top") => census(false)?,
+            Some("census") => census(true)?,
+            Some("identity") => IdentityRouter::shared(&family).map_err(engine("router"))?,
+            Some(other) => return Err(AppError::input(format!("unknown router {other:?}"))),
         }
+    } else {
+        let symmetric = match spec.router.as_deref() {
+            Some("identity") => false,
+            None | Some("census-top") | Some("census") if spec.cut_symmetry => true,
+            Some(other @ ("census-top" | "census")) => {
+                return Err(AppError::input(format!(
+                    "cut_lines / cut_generators with router {other:?} need cut_symmetry (symmetry maps need not preserve the cut)"
+                )));
+            }
+            None => {
+                return Err(AppError::input(
+                    "cut_lines / cut_generators require router \"identity\", or a census router with cut_symmetry",
+                ));
+            }
+            Some(other) => return Err(AppError::input(format!("unknown router {other:?}"))),
+        };
         let mut generators = Vec::with_capacity(generator_lists.len());
         for lines in &generator_lists {
             if lines.is_empty() {
@@ -930,24 +1001,39 @@ fn run_phases<const N: usize>(
                 "the top sector must contain every line of at least one cut generator",
             ));
         }
-        let inner = IdentityRouter::shared(&family).map_err(engine("router"))?;
         let mut hasher = blake3::Hasher::new();
-        if generators.len() == 1 {
-            // unchanged v1 fingerprint for a single cut (checkpoints of cut_lines runs stay valid)
-            hasher.update(b"rustred-sector-box-cut-router-v1\0");
-            hasher.update(&<IdentityRouter as SectorRouter<N>>::fingerprint(&inner));
-            hasher.update(&generators[0].to_le_bytes());
-        } else {
+        let inner = if symmetric {
+            let inner = census(spec.router.as_deref() == Some("census"))?;
             let mut sorted = generators.clone();
             sorted.sort_unstable();
             sorted.dedup();
-            hasher.update(b"rustred-sector-box-cut-router-v2\0");
-            hasher.update(&<IdentityRouter as SectorRouter<N>>::fingerprint(&inner));
+            hasher.update(b"rustred-sector-box-cut-router-v3-symmetric\0");
+            hasher.update(&<CensusRouter as SectorRouter<N>>::fingerprint(&inner));
             hasher.update(&(sorted.len() as u64).to_le_bytes());
             for g in &sorted {
                 hasher.update(&g.to_le_bytes());
             }
-        }
+            CutInner::Census(inner)
+        } else {
+            let inner = IdentityRouter::shared(&family).map_err(engine("router"))?;
+            if generators.len() == 1 {
+                // unchanged v1 fingerprint for a single cut (checkpoints of cut_lines runs stay valid)
+                hasher.update(b"rustred-sector-box-cut-router-v1\0");
+                hasher.update(&<IdentityRouter as SectorRouter<N>>::fingerprint(&inner));
+                hasher.update(&generators[0].to_le_bytes());
+            } else {
+                let mut sorted = generators.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                hasher.update(b"rustred-sector-box-cut-router-v2\0");
+                hasher.update(&<IdentityRouter as SectorRouter<N>>::fingerprint(&inner));
+                hasher.update(&(sorted.len() as u64).to_le_bytes());
+                for g in &sorted {
+                    hasher.update(&g.to_le_bytes());
+                }
+            }
+            CutInner::Identity(inner)
+        };
         Arc::new(CutRouter {
             inner,
             generators,
