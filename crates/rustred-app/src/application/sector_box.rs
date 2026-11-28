@@ -31,8 +31,9 @@ use rustred::family::IntegralFamily;
 use rustred::sector::CutConstraint;
 use rustred::solver::SolverError;
 use rustred::solver::sector_box::{
-    BoxLaportaSession, BoxLimits, BoxOptions, CensusRouter, ColumnOrder, FfOptions, IdentityRouter,
-    MasterCheckMode, ModularReport, Route, SectorRouter, Seeding, SlotPriority, TubeOptions,
+    BoxLaportaSession, BoxLimits, BoxOptions, CensusRouter, ColumnOrder, DEFAULT_PRIME, Elimination,
+    ExplicitSample, FfOptions, IdentityRouter, MasterCheckMode, ModularReport, OrbitRouter, Route,
+    SectorRouter, Seeding, SlotPriority, TubeOptions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -40,6 +41,7 @@ use symbolica::domains::integer::Integer;
 use symbolica::domains::rational::Rational;
 
 use super::AppError;
+use super::sector_box_merge as sector_merge;
 use super::input::prepare_input;
 use super::lowering::lower_project;
 use super::options::InputFormat;
@@ -95,18 +97,52 @@ pub struct SectorBoxReduceSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub derivative_slots: Vec<usize>,
     /// Cut lines (reverse unitarity): every sector that lacks one of them is
-    /// zero, so only the 2^(n-k) sectors containing all k cut lines are
-    /// seeded and reduced. Requires `router = "identity"` (a symmetry map need
-    /// not preserve the cut set).
+    /// zero. With `router = "identity"` only the sectors containing all cut
+    /// lines are seeded and reduced (IBP only). With `router = "orbit"` the
+    /// region is the set of sectors containing at least one image of the cut
+    /// under the family's automorphism group, routed and symmetrised by that
+    /// group ([`OrbitRouter`]). Either way the run determines exactly the
+    /// masters of its region, with their complete coefficients; the region is
+    /// written to the report and to every explicit file (`region`,
+    /// `complete: false`). Census routers are refused with cuts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut_lines: Vec<usize>,
     /// Generator line sets (cluster quotients): a sector is non-zero iff it
-    /// contains ALL lines of AT LEAST ONE generator. The non-zero sectors are
-    /// the union of the up-closures of the generators, an upward-closed set,
-    /// so the quotient is consistent. `cut_lines` is the case of one
-    /// generator; the two fields are exclusive. Requires `router = "identity"`.
+    /// contains ALL lines of AT LEAST ONE generator (for `orbit`: of at least
+    /// one image of a generator). The non-zero sectors are the union of the
+    /// up-closures, an upward-closed set, so the quotient is consistent.
+    /// `cut_lines` is the case of one generator; the two fields are exclusive.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut_generators: Vec<Vec<usize>>,
+    /// WITHDRAWN (solve-cut, 2026-11-28): the census router projected onto a cut. Census class maps need not map the
+    /// cut region onto itself, so this mode could drop masters of sectors containing the cut without notice
+    /// (notes/solve/cutsym_check.md). `true` is refused with [`CUT_SYMMETRY_WITHDRAWN`]; use `router = "orbit"`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cut_symmetry: bool,
+    /// Spanning-set mode: one run per cut CLASS (cuts that are images of each other under the family's automorphism
+    /// group give one class and one run with `router = "orbit"`; with `"identity"` every cut is its own class), each
+    /// written to `out_dir/class-<i>/`, then merged at every explicit point into `out_dir/explicit-<i>.json`. Before
+    /// any run the request is refused unless every non-zero sector that the targets can reach lies in the region of
+    /// some class (see `allow_incomplete`). Exclusive with `cut_lines` / `cut_generators`; needs `explicit_points`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut_classes: Vec<Vec<usize>>,
+    /// Merge-only mode: the `out_dir`s of earlier cut runs of the same family, router, targets and explicit points
+    /// (e.g. one detached run per class); nothing is computed, the explicit files are merged as for `cut_classes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merge_runs: Vec<PathBuf>,
+    /// With `cut_classes` / `merge_runs`: write the merged table even when some reachable non-zero sectors lie in no
+    /// region; it is then labelled `complete: false` and lists them as `undetermined_sectors` (their masters'
+    /// coefficients are unknown, NOT zero). Default: refuse.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_incomplete: bool,
+    /// With `router = "orbit"`: the cut classes of the spanning set (line lists; their orbits under the family's
+    /// automorphism group are the classes). The router then also uses the census maps (sector routes composed with
+    /// automorphisms, and census automorphisms of representatives) that send every basis cut inside a sector to a
+    /// basis cut of the same class: such maps preserve every region built from whole classes, so one basis serves
+    /// the uncut run and every class run. Runs merged together must have the same basis cuts (`cut_classes` passes
+    /// it to every class run; it must contain the classes' cuts). Empty (default): the automorphism group only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub basis_cuts: Vec<Vec<usize>>,
     /// Maximal closure rounds after the first modular phase (default 8); an
     /// unclosed demand after them is an error.
     #[serde(default)]
@@ -121,7 +157,9 @@ pub struct SectorBoxReduceSpec {
     #[serde(default)]
     pub free: Option<String>,
     /// `"census-top"` (default; sector-symmetry census of the subsectors of
-    /// `top_sector`), `"census"` (all slots) or `"identity"`.
+    /// `top_sector`), `"census"` (all slots), `"identity"` or `"orbit"` (the
+    /// automorphism group of `top_sector` only: orbit routes and stabiliser
+    /// rows; the router for cut regions, see `cut_lines`).
     #[serde(default)]
     pub router: Option<String>,
     /// Top sector (Kira id); default: the sector of the first target.
@@ -242,6 +280,38 @@ pub struct SectorBoxReduceSpec {
     /// Stop after the modular phase (masters and selection only).
     #[serde(default)]
     pub modular_only: bool,
+    /// solve-core: explicit sample points after the modular phase (also with `modular_only`): the selected rows
+    /// eliminated at each point modulo its prime ([`BoxLaportaSession::probe_explicit`]); every
+    /// `(target, master)` value is written to `out_dir/explicit-<i>.json`. A point must give every family
+    /// parameter. For oracle comparisons at one numeric point (no reconstruction).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explicit_points: Vec<ExplicitPointSpec>,
+    /// solve-core: explicit seeds (one index list per seed, any sectors), inserted before the first modular round,
+    /// beside the planned boxes ([`BoxLaportaSession::add_explicit_seeds`]); with `explicit_seeds_file` (a JSON
+    /// array of index lists, or one index list per line) as well. Use the smallest boxes (`kira-box` with `s = 0`,
+    /// `d = 0`) to let the explicit set dominate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub explicit_seeds: Vec<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_seeds_file: Option<PathBuf>,
+    /// solve-elim: forward step of the modular elimination, `"lead"` (GPLU, the default) or `"full"` (every pivot
+    /// column of an inserted row substituted: the bottom-up Laporta / Kira pass; serial). Values do not depend on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elimination: Option<String>,
+    /// solve-elim: with a routing router, routed integrals stay columns with one route row each instead of being
+    /// expanded in every row ([`BoxOptions::route_rows`]). Same masters and values.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub route_rows: bool,
+}
+
+/// One explicit sample point: an odd prime below 2^63 (default 2^61 - 1) and every parameter's value
+/// (`"p/q"` or an integer of any size).
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExplicitPointSpec {
+    #[serde(default)]
+    pub prime: Option<u64>,
+    pub values: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -397,6 +467,11 @@ fn box_options(
         Some("natural") => SlotPriority::Natural,
         Some(other) => return Err(AppError::input(format!("unknown slot_priority {other:?}"))),
     };
+    let elimination = match spec.elimination.as_deref() {
+        None | Some("lead") => Elimination::Lead,
+        Some("full") => Elimination::Full,
+        Some(other) => return Err(AppError::input(format!("unknown elimination {other:?} (lead, full)"))),
+    };
     let mut sample = BoxOptions::default().sample;
     if let Some(seed) = spec.seed {
         sample.seed = seed;
@@ -439,8 +514,73 @@ fn box_options(
         growth_no_inherit: spec.growth_no_inherit,
         closure_no_own_box: spec.closure_no_own_box,
         growth_budget_seeds: spec.growth_budget_seeds,
+        elimination,
+        route_rows: spec.route_rows,
         ..Default::default()
     })
+}
+
+/// Error text of the withdrawn `cut_symmetry` switch (solve-cut, 2026-11-28).
+pub const CUT_SYMMETRY_WITHDRAWN: &str = "cut_symmetry is withdrawn: a census router projected onto a cut uses class maps that do \
+not map the cut region onto itself, so masters of sectors containing the cut can be dropped without notice. Use router \
+\"orbit\" with cut_lines / cut_generators (region = sectors containing an image of a cut under the family's automorphism \
+group; complete coefficients of every master of the IBP + automorphism basis in that region) and cut_classes / merge_runs \
+for a spanning set";
+
+/// Cut line lists as sector bits (validated).
+fn cut_bits(lists: &[Vec<usize>], arity: usize) -> Result<Vec<u64>, AppError> {
+    let mut generators = Vec::with_capacity(lists.len());
+    for lines in lists {
+        if lines.is_empty() {
+            return Err(AppError::input(
+                "a cut generator must contain at least one line",
+            ));
+        }
+        let mut cut = 0u64;
+        for &slot in lines {
+            if slot >= arity {
+                return Err(AppError::input(format!(
+                    "cut line {slot} is not a slot of the {arity}-denominator family"
+                )));
+            }
+            cut |= 1u64 << slot;
+        }
+        generators.push(cut);
+    }
+    Ok(generators)
+}
+
+fn bits_lines(bits: u64, arity: usize) -> Vec<usize> {
+    (0..arity).filter(|&slot| bits >> slot & 1 == 1).collect()
+}
+
+/// The region a run determines: `router` (`"orbit"`, `"identity"` or `"uncut"`), the cuts whose up-closures form it
+/// (`null` = every non-zero sector) and the order of the symmetry group used. `complete` is true only without cuts.
+fn region_block(router: &str, cuts: Option<Vec<u64>>, group_order: usize, arity: usize) -> Value {
+    json!({
+        "router": router,
+        "group_order": group_order,
+        "cuts": cuts.as_ref().map(|cuts| cuts.iter().map(|&c| bits_lines(c, arity)).collect::<Vec<_>>()),
+        "complete": cuts.is_none(),
+    })
+}
+
+/// The region block with the basis cuts (sorted, normalised line lists) and the number of basis classes.
+fn with_basis_block(mut region: Value, basis: &[Vec<usize>], classes: usize) -> Value {
+    let mut cuts: Vec<Vec<usize>> = basis
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            c.sort_unstable();
+            c.dedup();
+            c
+        })
+        .collect();
+    cuts.sort();
+    cuts.dedup();
+    region["basis_cuts"] = json!(cuts);
+    region["basis_classes"] = json!(classes);
+    region
 }
 
 /// Run one `sector-box-reduce` request.
@@ -478,9 +618,10 @@ pub fn sector_box_reduce(spec: &SectorBoxReduceSpec) -> Result<SectorBoxReduceOu
     dispatch!(3, 5, 6, 9, 10, 14, 15, 20)
 }
 
-/// Identity routing restricted to a cut quotient: a sector is non-zero iff it
-/// contains every line of at least one generator (one generator = the
-/// `cut_lines` cut); every non-zero sector is its own representative.
+/// Routing restricted to a cut quotient without symmetry: a sector is non-zero iff it contains every line of at least
+/// one generator (one generator = the `cut_lines` cut); every non-zero sector is its own representative (IBP only, the
+/// symmetry-free basis). Cut runs WITH symmetry use [`OrbitRouter`] (router `"orbit"`), whose region is closed under the
+/// family's automorphism group.
 struct CutRouter {
     inner: Arc<IdentityRouter>,
     generators: Vec<u64>,
@@ -491,26 +632,32 @@ impl CutRouter {
     fn keeps(&self, bits: u64) -> bool {
         self.generators.iter().any(|&g| g & !bits == 0)
     }
+
+    fn sector_bits<const N: usize>(sector: &[bool; N]) -> u64 {
+        (0..N)
+            .filter(|&slot| sector[slot])
+            .map(|slot| 1u64 << slot)
+            .sum()
+    }
+
+    fn integral_bits<const N: usize>(n: &[i16; N]) -> u64 {
+        (0..N)
+            .filter(|&slot| n[slot] > 0)
+            .map(|slot| 1u64 << slot)
+            .sum()
+    }
 }
 
 impl<const N: usize> SectorRouter<N> for CutRouter {
     fn representative(&self, sector: &[bool; N]) -> Option<[bool; N]> {
-        let bits: u64 = (0..N)
-            .filter(|&slot| sector[slot])
-            .map(|slot| 1u64 << slot)
-            .sum();
-        if !self.keeps(bits) {
+        if !self.keeps(Self::sector_bits(sector)) {
             return None;
         }
         <IdentityRouter as SectorRouter<N>>::representative(&self.inner, sector)
     }
 
     fn route(&self, n: &[i16; N]) -> Result<Route<N>, SolverError> {
-        let bits: u64 = (0..N)
-            .filter(|&slot| n[slot] > 0)
-            .map(|slot| 1u64 << slot)
-            .sum();
-        if !self.keeps(bits) {
+        if !self.keeps(Self::integral_bits(n)) {
             return Ok(Vec::new());
         }
         <IdentityRouter as SectorRouter<N>>::route(&self.inner, n)
@@ -749,7 +896,11 @@ fn run<const N: usize>(
     out.set("status", json!("running"));
     out.set("label", json!("uncertified-sector-box"));
     out.write()?;
-    let result = run_phases::<N>(spec, family, &mut out);
+    let result = if spec.cut_classes.is_empty() && spec.merge_runs.is_empty() {
+        run_phases::<N>(spec, family, &mut out)
+    } else {
+        run_classes::<N>(spec, family, &mut out)
+    };
     if let Err(error) = &result {
         out.set("status", json!("failed"));
         out.set(
@@ -760,6 +911,312 @@ fn run<const N: usize>(
         let _ = out.write();
     }
     result
+}
+
+/// The top sector of a request: `top_sector`, else the sector of the first target.
+fn request_top(spec: &SectorBoxReduceSpec, arity: usize) -> Result<u64, AppError> {
+    let first = spec
+        .targets
+        .first()
+        .ok_or_else(|| AppError::input("sector-box-reduce needs at least one target"))?;
+    let top = spec.top_sector.unwrap_or_else(|| {
+        first
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| **p > 0)
+            .map(|(slot, _)| 1u64 << slot)
+            .sum()
+    });
+    if top >= 1u64 << arity {
+        return Err(AppError::input(format!(
+            "top_sector {top} is not a sector of the family"
+        )));
+    }
+    Ok(top)
+}
+
+/// Non-zero sectors the targets can reach (subsectors of their sectors and, with a symmetry group, the images of
+/// those), as sector bits, and those of them that lie in no region. `actions` are the group's slot actions (identity
+/// only without symmetry); `zero` decides zero sectors.
+fn coverage(
+    targets: &[Vec<i64>],
+    arity: usize,
+    actions: &[Vec<usize>],
+    zero: &IdentityRouter,
+    regions: &[Option<Vec<u64>>],
+) -> Result<(usize, Vec<u64>), AppError> {
+    let image = |action: &[usize], bits: u64| -> u64 {
+        (0..arity)
+            .filter(|&s| bits >> s & 1 == 1)
+            .map(|s| 1u64 << action[s])
+            .sum()
+    };
+    let mut tops = BTreeSet::new();
+    for target in targets {
+        tops.insert(sector_merge::bits_of(target));
+    }
+    let mut reach = BTreeSet::new();
+    let mut visited = BTreeSet::new();
+    for top in tops {
+        // every subset of the target's sector
+        let lines = bits_lines(top, arity);
+        for subset in 1u64..(1u64 << lines.len()) {
+            let bits: u64 = (0..lines.len())
+                .filter(|&i| subset >> i & 1 == 1)
+                .map(|i| 1u64 << lines[i])
+                .sum();
+            if !visited.insert(bits) {
+                continue;
+            }
+            for action in actions {
+                let moved = image(action, bits);
+                if reach.contains(&moved) {
+                    continue;
+                }
+                if !zero.is_zero_bits(moved).map_err(engine("zero sectors"))? {
+                    reach.insert(moved);
+                }
+            }
+        }
+    }
+    let uncovered: Vec<u64> = reach
+        .iter()
+        .copied()
+        .filter(|&bits| !regions.iter().any(|region| sector_merge::in_region(region, bits)))
+        .collect();
+    Ok((reach.len(), uncovered))
+}
+
+/// `cut_classes` / `merge_runs`: one run per cut class (or the given runs), then the merge at every explicit point,
+/// after the spanning check.
+fn run_classes<const N: usize>(
+    spec: &SectorBoxReduceSpec,
+    family: Arc<IntegralFamily>,
+    out: &mut Report,
+) -> Result<SectorBoxReduceOutcome, AppError> {
+    if !spec.cut_classes.is_empty() && !spec.merge_runs.is_empty() {
+        return Err(AppError::input("cut_classes and merge_runs are exclusive"));
+    }
+    if !spec.cut_lines.is_empty() || !spec.cut_generators.is_empty() {
+        return Err(AppError::input(
+            "cut_classes / merge_runs exclude cut_lines / cut_generators (each class is one cut)",
+        ));
+    }
+    if spec.cut_symmetry {
+        return Err(AppError::input(CUT_SYMMETRY_WITHDRAWN));
+    }
+    if spec.explicit_points.is_empty() && !spec.plan_only {
+        return Err(AppError::input(
+            "cut_classes / merge_runs merge explicit points: give explicit_points",
+        ));
+    }
+    if spec.plan_only && !spec.merge_runs.is_empty() {
+        return Err(AppError::input("plan_only applies to cut_classes, not merge_runs"));
+    }
+    if spec.derivative_slot.is_some() || !spec.derivative_slots.is_empty() || spec.two_pass {
+        return Err(AppError::input(
+            "cut_classes / merge_runs do not support derivative closures",
+        ));
+    }
+    let arity = family.denominator_count();
+    let top = request_top(spec, arity)?;
+    let symmetric = match spec.router.as_deref() {
+        Some("orbit") => true,
+        Some("identity") => false,
+        _ => {
+            return Err(AppError::input(
+                "cut_classes / merge_runs need router \"orbit\" or \"identity\"",
+            ));
+        }
+    };
+    let clock = Instant::now();
+    let zero = IdentityRouter::new(&family).map_err(engine("zero sectors"))?;
+    let (actions, group_order) = if symmetric {
+        let orbit = OrbitRouter::new(family.clone(), top, &[]).map_err(engine("orbit router"))?;
+        (orbit.group_actions(), orbit.group_order())
+    } else {
+        (vec![(0..arity).collect::<Vec<usize>>()], 1)
+    };
+    let image = |action: &[usize], bits: u64| -> u64 {
+        (0..arity)
+            .filter(|&s| bits >> s & 1 == 1)
+            .map(|s| 1u64 << action[s])
+            .sum()
+    };
+    // Regions: from the classes (orbits of the cuts) or from the runs' own reports.
+    let mut classes: Vec<(Vec<usize>, Vec<u64>)> = Vec::new();
+    let mut duplicates = Vec::new();
+    let mut regions: Vec<Option<Vec<u64>>> = Vec::new();
+    if !spec.cut_classes.is_empty() {
+        for (bits, lines) in cut_bits(&spec.cut_classes, arity)?.into_iter().zip(&spec.cut_classes) {
+            if bits & !top != 0 {
+                return Err(AppError::input(format!(
+                    "cut class {lines:?} is not inside the top sector"
+                )));
+            }
+            let mut orbit: Vec<u64> = actions.iter().map(|a| image(a, bits)).collect();
+            orbit.sort_unstable();
+            orbit.dedup();
+            let minimal: Vec<u64> = orbit
+                .iter()
+                .copied()
+                .filter(|&c| !orbit.iter().any(|&o| o != c && o & !c == 0))
+                .collect();
+            if let Some(position) = classes.iter().position(|(_, seen)| *seen == minimal) {
+                duplicates.push(json!({"cut": lines, "same_class_as": classes[position].0}));
+                continue;
+            }
+            regions.push(Some(minimal.clone()));
+            classes.push((lines.clone(), minimal));
+        }
+    } else {
+        let mut basis_seen: Option<Value> = None;
+        for dir in &spec.merge_runs {
+            let report = read_json(&dir.join("report.json"))?;
+            let other = &report["region"];
+            let kind = other["router"].as_str().unwrap_or_default();
+            let wanted = if symmetric { "orbit" } else { "identity" };
+            if kind != wanted && kind != "uncut" {
+                return Err(AppError::input(format!(
+                    "merge_runs: {} used router {kind:?}, the merge is for {wanted:?}",
+                    dir.display()
+                )));
+            }
+            if report["family"]["fingerprint"] != json!(family.fingerprint()) {
+                return Err(AppError::input(format!(
+                    "merge_runs: {} is a run of another family",
+                    dir.display()
+                )));
+            }
+            if other["group_order"] != json!(group_order) && kind != "uncut" {
+                return Err(AppError::input(format!(
+                    "merge_runs: {} used a symmetry group of order {}, this family's has {group_order}",
+                    dir.display(),
+                    other["group_order"]
+                )));
+            }
+            if report["status"] != "modular-only" && report["status"] != "ok" {
+                return Err(AppError::input(format!(
+                    "merge_runs: {} has status {} (not finished)",
+                    dir.display(),
+                    report["status"]
+                )));
+            }
+            let theirs = other.get("basis_cuts").cloned().unwrap_or(json!([]));
+            match &basis_seen {
+                None => basis_seen = Some(theirs),
+                Some(seen) if *seen != theirs => {
+                    return Err(AppError::input(format!(
+                        "merge_runs: {} used other basis cuts ({theirs}) than the first run ({seen}); runs of different \
+                         bases do not merge",
+                        dir.display()
+                    )));
+                }
+                _ => {}
+            }
+            regions.push(sector_merge::region_of(other, dir)?);
+        }
+    }
+    let (reachable, uncovered) = coverage(&spec.targets, arity, &actions, &zero, &regions)?;
+    // Report uncovered sectors by orbit representative (the lowest image).
+    let mut undetermined: Vec<u64> = uncovered
+        .iter()
+        .map(|&bits| actions.iter().map(|a| image(a, bits)).min().unwrap_or(bits))
+        .collect();
+    undetermined.sort_unstable();
+    undetermined.dedup();
+    let undetermined_lines: Vec<Vec<usize>> =
+        undetermined.iter().map(|&b| bits_lines(b, arity)).collect();
+    out.set(
+        "spanning",
+        json!({"reachable_sectors": reachable, "uncovered_sectors": uncovered.len(),
+               "uncovered_orbits": undetermined_lines, "group_order": group_order,
+               "seconds": clock.elapsed().as_secs_f64()}),
+    );
+    out.write()?;
+    if !uncovered.is_empty() && !spec.allow_incomplete {
+        return Err(AppError::input(format!(
+            "the cut set does not span: {} reachable non-zero sector(s) in {} orbit(s) lie in no region, e.g. {:?}; \
+             their masters would be undetermined (add cut classes inside them, or set allow_incomplete)",
+            uncovered.len(),
+            undetermined_lines.len(),
+            &undetermined_lines[..undetermined_lines.len().min(8)]
+        )));
+    }
+    // Runs.
+    let mut dirs: Vec<PathBuf> = spec.merge_runs.clone();
+    let mut class_log = Vec::new();
+    for (index, (lines, orbit)) in classes.iter().enumerate() {
+        let mut sub = spec.clone();
+        sub.cut_classes = Vec::new();
+        sub.merge_runs = Vec::new();
+        sub.cut_lines = lines.clone();
+        sub.out_dir = spec.out_dir.join(format!("class-{index}"));
+        sub.checkpoint_dir = spec
+            .checkpoint_dir
+            .as_ref()
+            .map(|dir| dir.join(format!("class-{index}")));
+        let started = Instant::now();
+        let outcome = run::<N>(&sub, family.clone())?;
+        if spec.plan_only {
+            class_log.push(json!({
+                "cut": lines, "orbit": orbit.iter().map(|&c| bits_lines(c, arity)).collect::<Vec<_>>(),
+                "dir": sub.out_dir, "seconds": started.elapsed().as_secs_f64(),
+                "plan": outcome.report["plan"].clone(),
+            }));
+            out.set("classes", json!(class_log));
+            out.set("duplicate_classes", json!(duplicates));
+            out.write()?;
+            continue;
+        }
+        if outcome.status != "modular-only" && outcome.status != "ok" {
+            return Err(AppError::execution(format!(
+                "cut class {lines:?}: status {}",
+                outcome.status
+            )));
+        }
+        class_log.push(json!({
+            "cut": lines, "orbit": orbit.iter().map(|&c| bits_lines(c, arity)).collect::<Vec<_>>(),
+            "dir": sub.out_dir, "seconds": started.elapsed().as_secs_f64(),
+            "masters": outcome.report["modular"]["masters"].as_array().map_or(0, Vec::len),
+            "seeds": outcome.report["modular"]["seeds"].clone(),
+        }));
+        out.set("classes", json!(class_log));
+        out.set("duplicate_classes", json!(duplicates));
+        out.write()?;
+        dirs.push(sub.out_dir);
+    }
+    if spec.plan_only {
+        out.set("status", json!("plan-only"));
+        out.write()?;
+        return Ok(SectorBoxReduceOutcome {
+            report: Value::Object(out.fields.clone()),
+            status: "plan-only",
+        });
+    }
+    // Merge.
+    let mut merged_files = Vec::new();
+    let mut summary = Vec::new();
+    for index in 0..spec.explicit_points.len() {
+        let tables: Vec<sector_merge::RunTable> = dirs
+            .iter()
+            .map(|dir| sector_merge::read_run_table(dir, index))
+            .collect::<Result<_, _>>()?;
+        let merged = sector_merge::merge_point(&tables, &spec.targets, &undetermined_lines)?;
+        let file = spec.out_dir.join(format!("explicit-{index}.json"));
+        write_atomic(&file, merged.to_string().as_bytes())?;
+        summary.push(json!({"file": file, "masters": merged["masters"].as_array().map_or(0, Vec::len),
+            "complete": merged["complete"]}));
+        merged_files.push(file);
+    }
+    out.set("merge", json!({"runs": dirs, "points": summary, "complete": undetermined_lines.is_empty(),
+        "undetermined_sectors": undetermined_lines}));
+    out.set("status", json!("modular-only"));
+    out.write()?;
+    Ok(SectorBoxReduceOutcome {
+        report: Value::Object(out.fields.clone()),
+        status: "modular-only",
+    })
 }
 
 fn run_phases<const N: usize>(
@@ -862,15 +1319,11 @@ fn run_phases<const N: usize>(
         );
     }
     let census_mask: [bool; N] = std::array::from_fn(|slot| top >> slot & 1 == 1);
-    let router: Arc<dyn SectorRouter<N>> = match spec.router.as_deref() {
-        None | Some("census-top") => Arc::new(
-            CensusRouter::discover(family.clone(), &census_mask).map_err(engine("census"))?,
-        ),
-        Some("census") => {
-            Arc::new(CensusRouter::discover(family.clone(), &[true; N]).map_err(engine("census"))?)
-        }
-        Some("identity") => IdentityRouter::shared(&family).map_err(engine("router"))?,
-        Some(other) => return Err(AppError::input(format!("unknown router {other:?}"))),
+    let census = |all: bool| -> Result<Arc<CensusRouter>, AppError> {
+        let mask = if all { [true; N] } else { census_mask };
+        Ok(Arc::new(
+            CensusRouter::discover(family.clone(), &mask).map_err(engine("census"))?,
+        ))
     };
     if !spec.cut_lines.is_empty() && !spec.cut_generators.is_empty() {
         return Err(AppError::input(
@@ -882,61 +1335,84 @@ fn run_phases<const N: usize>(
     } else {
         vec![spec.cut_lines.clone()]
     };
-    let router: Arc<dyn SectorRouter<N>> = if generator_lists.is_empty() {
-        router
-    } else {
-        if spec.router.as_deref() != Some("identity") {
-            return Err(AppError::input(
-                "cut_lines / cut_generators require router \"identity\" (symmetry maps need not preserve the cut)",
-            ));
+    if spec.cut_symmetry {
+        return Err(AppError::input(CUT_SYMMETRY_WITHDRAWN));
+    }
+    let generators = cut_bits(&generator_lists, arity)?;
+    if !generators.is_empty() && !generators.iter().any(|&g| g & !top == 0) {
+        return Err(AppError::input(
+            "the top sector must contain every line of at least one cut generator",
+        ));
+    }
+    // What this run determines: the region block travels with every output file, so a cut table is never read as a
+    // complete reduction (absence of a master outside the region is "not determined", not zero).
+    let region: Value;
+    let router: Arc<dyn SectorRouter<N>> = match spec.router.as_deref() {
+        Some("orbit") => {
+            let basis = cut_bits(&spec.basis_cuts, arity)?;
+            let orbit = Arc::new(
+                OrbitRouter::with_basis(family.clone(), top, &generators, &basis)
+                    .map_err(engine("orbit router"))?,
+            );
+            region = with_basis_block(
+                region_block(
+                    "orbit",
+                    orbit.region_cuts().map(<[u64]>::to_vec),
+                    orbit.group_order(),
+                    arity,
+                ),
+                &spec.basis_cuts,
+                orbit.basis_classes(),
+            );
+            orbit
         }
-        let mut generators = Vec::with_capacity(generator_lists.len());
-        for lines in &generator_lists {
-            if lines.is_empty() {
-                return Err(AppError::input(
-                    "a cut generator must contain at least one line",
-                ));
+        _ if !spec.basis_cuts.is_empty() => {
+            return Err(AppError::input("basis_cuts need router \"orbit\""));
+        }
+        _ if generators.is_empty() => {
+            region = region_block("uncut", None, 1, arity);
+            match spec.router.as_deref() {
+                None | Some("census-top") => census(false)?,
+                Some("census") => census(true)?,
+                Some("identity") => IdentityRouter::shared(&family).map_err(engine("router"))?,
+                Some(other) => return Err(AppError::input(format!("unknown router {other:?}"))),
             }
-            let mut cut = 0u64;
-            for &slot in lines {
-                if slot >= arity {
-                    return Err(AppError::input(format!(
-                        "cut line {slot} is not a slot of the {arity}-denominator family"
-                    )));
+        }
+        Some("identity") => {
+            let inner = IdentityRouter::shared(&family).map_err(engine("router"))?;
+            let mut hasher = blake3::Hasher::new();
+            if generators.len() == 1 {
+                // unchanged v1 fingerprint for a single cut (checkpoints of cut_lines runs stay valid)
+                hasher.update(b"rustred-sector-box-cut-router-v1\0");
+                hasher.update(&<IdentityRouter as SectorRouter<N>>::fingerprint(&inner));
+                hasher.update(&generators[0].to_le_bytes());
+            } else {
+                let mut sorted = generators.clone();
+                sorted.sort_unstable();
+                sorted.dedup();
+                hasher.update(b"rustred-sector-box-cut-router-v2\0");
+                hasher.update(&<IdentityRouter as SectorRouter<N>>::fingerprint(&inner));
+                hasher.update(&(sorted.len() as u64).to_le_bytes());
+                for g in &sorted {
+                    hasher.update(&g.to_le_bytes());
                 }
-                cut |= 1u64 << slot;
             }
-            generators.push(cut);
+            region = region_block("identity", Some(generators.clone()), 1, arity);
+            Arc::new(CutRouter {
+                inner,
+                generators: generators.clone(),
+                fingerprint: *hasher.finalize().as_bytes(),
+            })
         }
-        if !generators.iter().any(|&g| g & !top == 0) {
+        None | Some("census-top") | Some("census") => {
             return Err(AppError::input(
-                "the top sector must contain every line of at least one cut generator",
+                "cut_lines / cut_generators need router \"orbit\" (cut region closed under the family's automorphism group) \
+                 or \"identity\" (no symmetry): census class maps do not map a cut region onto itself",
             ));
         }
-        let inner = IdentityRouter::shared(&family).map_err(engine("router"))?;
-        let mut hasher = blake3::Hasher::new();
-        if generators.len() == 1 {
-            // unchanged v1 fingerprint for a single cut (checkpoints of cut_lines runs stay valid)
-            hasher.update(b"rustred-sector-box-cut-router-v1\0");
-            hasher.update(&<IdentityRouter as SectorRouter<N>>::fingerprint(&inner));
-            hasher.update(&generators[0].to_le_bytes());
-        } else {
-            let mut sorted = generators.clone();
-            sorted.sort_unstable();
-            sorted.dedup();
-            hasher.update(b"rustred-sector-box-cut-router-v2\0");
-            hasher.update(&<IdentityRouter as SectorRouter<N>>::fingerprint(&inner));
-            hasher.update(&(sorted.len() as u64).to_le_bytes());
-            for g in &sorted {
-                hasher.update(&g.to_le_bytes());
-            }
-        }
-        Arc::new(CutRouter {
-            inner,
-            generators,
-            fingerprint: *hasher.finalize().as_bytes(),
-        })
+        Some(other) => return Err(AppError::input(format!("unknown router {other:?}"))),
     };
+    out.set("region", region.clone());
     if std::env::var_os("RUSTRED_SB_PROGRESS").is_some() {
         eprintln!(
             "[sector-box] router ready after {:.1} s",
@@ -1179,6 +1655,43 @@ fn run_phases<const N: usize>(
                     );
                 });
             }
+            if !spec.explicit_seeds.is_empty() || spec.explicit_seeds_file.is_some() {
+                let mut seeds: Vec<[i16; N]> = spec
+                    .explicit_seeds
+                    .iter()
+                    .map(|values| powers::<N>(values, arity))
+                    .collect::<Result<Vec<_>, _>>()?;
+                if let Some(path) = &spec.explicit_seeds_file {
+                    let text = std::fs::read_to_string(path).map_err(|e| {
+                        AppError::input(format!("explicit_seeds_file {}: {e}", path.display()))
+                    })?;
+                    let lists: Vec<Vec<i64>> = match serde_json::from_str::<Vec<Vec<i64>>>(&text) {
+                        Ok(lists) => lists,
+                        Err(_) => text
+                            .lines()
+                            .filter(|line| !line.trim().is_empty())
+                            .map(|line| serde_json::from_str::<Vec<i64>>(line))
+                            .collect::<Result<_, _>>()
+                            .map_err(|e| {
+                                AppError::input(format!(
+                                    "explicit_seeds_file {}: {e}",
+                                    path.display()
+                                ))
+                            })?,
+                    };
+                    for values in &lists {
+                        seeds.push(powers::<N>(values, arity)?);
+                    }
+                }
+                let clock = Instant::now();
+                let added = session
+                    .add_explicit_seeds(&seeds)
+                    .map_err(engine("explicit seeds"))?;
+                out.set(
+                    "explicit_seeds",
+                    json!({"given": seeds.len(), "queued": added, "seconds": clock.elapsed().as_secs_f64()}),
+                );
+            }
             let (report, final_targets, closure) = match modular_phase(
                 &mut session,
                 &phase_targets,
@@ -1199,6 +1712,9 @@ fn run_phases<const N: usize>(
                 Err(PhaseError::Other(error)) => return Err(error),
             };
             let mut modular = modular_json(&report, clock.elapsed().as_secs_f64());
+            if !spec.explicit_seeds.is_empty() || spec.explicit_seeds_file.is_some() {
+                modular["explicit_seeds_skipped"] = json!(session.explicit_skipped());
+            }
             modular["closure"] = json!(closure);
             if let Some(first) = pass_one {
                 modular["two_pass"] = first;
@@ -1225,7 +1741,54 @@ fn run_phases<const N: usize>(
         }
     };
     out.set("targets", json!(final_targets.len()));
+    // Targets that are zero under this run's router (a zero sector, or a sector outside the cut region): their
+    // coefficients on the masters of the region are true zeros.
+    let mut zero_by_region = Vec::new();
+    for target in &final_targets {
+        if router.route(target).map_err(engine("route"))?.is_empty() {
+            zero_by_region.push(target[..arity].to_vec());
+        }
+    }
+    out.set("zero_targets", json!(zero_by_region));
     out.set("modular", modular);
+    if !spec.explicit_points.is_empty() {
+        let mut summaries = Vec::new();
+        for (i, point) in spec.explicit_points.iter().enumerate() {
+            let clock = Instant::now();
+            let mut values = Vec::new();
+            for (name, text) in &point.values {
+                values.push((name.clone(), parse_rational(text)?));
+            }
+            let sample = ExplicitSample {
+                prime: point.prime.unwrap_or(DEFAULT_PRIME),
+                point: values,
+            };
+            let table = session
+                .probe_explicit(&final_targets, &sample)
+                .map_err(engine("explicit point"))?;
+            let rules: Vec<Value> = table
+                .targets
+                .iter()
+                .zip(&table.values)
+                .map(|(t, row)| {
+                    json!({"target": t[..arity].to_vec(), "terms": table.masters.iter().zip(row)
+                        .filter(|(_, v)| **v != 0)
+                        .map(|(m, v)| json!([m[..arity].to_vec(), v.to_string()])).collect::<Vec<_>>()})
+                })
+                .collect();
+            let file = spec.out_dir.join(format!("explicit-{i}.json"));
+            let body = json!({"schema": "rustred.sector-box-explicit.v1", "prime": sample.prime.to_string(),
+                "point": point.values, "masters": table.masters.iter().map(|m| m[..arity].to_vec()).collect::<Vec<_>>(),
+                "rules": rules, "region": region, "complete": region["complete"],
+                "zero_targets": zero_by_region});
+            write_atomic(&file, body.to_string().as_bytes())?;
+            summaries.push(
+                json!({"file": file, "prime": sample.prime.to_string(), "point": point.values,
+                "seconds": clock.elapsed().as_secs_f64()}),
+            );
+        }
+        out.set("explicit", json!(summaries));
+    }
     if spec.modular_only {
         out.set("status", json!("modular-only"));
         out.write()?;

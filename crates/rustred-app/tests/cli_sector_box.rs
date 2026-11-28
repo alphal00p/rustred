@@ -883,6 +883,8 @@ fn generator_quotients_equal_the_uncut_reduction_on_their_sectors() {
 /// Spec fields added after the first spec schema, at their default value, are
 /// not serialised: specs without them keep their checkpoint key.
 const UNSET_FIELDS: &[&str] = &[
+    "elimination",
+    "route_rows",
     "cut_lines",
     "cut_generators",
     "rebuild_rounds",
@@ -1029,5 +1031,466 @@ fn plan_only_counts_the_seeds_of_the_first_round() {
     assert!(plan["plan"]["seeds"].as_u64().unwrap() >= first_round);
     for path in [dir, pdir] {
         std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+/// solve-core: `(target, master) -> value` of an `explicit-<i>.json` file.
+fn explicit_values(path: &Path) -> BTreeMap<(Vec<i64>, Vec<i64>), String> {
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut out = BTreeMap::new();
+    for rule in file["rules"].as_array().unwrap() {
+        let target: Vec<i64> = serde_json::from_value(rule["target"].clone()).unwrap();
+        for term in rule["terms"].as_array().unwrap() {
+            let master: Vec<i64> = serde_json::from_value(term[0].clone()).unwrap();
+            out.insert(
+                (target.clone(), master),
+                term[1].as_str().unwrap().to_string(),
+            );
+        }
+    }
+    out
+}
+
+/// Every key of `sector` (bits over 9 slots) with total dots <= `dots`, numerator rank <= `rank` and
+/// lines + dots <= `r` (Kira's box).
+fn box_keys(sector: u32, r: i64, rank: i64, dots: i64) -> Vec<Vec<i64>> {
+    fn rec(
+        slot: usize,
+        sector: u32,
+        left: (i64, i64),
+        cur: &mut Vec<i64>,
+        out: &mut Vec<Vec<i64>>,
+    ) {
+        if slot == 9 {
+            out.push(cur.clone());
+            return;
+        }
+        if sector >> slot & 1 == 1 {
+            for extra in 0..=left.0 {
+                cur.push(1 + extra);
+                rec(slot + 1, sector, (left.0 - extra, left.1), cur, out);
+                cur.pop();
+            }
+        } else {
+            for extra in 0..=left.1 {
+                cur.push(-extra);
+                rec(slot + 1, sector, (left.0, left.1 - extra), cur, out);
+                cur.pop();
+            }
+        }
+    }
+    let lines = i64::from(sector.count_ones());
+    let mut out = Vec::new();
+    if lines <= r {
+        rec(
+            0,
+            sector,
+            (dots.min(r - lines), rank),
+            &mut Vec::new(),
+            &mut out,
+        );
+    }
+    out
+}
+
+/// `explicit_points`, and `explicit_seeds` equal to a Kira box over the corner-only box: the same masters and
+/// the same values at the explicit point as the plain Kira-box run (three-loop NO, mass z on line 0).
+#[test]
+fn explicit_seeds_of_a_box_reproduce_the_box() {
+    let base = |dir: &Path| {
+        json!({
+            "schema": "rustred.sector-box-reduce-spec.v1",
+            "family": format!("{FIXTURES}/p3l_no/family.toml"),
+            "out_dir": dir.join("out"),
+            "targets": [[1, 1, 1, 1, 1, 1, 1, 2, 0], [1, 1, 1, 1, 1, 1, 1, 1, -1]],
+            "router": "identity",
+            "lp_gate": false,
+            "modular_only": true,
+            "workers": 2,
+            "explicit_points": [{"values": {"d": "37/11", "z": "3/7"}}],
+        })
+    };
+    let dir = scratch("explicit-box");
+    let mut spec = base(&dir);
+    spec["seeding"] = json!({"kind": "kira-box", "r": 9, "s": 1, "d": 1});
+    let (code, report) = run(&dir, &spec);
+    assert_eq!(code, 0, "{report}");
+    let edir = scratch("explicit-seeds");
+    let mut seeds = Vec::new();
+    for sector in 1u32..256 {
+        seeds.extend(box_keys(sector, 9, 1, 1));
+    }
+    let mut spec = base(&edir);
+    spec["seeding"] = json!({"kind": "kira-box", "r": 8, "s": 0, "d": 0});
+    spec["explicit_seeds"] = json!(seeds);
+    let (code, ereport) = run(&edir, &spec);
+    assert_eq!(code, 0, "{ereport}");
+    assert_eq!(report["modular"]["masters"], ereport["modular"]["masters"]);
+    // the explicit seeds are not part of the planned regions (`modular.seeds` counts those): the explicit run
+    // planned only corner seeds and received the box through `explicit_seeds`
+    assert!(
+        ereport["modular"]["seeds"].as_u64().unwrap()
+            < report["modular"]["seeds"].as_u64().unwrap()
+    );
+    assert_eq!(
+        ereport["explicit_seeds"]["queued"].as_u64().unwrap() as usize,
+        seeds.len()
+    );
+    assert!(
+        ereport["modular"]["explicit_seeds_skipped"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let plain = explicit_values(&dir.join("out").join("explicit-0.json"));
+    assert!(!plain.is_empty());
+    assert_eq!(
+        plain,
+        explicit_values(&edir.join("out").join("explicit-0.json"))
+    );
+}
+
+/// solve-cut: the sector bits of an integral.
+fn sector_of(integral: &[i64]) -> u64 {
+    integral
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| **p > 0)
+        .map(|(slot, _)| 1u64 << slot)
+        .sum()
+}
+
+/// solve-cut: the region cuts of an explicit file (`None` = every sector).
+fn region_cuts(path: &Path) -> Option<Vec<u64>> {
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    file["region"]["cuts"].as_array().map(|cuts| {
+        cuts.iter()
+            .map(|cut| {
+                cut.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|l| 1u64 << l.as_u64().unwrap())
+                    .sum()
+            })
+            .collect()
+    })
+}
+
+fn explicit_masters(path: &Path) -> BTreeSet<Vec<i64>> {
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    serde_json::from_value(file["masters"].clone()).unwrap()
+}
+
+/// The eleven minimal s-t cuts of the three-loop non-planar graph (slots of `p3l_no`).
+const P3L_NO_CUTS: [&[usize]; 11] = [
+    &[0, 4],
+    &[5, 7],
+    &[0, 1, 6],
+    &[1, 2, 7],
+    &[2, 3, 4],
+    &[3, 5, 6],
+    &[0, 1, 3, 7],
+    &[0, 2, 5, 6],
+    &[1, 2, 3, 6],
+    &[1, 3, 4, 5],
+    &[2, 4, 6, 7],
+];
+
+fn orbit_base(dir: &Path) -> Value {
+    json!({
+        "schema": "rustred.sector-box-reduce-spec.v1",
+        "family": format!("{FIXTURES}/p3l_no_massless/family.toml"),
+        "out_dir": dir.join("out"),
+        "targets": [[1, 1, 1, 1, 1, 1, 1, 2, 0], [1, 1, 1, 1, 1, 1, 1, 1, -1], [1, 1, 1, 1, 1, 1, 1, 1, -2],
+                    [2, 1, 1, 1, 1, 1, 1, 1, -1]],
+        "router": "orbit",
+        "seeding": {"kind": "kira-box", "r": 10, "s": 2, "d": 2},
+        "lp_gate": false,
+        "modular_only": true,
+        "workers": 2,
+        "explicit_points": [{"values": {"d": "37/11", "s": "1"}},
+                            {"prime": 4611686018427387847u64, "values": {"d": "-29/3", "s": "1"}}],
+    })
+}
+
+/// solve-cut: cut classes with the orbit router (massless three-loop NO, automorphism group of order 8). Every
+/// class run determines exactly the masters of its region (sectors containing an image of its cut under the
+/// group), with the uncut values; the merge over the classes of all minimal s-t cuts equals the uncut orbit
+/// reduction for every target and every master at two points; an incomplete set is refused, or labelled
+/// incomplete on request; `merge_runs` over the class directories reproduces the merge.
+#[test]
+fn orbit_cut_classes_merge_to_the_uncut_reduction() {
+    orbit_classes_merge(false);
+}
+
+/// The same with basis cuts (the minimal s-t cuts): the class-preserving census maps join the automorphism group,
+/// in the uncut run and in every class run alike.
+#[test]
+fn orbit_cut_classes_with_basis_cuts_merge_to_the_uncut_reduction() {
+    orbit_classes_merge(true);
+}
+
+fn orbit_classes_merge(basis: bool) {
+    let orbit_base = |dir: &Path| {
+        let mut spec = orbit_base(dir);
+        if basis {
+            spec["basis_cuts"] = json!(P3L_NO_CUTS);
+        }
+        spec
+    };
+    let dir = scratch(&format!("orbit-uncut-{basis}"));
+    let (code, report) = run(&dir, &orbit_base(&dir));
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["region"]["complete"], true, "{report}");
+    let cdir = scratch(&format!("orbit-classes-{basis}"));
+    let mut spec = orbit_base(&cdir);
+    spec["cut_classes"] = json!(P3L_NO_CUTS);
+    let (code, creport) = run(&cdir, &spec);
+    assert_eq!(code, 0, "{creport}");
+    assert_eq!(creport["merge"]["complete"], true, "{creport}");
+    let classes = creport["classes"].as_array().unwrap();
+    let duplicates = creport["duplicate_classes"].as_array().unwrap();
+    assert_eq!(classes.len() + duplicates.len(), P3L_NO_CUTS.len());
+    assert!(!duplicates.is_empty(), "the group must move some cuts");
+    for point in 0..2 {
+        let name = format!("explicit-{point}.json");
+        let uncut_masters = explicit_masters(&dir.join("out").join(&name));
+        let uncut = explicit_values(&dir.join("out").join(&name));
+        assert!(!uncut.is_empty());
+        // the merge: every master, every target
+        assert_eq!(explicit_masters(&cdir.join("out").join(&name)), uncut_masters);
+        assert_eq!(explicit_values(&cdir.join("out").join(&name)), uncut);
+        // each class: no omission inside its region, nothing outside it
+        for class in classes {
+            let file = Path::new(class["dir"].as_str().unwrap()).join(&name);
+            let cuts = region_cuts(&file).expect("a class run has a region");
+            let inside = |m: &Vec<i64>| cuts.iter().any(|&c| c & !sector_of(m) == 0);
+            let want: BTreeSet<Vec<i64>> = uncut_masters.iter().filter(|m| inside(m)).cloned().collect();
+            assert_eq!(explicit_masters(&file), want, "{}", file.display());
+            let restricted: BTreeMap<_, _> = uncut
+                .iter()
+                .filter(|((_, m), _)| inside(m))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            assert_eq!(explicit_values(&file), restricted, "{}", file.display());
+        }
+    }
+    // one class does not span: refused before any run, or written as incomplete on request
+    let idir = scratch(&format!("orbit-incomplete-{basis}"));
+    let mut spec = orbit_base(&idir);
+    spec["cut_classes"] = json!([[0, 4]]);
+    let (code, _) = run(&idir, &spec);
+    assert_eq!(code, 4);
+    let adir = scratch(&format!("orbit-allow-incomplete-{basis}"));
+    let mut spec = orbit_base(&adir);
+    spec["cut_classes"] = json!([[0, 4]]);
+    spec["allow_incomplete"] = json!(true);
+    let (code, areport) = run(&adir, &spec);
+    assert_eq!(code, 0, "{areport}");
+    assert_eq!(areport["merge"]["complete"], false);
+    let merged: Value = serde_json::from_str(
+        &std::fs::read_to_string(adir.join("out").join("explicit-0.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(merged["complete"], false);
+    assert!(!merged["undetermined_sectors"].as_array().unwrap().is_empty());
+    let uncut = explicit_values(&dir.join("out").join("explicit-0.json"));
+    for (key, value) in explicit_values(&adir.join("out").join("explicit-0.json")) {
+        assert_eq!(uncut.get(&key), Some(&value), "{key:?}");
+    }
+    // merge_runs over the class directories reproduces the in-process merge
+    let mdir = scratch(&format!("orbit-merge-runs-{basis}"));
+    let mut spec = orbit_base(&mdir);
+    spec["merge_runs"] = json!(
+        classes
+            .iter()
+            .map(|c| c["dir"].clone())
+            .collect::<Vec<_>>()
+    );
+    let (code, mreport) = run(&mdir, &spec);
+    assert_eq!(code, 0, "{mreport}");
+    assert_eq!(
+        explicit_values(&mdir.join("out").join("explicit-1.json")),
+        explicit_values(&dir.join("out").join("explicit-1.json"))
+    );
+    for path in [dir, cdir, idir, adir, mdir] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+/// solve-cut: the massive fixture (mass z on line 0) is where the union merge does not apply. (1) Massive
+/// sectors without an s-t cut are non-zero, so the minimal s-t cuts do not span: refused before any run.
+/// (2) With that sector added, IBP seeds of the 6-line sector {0,2,3,5,6,7} relate integrals of three
+/// incomparable 5-line sectors, so the orbit basis is not compatible with every region: two classes covering
+/// the master [1,0,1,1,0,1,1,0,0] disagree, and the merge refuses (execution error) instead of writing a table.
+#[test]
+fn massive_fixture_merge_refuses_instead_of_answering() {
+    let base = |dir: &Path| {
+        let mut spec = orbit_base(dir);
+        spec["family"] = json!(format!("{FIXTURES}/p3l_no/family.toml"));
+        spec["targets"] = json!([[1, 1, 1, 1, 1, 1, 1, 2, 0], [1, 1, 1, 1, 1, 1, 1, 1, -1],
+                                 [1, 1, 1, 1, 1, 1, 1, 1, -2]]);
+        spec["seeding"] = json!({"kind": "kira-box", "r": 9, "s": 2, "d": 1});
+        spec["explicit_points"] = json!([{"values": {"d": "37/11", "z": "3/7"}}]);
+        spec
+    };
+    let gdir = scratch("massive-gap");
+    let mut spec = base(&gdir);
+    spec["cut_classes"] = json!(P3L_NO_CUTS);
+    let (code, _) = run(&gdir, &spec);
+    assert_eq!(code, 4, "the minimal s-t cuts do not span the massive family");
+    let cdir = scratch("massive-classes");
+    let mut spec = base(&cdir);
+    let mut cuts: Vec<Vec<usize>> = P3L_NO_CUTS.iter().map(|c| c.to_vec()).collect();
+    cuts.push(vec![0, 1, 3, 5]);
+    spec["cut_classes"] = json!(cuts);
+    let (code, _) = run(&cdir, &spec);
+    assert_eq!(code, 8, "inconsistent covering runs must be refused");
+    assert!(!cdir.join("out").join("explicit-0.json").exists());
+    for path in [gdir, cdir] {
+        std::fs::remove_dir_all(path).unwrap();
+    }
+}
+
+/// solve-cut: round 1's `cut_symmetry` (census router projected onto a cut) is withdrawn, and census routers are
+/// refused with cuts: their class maps need not map the cut region onto itself.
+#[test]
+fn cut_symmetry_is_withdrawn_and_census_cuts_are_refused() {
+    for (name, extra) in [
+        ("cutsym", json!({"router": "census-top", "cut_lines": [0, 4], "cut_symmetry": true})),
+        ("census-cut", json!({"router": "census-top", "cut_lines": [0, 4]})),
+        ("census-classes", json!({"router": "census-top", "cut_classes": [[0, 4]]})),
+    ] {
+        let dir = scratch(name);
+        let mut spec = orbit_base(&dir);
+        for (key, value) in extra.as_object().unwrap() {
+            spec[key] = value.clone();
+        }
+        let (code, report) = run(&dir, &spec);
+        assert_eq!(code, 4, "{name}: {report}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+/// solve-elim: `elimination: "full"` (every pivot column of an inserted row substituted) gives the same masters
+/// and the same values at the explicit points as the default lead-only step, with the identity and the census
+/// router (three-loop NO, mass z on line 0), at two points and two primes, also with `route_rows` (census router);
+/// an unknown value is an input error.
+#[test]
+fn full_reduction_equals_the_lead_only_elimination() {
+    for router in ["identity", "census-top"] {
+        let base = |dir: &Path| {
+            json!({
+                "schema": "rustred.sector-box-reduce-spec.v1",
+                "family": format!("{FIXTURES}/p3l_no/family.toml"),
+                "out_dir": dir.join("out"),
+                "targets": [[1, 1, 1, 1, 1, 1, 1, 2, 0], [1, 1, 1, 1, 1, 1, 1, 1, -1], [2, 1, 1, 1, 1, 1, 1, 1, -1]],
+                "router": router,
+                "seeding": {"kind": "kira-box", "r": 10, "s": 1, "d": 2},
+                "lp_gate": false,
+                "modular_only": true,
+                "workers": 2,
+                "explicit_points": [
+                    {"values": {"d": "37/11", "z": "3/7"}},
+                    {"prime": 4611686018427387847u64, "values": {"d": "-29/3", "z": "5/2"}}
+                ],
+            })
+        };
+        let ldir = scratch(&format!("elim-lead-{router}"));
+        let (code, lead) = run(&ldir, &base(&ldir));
+        assert_eq!(code, 0, "{lead}");
+        let fdir = scratch(&format!("elim-full-{router}"));
+        let mut spec = base(&fdir);
+        spec["elimination"] = json!("full");
+        let (code, full) = run(&fdir, &spec);
+        assert_eq!(code, 0, "{full}");
+        assert_eq!(lead["modular"]["masters"], full["modular"]["masters"]);
+        for point in 0..2 {
+            let file = format!("explicit-{point}.json");
+            let values = explicit_values(&ldir.join("out").join(&file));
+            assert!(!values.is_empty());
+            assert_eq!(values, explicit_values(&fdir.join("out").join(&file)), "{router} {file}");
+        }
+        if router == "census-top" {
+            // route rows: routed integrals stay columns with one route row each; same masters and values
+            for elimination in ["lead", "full"] {
+                let rdir = scratch(&format!("elim-route-rows-{elimination}"));
+                let mut spec = base(&rdir);
+                spec["elimination"] = json!(elimination);
+                spec["route_rows"] = json!(true);
+                let (code, routed) = run(&rdir, &spec);
+                assert_eq!(code, 0, "{routed}");
+                assert_eq!(lead["modular"]["masters"], routed["modular"]["masters"]);
+                for point in 0..2 {
+                    let file = format!("explicit-{point}.json");
+                    assert_eq!(
+                        explicit_values(&ldir.join("out").join(&file)),
+                        explicit_values(&rdir.join("out").join(&file)),
+                        "route rows {elimination} {file}"
+                    );
+                }
+            }
+        }
+    }
+    let bad = scratch("elim-unknown");
+    let mut spec = json!({
+        "schema": "rustred.sector-box-reduce-spec.v1",
+        "family": format!("{FIXTURES}/p3l_no/family.toml"),
+        "out_dir": bad.join("out"),
+        "targets": [[1, 1, 1, 1, 1, 1, 1, 2, 0]],
+        "modular_only": true,
+    });
+    spec["elimination"] = json!("sideways");
+    let (code, _) = run(&bad, &spec);
+    assert_eq!(code, 4);
+}
+
+/// solve-elim (engine request of solve-cut): with the orbit router, explicit seeds whose automorphism images are
+/// explicit seeds too are accepted (the automorphism-closure check admits an image that is a seed), and a corner-only
+/// box plus the explicit seeds of a symmetric box gives the masters and explicit values of that box; the full step and
+/// route rows agree with it (massless three-loop NO).
+#[test]
+fn orbit_explicit_seeds_closed_under_the_stabiliser_reproduce_the_box() {
+    let dir = scratch("orbit-box-plain");
+    let mut spec = orbit_base(&dir);
+    spec["seeding"] = json!({"kind": "kira-box", "r": 9, "s": 1, "d": 1});
+    let (code, plain) = run(&dir, &spec);
+    assert_eq!(code, 0, "{plain}");
+    let mut seeds = Vec::new();
+    for sector in 1u32..256 {
+        seeds.extend(box_keys(sector, 9, 1, 1));
+    }
+    let edir = scratch("orbit-box-explicit");
+    let mut spec = orbit_base(&edir);
+    spec["seeding"] = json!({"kind": "kira-box", "r": 8, "s": 0, "d": 0});
+    spec["explicit_seeds"] = json!(seeds);
+    let (code, explicit) = run(&edir, &spec);
+    assert_eq!(code, 0, "{explicit}");
+    assert_eq!(plain["modular"]["masters"], explicit["modular"]["masters"]);
+    for variant in ["full", "full-route-rows"] {
+        let vdir = scratch(&format!("orbit-box-{variant}"));
+        let mut spec = orbit_base(&vdir);
+        spec["seeding"] = json!({"kind": "kira-box", "r": 9, "s": 1, "d": 1});
+        spec["elimination"] = json!("full");
+        if variant == "full-route-rows" {
+            spec["route_rows"] = json!(true);
+        }
+        let (code, report) = run(&vdir, &spec);
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(plain["modular"]["masters"], report["modular"]["masters"], "{variant}");
+        for point in 0..2 {
+            let file = format!("explicit-{point}.json");
+            assert_eq!(
+                explicit_values(&dir.join("out").join(&file)),
+                explicit_values(&vdir.join("out").join(&file)),
+                "{variant} {file}"
+            );
+        }
+    }
+    for point in 0..2 {
+        let file = format!("explicit-{point}.json");
+        let values = explicit_values(&dir.join("out").join(&file));
+        assert!(!values.is_empty());
+        assert_eq!(values, explicit_values(&edir.join("out").join(&file)), "{file}");
     }
 }

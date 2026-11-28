@@ -104,6 +104,10 @@ enum ZeroTable {
 
 const DENSE_ZERO_TABLE_ARITY: usize = 20;
 
+/// solve-elim: provenance source of a route row `J - route(J)`; the
+/// provenance seed then indexes the session's routed integrals.
+pub(crate) const ROUTE_SOURCE: u16 = u16::MAX;
+
 pub(crate) struct ZpRowFactory<const N: usize> {
     field: Zp64,
     arity: usize,
@@ -407,14 +411,43 @@ impl<const N: usize> ZpRowFactory<N> {
     }
 
     fn automorphism_source(&self, ordinal: usize) -> Result<u16, SolverError> {
-        u16::try_from(self.templates.len() + ordinal).map_err(|_| {
+        u16::try_from(self.templates.len() + ordinal)
+            .ok()
+            .filter(|&source| source != ROUTE_SOURCE)
+            .ok_or(()).map_err(|_| {
             SolverError::InvalidInput("too many automorphism rows for one seed".into())
         })
     }
 
     /// Whether a provenance source is an automorphism row (not an IBP).
     pub(crate) fn is_automorphism_source(&self, source: u16) -> bool {
-        usize::from(source) >= self.templates.len()
+        usize::from(source) >= self.templates.len() && source != ROUTE_SOURCE
+    }
+
+    /// solve-elim: routed integrals stay columns of their own, with one
+    /// route row each ([`Self::route_row`]); set by the column order.
+    pub(crate) fn routes_rows(&self) -> bool {
+        self.order.routes_rows()
+    }
+
+    /// solve-elim: the route row `J - route(J)` of a routed integral, harder
+    /// first (J is its pivot: routed sectors are harder than representative
+    /// ones with the same lines), merged, nonzero.
+    pub(crate) fn route_row(&self, integral: &[i16; N]) -> Result<Vec<Term<N, Zp>>, SolverError> {
+        let field = &self.field;
+        let order = &*self.order;
+        let mut terms = vec![Term {
+            integral: Integral::numeric(*integral)?,
+            coefficient: field.one(),
+        }];
+        for (image, factor) in self.route(integral)?.iter() {
+            terms.push(Term {
+                integral: Integral::numeric(*image)?,
+                coefficient: field.neg(factor),
+            });
+        }
+        terms.sort_unstable_by(|left, right| order.compare(&left.integral, &right.integral));
+        Ok(merge_terms(field, order, terms))
     }
 
     /// Zp images of the router's automorphism rows of `seed`, with every
@@ -433,6 +466,10 @@ impl<const N: usize> ZpRowFactory<N> {
                 match self.sector_state(integral_bits(&powers)) {
                     SectorState::Zero => {}
                     SectorState::Representative => terms.push(Term {
+                        integral: Integral::numeric(powers)?,
+                        coefficient: value,
+                    }),
+                    SectorState::Routed if self.order.routes_rows() => terms.push(Term {
                         integral: Integral::numeric(powers)?,
                         coefficient: value,
                     }),
@@ -458,6 +495,9 @@ impl<const N: usize> ZpRowFactory<N> {
         seed: &[i16; N],
         source: u16,
     ) -> Result<Vec<Term<N, Zp>>, SolverError> {
+        if source == ROUTE_SOURCE {
+            return self.route_row(seed);
+        }
         if self.is_automorphism_source(source) {
             let ordinal = usize::from(source) - self.templates.len();
             return Ok(self
@@ -555,7 +595,8 @@ impl<const N: usize> ZpRowFactory<N> {
             if field.is_zero(&coefficient) {
                 continue;
             }
-            if state == SectorState::Representative {
+            if state == SectorState::Representative || self.order.routes_rows() {
+                // With route rows a routed integral is a column of its own.
                 terms.push(Term {
                     integral: Integral::numeric(powers)?,
                     coefficient,

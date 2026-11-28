@@ -321,6 +321,28 @@ impl Compiled {
         let mut queued = vec![false; ncols];
         let mut heap: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
         let mut pivot_row = vec![NONE; ncols];
+        // solve-elim: dead-column pruning. A column that is neither the
+        // prescribed pivot of a selected row nor a master nor a target-route
+        // column is never substituted and never read back: its entries cannot
+        // reach a (target, master) value, so they are dropped at once instead
+        // of being carried through every U row (the non-pivot "boundary"
+        // integrals of a truncated box: ~800 per top-sector row at T266 L23).
+        // The independent reference probe keeps every column.
+        let mut live = vec![true; ncols];
+        if std::env::var_os("RUSTRED_SB_KERNEL_KEEP_DEAD").is_none() {
+            live.iter_mut().for_each(|flag| *flag = false);
+            for &column in &system.pivots {
+                live[column as usize] = true;
+            }
+            for &column in &system.masters {
+                live[column as usize] = true;
+            }
+            for route in &self.targets {
+                for (column, _) in route {
+                    live[*column as usize] = true;
+                }
+            }
+        }
         let mut u_ptr: Vec<usize> = vec![0];
         let mut u_col: Vec<u32> = Vec::new();
         let mut u_val: Vec<[Zp; K]> = Vec::new();
@@ -328,8 +350,11 @@ impl Compiled {
         for (row, entries) in self.rows.iter().enumerate() {
             let expected = system.pivots[row];
             for (column, entry) in entries {
-                let value = self.evaluate(entry, &monomials, &mut failures);
                 let c = *column as usize;
+                if !live[c] {
+                    continue;
+                }
+                let value = self.evaluate(entry, &monomials, &mut failures);
                 let slot = &mut accumulator[c];
                 for lane in 0..K {
                     field.add_assign(&mut slot[lane], &value[lane]);
@@ -340,7 +365,76 @@ impl Compiled {
                 }
             }
             let mut found = false;
-            while let Some(Reverse(column)) = heap.pop() {
+            if system.full {
+                // solve-elim: full-reduction step in acceptance order: every
+                // column with a pivot is substituted; the first column
+                // without one must be the prescribed pivot, later ones are
+                // the tail of the new U row.
+                let mut row_cols: Vec<u32> = Vec::new();
+                let mut row_vals: Vec<[Zp; K]> = Vec::new();
+                while let Some(Reverse(column)) = heap.pop() {
+                    let c = column as usize;
+                    queued[c] = false;
+                    let value = std::mem::replace(&mut accumulator[c], zero);
+                    if lanes_zero(field, &value) {
+                        continue;
+                    }
+                    let pivot = pivot_row[c];
+                    if pivot != NONE {
+                        let (start, end) = (u_ptr[pivot as usize], u_ptr[pivot as usize + 1]);
+                        for position in start + 1..end {
+                            let next = u_col[position] as usize;
+                            let u = &u_val[position];
+                            let slot = &mut accumulator[next];
+                            for lane in 0..K {
+                                field.sub_mul_assign(&mut slot[lane], &value[lane], &u[lane]);
+                            }
+                            if !queued[next] {
+                                queued[next] = true;
+                                heap.push(Reverse(next as u32));
+                            }
+                        }
+                    } else if found {
+                        row_cols.push(column);
+                        row_vals.push(value);
+                    } else if column == expected {
+                        found = true;
+                        row_cols.push(column);
+                        row_vals.push(value);
+                    } else {
+                        for lane in 0..K {
+                            if !field.is_zero(&value[lane]) {
+                                failures[lane].get_or_insert(LaneFailure::Structure);
+                            }
+                        }
+                    }
+                }
+                if found {
+                    let mut inverse = [field.one(); K];
+                    for lane in 0..K {
+                        match field.try_inv(&row_vals[0][lane]) {
+                            Some(value) => inverse[lane] = value,
+                            None => {
+                                failures[lane].get_or_insert(LaneFailure::Pivot);
+                            }
+                        }
+                    }
+                    u_col.push(row_cols[0]);
+                    u_val.push([field.one(); K]);
+                    for (column, value) in row_cols.iter().zip(&row_vals).skip(1) {
+                        u_col.push(*column);
+                        u_val.push(std::array::from_fn(|lane| {
+                            field.mul(&value[lane], &inverse[lane])
+                        }));
+                    }
+                    u_ptr.push(u_col.len());
+                    pivot_row[expected as usize] = (u_ptr.len() - 2) as u32;
+                }
+            }
+            while !system.full {
+                let Some(Reverse(column)) = heap.pop() else {
+                    break;
+                };
                 let c = column as usize;
                 queued[c] = false;
                 let value = std::mem::replace(&mut accumulator[c], zero);
@@ -620,8 +714,17 @@ pub(crate) fn reference_probe<const N: usize>(
         .iter()
         .map(|&column| system.columns[column as usize])
         .collect();
-    let replay = Replay::new(system.order.clone(), field.clone(), &rows, &expected)
-        .map_err(|_| LaneFailure::Pivot)?;
+    // An independent elimination WITH pivot search (Symbolica's reducer; the
+    // replay guard only compares the pivot it finds): the lead-only step for
+    // a pivot-ordered selection, the full step for an acceptance-ordered one
+    // (solve-elim: the lead-only step over a long full-session selection costs
+    // what the profile measured for lead-only).
+    let replay = if system.full {
+        Replay::new_full(system.order.clone(), field.clone(), &rows, &expected)
+    } else {
+        Replay::new(system.order.clone(), field.clone(), &rows, &expected)
+    }
+    .map_err(|_| LaneFailure::Pivot)?;
     let mut demand = Vec::new();
     for route in &request.routes {
         for (column, _) in route {
@@ -695,17 +798,22 @@ pub(crate) fn probe_explicit<const N: usize>(
             _ => BoxPhase::Replay,
         },
     };
+    let clock = std::time::Instant::now();
     let compiled = request
         .compile(prime)
         .ok_or(SolverError::UnluckyBoxSample {
             phase: BoxPhase::Conditions,
         })?;
+    let compile_seconds = clock.elapsed().as_secs_f64();
     let field = compiled.field().clone();
+    let clock = std::time::Instant::now();
     let kernel = compiled
         .probe_points::<1, N>(&request.system, &[field.zero()], 0)
         .pop()
         .expect("one point")
         .map_err(unlucky)?;
+    let kernel_seconds = clock.elapsed().as_secs_f64();
+    let clock = std::time::Instant::now();
     let point: Vec<Zp> = request
         .fixed
         .iter()
@@ -715,6 +823,12 @@ pub(crate) fn probe_explicit<const N: usize>(
             phase: BoxPhase::Conditions,
         })?;
     let reference = reference_probe(request, &field, &point).map_err(unlucky)?;
+    if std::env::var_os("RUSTRED_SB_PROGRESS").is_some() {
+        eprintln!(
+            "[sector-box] explicit sample at prime {prime}: compile {compile_seconds:.2}s, kernel (one point) {kernel_seconds:.2}s, reference elimination {:.2}s",
+            clock.elapsed().as_secs_f64()
+        );
+    }
     if kernel != reference {
         return Err(SolverError::Certification(format!(
             "explicit sample at prime {prime}: bunch kernel and reference probe disagree"

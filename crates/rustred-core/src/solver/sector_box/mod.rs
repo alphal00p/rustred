@@ -89,6 +89,7 @@ mod output;
 mod probe;
 mod router;
 mod router_census;
+mod router_orbit;
 #[cfg(test)]
 mod router_tests;
 mod rows;
@@ -117,6 +118,7 @@ pub use output::{BoxProvenance, BoxRules, BoxSolution, ExactSolution};
 pub use probe::LaneFailure;
 pub use router::{IdentityRouter, Route, SectorRouter};
 pub use router_census::CensusRouter;
+pub use router_orbit::{MAX_ORBIT_GROUP_ORDER, ORBIT_ROUTER_VERSION, OrbitRouter};
 pub use seeds::{SeedBox, SeedRegion, tube_seeds};
 
 /// Default structure prime of the modular samples, `2^61 - 1`.
@@ -244,6 +246,15 @@ pub struct BoxOptions {
     /// boundary one level down, so the budget sequences the growth but does
     /// not make the final batch smaller than growing all levels at once.
     pub growth_budget_seeds: Option<usize>,
+    /// Forward step of the modular elimination ([`Elimination`]).
+    pub elimination: Elimination,
+    /// solve-elim: with a routing router, keep every routed integral `J` as
+    /// a column of its own with ONE row `J - route(J)` per system, instead
+    /// of expanding its route in every row that touches it (Kira's symmetry
+    /// equations). Routed sectors are ordered harder than representative
+    /// sectors with the same number of lines, so the pivots and masters on
+    /// representative columns are those of the routed system. Off by default.
+    pub route_rows: bool,
 }
 
 /// Row insertion schedule. Pivots and masters do not depend on it (one row
@@ -260,6 +271,24 @@ pub enum Insertion {
     /// rows that are dependent on their own sector then become long pivot
     /// rows in subsectors ("spill"), which makes elimination slower.
     TopDownLevels,
+}
+
+/// The forward step of the modular elimination (solve-elim). Pivots, masters
+/// and every value do not depend on it (one row space, one column order); U,
+/// the L patterns, the selected rows and the cost do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Elimination {
+    /// GPLU: subtract pivot rows while the leading column has a pivot, keep
+    /// the tail as it is (numerica `add_row`).
+    #[default]
+    Lead,
+    /// Full reduction against the pivots present: every column of the row
+    /// that has a pivot is substituted (numerica `add_row_with_back_subs`).
+    /// With rows inserted easiest leading integral first this is the
+    /// bottom-up Laporta / Kira pass (Kira's pyRed `solve` with insertall):
+    /// U rows carry non-pivot columns only (at their insertion), so no later
+    /// row re-walks a chain of unreduced tails. Serial.
+    Full,
 }
 
 impl Default for BoxOptions {
@@ -286,6 +315,8 @@ impl Default for BoxOptions {
             growth_no_inherit: false,
             closure_no_own_box: false,
             growth_budget_seeds: None,
+            elimination: Elimination::Lead,
+            route_rows: false,
         }
     }
 }

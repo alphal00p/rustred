@@ -14,7 +14,11 @@
 //! Rows are kept in the modular pivot-column order (hardest first). Every
 //! L dependency of a selected row has a harder pivot, so reducing the rows
 //! in this order reproduces the modular pivot of each row at every lucky
-//! point.
+//! point. With the full-reduction step (solve-elim) the rows are kept in the
+//! modular acceptance order instead: each row then meets exactly the pivots it
+//! met in the modular pass. (Pivot order with the lead-only step stays valid
+//! for such a selection too: U rows start at their pivot, so the L ancestors
+//! right of a pivot never touch the columns at or left of it.)
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -30,7 +34,7 @@ use super::super::discovery::ColumnComparator;
 use super::super::{Integral, SolverError, SourceSystem};
 use super::order::BoxOrder;
 use super::router::{SectorRouter, integral_bits};
-use super::rows::{SectorState, ZpRowFactory};
+use super::rows::{ROUTE_SOURCE, SectorState, ZpRowFactory};
 
 pub(crate) type ExactField = RationalPolynomialField<IntegerRing, u16>;
 
@@ -49,6 +53,9 @@ pub(crate) struct SelectionState<const N: usize> {
     pub demand: Vec<Integral<N>>,
     pub selected_hash: String,
     pub master_hash: String,
+    /// solve-elim: `rows` / `pivots` are in modular acceptance order (a
+    /// full-reduction session) instead of pivot-column order.
+    pub acceptance_order: bool,
 }
 
 /// Selected rows over the family parameters, in pivot-column order.
@@ -62,6 +69,10 @@ pub(crate) struct ExactSystem<const N: usize> {
     /// Master columns, ascending.
     pub masters: Vec<u32>,
     pub order: Arc<BoxOrder<N>>,
+    /// solve-elim: the rows are in the modular acceptance order of a
+    /// full-reduction session (not in pivot-column order); the probe kernel
+    /// then eliminates with the full-reduction step along the pivots.
+    pub full: bool,
 }
 
 impl<const N: usize> ExactSystem<N> {
@@ -95,7 +106,7 @@ pub(crate) struct ExactRowBuilder<'a, const N: usize> {
     nparams: usize,
     /// Coefficient variable -> axis of an index variable.
     axis_of: Vec<Option<usize>>,
-    routes: HashMap<[i16; N], Route<N>>,
+    routes: std::sync::RwLock<HashMap<[i16; N], Route<N>>>,
 }
 
 type ExactTerms<const N: usize> = Vec<(Integral<N>, Coefficient)>;
@@ -136,7 +147,7 @@ impl<'a, const N: usize> ExactRowBuilder<'a, N> {
             zero: context.zero().numerator,
             nparams,
             axis_of,
-            routes: HashMap::new(),
+            routes: std::sync::RwLock::new(HashMap::new()),
         })
     }
 
@@ -163,8 +174,8 @@ impl<'a, const N: usize> ExactRowBuilder<'a, N> {
         out.into()
     }
 
-    fn route(&mut self, powers: &[i16; N]) -> Result<Route<N>, SolverError> {
-        if let Some(route) = self.routes.get(powers) {
+    fn route(&self, powers: &[i16; N]) -> Result<Route<N>, SolverError> {
+        if let Some(route) = self.routes.read().expect("route memo lock").get(powers) {
             return Ok(route.clone());
         }
         let mut image = Vec::new();
@@ -183,19 +194,36 @@ impl<'a, const N: usize> ExactRowBuilder<'a, N> {
             }
         }
         let image = Arc::new(image);
-        self.routes.insert(*powers, image.clone());
+        self.routes
+            .write()
+            .expect("route memo lock")
+            .insert(*powers, image.clone());
         Ok(image)
     }
 
     fn push(
-        &mut self,
+        &self,
         terms: &mut ExactTerms<N>,
         powers: [i16; N],
         coefficient: Coefficient,
     ) -> Result<(), SolverError> {
+        self.push_expanded(terms, powers, coefficient, false)
+    }
+
+    /// `expand`: route a routed integral even with route rows (targets).
+    fn push_expanded(
+        &self,
+        terms: &mut ExactTerms<N>,
+        powers: [i16; N],
+        coefficient: Coefficient,
+        expand: bool,
+    ) -> Result<(), SolverError> {
         match self.factory.sector_state(integral_bits(&powers)) {
             SectorState::Zero => {}
             SectorState::Representative => {
+                terms.push((Integral::numeric(powers)?, coefficient));
+            }
+            SectorState::Routed if !expand && self.factory.routes_rows() => {
                 terms.push((Integral::numeric(powers)?, coefficient));
             }
             SectorState::Routed => {
@@ -228,11 +256,19 @@ impl<'a, const N: usize> ExactRowBuilder<'a, N> {
 
     /// The exact row of `(seed, source)`: harder first, merged, nonzero.
     pub(crate) fn row(
-        &mut self,
+        &self,
         seed: &[i16; N],
         source: u16,
     ) -> Result<ExactTerms<N>, SolverError> {
         let mut terms = Vec::new();
+        if source == ROUTE_SOURCE {
+            // solve-elim: the route row J - route(J) of a routed integral.
+            terms.push((Integral::numeric(*seed)?, self.context.one()));
+            for (image, factor) in self.route(seed)?.iter() {
+                terms.push((Integral::numeric(*image)?, self.field.neg(factor)));
+            }
+            return Ok(self.merge(terms));
+        }
         if self.factory.is_automorphism_source(source) {
             let ordinal = usize::from(source) - self.factory.source_count();
             let relation = self
@@ -277,24 +313,35 @@ impl<'a, const N: usize> ExactRowBuilder<'a, N> {
 
     /// Exact route of a requested target onto representative-sector
     /// integrals (empty for a zero sector).
-    pub(crate) fn target_route(&mut self, target: &[i16; N]) -> Result<ExactTerms<N>, SolverError> {
+    pub(crate) fn target_route(&self, target: &[i16; N]) -> Result<ExactTerms<N>, SolverError> {
         let mut terms = Vec::new();
-        self.push(&mut terms, *target, self.context.one())?;
+        // Targets are expressed on representative columns (masters), also
+        // with route rows.
+        self.push_expanded(&mut terms, *target, self.context.one(), true)?;
         Ok(self.merge(terms))
     }
 
     /// Instantiate every selected row and index the columns.
+    /// Rows are instantiated in parallel on the current rayon pool (the
+    /// exact census work of automorphism rows and first routes dominates at
+    /// rank 3; solve-elim), in selection order.
     pub(crate) fn system(
-        &mut self,
+        &self,
         selection: &SelectionState<N>,
         order: Arc<BoxOrder<N>>,
-    ) -> Result<ExactSystem<N>, SolverError> {
-        let mut exact_rows = Vec::with_capacity(selection.rows.len());
+    ) -> Result<ExactSystem<N>, SolverError>
+    where
+        Self: Sync,
+    {
+        use rayon::prelude::*;
+        let exact_rows: Vec<ExactTerms<N>> = selection
+            .rows
+            .par_iter()
+            .map(|(seed, source)| self.row(seed, *source))
+            .collect::<Result<_, SolverError>>()?;
         let mut columns: Vec<Integral<N>> = Vec::new();
-        for (seed, source) in &selection.rows {
-            let row = self.row(seed, *source)?;
+        for row in &exact_rows {
             columns.extend(row.iter().map(|(integral, _)| *integral));
-            exact_rows.push(row);
         }
         columns.extend_from_slice(&selection.pivots);
         columns.extend_from_slice(&selection.masters);
@@ -325,6 +372,7 @@ impl<'a, const N: usize> ExactRowBuilder<'a, N> {
             masters,
             order,
             columns,
+            full: selection.acceptance_order,
         })
     }
 }

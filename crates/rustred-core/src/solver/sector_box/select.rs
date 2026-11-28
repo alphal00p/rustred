@@ -227,6 +227,31 @@ impl<const N: usize, O: ColumnComparator<N>> Replay<N, O> {
         rows: &[Vec<super::super::Term<N, Zp>>],
         expected: &[Integral<N>],
     ) -> Result<Self, SolverError> {
+        Self::with_step(order, field, rows, expected, false)
+    }
+
+    /// solve-elim: the replay with the full-reduction step (every pivot column
+    /// of a row substituted), for rows in their modular ACCEPTANCE order (the
+    /// selection of a full-reduction session): row `i` meets the same pivots
+    /// it met in the modular pass, so it reproduces its pivot at a lucky
+    /// sample and its U row holds non-pivot columns only (cheap back
+    /// substitution).
+    pub(crate) fn new_full(
+        order: O,
+        field: Zp64,
+        rows: &[Vec<super::super::Term<N, Zp>>],
+        expected: &[Integral<N>],
+    ) -> Result<Self, SolverError> {
+        Self::with_step(order, field, rows, expected, true)
+    }
+
+    fn with_step(
+        order: O,
+        field: Zp64,
+        rows: &[Vec<super::super::Term<N, Zp>>],
+        expected: &[Integral<N>],
+        full: bool,
+    ) -> Result<Self, SolverError> {
         // One expected pivot per row: a missing or extra row is a broken
         // selection, never silently accepted.
         if rows.len() != expected.len() {
@@ -253,7 +278,11 @@ impl<const N: usize, O: ColumnComparator<N>> Replay<N, O> {
                 values.push(term.coefficient);
                 ids.push(column as u32);
             }
-            let pivot = reducer.add_row(&values, &ids);
+            let pivot = if full {
+                reducer.add_row_with_back_subs(&values, &ids)
+            } else {
+                reducer.add_row(&values, &ids)
+            };
             if pivot.map(|pivot| columns[pivot as usize]) != Some(*expected) {
                 return Err(SolverError::UnluckyBoxSample {
                     phase: BoxPhase::Replay,
@@ -265,6 +294,11 @@ impl<const N: usize, O: ColumnComparator<N>> Replay<N, O> {
             columns,
             reducer,
         })
+    }
+
+    /// Stored U entries of the replay.
+    pub(crate) fn u_nnz(&self) -> usize {
+        self.reducer.u().values().len()
     }
 }
 
