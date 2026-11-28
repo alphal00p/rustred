@@ -101,10 +101,13 @@ pub struct SectorBoxReduceSpec {
     /// lines are seeded and reduced (IBP only). With `router = "orbit"` the
     /// region is the set of sectors containing at least one image of the cut
     /// under the family's automorphism group, routed and symmetrised by that
-    /// group ([`OrbitRouter`]). Either way the run determines exactly the
-    /// masters of its region, with their complete coefficients; the region is
-    /// written to the report and to every explicit file (`region`,
-    /// `complete: false`). Census routers are refused with cuts.
+    /// group ([`OrbitRouter`]). Either way the run reduces onto masters of
+    /// its region; their coefficients equal the uncut ones only if every
+    /// same-level relation cluster lies wholly inside or wholly outside the
+    /// region, which is not checked (orbit cuts need `unverified_cuts`). The
+    /// region is written to the report, to every explicit file and to every
+    /// solution file (`region`, `complete: false`, `exactness`). Census
+    /// routers are refused with cuts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cut_lines: Vec<usize>,
     /// Generator line sets (cluster quotients): a sector is non-zero iff it
@@ -317,6 +320,15 @@ pub struct SectorBoxReduceSpec {
     /// target; [`BoxOptions::explicit_seeds_asymmetric`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub explicit_seeds_asymmetric: bool,
+    /// solve-rank: with `router = "orbit"`, symmetry (routes and automorphism rows) only for integrals of numerator rank
+    /// at most this value; higher-rank integrals of routed sectors stay their own columns and need seeds of their own
+    /// sector (`explicit_seeds`). Needs route rows. Every row stays an exact identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub symmetry_max_rank: Option<i64>,
+    /// solve-rank: with `router = "orbit"`, automorphism rows only for integrals of numerator rank at most this value;
+    /// every integral is still routed. Exact (fewer relations, never a different value).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub automorphism_max_rank: Option<i64>,
     /// solve-t266: `"replay"` (default: a second elimination with pivot search) or `"kernel"` (the bunch kernel
     /// along the modular pivots, [`BoxOptions::second_sample_kernel`]) for the selection's second-sample master test.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -609,8 +621,9 @@ fn box_options(
 pub const CUT_SYMMETRY_WITHDRAWN: &str = "cut_symmetry is withdrawn: a census router projected onto a cut uses class maps that do \
 not map the cut region onto itself, so masters of sectors containing the cut can be dropped without notice. Use router \
 \"orbit\" with cut_lines / cut_generators (region = sectors containing an image of a cut under the family's automorphism \
-group; complete coefficients of every master of the IBP + automorphism basis in that region) and cut_classes / merge_runs \
-for a spanning set";
+group; the coefficients of the region's masters are the uncut ones only if every same-level relation cluster lies wholly \
+inside or outside the region, which is not checked, hence unverified_cuts) and cut_classes / merge_runs for a spanning set, \
+or reduce uncut";
 
 /// Cut line lists as sector bits (validated).
 fn cut_bits(lists: &[Vec<usize>], arity: usize) -> Result<Vec<u64>, AppError> {
@@ -1017,36 +1030,69 @@ not checked (a merge of such regions was measured to drop or change masters: T26
 uncut, or set unverified_cuts to accept an unverified result";
 
 /// solve-t266: refusal text for families with a massive line.
-pub const MASSIVE_CUTS_REFUSED: &str = "orbit cuts and merges are refused on families with a massive line (a denominator whose \
-constant term depends on a parameter that is not an external invariant): their relation clusters cross cut regions (measured \
-on the massive P3L_NO fixture: a master silently missing in a spanning merge); reduce uncut";
+pub const MASSIVE_CUTS_REFUSED: &str = "orbit cuts and merges are refused on families with a line that is not provably massless \
+(a denominator whose constant term is not the square of its external momentum, e.g. a mass, numeric or equal to an external \
+invariant): their relation clusters cross cut regions (measured on the massive P3L_NO fixture: a master silently missing in a \
+spanning merge); reduce uncut";
 
-/// Whether a denominator's constant term depends on a family parameter that does not occur in the external Gram matrix
-/// (a mass): `(k)^2 - z` is massive, `(k + q)^2` (constant q.q) is not.
+/// Whether some denominator is not provably massless. A massless line is `(sum_i a_i k_i + sum_e b_e p_e)^2`: its coefficient on
+/// `k_i.k_i` is `a_i^2`, on `k_i.p_e` it is `2 a_i b_e`, and its constant is `sum_{e,f} b_e b_f G_ef` with the external Gram
+/// matrix `G`, i.e. `sum_{e,f} c_ie c_if G_ef / (4 c_ii)` for any loop `i` with `c_ii != 0`. A denominator whose constant differs
+/// from that (a mass `(k)^2 - z`, a numeric mass `(k)^2 - 1`, a mass equal to an external invariant `(k)^2 - z` with `q.q = -z`),
+/// one without a `k_i.k_i` term (a linear propagator) and any failed exact operation count as massive (solve-rank, gate 2 R1;
+/// before, only a constant depending on a parameter absent from the Gram matrix was detected).
 fn has_massive_line(family: &IntegralFamily) -> bool {
-    let nparams = family.coefficient_context().parameter_names().len();
-    let mark = |coefficient: &rustred::algebra::Coefficient, used: &mut Vec<bool>| {
-        for polynomial in [&coefficient.numerator, &coefficient.denominator] {
-            for term in polynomial {
-                for (variable, &exponent) in term.exponents.iter().enumerate() {
-                    if exponent > 0 && variable < nparams {
-                        used[variable] = true;
-                    }
+    use rustred::family::ScalarProductCoordinate;
+    let context = family.coefficient_context();
+    let limits = rustred::algebra::ExactAlgebraLimits::default();
+    let coordinates = family.coordinates();
+    let gram = family.external_gram();
+    let externals = family.external_count();
+    let massless = |denominator: &rustred::family::AffineDenominator| -> Option<bool> {
+        let coefficients = denominator.coefficients();
+        let (diagonal, loop_index) = coordinates.iter().enumerate().find_map(|(slot, coordinate)| {
+            match coordinate {
+                ScalarProductCoordinate::LoopLoop { left, right }
+                    if left == right && !coefficients[slot].is_zero() =>
+                {
+                    Some((slot, *left))
                 }
+                _ => None,
+            }
+        })?;
+        let external: Vec<rustred::algebra::Coefficient> = (0..externals)
+            .map(|e| {
+                coordinates
+                    .iter()
+                    .position(|coordinate| {
+                        *coordinate
+                            == ScalarProductCoordinate::LoopExternal {
+                                loop_index,
+                                external_index: e,
+                            }
+                    })
+                    .map_or_else(|| context.zero(), |slot| coefficients[slot].clone())
+            })
+            .collect();
+        let mut sum = context.zero();
+        for e in 0..externals {
+            for f in 0..externals {
+                let term = context.try_mul(&external[e], &external[f], limits).ok()?;
+                let term = context.try_mul(&term, &gram[e][f], limits).ok()?;
+                sum = context.try_add(&sum, &term, limits).ok()?;
             }
         }
+        let four_diagonal = context
+            .try_mul(&context.integer(4), &coefficients[diagonal], limits)
+            .ok()?;
+        let expected = context.try_div(&sum, &four_diagonal, limits).ok()?;
+        let difference = context.try_sub(denominator.constant(), &expected, limits).ok()?;
+        Some(difference.is_zero())
     };
-    let mut gram = vec![false; nparams];
-    for row in family.external_gram() {
-        for entry in row {
-            mark(entry, &mut gram);
-        }
-    }
-    let mut constants = vec![false; nparams];
-    for denominator in family.denominators() {
-        mark(denominator.constant(), &mut constants);
-    }
-    (0..nparams).any(|variable| constants[variable] && !gram[variable])
+    family
+        .denominators()
+        .iter()
+        .any(|denominator| massless(denominator) != Some(true))
 }
 
 /// solve-t266: the cut paths that cannot guarantee their result need the opt-in; massive families are refused.
@@ -1573,12 +1619,26 @@ fn run_phases<const N: usize>(
     // What this run determines: the region block travels with every output file, so a cut table is never read as a
     // complete reduction (absence of a master outside the region is "not determined", not zero).
     let region: Value;
+    if (spec.symmetry_max_rank.is_some() || spec.automorphism_max_rank.is_some())
+        && spec.router.as_deref() != Some("orbit")
+    {
+        return Err(AppError::input(
+            "symmetry_max_rank / automorphism_max_rank need router \"orbit\"",
+        ));
+    }
     let router: Arc<dyn SectorRouter<N>> = match spec.router.as_deref() {
         Some("orbit") => {
             let basis = cut_bits(&spec.basis_cuts, arity)?;
+            if spec.symmetry_max_rank.is_some() && spec.route_rows == Some(false) {
+                return Err(AppError::input(
+                    "symmetry_max_rank needs route rows (route_rows true, the orbit default)",
+                ));
+            }
             let orbit = Arc::new(
                 OrbitRouter::with_basis(family.clone(), top, &generators, &basis)
-                    .map_err(engine("orbit router"))?,
+                    .map_err(engine("orbit router"))?
+                    .with_max_rank(spec.symmetry_max_rank)
+                    .with_max_automorphism_rank(spec.automorphism_max_rank),
             );
             region = with_basis_block(
                 region_block(
@@ -1708,29 +1768,51 @@ fn run_phases<const N: usize>(
         std::fs::create_dir_all(dir)
             .map_err(|e| AppError::input(format!("cannot create {}: {e}", dir.display())))?;
     }
+    // solve-rank (gate 2, R6): a checkpoint that exists but is not restored is recomputed and overwritten; say why.
     let restored = checkpoint.as_ref().and_then(|dir| {
-        let saved: Value =
-            serde_json::from_slice(&std::fs::read(dir.join("modular.json")).ok()?).ok()?;
-        if saved["schema"] != CHECKPOINT_SCHEMA || saved["binding"] != binding.as_str() {
-            return None;
+        let path = dir.join("modular.json");
+        let bytes = std::fs::read(&path).ok()?;
+        let attempt = || -> Result<_, String> {
+            let saved: Value = serde_json::from_slice(&bytes).map_err(|e| format!("modular.json unreadable: {e}"))?;
+            if saved["schema"] != CHECKPOINT_SCHEMA {
+                return Err(format!("schema {} is not {CHECKPOINT_SCHEMA}", saved["schema"]));
+            }
+            if saved["binding"] != binding.as_str() {
+                return Err("its binding differs from this request's (a field that determines the modular phase, or a default \
+                            of one, changed)"
+                    .to_string());
+            }
+            let session_bytes =
+                std::fs::read(dir.join("session.bin")).map_err(|e| format!("session.bin unreadable: {e}"))?;
+            let session = BoxLaportaSession::<N>::from_native_bytes(
+                &session_bytes,
+                family.clone(),
+                router.clone(),
+                options.clone(),
+            )
+            .map_err(|e| format!("session.bin refused: {e}"))?;
+            let final_targets: Vec<[i16; N]> = saved["final_targets"]
+                .as_array()
+                .ok_or("final_targets missing")?
+                .iter()
+                .map(|t| {
+                    let values: Vec<i64> = serde_json::from_value(t.clone()).map_err(|e| e.to_string())?;
+                    powers::<N>(&values, arity).map_err(|e| e.to_string())
+                })
+                .collect::<Result<_, String>>()?;
+            Ok((session, final_targets, saved["modular"].clone()))
+        };
+        match attempt() {
+            Ok(restored) => Some(restored),
+            Err(reason) => {
+                eprintln!(
+                    "[sector-box] checkpoint {} not restored ({reason}): the modular phase is recomputed and the checkpoint \
+                     overwritten",
+                    dir.display()
+                );
+                None
+            }
         }
-        let bytes = std::fs::read(dir.join("session.bin")).ok()?;
-        let session = BoxLaportaSession::<N>::from_native_bytes(
-            &bytes,
-            family.clone(),
-            router.clone(),
-            options.clone(),
-        )
-        .ok()?;
-        let final_targets: Vec<[i16; N]> = saved["final_targets"]
-            .as_array()?
-            .iter()
-            .map(|t| {
-                let values: Vec<i64> = serde_json::from_value(t.clone()).ok()?;
-                powers::<N>(&values, arity).ok()
-            })
-            .collect::<Option<_>>()?;
-        Some((session, final_targets, saved["modular"].clone()))
     });
     out.set("restored_from_checkpoint", json!(restored.is_some()));
     let (mut session, final_targets, modular) = match restored {
@@ -1941,6 +2023,32 @@ fn run_phases<const N: usize>(
                 Err(PhaseError::Other(error)) => return Err(error),
             };
             let mut modular = modular_json(&report, clock.elapsed().as_secs_f64());
+            // solve-rank (gate 2, R5): kira-box growth judges a sector by its expected count, else by its Lee-Pomeransky count;
+            // with lp_gate false a sector with masters and no expected count can never grow: say which.
+            let kira_growth = matches!(spec.seeding, Some(SeedingSpec::KiraBox { max_growth, .. }) if max_growth > 0);
+            if kira_growth && !spec.lp_gate.unwrap_or(true) {
+                let uncounted: BTreeSet<u64> = report
+                    .masters
+                    .iter()
+                    .map(|master| {
+                        master[..arity]
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, p)| **p > 0)
+                            .map(|(slot, _)| 1u64 << slot)
+                            .sum::<u64>()
+                    })
+                    .filter(|bits| !expected.contains_key(bits))
+                    .collect();
+                if !uncounted.is_empty() {
+                    eprintln!(
+                        "[sector-box] warning: kira-box growth cannot judge {} sector(s) with masters but no expected count \
+                         (lp_gate false): they never grow; see modular.growth_uncounted_sectors",
+                        uncounted.len()
+                    );
+                }
+                modular["growth_uncounted_sectors"] = json!(uncounted);
+            }
             if !spec.explicit_seeds.is_empty() || spec.explicit_seeds_file.is_some() {
                 modular["explicit_seeds_skipped"] = json!(session.explicit_skipped());
             }
@@ -2111,7 +2219,11 @@ fn run_phases<const N: usize>(
                 "seconds": clock.elapsed().as_secs_f64(), "detail": format!("{result:?}")});
             passed.extend(result.ok());
         }
-        let extra = json!({"producer": "rustred sector-box-reduce", "d_fixed": value});
+        let mut extra = json!({"producer": "rustred sector-box-reduce", "d_fixed": value});
+        // solve-rank (gate 2, R2): a cut run's solution carries its region block (complete false, exactness) like the report.
+        if region["complete"] != json!(true) {
+            extra["region"] = region.clone();
+        }
         let text = solution
             .to_harness_json(&session.harness_family(), &extra, &passed)
             .map_err(engine(&format!("solution file at {dimension} = {value}")))?;

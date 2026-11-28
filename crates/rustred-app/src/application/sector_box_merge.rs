@@ -1,8 +1,9 @@
 //! Merge of sector-box cut runs at explicit points (`cut_classes` / `merge_runs` of `sector-box-reduce`).
 //!
 //! Each run determines the masters of its region (the sectors containing a cut of its `region.cuts`; all non-zero
-//! sectors without cuts) with their complete coefficients, in the basis of its router (IBP + the family's
-//! automorphism group for `orbit`, IBP only for `identity`). The merge takes, for every master, the values of the
+//! sectors without cuts) in the basis of its router (IBP + the family's automorphism group for `orbit`, IBP only for
+//! `identity`); its coefficients are the uncut ones only if every same-level relation cluster lies wholly inside or
+//! outside the region, which is not checked (hence `unverified_cuts`, and no merge says `complete: true`). The merge takes, for every master, the values of the
 //! runs whose region contains the master's sector; every such run must give the same value for every target
 //! (a master a covering run does not list has coefficient zero there). A value is written only when determined;
 //! the caller has checked beforehand that every reachable non-zero sector lies in some region, or labels the result

@@ -146,6 +146,14 @@ pub struct OrbitRouter {
     census: Option<CensusPart>,
     /// Distinct images `g(c)` of the cuts (sector bits); `None` = no region.
     region: Option<Vec<u64>>,
+    /// solve-rank: symmetry only up to this numerator rank (`None`: all).
+    /// An integral of higher rank is never routed (it stays a column of its
+    /// own, to be reduced by seeds of its own sector) and gets no
+    /// automorphism rows.
+    max_rank: Option<i64>,
+    /// solve-rank: automorphism rows only up to this numerator rank
+    /// (`None`: all); routes are unaffected.
+    max_automorphism_rank: Option<i64>,
     fingerprint: [u8; 32],
     one: Coefficient,
     /// Per sector: `None` zero or outside the region, else (representative, plan).
@@ -364,12 +372,62 @@ impl OrbitRouter {
             elements,
             census,
             region,
+            max_rank: None,
+            max_automorphism_rank: None,
             fingerprint: *hasher.finalize().as_bytes(),
             one: family.coefficient_context().one(),
             family,
             sectors: RwLock::new(HashMap::new()),
             routes: RwLock::new(HashMap::new()),
         })
+    }
+
+    /// solve-rank: route and emit automorphism rows only for integrals of
+    /// numerator rank at most `max_rank` (the sum of the negative powers);
+    /// higher-rank integrals stay their own columns. Every relation the
+    /// router emits stays an exact identity; integrals of rank above the
+    /// threshold in routed sectors need seeds of their own sector (e.g.
+    /// explicit seeds), else they remain unreduced. Bound into the
+    /// fingerprint.
+    pub fn with_max_rank(mut self, max_rank: Option<i64>) -> Self {
+        if let Some(rank) = max_rank {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"rustred-sector-box-orbit-router-max-rank-v1\0");
+            hasher.update(&self.fingerprint);
+            hasher.update(&rank.to_le_bytes());
+            self.fingerprint = *hasher.finalize().as_bytes();
+        }
+        self.max_rank = max_rank;
+        self
+    }
+
+    /// solve-rank: automorphism rows `I - T_g(I)` only for integrals of
+    /// numerator rank at most `max_rank`; every integral is still routed.
+    /// Dropping relations never changes a value; the representatives' own
+    /// symmetry relations are then only imposed at low rank, where the
+    /// masters are (T266: the top sector's rows cost 5,283 terms and 0.55 s
+    /// per integral at rank 4, the routes 146 terms and 0.1 s). Bound into
+    /// the fingerprint.
+    pub fn with_max_automorphism_rank(mut self, max_rank: Option<i64>) -> Self {
+        if let Some(rank) = max_rank {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update(b"rustred-sector-box-orbit-router-max-automorphism-rank-v1\0");
+            hasher.update(&self.fingerprint);
+            hasher.update(&rank.to_le_bytes());
+            self.fingerprint = *hasher.finalize().as_bytes();
+        }
+        self.max_automorphism_rank = max_rank;
+        self
+    }
+
+    /// solve-rank: the rank threshold of [`Self::with_max_rank`].
+    pub fn max_rank(&self) -> Option<i64> {
+        self.max_rank
+    }
+
+    fn above_max_rank(&self, key: &[i64]) -> bool {
+        self.max_rank
+            .is_some_and(|rank| key.iter().filter(|&&p| p < 0).map(|&p| -p).sum::<i64>() > rank)
     }
 
     /// Order of `G`.
@@ -688,7 +746,7 @@ impl OrbitRouter {
         let Some((representative, plan)) = self.sector_state(bits)? else {
             return Ok(Vec::new());
         };
-        if representative == bits {
+        if representative == bits || self.above_max_rank(key) {
             return Ok(vec![(key.to_vec(), self.one.clone())]);
         }
         if let Some(route) = self.routes.read().expect("orbit route lock").get(key) {
@@ -781,6 +839,10 @@ impl<const N: usize> SectorRouter<N> for OrbitRouter {
         }
         let context = self.family.coefficient_context();
         let key: Vec<i64> = n[..self.arity].iter().map(|&p| i64::from(p)).collect();
+        let rank: i64 = key.iter().filter(|&&p| p < 0).map(|&p| -p).sum();
+        if self.above_max_rank(&key) || self.max_automorphism_rank.is_some_and(|t| rank > t) {
+            return Ok(Vec::new());
+        }
         let mut rows: Vec<BTreeMap<Vec<i64>, Coefficient>> = Vec::new();
         for chain in self.self_maps(bits)? {
             let chain: Vec<&Prepared> = chain.iter().map(|(p, ())| p.as_ref()).collect();

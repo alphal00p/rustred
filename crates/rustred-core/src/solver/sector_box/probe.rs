@@ -491,23 +491,35 @@ impl KernelField for M61 {
     }
 }
 
+/// solve-rank (diagnostic): U tail entries substituted since the last
+/// kernel-ab line.
+static SUBSTITUTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// solve-rank (diagnostic): whether [`SUBSTITUTED`] counts (only inside a
+/// kernel-ab measurement, so parallel lanes never share a written line).
+static COUNTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// solve-rank: `accumulator[c] -= value * u` for every tail entry `(c, u)` of
-/// a U row, queueing each `c`. The accumulator entries of later tail
-/// positions are prefetched: the tails jump across the whole column range,
-/// so the loop waits on memory, not on arithmetic.
+/// a U row, queueing each `c`, with an optional prefetch of the accumulator
+/// entry 12 tail positions ahead. (Measured on K3f: the loop is not
+/// memory-bound, IPC ~2.1; neither the prefetch, the bitset queue nor the
+/// Mersenne field moved its time: the work is the number of substituted
+/// entries, ~2e11 per sample.)
 #[inline(always)]
-fn substitute<const K: usize, F: KernelField>(
+fn substitute<const K: usize, F: KernelField, Q: PendingColumns, const PREFETCH: bool>(
     field: &F,
     accumulator: &mut [[F::E; K]],
-    queue: &mut ColumnQueue,
+    queue: &mut Q,
     columns: &[u32],
     values: &[[F::E; K]],
     value: &[F::E; K],
 ) {
     const AHEAD: usize = 12;
+    if COUNTING.load(std::sync::atomic::Ordering::Relaxed) {
+        SUBSTITUTED.fetch_add(columns.len() as u64, std::sync::atomic::Ordering::Relaxed);
+    }
     for (position, (&next, u)) in columns.iter().zip(values).enumerate() {
         #[cfg(target_arch = "x86_64")]
-        if let Some(&later) = columns.get(position + AHEAD) {
+        if PREFETCH && let Some(&later) = columns.get(position + AHEAD) {
             // SAFETY: a prefetch is a hint and never faults; the address is
             // inside the accumulator (every tail column is below ncols).
             unsafe {
@@ -520,6 +532,58 @@ fn substitute<const K: usize, F: KernelField>(
             field.sub_mul_assign(&mut slot[lane], &value[lane], &u[lane]);
         }
         queue.insert(next);
+    }
+}
+
+/// solve-rank: the pending columns of the row being reduced, popped in
+/// ascending order. [`ColumnQueue`] (bitset tree, the default) and
+/// [`HeapQueue`] (the binary heap it replaced, kept for measurements) pop
+/// the same sequence.
+pub(crate) trait PendingColumns {
+    fn with_columns(n: usize) -> Self;
+    fn insert(&mut self, column: u32);
+    fn pop_min(&mut self) -> Option<u32>;
+}
+
+impl PendingColumns for ColumnQueue {
+    fn with_columns(n: usize) -> Self {
+        ColumnQueue::new(n)
+    }
+    #[inline(always)]
+    fn insert(&mut self, column: u32) {
+        ColumnQueue::insert(self, column)
+    }
+    #[inline(always)]
+    fn pop_min(&mut self) -> Option<u32> {
+        ColumnQueue::pop_min(self)
+    }
+}
+
+/// The binary heap + membership flags of the kernel before solve-rank.
+pub(crate) struct HeapQueue {
+    heap: std::collections::BinaryHeap<std::cmp::Reverse<u32>>,
+    queued: Vec<bool>,
+}
+
+impl PendingColumns for HeapQueue {
+    fn with_columns(n: usize) -> Self {
+        Self {
+            heap: std::collections::BinaryHeap::new(),
+            queued: vec![false; n],
+        }
+    }
+    #[inline(always)]
+    fn insert(&mut self, column: u32) {
+        if !self.queued[column as usize] {
+            self.queued[column as usize] = true;
+            self.heap.push(std::cmp::Reverse(column));
+        }
+    }
+    #[inline(always)]
+    fn pop_min(&mut self) -> Option<u32> {
+        let std::cmp::Reverse(column) = self.heap.pop()?;
+        self.queued[column as usize] = false;
+        Some(column)
     }
 }
 
@@ -608,6 +672,18 @@ fn kernel<const K: usize, F: KernelField, E>(
     shape: &KernelShape<'_>,
     rows: &[Vec<(u32, E)>],
     targets: &[Vec<(u32, E)>],
+    eval: impl FnMut(&E, &mut [Option<LaneFailure>; K]) -> [F::E; K],
+) -> ([Option<LaneFailure>; K], Vec<[F::E; K]>) {
+    kernel_with::<K, F, E, ColumnQueue, true>(field, shape, rows, targets, eval)
+}
+
+/// [`kernel`] with a chosen pending-column queue and prefetch (solve-rank:
+/// measurements of the variants; all give the same values).
+fn kernel_with<const K: usize, F: KernelField, E, Q: PendingColumns, const PREFETCH: bool>(
+    field: &F,
+    shape: &KernelShape<'_>,
+    rows: &[Vec<(u32, E)>],
+    targets: &[Vec<(u32, E)>],
     mut eval: impl FnMut(&E, &mut [Option<LaneFailure>; K]) -> [F::E; K],
 ) -> ([Option<LaneFailure>; K], Vec<[F::E; K]>) {
     let zero = [field.zero(); K];
@@ -618,7 +694,7 @@ fn kernel<const K: usize, F: KernelField, E>(
     // popped in ascending order and a substitution only adds columns right
     // of the popped one (U tails), so a 64-ary bitset tree serves as the
     // priority queue (it replaced a binary heap: same pop order).
-    let mut queue = ColumnQueue::new(ncols);
+    let mut queue = Q::with_columns(ncols);
     let mut pivot_row = vec![NONE; ncols];
     // solve-elim: dead-column pruning. A column that is neither the
     // prescribed pivot of a selected row nor a master nor a target-route
@@ -677,7 +753,7 @@ fn kernel<const K: usize, F: KernelField, E>(
                 let pivot = pivot_row[c];
                 if pivot != NONE {
                     let (start, end) = (u_ptr[pivot as usize], u_ptr[pivot as usize + 1]);
-                    substitute(
+                    substitute::<K, F, Q, PREFETCH>(
                         field,
                         &mut accumulator,
                         &mut queue,
@@ -733,7 +809,7 @@ fn kernel<const K: usize, F: KernelField, E>(
             let pivot = pivot_row[c];
             if pivot != NONE {
                 let (start, end) = (u_ptr[pivot as usize], u_ptr[pivot as usize + 1]);
-                substitute(
+                substitute::<K, F, Q, PREFETCH>(
                     field,
                     &mut accumulator,
                     &mut queue,
@@ -926,26 +1002,185 @@ pub(crate) fn zp_kernel(
     rows: &[Vec<(u32, Zp)>],
     targets: &[Vec<(u32, Zp)>],
 ) -> Result<Vec<Zp>, LaneFailure> {
-    if field.get_prime() == M61::P && std::env::var_os("RUSTRED_SB_KERNEL_MONTGOMERY").is_none() {
-        // solve-rank: the Mersenne kernel on standard representatives; the
-        // entries are converted as they are read, the values back at the end.
-        let (failures, values) = kernel::<1, M61, Zp>(&M61, shape, rows, targets, |value, _| {
-            [field.from_element(value)]
-        });
-        return match failures[0] {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CALLS: AtomicUsize = AtomicUsize::new(0);
+    let mersenne = field.get_prime() == M61::P;
+    let default = if mersenne && std::env::var_os("RUSTRED_SB_KERNEL_MONTGOMERY").is_none() {
+        KernelVariant::BitsM61
+    } else {
+        KernelVariant::BitsMont
+    };
+    // solve-rank (diagnostic): RUSTRED_SB_KERNEL_AB=<n> runs every variant on
+    // the first n calls, prints its seconds, and refuses a disagreement.
+    let ab = std::env::var("RUSTRED_SB_KERNEL_AB")
+        .ok()
+        .and_then(|value| value.parse::<usize>().ok())
+        .unwrap_or(0);
+    if CALLS.fetch_add(1, Ordering::Relaxed) < ab {
+        let mut reference: Option<Result<Vec<Zp>, LaneFailure>> = None;
+        COUNTING.store(true, Ordering::Relaxed);
+        SUBSTITUTED.store(0, Ordering::Relaxed);
+        for variant in KernelVariant::ALL {
+            if !mersenne && variant.mersenne() {
+                continue;
+            }
+            let started = std::time::Instant::now();
+            let result = zp_kernel_variant(field, variant, shape, rows, targets);
+            let seconds = started.elapsed().as_secs_f64();
+            eprintln!(
+                "[sector-box kernel-ab] {:<14} {:>9.2}s ({:.2}s per point) rows {} columns {} substituted {}",
+                variant.label(),
+                seconds,
+                seconds / variant.lanes() as f64,
+                rows.len(),
+                shape.ncols,
+                SUBSTITUTED.swap(0, Ordering::Relaxed)
+            );
+            match &reference {
+                None => reference = Some(result),
+                Some(first) => assert_eq!(first, &result, "kernel variants disagree"),
+            }
+        }
+        COUNTING.store(false, Ordering::Relaxed);
+    }
+    zp_kernel_variant(field, default, shape, rows, targets)
+}
+
+/// solve-rank: the measured kernel variants (queue x field x prefetch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum KernelVariant {
+    HeapMont,
+    HeapM61,
+    BitsMont,
+    BitsM61,
+    BitsM61NoPrefetch,
+    /// K lanes carrying the same point: the traversal of a K-point bunch
+    /// (the finite-field lane's shape, default K = 8), timed per point.
+    Lanes4M61,
+    Lanes8M61,
+    Lanes8Mont,
+}
+
+impl KernelVariant {
+    const ALL: [Self; 8] = [
+        Self::HeapMont,
+        Self::BitsM61,
+        Self::Lanes8M61,
+        Self::Lanes4M61,
+        Self::Lanes8Mont,
+        Self::HeapM61,
+        Self::BitsMont,
+        Self::BitsM61NoPrefetch,
+    ];
+    fn mersenne(self) -> bool {
+        matches!(
+            self,
+            Self::HeapM61 | Self::BitsM61 | Self::BitsM61NoPrefetch | Self::Lanes4M61 | Self::Lanes8M61
+        )
+    }
+    fn lanes(self) -> usize {
+        match self {
+            Self::Lanes4M61 => 4,
+            Self::Lanes8M61 | Self::Lanes8Mont => 8,
+            _ => 1,
+        }
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Self::HeapMont => "heap-mont",
+            Self::HeapM61 => "heap-m61",
+            Self::BitsMont => "bits-mont",
+            Self::BitsM61 => "bits-m61",
+            Self::BitsM61NoPrefetch => "bits-m61-nopf",
+            Self::Lanes4M61 => "lanes4-m61",
+            Self::Lanes8M61 => "lanes8-m61",
+            Self::Lanes8Mont => "lanes8-mont",
+        }
+    }
+}
+
+fn zp_kernel_variant(
+    field: &Zp64,
+    variant: KernelVariant,
+    shape: &KernelShape<'_>,
+    rows: &[Vec<(u32, Zp)>],
+    targets: &[Vec<(u32, Zp)>],
+) -> Result<Vec<Zp>, LaneFailure> {
+    fn finish<T>(
+        (failures, values): ([Option<LaneFailure>; 1], Vec<[T; 1]>),
+        mut back: impl FnMut(T) -> Zp,
+    ) -> Result<Vec<Zp>, LaneFailure> {
+        match failures[0] {
             Some(failure) => Err(failure),
-            None => Ok(values
-                .into_iter()
-                .map(|[value]| field.to_element(value))
-                .collect()),
-        };
+            None => Ok(values.into_iter().map(|[value]| back(value)).collect()),
+        }
     }
-    let (failures, values) =
-        kernel::<1, Mont<'_>, Zp>(&Mont(field), shape, rows, targets, |value, _| [*value]);
-    match failures[0] {
-        Some(failure) => Err(failure),
-        None => Ok(values.into_iter().map(|[value]| value).collect()),
+    let mont = Mont(field);
+    let standard = |value: &Zp, _: &mut [Option<LaneFailure>; 1]| [field.from_element(value)];
+    let back = |value: u64| field.to_element(value);
+    match variant {
+        KernelVariant::HeapMont => finish(
+            kernel_with::<1, Mont<'_>, Zp, HeapQueue, false>(&mont, shape, rows, targets, |v, _| [*v]),
+            |v| v,
+        ),
+        KernelVariant::BitsMont => finish(
+            kernel_with::<1, Mont<'_>, Zp, ColumnQueue, true>(&mont, shape, rows, targets, |v, _| [*v]),
+            |v| v,
+        ),
+        KernelVariant::HeapM61 => finish(
+            kernel_with::<1, M61, Zp, HeapQueue, false>(&M61, shape, rows, targets, standard),
+            back,
+        ),
+        KernelVariant::BitsM61 => finish(
+            kernel_with::<1, M61, Zp, ColumnQueue, true>(&M61, shape, rows, targets, standard),
+            back,
+        ),
+        KernelVariant::BitsM61NoPrefetch => finish(
+            kernel_with::<1, M61, Zp, ColumnQueue, false>(&M61, shape, rows, targets, standard),
+            back,
+        ),
+        KernelVariant::Lanes4M61 => finish_lanes(kernel_with::<4, M61, Zp, ColumnQueue, true>(
+            &M61,
+            shape,
+            rows,
+            targets,
+            |v, _| [field.from_element(v); 4],
+        ))
+        .map(|values| values.into_iter().map(back).collect()),
+        KernelVariant::Lanes8M61 => finish_lanes(kernel_with::<8, M61, Zp, ColumnQueue, true>(
+            &M61,
+            shape,
+            rows,
+            targets,
+            |v, _| [field.from_element(v); 8],
+        ))
+        .map(|values| values.into_iter().map(back).collect()),
+        KernelVariant::Lanes8Mont => finish_lanes(kernel_with::<8, Mont<'_>, Zp, ColumnQueue, true>(
+            &mont,
+            shape,
+            rows,
+            targets,
+            |v, _| [*v; 8],
+        )),
     }
+}
+
+/// solve-rank: lane 0 of a bunch whose lanes carry the same point; every
+/// lane must agree with lane 0 (a check of the lane arithmetic).
+fn finish_lanes<T: Copy + PartialEq + std::fmt::Debug, const K: usize>(
+    (failures, values): ([Option<LaneFailure>; K], Vec<[T; K]>),
+) -> Result<Vec<T>, LaneFailure> {
+    if let Some(failure) = failures[0] {
+        return Err(failure);
+    }
+    assert!(failures.iter().all(Option::is_none), "identical lanes failed differently");
+    Ok(values
+        .into_iter()
+        .map(|lanes| {
+            assert!(lanes.iter().all(|value| *value == lanes[0]), "identical lanes disagree");
+            lanes[0]
+        })
+        .collect())
 }
 
 /// solve-t266: the `targets x masters` values of rows given by integral,

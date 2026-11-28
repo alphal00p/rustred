@@ -652,6 +652,10 @@ impl<const N: usize> ZpRowFactory<N> {
             match self.sector_state(integral_bits(&target)) {
                 SectorState::Zero => continue,
                 SectorState::Representative => {}
+                // solve-rank: an integral the router does not route (orbit
+                // router above its rank threshold) is its own image; its
+                // route row J - J vanishes and it stays a column.
+                SectorState::Routed if target == *powers => {}
                 SectorState::Routed => {
                     return Err(SolverError::InvalidInput(format!(
                         "route of {powers:?} ends in a non-representative sector at {target:?}"

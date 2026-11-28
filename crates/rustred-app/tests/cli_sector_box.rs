@@ -744,6 +744,12 @@ fn cut_reductions_equal_the_uncut_reduction_on_the_cut_sectors() {
     let (code, report) = run(&dir, &base(&dir));
     assert_eq!(code, 0, "{report}");
     let (masters, uncut) = rules_of(&dir.join("out").join("solution-37_11.json"));
+    // solve-rank (gate 2, R2): an uncut solution carries no region label, a cut solution its region block
+    let region_of = |path: &Path| -> Value {
+        let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        file["provenance"]["extra"]["region"].clone()
+    };
+    assert!(region_of(&dir.join("out").join("solution-37_11.json")).is_null());
     for cut in [vec![0usize, 4], vec![0, 1, 6], vec![0, 1, 3, 7]] {
         let cdir = scratch(&format!(
             "cut-{}",
@@ -763,6 +769,9 @@ fn cut_reductions_equal_the_uncut_reduction_on_the_cut_sectors() {
         let (code, report) = run(&cdir, &spec);
         assert_eq!(code, 0, "cut {cut:?}: {report}");
         let (cut_masters, cut_rules) = rules_of(&cdir.join("out").join("solution-37_11.json"));
+        let region = region_of(&cdir.join("out").join("solution-37_11.json"));
+        assert_eq!(region["complete"], false, "cut {cut:?}: {region}");
+        assert!(region["exactness"].as_str().unwrap().starts_with("unverified"));
         let expected: Vec<Vec<i64>> = masters
             .iter()
             .filter(|m| contains_cut(m, &cut))
@@ -907,6 +916,8 @@ const UNSET_FIELDS: &[&str] = &[
     "explicit_rows",
     "explicit_reference",
     "release_modular",
+    "symmetry_max_rank",
+    "automorphism_max_rank",
 ];
 
 #[test]
@@ -1441,6 +1452,45 @@ fn massive_fixture_cuts_and_merges_are_refused() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// solve-rank (gate 2, R1): a mass that the old test could not see is refused as well: a numeric mass `(k1)^2 - 1`, and a mass
+/// equal to the external invariant (`(k1)^2 - z` with `q.q = -z`); the massless fixture with the same graph is accepted.
+#[test]
+fn numeric_and_external_invariant_masses_refuse_orbit_cuts() {
+    let fixture = std::fs::read_to_string(format!("{FIXTURES}/p3l_no/family.toml")).unwrap();
+    assert!(fixture.contains("expression = \"(k1)^2-z\""));
+    assert!(fixture.contains("value = \"-1\""));
+    let numeric = fixture
+        .replace("parameters = [\"d\", \"z\"]", "parameters = [\"d\"]")
+        .replace("expression = \"(k1)^2-z\"", "expression = \"(k1)^2-1\"");
+    let invariant = fixture.replace("value = \"-1\"", "value = \"-z\"");
+    for (name, family, point) in [
+        ("numeric-mass", numeric, json!({"d": "37/11"})),
+        ("invariant-mass", invariant, json!({"d": "37/11", "z": "3/7"})),
+    ] {
+        let dir = scratch(&format!("massive-{name}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("family.toml");
+        std::fs::write(&path, family).unwrap();
+        let mut spec = orbit_base(&dir);
+        spec["family"] = json!(path);
+        spec["seeding"] = json!({"kind": "kira-box", "r": 9, "s": 1, "d": 1});
+        spec["explicit_points"] = json!([{"values": point}]);
+        spec["cut_lines"] = json!([0, 4]);
+        spec["unverified_cuts"] = json!(true);
+        let (code, report) = run(&dir, &spec);
+        assert_eq!(code, 4, "{name} must be refused: {report}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    let dir = scratch("massless-orbit-cut-accepted");
+    let mut spec = orbit_base(&dir);
+    spec["seeding"] = json!({"kind": "kira-box", "r": 9, "s": 1, "d": 1});
+    spec["cut_lines"] = json!([0, 4]);
+    spec["unverified_cuts"] = json!(true);
+    let (code, report) = run(&dir, &spec);
+    assert_eq!(code, 0, "{report}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 /// solve-cut: round 1's `cut_symmetry` (census router projected onto a cut) is withdrawn, and census routers are
 /// refused with cuts: their class maps need not map the cut region onto itself.
 #[test]
@@ -1606,6 +1656,68 @@ fn orbit_explicit_seeds_closed_under_the_stabiliser_reproduce_the_box() {
             explicit_values(&edir.join("out").join(&file)),
             "{file}"
         );
+    }
+}
+
+/// solve-rank: `symmetry_max_rank` (orbit router): with symmetry only up to rank 1 and the rank-2 seeds of every
+/// sector given explicitly (a routed sector's rank-2 integrals are then its own columns, reduced by its own
+/// seeds), the masters and the values at two points are those of the plain orbit run with the same box
+/// (massless three-loop NO, group of order 8); the field is refused without the orbit router.
+#[test]
+fn symmetry_below_a_rank_threshold_reproduces_the_orbit_reduction() {
+    let dir = scratch("orbit-hybrid-plain");
+    let spec = orbit_base(&dir);
+    let (code, plain) = run(&dir, &spec);
+    assert_eq!(code, 0, "{plain}");
+    let mut seeds = Vec::new();
+    for sector in 1u32..256 {
+        seeds.extend(
+            box_keys(sector, 10, 2, 2)
+                .into_iter()
+                .filter(|key| key.iter().filter(|&&p| p < 0).map(|&p| -p).sum::<i64>() == 2),
+        );
+    }
+    let hdir = scratch("orbit-hybrid-t1");
+    let mut spec = orbit_base(&hdir);
+    spec["symmetry_max_rank"] = json!(1);
+    spec["explicit_seeds"] = json!(seeds);
+    spec["explicit_seeds_asymmetric"] = json!(true);
+    let (code, hybrid) = run(&hdir, &spec);
+    assert_eq!(code, 0, "{hybrid}");
+    assert_eq!(plain["modular"]["masters"], hybrid["modular"]["masters"]);
+    for point in 0..2 {
+        let file = format!("explicit-{point}.json");
+        let values = explicit_values(&dir.join("out").join(&file));
+        assert!(!values.is_empty());
+        assert_eq!(
+            values,
+            explicit_values(&hdir.join("out").join(&file)),
+            "{file}"
+        );
+    }
+    let adir = scratch("orbit-hybrid-automorphism-t1");
+    let mut spec = orbit_base(&adir);
+    spec["automorphism_max_rank"] = json!(1);
+    let (code, rows_only) = run(&adir, &spec);
+    assert_eq!(code, 0, "{rows_only}");
+    assert_eq!(plain["modular"]["masters"], rows_only["modular"]["masters"]);
+    for point in 0..2 {
+        let file = format!("explicit-{point}.json");
+        assert_eq!(
+            explicit_values(&dir.join("out").join(&file)),
+            explicit_values(&adir.join("out").join(&file)),
+            "automorphism_max_rank {file}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(adir);
+    let rdir = scratch("orbit-hybrid-refused");
+    let mut spec = orbit_base(&rdir);
+    spec["router"] = json!("identity");
+    spec["symmetry_max_rank"] = json!(1);
+    let (code, _) = run(&rdir, &spec);
+    assert_eq!(code, 4);
+    for path in [dir, hdir, rdir] {
+        let _ = std::fs::remove_dir_all(path);
     }
 }
 
