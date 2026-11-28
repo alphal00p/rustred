@@ -1494,3 +1494,156 @@ fn orbit_explicit_seeds_closed_under_the_stabiliser_reproduce_the_box() {
         assert_eq!(values, explicit_values(&edir.join("out").join(&file)), "{file}");
     }
 }
+
+/// solve-t266: explicit points with the selected rows built modulo the prime at the point (`explicit_rows = "zp"`,
+/// the default) give exactly the values of the exact rows compiled at the point (`"exact"`), with and without the
+/// reference elimination, for the identity, census and orbit routers, the lead and full steps and route rows.
+#[test]
+fn explicit_rows_modulo_the_prime_equal_the_exact_rows() {
+    let configs: [(&str, &str, bool); 4] = [
+        ("identity", "lead", false),
+        ("census-top", "full", false),
+        ("census-top", "full", true),
+        ("orbit", "full", true),
+    ];
+    for (router, elimination, route_rows) in configs {
+        let base = |dir: &Path| {
+            let mut spec = if router == "orbit" {
+                orbit_base(dir)
+            } else {
+                json!({
+                    "schema": "rustred.sector-box-reduce-spec.v1",
+                    "family": format!("{FIXTURES}/p3l_no/family.toml"),
+                    "out_dir": dir.join("out"),
+                    "targets": [[1, 1, 1, 1, 1, 1, 1, 2, 0], [1, 1, 1, 1, 1, 1, 1, 1, -1], [2, 1, 1, 1, 1, 1, 1, 1, -1]],
+                    "router": router,
+                    "seeding": {"kind": "kira-box", "r": 10, "s": 1, "d": 2},
+                    "lp_gate": false,
+                    "modular_only": true,
+                    "workers": 2,
+                    "explicit_points": [
+                        {"values": {"d": "37/11", "z": "3/7"}},
+                        {"prime": 4611686018427387847u64, "values": {"d": "-29/3", "z": "5/2"}}
+                    ],
+                })
+            };
+            spec["elimination"] = json!(elimination);
+            if route_rows {
+                spec["route_rows"] = json!(true);
+            }
+            spec
+        };
+        let label = format!("{router}-{elimination}-{route_rows}");
+        let edir = scratch(&format!("xrows-exact-{label}"));
+        let mut spec = base(&edir);
+        spec["explicit_rows"] = json!("exact");
+        let (code, exact) = run(&edir, &spec);
+        assert_eq!(code, 0, "{exact}");
+        assert_eq!(exact["explicit_rows"], "exact");
+        for reference in [true, false] {
+            let zdir = scratch(&format!("xrows-zp-{label}-{reference}"));
+            let mut spec = base(&zdir);
+            spec["explicit_reference"] = json!(reference);
+            let (code, zp) = run(&zdir, &spec);
+            assert_eq!(code, 0, "{zp}");
+            assert_eq!(zp["explicit_rows"], "zp");
+            assert_eq!(zp["explicit_reference"], json!(reference));
+            assert_eq!(exact["modular"]["masters"], zp["modular"]["masters"], "{label}");
+            for point in 0..2 {
+                let file = format!("explicit-{point}.json");
+                let values = explicit_values(&edir.join("out").join(&file));
+                assert!(!values.is_empty());
+                assert_eq!(values, explicit_values(&zdir.join("out").join(&file)), "{label} {reference} {file}");
+            }
+        }
+    }
+    for (rows, reference) in [("exact", false), ("sideways", true)] {
+        let bad = scratch(&format!("xrows-bad-{rows}"));
+        let mut spec = orbit_base(&bad);
+        spec["explicit_rows"] = json!(rows);
+        spec["explicit_reference"] = json!(reference);
+        let (code, _) = run(&bad, &spec);
+        assert_eq!(code, 4, "{rows} {reference}");
+    }
+}
+
+/// solve-t266: Kira-box growth of the sectors above their expected count. With the expected counts of a closed
+/// reference box (massless three-loop NO, orbit router), a box too small to close (`r9 s1 d0`: extra masters in
+/// the top and two subsectors) grows exactly the sectors above their count, in their own box or passing the grown
+/// dots down, until the masters and the explicit values are the reference's at both points.
+#[test]
+fn kira_box_growth_closes_the_sectors_above_their_count() {
+    let rdir = scratch("kgrow-ref");
+    let (code, reference) = run(&rdir, &orbit_base(&rdir));
+    assert_eq!(code, 0, "{reference}");
+    let masters: Vec<Vec<i64>> = serde_json::from_value(reference["modular"]["masters"].clone()).unwrap();
+    let mut expected: BTreeMap<String, usize> = (1u64..256).map(|bits| (bits.to_string(), 0)).collect();
+    for master in &masters {
+        *expected.get_mut(&sector_of(master).to_string()).unwrap() += 1;
+    }
+    let small = |dir: &Path, growth: u8| {
+        let mut spec = orbit_base(dir);
+        spec["seeding"] = json!({"kind": "kira-box", "r": 9, "s": 1, "d": 0, "max_growth": growth});
+        spec["expected"] = json!(expected);
+        spec["rebuild_rounds"] = json!(true);
+        spec
+    };
+    let sdir = scratch("kgrow-small");
+    let (code, report) = run(&sdir, &small(&sdir, 0));
+    assert_eq!(code, 0, "{report}");
+    assert!(report["modular"]["masters"].as_array().unwrap().len() > masters.len());
+    for inherit in [false, true] {
+        let gdir = scratch(&format!("kgrow-{inherit}"));
+        let mut spec = small(&gdir, 3);
+        if inherit {
+            spec["growth_inherit"] = json!(true);
+        }
+        let (code, grown) = run(&gdir, &spec);
+        assert_eq!(code, 0, "{grown}");
+        assert_eq!(grown["modular"]["masters"], reference["modular"]["masters"], "inherit {inherit}");
+        assert!(grown["modular"]["rounds"].as_u64().unwrap() >= 2);
+        for point in 0..2 {
+            let file = format!("explicit-{point}.json");
+            assert_eq!(
+                explicit_values(&rdir.join("out").join(&file)),
+                explicit_values(&gdir.join("out").join(&file)),
+                "inherit {inherit} {file}"
+            );
+        }
+    }
+    let bad = scratch("kgrow-bad");
+    let mut spec = small(&bad, 0);
+    spec["growth_inherit"] = json!(true);
+    let (code, _) = run(&bad, &spec);
+    assert_eq!(code, 4);
+}
+
+/// solve-t266: the selection's second-sample master test by the bunch kernel (`second_sample = "kernel"`) gives
+/// the masters and explicit values of the default second elimination, with the orbit router and the census router.
+#[test]
+fn second_sample_kernel_gives_the_masters_of_the_replay() {
+    for router in ["orbit", "census-top"] {
+        let base = |dir: &Path| {
+            let mut spec = orbit_base(dir);
+            spec["router"] = json!(router);
+            spec["elimination"] = json!("full");
+            spec["route_rows"] = json!(true);
+            spec
+        };
+        let rdir = scratch(&format!("second-replay-{router}"));
+        let (code, replay) = run(&rdir, &base(&rdir));
+        assert_eq!(code, 0, "{replay}");
+        let kdir = scratch(&format!("second-kernel-{router}"));
+        let mut spec = base(&kdir);
+        spec["second_sample"] = json!("kernel");
+        let (code, kernel) = run(&kdir, &spec);
+        assert_eq!(code, 0, "{kernel}");
+        assert_eq!(replay["modular"]["masters"], kernel["modular"]["masters"], "{router}");
+        for point in 0..2 {
+            let file = format!("explicit-{point}.json");
+            let values = explicit_values(&rdir.join("out").join(&file));
+            assert!(!values.is_empty());
+            assert_eq!(values, explicit_values(&kdir.join("out").join(&file)), "{router} {file}");
+        }
+    }
+}

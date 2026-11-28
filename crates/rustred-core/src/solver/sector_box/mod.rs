@@ -277,6 +277,16 @@ pub struct BoxOptions {
     /// all genuine, e.g. the dotted corners of the top, would otherwise grow
     /// and pass its larger box down to its whole subsector cone).
     pub growth_excess_only: bool,
+    /// solve-t266: explicit seeds need not be closed under the stabiliser of
+    /// their sector (the automorphism-closure check skips their rows): for
+    /// seed lists ranked towards a target. Off by default.
+    pub explicit_seeds_asymmetric: bool,
+    /// solve-t266: the selection's second-sample master test by the bunch
+    /// kernel along the modular pivots (rows at the second sample, every
+    /// first-sample candidate live) instead of a second elimination with
+    /// pivot search (Symbolica's reducer). Same verdicts; less time and
+    /// memory. Off by default.
+    pub second_sample_kernel: bool,
 }
 
 /// Row insertion schedule. Pivots and masters do not depend on it (one row
@@ -342,6 +352,8 @@ impl Default for BoxOptions {
             kira_growth: 0,
             kira_growth_inherit: false,
             growth_excess_only: false,
+            explicit_seeds_asymmetric: false,
+            second_sample_kernel: false,
         }
     }
 }

@@ -248,55 +248,6 @@ impl<const N: usize> BoxLaportaSession<N> {
             routes.push(route);
         }
         let rows_seconds = started.elapsed().as_secs_f64();
-        // Columns: every integral of the rows, pivots, masters, demand and routes, hardest first.
-        let order = self.order.clone();
-        let mut columns: Vec<Integral<N>> = self.pool.install(|| {
-            let mut columns: Vec<Integral<N>> = rows
-                .par_iter()
-                .flat_map_iter(|row| row.iter().map(|term| term.integral))
-                .collect();
-            columns.extend_from_slice(&selection.pivots);
-            columns.extend_from_slice(&selection.masters);
-            columns.extend_from_slice(&selection.demand);
-            for route in &routes {
-                columns.extend(route.iter().map(|(integral, _)| *integral));
-            }
-            columns.par_sort_unstable_by(|left, right| order.compare(left, right));
-            columns
-        });
-        columns.dedup_by(|a, b| order.compare(a, b) == std::cmp::Ordering::Equal);
-        let index = |integral: &Integral<N>| -> u32 {
-            columns
-                .binary_search_by(|column| order.compare(column, integral))
-                .expect("every row, pivot, master, demand and route integral is a column")
-                as u32
-        };
-        let kernel_rows: Vec<Vec<(u32, super::super::rows::Zp)>> = self.pool.install(|| {
-            rows.par_iter()
-                .map(|row| row.iter().map(|term| (index(&term.integral), term.coefficient)).collect())
-                .collect()
-        });
-        let terms: usize = kernel_rows.iter().map(Vec::len).sum();
-        // The reference needs the rows by integral; without it they are dropped now.
-        let reference_rows = if reference { Some(rows) } else { drop(rows); None };
-        let kernel_routes: Vec<Vec<(u32, super::super::rows::Zp)>> = routes
-            .iter()
-            .map(|route| route.iter().map(|(integral, value)| (index(integral), *value)).collect())
-            .collect();
-        let pivots: Vec<u32> = selection.pivots.iter().map(index).collect();
-        let mut master_columns: Vec<u32> = selection.masters.iter().map(index).collect();
-        master_columns.sort_unstable();
-        let masters: Vec<Integral<N>> = master_columns
-            .iter()
-            .map(|&column| columns[column as usize])
-            .collect();
-        let shape = probe::KernelShape {
-            ncols: columns.len(),
-            pivots: &pivots,
-            masters: &master_columns,
-            full: selection.acceptance_order,
-        };
-        let index_seconds = started.elapsed().as_secs_f64() - rows_seconds;
         let failure = |failure: probe::LaneFailure| {
             unlucky(match failure {
                 probe::LaneFailure::Pole => BoxPhase::Conditions,
@@ -305,9 +256,22 @@ impl<const N: usize> BoxLaportaSession<N> {
             })
         };
         let clock = std::time::Instant::now();
-        let kernel = probe::zp_kernel(&field, &shape, &kernel_rows, &kernel_routes).map_err(failure)?;
+        let (kernel, masters, (columns, terms)) = self
+            .pool
+            .install(|| {
+                probe::zp_rows_values(
+                    &self.order,
+                    selection.acceptance_order,
+                    &field,
+                    &rows,
+                    &selection.pivots,
+                    &selection.masters,
+                    &routes,
+                )
+            })
+            .map_err(failure)?;
         let kernel_seconds = clock.elapsed().as_secs_f64();
-        drop(kernel_rows);
+        let reference_rows = if reference { Some(rows) } else { drop(rows); None };
         let mut reference_seconds = None;
         if let Some(rows) = reference_rows {
             let clock = std::time::Instant::now();
@@ -330,9 +294,8 @@ impl<const N: usize> BoxLaportaSession<N> {
         }
         if progress {
             eprintln!(
-                "[sector-box] explicit sample (rows mod p at the point) at prime {prime}: rows {rows_seconds:.2}s ({} rows, {terms} terms, {} columns), index {index_seconds:.2}s, kernel {kernel_seconds:.2}s, reference {}",
-                pivots.len(),
-                columns.len(),
+                "[sector-box] explicit sample (rows mod p at the point) at prime {prime}: rows {rows_seconds:.2}s ({} rows, {terms} terms, {columns} columns), index + kernel {kernel_seconds:.2}s, reference {}",
+                selection.pivots.len(),
                 reference_seconds.map_or_else(|| "off".to_string(), |seconds| format!("{seconds:.2}s")),
             );
         }

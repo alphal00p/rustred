@@ -719,6 +719,66 @@ pub(crate) fn zp_kernel(
     }
 }
 
+/// solve-t266: the `targets x masters` values of rows given by integral,
+/// modulo the prime (rows of the Zp row factory at a point), eliminated by
+/// the bunch kernel along the prescribed pivot of every row. Columns are
+/// every integral of the rows, pivots, masters and routes, hardest first;
+/// `masters` are returned in that column order. Runs on the current Rayon
+/// pool. Returns the values, the ordered masters and `(columns, terms)`.
+#[allow(clippy::type_complexity)]
+pub(crate) fn zp_rows_values<const N: usize>(
+    order: &super::order::BoxOrder<N>,
+    full: bool,
+    field: &Zp64,
+    rows: &[Vec<Term<N, Zp>>],
+    pivots: &[Integral<N>],
+    masters: &[Integral<N>],
+    routes: &[Vec<(Integral<N>, Zp)>],
+) -> Result<(Vec<Zp>, Vec<Integral<N>>, (usize, usize)), LaneFailure> {
+    use rayon::prelude::*;
+    let mut columns: Vec<Integral<N>> = rows
+        .par_iter()
+        .flat_map_iter(|row| row.iter().map(|term| term.integral))
+        .collect();
+    columns.extend_from_slice(pivots);
+    columns.extend_from_slice(masters);
+    for route in routes {
+        columns.extend(route.iter().map(|(integral, _)| *integral));
+    }
+    columns.par_sort_unstable_by(|left, right| order.compare(left, right));
+    columns.dedup_by(|a, b| order.compare(a, b) == std::cmp::Ordering::Equal);
+    // A hash index: a binary search with the order's comparator per term was
+    // 27 s of 65 s on 30 M terms.
+    let lookup: HashMap<Integral<N>, u32> = columns
+        .iter()
+        .enumerate()
+        .map(|(column, integral)| (*integral, column as u32))
+        .collect();
+    let index = |integral: &Integral<N>| -> u32 { lookup[integral] };
+    let kernel_rows: Vec<Vec<(u32, Zp)>> = rows
+        .par_iter()
+        .map(|row| row.iter().map(|term| (index(&term.integral), term.coefficient)).collect())
+        .collect();
+    let terms = kernel_rows.iter().map(Vec::len).sum();
+    let kernel_routes: Vec<Vec<(u32, Zp)>> = routes
+        .iter()
+        .map(|route| route.iter().map(|(integral, value)| (index(integral), *value)).collect())
+        .collect();
+    let pivot_columns: Vec<u32> = pivots.iter().map(index).collect();
+    let mut master_columns: Vec<u32> = masters.iter().map(index).collect();
+    master_columns.sort_unstable();
+    master_columns.dedup();
+    let shape = KernelShape {
+        ncols: columns.len(),
+        pivots: &pivot_columns,
+        masters: &master_columns,
+        full,
+    };
+    let values = zp_kernel(field, &shape, &kernel_rows, &kernel_routes)?;
+    let ordered = master_columns.iter().map(|&column| columns[column as usize]).collect();
+    Ok((values, ordered, (columns.len(), terms)))
+}
+
 /// The independent reference probe at one point (all parameters given):
 /// Symbolica's sparse row reducer with pivot search, the session's replay
 /// guard and the modular-pass back substitution. Returns `targets x

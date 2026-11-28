@@ -90,6 +90,8 @@ pub struct BoxLaportaSession<const N: usize> {
     /// Ordinals (into `seeds`) of tube seeds: they carry no automorphism
     /// rows.
     tube_ids: std::collections::HashSet<u32>,
+    /// solve-t266: ordinals of explicit seeds ([`Self::add_explicit_seeds`]).
+    explicit_ids: std::collections::HashSet<u32>,
     /// solve-core: explicit seeds queued by [`Self::add_explicit_seeds`], inserted by the next seeding round
     /// once the demand's down-closure is known; and how many were skipped (outside the closure).
     explicit_pending: Vec<[i16; N]>,
@@ -376,6 +378,7 @@ impl<const N: usize> BoxLaportaSession<N> {
             boxes: BTreeMap::new(),
             tube_seeds: BTreeMap::new(),
             tube_ids: std::collections::HashSet::new(),
+            explicit_ids: std::collections::HashSet::new(),
             explicit_pending: Vec::new(),
             explicit_skipped: 0,
             subtubes: std::sync::Mutex::new(HashMap::new()),
@@ -656,6 +659,7 @@ impl<const N: usize> BoxLaportaSession<N> {
                 continue;
             }
             let id = self.push_seed(seed, false)?;
+            self.explicit_ids.insert(id);
             batch.push((id, seed));
         }
         self.explicit_skipped += skipped;
@@ -1257,6 +1261,17 @@ impl<const N: usize> BoxLaportaSession<N> {
                 pending.extend(explicit);
             }
         }
+        if let Some(path) = std::env::var_os("RUSTRED_SB_DUMP_SEEDS") {
+            // solve-t266 (diagnostic): every seed planned so far, one index
+            // list per line (the explicit_seeds_file format).
+            let mut text = String::with_capacity(self.seeds.len() * 4 * self.arity);
+            for seed in &self.seeds {
+                text.push_str(&format!("{:?}\n", &seed[..self.arity]));
+            }
+            if let Err(error) = std::fs::write(&path, text) {
+                eprintln!("[sector-box] RUSTRED_SB_DUMP_SEEDS: {error}");
+            }
+        }
         if self.plan_only {
             // Resume: seeds and boxes are planned; the next round rebuilds.
             self.force_rebuild = true;
@@ -1655,6 +1670,15 @@ impl<const N: usize> BoxLaportaSession<N> {
             if !self.factory.is_automorphism_source(row.provenance.source) {
                 continue;
             }
+            // solve-t266: an explicit seed list that is not closed under the
+            // stabiliser (e.g. seeds ranked towards a target) is allowed with
+            // `explicit_seeds_asymmetric`: its automorphism rows are valid
+            // relations whose images may lie outside every seed.
+            if self.options.explicit_seeds_asymmetric
+                && self.explicit_ids.contains(&row.provenance.seed)
+            {
+                continue;
+            }
             let seed = &self.seeds[row.provenance.seed as usize];
             let bits = integral_bits(seed);
             let seed_box = self.boxes.get(&bits).ok_or_else(|| {
@@ -1750,49 +1774,93 @@ impl<const N: usize> BoxLaportaSession<N> {
         })?;
         let rows_seconds = rows_started.elapsed().as_secs_f64();
         let replay_started = Instant::now();
-        let replay = if full {
-            Replay::new_full(
-                self.order.clone(),
-                self.replay.field().clone(),
-                &rows,
-                &expected,
-            )?
-        } else {
-            Replay::new(
-                self.order.clone(),
-                self.replay.field().clone(),
-                &rows,
-                &expected,
-            )?
-        };
-        let replay_seconds = replay_started.elapsed().as_secs_f64();
-        let replay_u = replay.u_nnz();
         let candidates: BTreeSet<Integral<N>> = reached
             .candidates
             .iter()
             .map(|&column| discovery.columns()[column])
             .collect();
         // Demanded candidates are masters by themselves at every sample.
-        let mut replay_demand = Vec::new();
         let mut second: BTreeSet<Integral<N>> = BTreeSet::new();
-        for &column in &demand {
-            let integral = discovery.columns()[column];
-            if candidates.contains(&integral) {
-                second.insert(integral);
+        let replay_u;
+        if self.options.second_sample_kernel {
+            // solve-t266: the second sample by the bunch kernel along the
+            // modular pivots (as an explicit point), over every candidate of
+            // the first sample: a candidate is a second-sample master when a
+            // demanded integral has a nonzero coefficient on it; a nonzero
+            // coefficient outside the candidates, a lost pivot or another
+            // pivot structure is an unlucky sample, as with the replay.
+            #[allow(unused_imports)]
+            use symbolica::domains::RingOps;
+            use symbolica::prelude::Ring;
+            let field = self.replay.field().clone();
+            let candidate_list: Vec<Integral<N>> = candidates.iter().copied().collect();
+            let mut routes = Vec::new();
+            for &column in &demand {
+                let integral = discovery.columns()[column];
+                if candidates.contains(&integral) {
+                    second.insert(integral);
+                } else {
+                    routes.push(vec![(integral, field.one())]);
+                }
+            }
+            let order = &self.order;
+            let (values, ordered, (_, terms)) = self
+                .pool
+                .install(|| {
+                    super::probe::zp_rows_values(order, full, &field, &rows, &expected, &candidate_list, &routes)
+                })
+                .map_err(|failure| SolverError::UnluckyBoxSample {
+                    phase: match failure {
+                        super::probe::LaneFailure::Master => super::BoxPhase::MasterTest,
+                        _ => super::BoxPhase::Replay,
+                    },
+                })?;
+            for target in 0..routes.len() {
+                for (slot, integral) in ordered.iter().enumerate() {
+                    if !field.is_zero(&values[target * ordered.len() + slot]) {
+                        second.insert(*integral);
+                    }
+                }
+            }
+            replay_u = terms;
+        } else {
+            let replay = if full {
+                Replay::new_full(
+                    self.order.clone(),
+                    self.replay.field().clone(),
+                    &rows,
+                    &expected,
+                )?
             } else {
-                let index =
-                    replay
-                        .column_index(&integral)
-                        .ok_or(SolverError::UnluckyBoxSample {
-                            phase: super::BoxPhase::Replay,
-                        })?;
-                replay_demand.push(index);
+                Replay::new(
+                    self.order.clone(),
+                    self.replay.field().clone(),
+                    &rows,
+                    &expected,
+                )?
+            };
+            replay_u = replay.u_nnz();
+            let mut replay_demand = Vec::new();
+            for &column in &demand {
+                let integral = discovery.columns()[column];
+                if candidates.contains(&integral) {
+                    second.insert(integral);
+                } else {
+                    let index =
+                        replay
+                            .column_index(&integral)
+                            .ok_or(SolverError::UnluckyBoxSample {
+                                phase: super::BoxPhase::Replay,
+                            })?;
+                    replay_demand.push(index);
+                }
+            }
+            let replay_closure = closure(&replay, &replay_demand);
+            for column in nonzero_masters(&replay, &replay_closure, &replay_demand) {
+                second.insert(replay.column(column));
             }
         }
-        let replay_closure = closure(&replay, &replay_demand);
-        for column in nonzero_masters(&replay, &replay_closure, &replay_demand) {
-            second.insert(replay.column(column));
-        }
+        let replay_seconds = replay_started.elapsed().as_secs_f64();
         if !second.is_subset(&candidates) {
             return Err(SolverError::UnluckyBoxSample {
                 phase: super::BoxPhase::MasterTest,

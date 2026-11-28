@@ -310,6 +310,14 @@ pub struct SectorBoxReduceSpec {
     /// ([`BoxOptions::growth_excess_only`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub growth_excess_only: bool,
+    /// solve-t266: explicit seeds need not be closed under their sector's stabiliser (seed lists ranked towards a
+    /// target; [`BoxOptions::explicit_seeds_asymmetric`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub explicit_seeds_asymmetric: bool,
+    /// solve-t266: `"replay"` (default: a second elimination with pivot search) or `"kernel"` (the bunch kernel
+    /// along the modular pivots, [`BoxOptions::second_sample_kernel`]) for the selection's second-sample master test.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_sample: Option<String>,
     /// solve-t266: how explicit points build the selected rows: `"zp"` (default; rows built modulo the prime at the
     /// point by the modular pass's row factory, [`BoxLaportaSession::probe_explicit_zp`]) or `"exact"` (exact rows over
     /// Q(params) compiled at the point, [`BoxLaportaSession::probe_explicit`]: also checks the row instantiation, at the
@@ -481,6 +489,11 @@ fn box_options(
         },
         SeedingSpec::KiraBox { r, s, d, .. } => Seeding::KiraBox { r, s, d },
     };
+    let second_sample_kernel = match spec.second_sample.as_deref() {
+        None | Some("replay") => false,
+        Some("kernel") => true,
+        Some(other) => return Err(AppError::input(format!("unknown second_sample {other:?} (replay, kernel)"))),
+    };
     let kira_growth = match spec.seeding {
         Some(SeedingSpec::KiraBox { max_growth, .. }) => max_growth,
         _ => 0,
@@ -562,6 +575,8 @@ fn box_options(
         kira_growth,
         kira_growth_inherit: spec.growth_inherit,
         growth_excess_only: spec.growth_excess_only,
+        explicit_seeds_asymmetric: spec.explicit_seeds_asymmetric,
+        second_sample_kernel,
         ..Default::default()
     })
 }
@@ -1265,11 +1280,31 @@ fn run_classes<const N: usize>(
     })
 }
 
+/// solve-t266: `(rows built modulo the prime at the point, reference elimination)` of the explicit points.
+fn explicit_mode(spec: &SectorBoxReduceSpec) -> Result<(bool, bool), AppError> {
+    let zp_rows = match spec.explicit_rows.as_deref() {
+        None | Some("zp") => true,
+        Some("exact") => false,
+        Some(other) => {
+            return Err(AppError::input(format!("unknown explicit_rows {other:?} (zp, exact)")));
+        }
+    };
+    let reference = spec.explicit_reference.unwrap_or(true);
+    if !zp_rows && !reference {
+        return Err(AppError::input(
+            "explicit_reference = false applies to explicit_rows = \"zp\" (the exact path always runs the reference)",
+        ));
+    }
+    Ok((zp_rows, reference))
+}
+
 fn run_phases<const N: usize>(
     spec: &SectorBoxReduceSpec,
     family: Arc<IntegralFamily>,
     out: &mut Report,
 ) -> Result<SectorBoxReduceOutcome, AppError> {
+    // Refuse a bad explicit-point mode before the modular phase.
+    explicit_mode(spec)?;
     let arity = family.denominator_count();
 
     let targets: Vec<[i16; N]> = spec
@@ -1798,19 +1833,7 @@ fn run_phases<const N: usize>(
     out.set("zero_targets", json!(zero_by_region));
     out.set("modular", modular);
     if !spec.explicit_points.is_empty() {
-        let zp_rows = match spec.explicit_rows.as_deref() {
-            None | Some("zp") => true,
-            Some("exact") => false,
-            Some(other) => {
-                return Err(AppError::input(format!("unknown explicit_rows {other:?} (zp, exact)")));
-            }
-        };
-        let reference = spec.explicit_reference.unwrap_or(true);
-        if !zp_rows && !reference {
-            return Err(AppError::input(
-                "explicit_reference = false applies to explicit_rows = \"zp\" (the exact path always runs the reference)",
-            ));
-        }
+        let (zp_rows, reference) = explicit_mode(spec)?;
         if spec.modular_only && spec.release_modular.unwrap_or(true) {
             let clock = Instant::now();
             session.release_modular();
