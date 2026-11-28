@@ -1631,6 +1631,10 @@ impl ModularRecorder {
                     lifted
                 }
                 Lifter::Polynomial(options) => {
+                    let options = match super::modular_lanes_environment() {
+                        Some(lanes) => PolynomialOptions { lanes, ..options },
+                        None => options,
+                    };
                     let mut source = PolynomialSource::new(
                         &trace,
                         &slots,

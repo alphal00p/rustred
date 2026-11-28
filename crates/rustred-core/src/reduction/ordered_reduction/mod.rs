@@ -475,6 +475,27 @@ pub(crate) fn modular_round_environment() -> Option<Option<usize>> {
     })
 }
 
+/// prof-j11: `RUSTRED_MODULAR_POLY_LANES=n` (n >= 1) overrides
+/// [`PolynomialOptions::lanes`](super::PolynomialOptions) of every modular
+/// polynomial lift: the most primes one replay pass carries. With
+/// `RUSTRED_MODULAR_POLY_ROUND` it lets a one-thread lift replay all the
+/// primes it needs (reconstruction and verification) in one pass. Unset or
+/// unparsable: `None` (the request's own option). Images depend only on their
+/// prime, so the result is the same for every value.
+pub(crate) fn modular_lanes_environment() -> Option<usize> {
+    static LANES: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *LANES.get_or_init(|| parse_lanes(std::env::var("RUSTRED_MODULAR_POLY_LANES").ok().as_deref()))
+}
+
+/// The value of `RUSTRED_MODULAR_POLY_LANES`: a positive integer, else `None`.
+fn parse_lanes(value: Option<&str>) -> Option<usize> {
+    value?
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|&lanes| lanes > 0)
+}
+
 enum FrontierHasher {
     Sip(std::hash::DefaultHasher),
     Fx(u64),
@@ -3781,6 +3802,35 @@ mod tests {
                 (1, 1, 1)
             );
         }
+    }
+
+    #[test]
+    fn the_lanes_override_reads_a_positive_count_only() {
+        assert_eq!(parse_lanes(Some("5")), Some(5));
+        assert_eq!(parse_lanes(Some(" 8 ")), Some(8));
+        assert_eq!(parse_lanes(Some("0")), None);
+        assert_eq!(parse_lanes(Some("-1")), None);
+        assert_eq!(parse_lanes(Some("five")), None);
+        assert_eq!(parse_lanes(None), None);
+    }
+
+    #[test]
+    fn one_polynomial_pass_carries_a_whole_first_round_when_lanes_allow() {
+        // prof-j11: at one thread a round of n primes is replayed in
+        // ceil(n / lanes) passes; wider lanes never need more passes, and the
+        // terms are those of the narrower lanes (images depend only on their
+        // prime).
+        let (narrow, narrow_stats) =
+            run_reported(polynomial(1, 2, PolynomialDenominators::Factorized, false));
+        let (wide, wide_stats) =
+            run_reported(polynomial(1, 8, PolynomialDenominators::Factorized, false));
+        assert_eq!(narrow.terms, wide.terms);
+        assert!(
+            wide_stats.passes <= narrow_stats.passes,
+            "{} {}",
+            wide_stats.to_json(),
+            narrow_stats.to_json()
+        );
     }
 
     #[test]
