@@ -1124,7 +1124,16 @@ fn explicit_seeds_of_a_box_reproduce_the_box() {
     let (code, ereport) = run(&edir, &spec);
     assert_eq!(code, 0, "{ereport}");
     assert_eq!(report["modular"]["masters"], ereport["modular"]["masters"]);
-    assert_eq!(report["modular"]["seeds"], ereport["modular"]["seeds"]);
+    // the explicit seeds are not part of the planned regions (`modular.seeds` counts those): the explicit run
+    // planned only corner seeds and received the box through `explicit_seeds`
+    assert!(
+        ereport["modular"]["seeds"].as_u64().unwrap()
+            < report["modular"]["seeds"].as_u64().unwrap()
+    );
+    assert_eq!(
+        ereport["explicit_seeds"]["queued"].as_u64().unwrap() as usize,
+        seeds.len()
+    );
     assert!(
         ereport["modular"]["explicit_seeds_skipped"]
             .as_u64()
