@@ -1618,6 +1618,10 @@ impl<const N: usize> BoxLaportaSession<N> {
         &self,
         rows: &[super::rows::ZpRow<N>],
     ) -> Result<(), SolverError> {
+        // solve-elim (engine request of solve-cut): an image outside the
+        // sector's box is accepted when it is itself a seed (explicit seed
+        // lists closed under the stabiliser).
+        let mut seed_set: Option<std::collections::HashSet<[i16; N]>> = None;
         for row in rows {
             if !self.factory.is_automorphism_source(row.provenance.source) {
                 continue;
@@ -1633,7 +1637,11 @@ impl<const N: usize> BoxLaportaSession<N> {
                     continue;
                 }
                 let (lines, dots, numerators) = box_coordinates(&values);
-                if !seed_box.contains(lines, dots, numerators) {
+                if !seed_box.contains(lines, dots, numerators)
+                    && !seed_set
+                        .get_or_insert_with(|| self.seeds.iter().copied().collect())
+                        .contains(&values)
+                {
                     return Err(SolverError::InvalidInput(format!(
                         "seed box {seed_box:?} of sector {bits} is not closed under the automorphism image {values:?} of {seed:?}"
                     )));

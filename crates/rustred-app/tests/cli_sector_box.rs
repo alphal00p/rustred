@@ -1444,3 +1444,53 @@ fn full_reduction_equals_the_lead_only_elimination() {
     let (code, _) = run(&bad, &spec);
     assert_eq!(code, 4);
 }
+
+/// solve-elim (engine request of solve-cut): with the orbit router, explicit seeds whose automorphism images are
+/// explicit seeds too are accepted (the automorphism-closure check admits an image that is a seed), and a corner-only
+/// box plus the explicit seeds of a symmetric box gives the masters and explicit values of that box; the full step and
+/// route rows agree with it (massless three-loop NO).
+#[test]
+fn orbit_explicit_seeds_closed_under_the_stabiliser_reproduce_the_box() {
+    let dir = scratch("orbit-box-plain");
+    let mut spec = orbit_base(&dir);
+    spec["seeding"] = json!({"kind": "kira-box", "r": 9, "s": 1, "d": 1});
+    let (code, plain) = run(&dir, &spec);
+    assert_eq!(code, 0, "{plain}");
+    let mut seeds = Vec::new();
+    for sector in 1u32..256 {
+        seeds.extend(box_keys(sector, 9, 1, 1));
+    }
+    let edir = scratch("orbit-box-explicit");
+    let mut spec = orbit_base(&edir);
+    spec["seeding"] = json!({"kind": "kira-box", "r": 8, "s": 0, "d": 0});
+    spec["explicit_seeds"] = json!(seeds);
+    let (code, explicit) = run(&edir, &spec);
+    assert_eq!(code, 0, "{explicit}");
+    assert_eq!(plain["modular"]["masters"], explicit["modular"]["masters"]);
+    for variant in ["full", "full-route-rows"] {
+        let vdir = scratch(&format!("orbit-box-{variant}"));
+        let mut spec = orbit_base(&vdir);
+        spec["seeding"] = json!({"kind": "kira-box", "r": 9, "s": 1, "d": 1});
+        spec["elimination"] = json!("full");
+        if variant == "full-route-rows" {
+            spec["route_rows"] = json!(true);
+        }
+        let (code, report) = run(&vdir, &spec);
+        assert_eq!(code, 0, "{report}");
+        assert_eq!(plain["modular"]["masters"], report["modular"]["masters"], "{variant}");
+        for point in 0..2 {
+            let file = format!("explicit-{point}.json");
+            assert_eq!(
+                explicit_values(&dir.join("out").join(&file)),
+                explicit_values(&vdir.join("out").join(&file)),
+                "{variant} {file}"
+            );
+        }
+    }
+    for point in 0..2 {
+        let file = format!("explicit-{point}.json");
+        let values = explicit_values(&dir.join("out").join(&file));
+        assert!(!values.is_empty());
+        assert_eq!(values, explicit_values(&edir.join("out").join(&file)), "{file}");
+    }
+}
