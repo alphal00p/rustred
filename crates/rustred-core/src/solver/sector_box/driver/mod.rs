@@ -349,7 +349,7 @@ impl<const N: usize> BoxLaportaSession<N> {
             replay_seed(options.sample.seed),
             &[],
         )?;
-        let modular = GlobalDiscovery::new(order.clone(), factory.field().clone());
+        let modular = GlobalDiscovery::new(order.clone(), factory.field().clone(), options.elimination);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(options.workers.max(1))
             .build()
@@ -1426,8 +1426,19 @@ impl<const N: usize> BoxLaportaSession<N> {
                     parallel.serial_split[3]
                 )
             });
+        } else if self.options.elimination == super::Elimination::Full {
+            let stages = self.modular.last_full_stages;
+            self.note(|| {
+                format!(
+                    "{phase}: full-reduction elimination cpu {cpu_text} | stages sort {:.2}s register {:.2}s native {:.2}s eliminate {:.2}s",
+                    stages[0], stages[1], stages[2], stages[3]
+                )
+            });
         } else {
             self.note(|| format!("{phase}: serial elimination cpu {cpu_text}"));
+        }
+        if std::env::var_os("RUSTRED_SB_PROFILE").is_some() {
+            self.modular.profile_u();
         }
         let discovery = &self.modular.discovery;
         self.stats.seeds += seeds.len();
@@ -1565,7 +1576,12 @@ impl<const N: usize> BoxLaportaSession<N> {
         };
         let backsub_seconds = started.elapsed().as_secs_f64() - closure_seconds;
         let roots: Vec<usize> = reached.pivots.iter().map(|&(_, row)| row).collect();
-        let selected = discovery.trace_union(&roots);
+        let full = self.options.elimination == super::Elimination::Full;
+        let mut selected = discovery.trace_union(&roots);
+        if full {
+            // Basis ordinals are the acceptance order of the modular pass.
+            selected.sort_unstable();
+        }
         let trace_seconds = started.elapsed().as_secs_f64() - closure_seconds - backsub_seconds;
         limit(
             LimitKind::Selected,
@@ -1587,12 +1603,24 @@ impl<const N: usize> BoxLaportaSession<N> {
             provenance_rows.push((*seed, provenance.source));
             expected.push(discovery.columns()[discovery.u_row_columns(row)[0] as usize]);
         }
-        let replay = Replay::new(
-            self.order.clone(),
-            self.replay.field().clone(),
-            &rows,
-            &expected,
-        )?;
+        let replay_started = Instant::now();
+        let replay = if full {
+            Replay::new_full(
+                self.order.clone(),
+                self.replay.field().clone(),
+                &rows,
+                &expected,
+            )?
+        } else {
+            Replay::new(
+                self.order.clone(),
+                self.replay.field().clone(),
+                &rows,
+                &expected,
+            )?
+        };
+        let replay_seconds = replay_started.elapsed().as_secs_f64();
+        let replay_u = replay.u_nnz();
         let candidates: BTreeSet<Integral<N>> = reached
             .candidates
             .iter()
@@ -1655,11 +1683,12 @@ impl<const N: usize> BoxLaportaSession<N> {
             demand: demand_integrals,
             selected_hash: selected_hash.clone(),
             master_hash,
+            acceptance_order: full,
         });
         let seconds = started.elapsed().as_secs_f64();
         self.stats.selection_seconds += seconds;
         let line = format!(
-            "select: closure {} cols / {} pivots / {} candidates ({closure_seconds:.2}s), back-sub {backsub_seconds:.2}s, trace {} rows ({trace_seconds:.2}s), masters {} | {} (total {seconds:.2}s)",
+            "select: closure {} cols / {} pivots / {} candidates ({closure_seconds:.2}s), back-sub {backsub_seconds:.2}s, trace {} rows ({trace_seconds:.2}s), replay {replay_seconds:.2}s u_nnz {replay_u}, masters {} | {} (total {seconds:.2}s)",
             reached.columns.len(),
             reached.pivots.len(),
             reached.candidates.len(),

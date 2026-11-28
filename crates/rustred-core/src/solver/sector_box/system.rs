@@ -14,7 +14,11 @@
 //! Rows are kept in the modular pivot-column order (hardest first). Every
 //! L dependency of a selected row has a harder pivot, so reducing the rows
 //! in this order reproduces the modular pivot of each row at every lucky
-//! point.
+//! point. With the full-reduction step (solve-elim) the rows are kept in the
+//! modular acceptance order instead: each row then meets exactly the pivots it
+//! met in the modular pass. (Pivot order with the lead-only step stays valid
+//! for such a selection too: U rows start at their pivot, so the L ancestors
+//! right of a pivot never touch the columns at or left of it.)
 
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -49,6 +53,9 @@ pub(crate) struct SelectionState<const N: usize> {
     pub demand: Vec<Integral<N>>,
     pub selected_hash: String,
     pub master_hash: String,
+    /// solve-elim: `rows` / `pivots` are in modular acceptance order (a
+    /// full-reduction session) instead of pivot-column order.
+    pub acceptance_order: bool,
 }
 
 /// Selected rows over the family parameters, in pivot-column order.
@@ -62,6 +69,10 @@ pub(crate) struct ExactSystem<const N: usize> {
     /// Master columns, ascending.
     pub masters: Vec<u32>,
     pub order: Arc<BoxOrder<N>>,
+    /// solve-elim: the rows are in the modular acceptance order of a
+    /// full-reduction session (not in pivot-column order); the probe kernel
+    /// then eliminates with the full-reduction step along the pivots.
+    pub full: bool,
 }
 
 impl<const N: usize> ExactSystem<N> {
@@ -325,6 +336,7 @@ impl<'a, const N: usize> ExactRowBuilder<'a, N> {
             masters,
             order,
             columns,
+            full: selection.acceptance_order,
         })
     }
 }

@@ -31,7 +31,7 @@ use rustred::family::IntegralFamily;
 use rustred::sector::CutConstraint;
 use rustred::solver::SolverError;
 use rustred::solver::sector_box::{
-    BoxLaportaSession, BoxLimits, BoxOptions, CensusRouter, ColumnOrder, DEFAULT_PRIME,
+    BoxLaportaSession, BoxLimits, BoxOptions, CensusRouter, ColumnOrder, DEFAULT_PRIME, Elimination,
     ExplicitSample, FfOptions, IdentityRouter, MasterCheckMode, ModularReport, Route, SectorRouter,
     Seeding, SlotPriority, TubeOptions,
 };
@@ -265,6 +265,10 @@ pub struct SectorBoxReduceSpec {
     pub explicit_seeds: Vec<Vec<i64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_seeds_file: Option<PathBuf>,
+    /// solve-elim: forward step of the modular elimination, `"lead"` (GPLU, the default) or `"full"` (every pivot
+    /// column of an inserted row substituted: the bottom-up Laporta / Kira pass; serial). Values do not depend on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elimination: Option<String>,
 }
 
 /// One explicit sample point: an odd prime below 2^63 (default 2^61 - 1) and every parameter's value
@@ -430,6 +434,11 @@ fn box_options(
         Some("natural") => SlotPriority::Natural,
         Some(other) => return Err(AppError::input(format!("unknown slot_priority {other:?}"))),
     };
+    let elimination = match spec.elimination.as_deref() {
+        None | Some("lead") => Elimination::Lead,
+        Some("full") => Elimination::Full,
+        Some(other) => return Err(AppError::input(format!("unknown elimination {other:?} (lead, full)"))),
+    };
     let mut sample = BoxOptions::default().sample;
     if let Some(seed) = spec.seed {
         sample.seed = seed;
@@ -472,6 +481,7 @@ fn box_options(
         growth_no_inherit: spec.growth_no_inherit,
         closure_no_own_box: spec.closure_no_own_box,
         growth_budget_seeds: spec.growth_budget_seeds,
+        elimination,
         ..Default::default()
     })
 }

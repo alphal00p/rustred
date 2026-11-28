@@ -239,7 +239,7 @@ fn global_system_does_not_depend_on_row_order() {
             terms,
         })
         .collect();
-    let mut first = GlobalDiscovery::new(order.clone(), field.clone());
+    let mut first = GlobalDiscovery::new(order.clone(), field.clone(), super::Elimination::Lead);
     let outcome = first.insert_batch(rows.clone()).unwrap();
     assert_eq!(outcome.rows, rows.len());
     assert_eq!(outcome.accepted, first.rank());
@@ -248,7 +248,7 @@ fn global_system_does_not_depend_on_row_order() {
     for i in (1..shuffled.len()).rev() {
         shuffled.swap(i, rng.random_range(0..=i));
     }
-    let mut second = GlobalDiscovery::new(order.clone(), field.clone());
+    let mut second = GlobalDiscovery::new(order.clone(), field.clone(), super::Elimination::Lead);
     second.insert_batch(shuffled).unwrap();
     let pivots = |system: &GlobalDiscovery<N>| -> Vec<Integral<N>> {
         system
@@ -260,4 +260,75 @@ fn global_system_does_not_depend_on_row_order() {
     assert_eq!(pivots(&first), pivots(&second));
     assert_eq!(first.provenance, second.provenance);
     assert!(first.bytes() > 0);
+}
+
+/// solve-elim: with the full-reduction forward step (every pivot column of an
+/// inserted row substituted) the pivots, the reduced rows and the masters are
+/// those of the dense reference, and the L-closure of a demand, replayed alone
+/// in pivot order with the lead-only step, reproduces every pivot and the same
+/// reduced rows (an L dependency of a full-reduction row may lie right of its
+/// pivot; the replay argument needs only that U rows start at their pivot).
+#[test]
+fn full_reduction_matches_the_reference_and_its_selection_replays() {
+    let field = Zp64::new(PRIME);
+    let order = order();
+    for seed in 40..64 {
+        let rows = random_rows(&order, &field, 22, seed);
+        let mut discovery = Discovery::new(order.clone(), field.clone());
+        discovery.set_full_reduction(true);
+        let mut accepted = Vec::new();
+        for (row, pivot) in rows.iter().zip(discovery.add_rows(&rows)) {
+            if pivot.is_some() {
+                accepted.push(row.clone());
+            }
+        }
+        let columns = discovery.columns().to_vec();
+        let (pivot_of, dense) = dense_reduced(&field, &columns, &rows);
+        for target in 0..columns.len() {
+            assert_eq!(discovery.pivot_row(target).is_some(), pivot_of[target].is_some());
+            let reach = closure(&discovery, &[target]);
+            let reduced = reduced_rows(&discovery, &reach, &[target]).remove(0);
+            let expected: Vec<(usize, Zp)> = match pivot_of[target] {
+                None => vec![(target, field.one())],
+                Some(r) => (0..columns.len())
+                    .filter(|&j| pivot_of[j].is_none() && !field.is_zero(&dense[r][j]))
+                    .map(|j| (j, field.neg(&dense[r][j])))
+                    .collect(),
+            };
+            assert_eq!(reduced, expected, "seed {seed}, column {target}");
+        }
+        let demand: Vec<usize> = (0..columns.len()).step_by(2).collect();
+        let reach = closure(&discovery, &demand);
+        let roots: Vec<usize> = reach.pivots.iter().map(|&(_, row)| row).collect();
+        let selected = discovery.trace_union(&roots);
+        let selected_rows: Vec<Vec<Term<N, Zp>>> =
+            selected.iter().map(|&row| accepted[row].clone()).collect();
+        let expected: Vec<Integral<N>> = selected
+            .iter()
+            .map(|&row| {
+                let (column, _) = discovery
+                    .pivot_columns()
+                    .find(|&(_, basis)| basis == row)
+                    .unwrap();
+                columns[column]
+            })
+            .collect();
+        let replay = Replay::new(order.clone(), field.clone(), &selected_rows, &expected)
+            .unwrap_or_else(|error| panic!("seed {seed}: {error:?}"));
+        let (demand, _untouched): (Vec<usize>, Vec<usize>) = demand
+            .iter()
+            .partition(|&&c| replay.column_index(&columns[c]).is_some());
+        let replay_demand: Vec<usize> = demand
+            .iter()
+            .map(|&c| replay.column_index(&columns[c]).unwrap())
+            .collect();
+        let replay_reach = closure(&replay, &replay_demand);
+        let in_replay = reduced_rows(&replay, &replay_reach, &replay_demand);
+        let in_full = reduced_rows(&discovery, &reach, &demand);
+        for (a, b) in in_replay.iter().zip(&in_full) {
+            let a: Vec<(Integral<N>, Zp)> = a.iter().map(|&(c, v)| (replay.column(c), v)).collect();
+            let b: Vec<(Integral<N>, Zp)> = b.iter().map(|&(c, v)| (columns[c], v)).collect();
+            assert_eq!(a, b, "seed {seed}");
+        }
+    }
 }

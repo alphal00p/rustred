@@ -25,7 +25,7 @@ use crate::solver::SolverError;
 use crate::solver::sector_box::router::SectorRouter;
 use crate::solver::sector_box::seeds::{SeedBox, SeedRegion};
 use crate::solver::sector_box::system::SelectionState;
-use crate::solver::sector_box::{BoxOptions, ColumnOrder, SlotPriority};
+use crate::solver::sector_box::{BoxOptions, ColumnOrder, Elimination, SlotPriority};
 
 const MAGIC: &[u8; 16] = b"RUSTRED-SBSESS\0\0";
 const VERSION: u32 = 1;
@@ -73,6 +73,11 @@ fn options_digest(options: &BoxOptions) -> [u8; 32] {
     }
     hasher.update(&options.sample.prime.to_le_bytes());
     hasher.update(&options.sample.seed.to_le_bytes());
+    // The full-reduction forward step selects other rows (solve-elim); the
+    // lead-only default keeps the key it always had.
+    if options.elimination == Elimination::Full {
+        hasher.update(b"elimination-full\0");
+    }
     *hasher.finalize().as_bytes()
 }
 
@@ -364,6 +369,9 @@ impl<const N: usize> BoxLaportaSession<N> {
             demand: to_integrals(&selection_demand)?,
             selected_hash,
             master_hash,
+            // The options digest binds the elimination step, so the row order
+            // of the bytes is the one this session writes.
+            acceptance_order: session.options.elimination == Elimination::Full,
         });
         session.restored = true;
         Ok(session)

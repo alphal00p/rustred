@@ -340,7 +340,76 @@ impl Compiled {
                 }
             }
             let mut found = false;
-            while let Some(Reverse(column)) = heap.pop() {
+            if system.full {
+                // solve-elim: full-reduction step in acceptance order: every
+                // column with a pivot is substituted; the first column
+                // without one must be the prescribed pivot, later ones are
+                // the tail of the new U row.
+                let mut row_cols: Vec<u32> = Vec::new();
+                let mut row_vals: Vec<[Zp; K]> = Vec::new();
+                while let Some(Reverse(column)) = heap.pop() {
+                    let c = column as usize;
+                    queued[c] = false;
+                    let value = std::mem::replace(&mut accumulator[c], zero);
+                    if lanes_zero(field, &value) {
+                        continue;
+                    }
+                    let pivot = pivot_row[c];
+                    if pivot != NONE {
+                        let (start, end) = (u_ptr[pivot as usize], u_ptr[pivot as usize + 1]);
+                        for position in start + 1..end {
+                            let next = u_col[position] as usize;
+                            let u = &u_val[position];
+                            let slot = &mut accumulator[next];
+                            for lane in 0..K {
+                                field.sub_mul_assign(&mut slot[lane], &value[lane], &u[lane]);
+                            }
+                            if !queued[next] {
+                                queued[next] = true;
+                                heap.push(Reverse(next as u32));
+                            }
+                        }
+                    } else if found {
+                        row_cols.push(column);
+                        row_vals.push(value);
+                    } else if column == expected {
+                        found = true;
+                        row_cols.push(column);
+                        row_vals.push(value);
+                    } else {
+                        for lane in 0..K {
+                            if !field.is_zero(&value[lane]) {
+                                failures[lane].get_or_insert(LaneFailure::Structure);
+                            }
+                        }
+                    }
+                }
+                if found {
+                    let mut inverse = [field.one(); K];
+                    for lane in 0..K {
+                        match field.try_inv(&row_vals[0][lane]) {
+                            Some(value) => inverse[lane] = value,
+                            None => {
+                                failures[lane].get_or_insert(LaneFailure::Pivot);
+                            }
+                        }
+                    }
+                    u_col.push(row_cols[0]);
+                    u_val.push([field.one(); K]);
+                    for (column, value) in row_cols.iter().zip(&row_vals).skip(1) {
+                        u_col.push(*column);
+                        u_val.push(std::array::from_fn(|lane| {
+                            field.mul(&value[lane], &inverse[lane])
+                        }));
+                    }
+                    u_ptr.push(u_col.len());
+                    pivot_row[expected as usize] = (u_ptr.len() - 2) as u32;
+                }
+            }
+            while !system.full {
+                let Some(Reverse(column)) = heap.pop() else {
+                    break;
+                };
                 let c = column as usize;
                 queued[c] = false;
                 let value = std::mem::replace(&mut accumulator[c], zero);
@@ -620,8 +689,17 @@ pub(crate) fn reference_probe<const N: usize>(
         .iter()
         .map(|&column| system.columns[column as usize])
         .collect();
-    let replay = Replay::new(system.order.clone(), field.clone(), &rows, &expected)
-        .map_err(|_| LaneFailure::Pivot)?;
+    // An independent elimination WITH pivot search (Symbolica's reducer; the
+    // replay guard only compares the pivot it finds): the lead-only step for
+    // a pivot-ordered selection, the full step for an acceptance-ordered one
+    // (solve-elim: the lead-only step over a long full-session selection costs
+    // what the profile measured for lead-only).
+    let replay = if system.full {
+        Replay::new_full(system.order.clone(), field.clone(), &rows, &expected)
+    } else {
+        Replay::new(system.order.clone(), field.clone(), &rows, &expected)
+    }
+    .map_err(|_| LaneFailure::Pivot)?;
     let mut demand = Vec::new();
     for route in &request.routes {
         for (column, _) in route {

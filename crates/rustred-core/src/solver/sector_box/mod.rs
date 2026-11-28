@@ -244,6 +244,8 @@ pub struct BoxOptions {
     /// boundary one level down, so the budget sequences the growth but does
     /// not make the final batch smaller than growing all levels at once.
     pub growth_budget_seeds: Option<usize>,
+    /// Forward step of the modular elimination ([`Elimination`]).
+    pub elimination: Elimination,
 }
 
 /// Row insertion schedule. Pivots and masters do not depend on it (one row
@@ -260,6 +262,24 @@ pub enum Insertion {
     /// rows that are dependent on their own sector then become long pivot
     /// rows in subsectors ("spill"), which makes elimination slower.
     TopDownLevels,
+}
+
+/// The forward step of the modular elimination (solve-elim). Pivots, masters
+/// and every value do not depend on it (one row space, one column order); U,
+/// the L patterns, the selected rows and the cost do.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Elimination {
+    /// GPLU: subtract pivot rows while the leading column has a pivot, keep
+    /// the tail as it is (numerica `add_row`).
+    #[default]
+    Lead,
+    /// Full reduction against the pivots present: every column of the row
+    /// that has a pivot is substituted (numerica `add_row_with_back_subs`).
+    /// With rows inserted easiest leading integral first this is the
+    /// bottom-up Laporta / Kira pass (Kira's pyRed `solve` with insertall):
+    /// U rows carry non-pivot columns only (at their insertion), so no later
+    /// row re-walks a chain of unreduced tails. Serial.
+    Full,
 }
 
 impl Default for BoxOptions {
@@ -286,6 +306,7 @@ impl Default for BoxOptions {
             growth_no_inherit: false,
             closure_no_own_box: false,
             growth_budget_seeds: None,
+            elimination: Elimination::Lead,
         }
     }
 }

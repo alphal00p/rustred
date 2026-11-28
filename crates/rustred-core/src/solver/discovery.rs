@@ -360,6 +360,14 @@ pub struct Discovery<const N: usize, O = IntegralOrder<N>> {
     dependency_edges: usize,
     /// Native `add_cols` calls; each one remaps every stored U column index.
     column_batches: usize,
+    /// solve-elim (profile): forward solve with substitution of EVERY pivot
+    /// column of the row (numerica `add_row_with_back_subs`) instead of the
+    /// lead-only GPLU step. Off by default.
+    full_reduction: bool,
+    /// solve-elim (profile): entries of the U rows subtracted while
+    /// forward-solving the accepted rows (dependent rows are not counted
+    /// when their L is dropped).
+    subtracted_accepted: u64,
 }
 
 impl<const N: usize, O: ColumnComparator<N>> Discovery<N, O> {
@@ -381,7 +389,24 @@ impl<const N: usize, O: ColumnComparator<N>> Discovery<N, O> {
             rows_seen: 0,
             dependency_edges: 0,
             column_batches: 0,
+            full_reduction: false,
+            subtracted_accepted: 0,
         }
+    }
+
+    /// solve-elim: substitute every pivot column of an inserted row (full
+    /// reduction against the pivots present) instead of the lead-only step.
+    pub(crate) fn set_full_reduction(&mut self, full: bool) {
+        self.full_reduction = full;
+    }
+
+    pub(crate) fn full_reduction(&self) -> bool {
+        self.full_reduction
+    }
+
+    /// solve-elim (profile): U entries subtracted for the accepted rows.
+    pub(crate) fn subtracted_accepted(&self) -> u64 {
+        self.subtracted_accepted
     }
 
     pub(crate) fn order(&self) -> &O {
@@ -410,9 +435,26 @@ impl<const N: usize, O: ColumnComparator<N>> Discovery<N, O> {
         rows: &[R],
     ) -> Vec<Option<Integral<N>>> {
         self.register_rows(rows);
-        rows.iter()
-            .map(|row| self.add_registered_row(row.as_ref()))
-            .collect()
+        let progress = std::env::var_os("RUSTRED_SB_PROGRESS").is_some() && rows.len() >= 10_000;
+        let step = (rows.len() / 50).max(1);
+        let started = std::time::Instant::now();
+        let mut out = Vec::with_capacity(rows.len());
+        for (index, row) in rows.iter().enumerate() {
+            if progress && index > 0 && index % step == 0 {
+                eprintln!(
+                    "[sector-box elim] {:>6.1}s rows {index}/{} rank {} u_nnz {} l {} subtracted(acc) {} rss_kb {}",
+                    started.elapsed().as_secs_f64(),
+                    rows.len(),
+                    self.basis_len(),
+                    self.u_nnz(),
+                    self.l_entries(),
+                    self.subtracted_accepted,
+                    rss_kb()
+                );
+            }
+            out.push(self.add_registered_row(row.as_ref()));
+        }
+        out
     }
 
     /// Register every new column of `rows` with one native `add_cols` call.
@@ -451,13 +493,26 @@ impl<const N: usize, O: ColumnComparator<N>> Discovery<N, O> {
             }
         }
 
-        let pivot = self.reducer.add_row(&values, &column_ids)?;
+        let pivot = if self.full_reduction {
+            self.reducer.add_row_with_back_subs(&values, &column_ids)?
+        } else {
+            self.reducer.add_row(&values, &column_ids)?
+        };
         let basis_row = self.accepted_l_rows.len();
         let l = self.reducer.l();
         let l_row = l.row_ptrs().len() - 2;
         let dependencies = &l.col_idcs()[l.row_ptrs()[l_row]..l.row_ptrs()[l_row + 1]];
         debug_assert!(dependencies.contains(&(basis_row as u32)));
         debug_assert!(dependencies.iter().all(|&row| row as usize <= basis_row));
+        {
+            let u = self.reducer.u();
+            let ptrs = u.row_ptrs();
+            self.subtracted_accepted += dependencies
+                .iter()
+                .filter(|&&row| row as usize != basis_row)
+                .map(|&row| (ptrs[row as usize + 1] - ptrs[row as usize]) as u64)
+                .sum::<u64>();
+        }
         self.dependency_edges += dependencies
             .iter()
             .filter(|&&row| row as usize != basis_row)
@@ -581,8 +636,11 @@ impl<const N: usize, O: ColumnComparator<N>> Discovery<N, O> {
             let l_row = self.accepted_l_rows[row];
             for &dependency in &l.col_idcs()[l.row_ptrs()[l_row]..l.row_ptrs()[l_row + 1]] {
                 let dependency = dependency as usize;
+                // Lead-only forward solving subtracts only pivots left of the
+                // accepted one; full reduction also substitutes tail pivots.
                 debug_assert!(
-                    dependency == row
+                    self.full_reduction
+                        || dependency == row
                         || u.col_idcs()[u.row_ptrs()[dependency]] < u.col_idcs()[u.row_ptrs()[row]]
                 );
                 if !needed[dependency] {
@@ -735,14 +793,17 @@ impl<const N: usize, O: ColumnComparator<N> + Sync> Discovery<N, O> {
     /// The result is identical to [`Self::add_rows`]: the same pivots, U, L
     /// patterns, accepted ordinals and counters, for every `window` and every
     /// number of threads. The `options` change only the speed.
-    pub(crate) fn add_rows_parallel<R: AsRef<[Term<N, NumericalCoefficient>]> + Sync>(
+    /// Register every new column of `rows` and build the native CSR rows, with
+    /// the column lookups in parallel on the current rayon pool (once per
+    /// distinct integral of each chunk of rows). Seconds of the two stages.
+    #[allow(clippy::type_complexity)]
+    fn csr_rows<R: AsRef<[Term<N, NumericalCoefficient>]> + Sync>(
         &mut self,
         rows: &[R],
-        options: ParallelOptions,
-    ) -> (Vec<Option<Integral<N>>>, ParallelStats, [f64; 4]) {
+    ) -> (Vec<NumericalCoefficient>, Vec<u32>, Vec<usize>, [f64; 2]) {
         use rayon::prelude::*;
         let started = std::time::Instant::now();
-        let mut stages = [0.0; 4];
+        let mut stages = [0.0; 2];
         // The same registration as `register_rows` and the same native rows as
         // `add_registered_row`, with the column lookups (binary searches with the
         // column comparator) in parallel and done once per distinct integral of
@@ -849,6 +910,86 @@ impl<const N: usize, O: ColumnComparator<N> + Sync> Discovery<N, O> {
             column_ids.set_len(total);
         }
         stages[1] = started.elapsed().as_secs_f64();
+        (values, column_ids, row_ptrs, stages)
+    }
+
+    /// solve-elim: [`Self::add_rows`] with the full-reduction forward step
+    /// (numerica `add_row_with_back_subs`): parallel column lookups, serial
+    /// elimination in the given order. Seconds: lookups/CSR, elimination.
+    pub(crate) fn add_rows_full<R: AsRef<[Term<N, NumericalCoefficient>]> + Sync>(
+        &mut self,
+        rows: &[R],
+    ) -> (Vec<Option<Integral<N>>>, [f64; 3]) {
+        debug_assert!(self.full_reduction);
+        let (values, column_ids, row_ptrs, stages) = self.csr_rows(rows);
+        let started = std::time::Instant::now();
+        let progress = std::env::var_os("RUSTRED_SB_PROGRESS").is_some() && rows.len() >= 10_000;
+        let step = (rows.len() / 50).max(1);
+        let mut pivots = Vec::with_capacity(rows.len());
+        for index in 0..rows.len() {
+            if progress && index > 0 && index % step == 0 {
+                eprintln!(
+                    "[sector-box elim] {:>6.1}s rows {index}/{} rank {} u_nnz {} l {} subtracted(acc) {} rss_kb {}",
+                    started.elapsed().as_secs_f64(),
+                    rows.len(),
+                    self.basis_len(),
+                    self.u_nnz(),
+                    self.l_entries(),
+                    self.subtracted_accepted,
+                    rss_kb()
+                );
+            }
+            let (from, to) = (row_ptrs[index], row_ptrs[index + 1]);
+            pivots.push(self.add_native_row(&values[from..to], &column_ids[from..to]));
+        }
+        (pivots, [stages[0], stages[1], started.elapsed().as_secs_f64()])
+    }
+
+    /// One native row (nonzero values, live column ids): forward step, L and
+    /// counters. Shared by the serial paths.
+    fn add_native_row(
+        &mut self,
+        values: &[NumericalCoefficient],
+        column_ids: &[u32],
+    ) -> Option<Integral<N>> {
+        self.rows_seen += 1;
+        let pivot = if self.full_reduction {
+            self.reducer.add_row_with_back_subs(values, column_ids)?
+        } else {
+            self.reducer.add_row(values, column_ids)?
+        };
+        let basis_row = self.accepted_l_rows.len();
+        let l = self.reducer.l();
+        let l_row = l.row_ptrs().len() - 2;
+        let dependencies = &l.col_idcs()[l.row_ptrs()[l_row]..l.row_ptrs()[l_row + 1]];
+        debug_assert!(dependencies.contains(&(basis_row as u32)));
+        debug_assert!(dependencies.iter().all(|&row| row as usize <= basis_row));
+        {
+            let u = self.reducer.u();
+            let ptrs = u.row_ptrs();
+            self.subtracted_accepted += dependencies
+                .iter()
+                .filter(|&&row| row as usize != basis_row)
+                .map(|&row| (ptrs[row as usize + 1] - ptrs[row as usize]) as u64)
+                .sum::<u64>();
+        }
+        self.dependency_edges += dependencies
+            .iter()
+            .filter(|&&row| row as usize != basis_row)
+            .count();
+        self.accepted_l_rows.push(l_row);
+        Some(self.columns[pivot as usize])
+    }
+
+    pub(crate) fn add_rows_parallel<R: AsRef<[Term<N, NumericalCoefficient>]> + Sync>(
+        &mut self,
+        rows: &[R],
+        options: ParallelOptions,
+    ) -> (Vec<Option<Integral<N>>>, ParallelStats, [f64; 4]) {
+        let mut stages = [0.0; 4];
+        let (values, column_ids, row_ptrs, csr) = self.csr_rows(rows);
+        stages[0] = csr[0];
+        stages[1] = csr[1];
         let started = std::time::Instant::now();
         let (outcomes, stats) =
             self.reducer
@@ -1457,3 +1598,17 @@ fn sparse_materialize<const N: usize>(
 
 #[cfg(test)]
 mod tests;
+
+/// solve-elim (profile): resident set size in kB from /proc/self/status.
+pub(crate) fn rss_kb() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status
+                .lines()
+                .find(|line| line.starts_with("VmRSS:"))
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|value| value.parse().ok())
+        })
+        .unwrap_or(0)
+}
