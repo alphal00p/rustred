@@ -19,7 +19,6 @@ pub use arity::{
 };
 pub mod campaign;
 mod diagnostic;
-pub mod direct;
 pub mod family;
 pub mod foundry;
 pub mod identity;
