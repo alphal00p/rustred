@@ -3805,6 +3805,42 @@ mod tests {
     }
 
     #[test]
+    fn a_polynomial_lift_over_a_large_basis_replays_sampled_with_the_same_terms() {
+        // prof-j11: above the threshold the polynomial request is lifted by
+        // sampling; the terms are those of the polynomial and exact lifts.
+        let exact = run_reported(OrderedWeightArithmetic::Exact).0;
+        let set = |above| modular::TEST_SAMPLED_ABOVE.with(|cell| cell.set(above));
+        set(Some(None));
+        let (polynomial, polynomial_stats) =
+            run_reported(polynomial(1, 4, PolynomialDenominators::Factorized, false));
+        set(Some(Some(0)));
+        let (switched, switched_stats) =
+            run_reported(polynomial(1, 4, PolynomialDenominators::Factorized, false));
+        set(None);
+        assert_eq!(polynomial_stats.arithmetic, "modular_polynomial");
+        assert!(
+            switched_stats.basis_factors > 0,
+            "{}",
+            switched_stats.to_json()
+        );
+        assert_eq!(switched_stats.arithmetic, "modular_sampled");
+        assert_eq!(switched_stats.passes, 0);
+        assert!(switched_stats.points_replayed > 0);
+        assert_eq!(polynomial.terms, exact.terms);
+        assert_eq!(switched.terms, exact.terms);
+    }
+
+    #[test]
+    fn the_sampled_threshold_reads_off_a_count_or_the_default() {
+        use modular::{POLY_SAMPLED_ABOVE, parse_sampled_above};
+        assert_eq!(parse_sampled_above(None), Some(POLY_SAMPLED_ABOVE));
+        assert_eq!(parse_sampled_above(Some("off")), None);
+        assert_eq!(parse_sampled_above(Some("0")), None);
+        assert_eq!(parse_sampled_above(Some(" 200 ")), Some(200));
+        assert_eq!(parse_sampled_above(Some("many")), Some(POLY_SAMPLED_ABOVE));
+    }
+
+    #[test]
     fn the_lanes_override_reads_a_positive_count_only() {
         assert_eq!(parse_lanes(Some("5")), Some(5));
         assert_eq!(parse_lanes(Some(" 8 ")), Some(8));

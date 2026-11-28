@@ -88,6 +88,54 @@ pub(super) fn check_context(context: &CoefficientContext) -> Result<(), Reductio
     Ok(())
 }
 
+/// prof-j11: the factor-basis size above which a `ModularPolynomial` lift
+/// replays as `ModularSampled`: `RUSTRED_MODULAR_POLY_SAMPLED_ABOVE=n`
+/// (default [`POLY_SAMPLED_ABOVE`]; `off` or `0`: never).
+pub(crate) fn polynomial_sampled_above() -> Option<usize> {
+    if let Some(above) = test_sampled_above() {
+        return above;
+    }
+    static ABOVE: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *ABOVE.get_or_init(|| {
+        parse_sampled_above(
+            std::env::var("RUSTRED_MODULAR_POLY_SAMPLED_ABOVE")
+                .ok()
+                .as_deref(),
+        )
+    })
+}
+
+/// Default of [`polynomial_sampled_above`]: measured break-even between 102
+/// (4L top cells, polynomial faster) and 131 factors (sampled 1.10x faster).
+pub(crate) const POLY_SAMPLED_ABOVE: usize = 128;
+
+/// The value of `RUSTRED_MODULAR_POLY_SAMPLED_ABOVE`: unset or unparsable ->
+/// the default; `off` / `0` -> never; `n` -> above `n` factors.
+pub(crate) fn parse_sampled_above(value: Option<&str>) -> Option<usize> {
+    match value.map(str::trim) {
+        None => Some(POLY_SAMPLED_ABOVE),
+        Some("off" | "0") => None,
+        Some(text) => Some(text.parse::<usize>().unwrap_or(POLY_SAMPLED_ABOVE)),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `Some(threshold)` replaces [`polynomial_sampled_above`] on this thread.
+    pub(crate) static TEST_SAMPLED_ABOVE: std::cell::Cell<Option<Option<usize>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn test_sampled_above() -> Option<Option<usize>> {
+    TEST_SAMPLED_ABOVE.with(std::cell::Cell::get)
+}
+
+#[cfg(not(test))]
+fn test_sampled_above() -> Option<Option<usize>> {
+    None
+}
+
 /// How the recorded trace is evaluated modulo each prime.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lifter {
@@ -1413,14 +1461,34 @@ impl ModularRecorder {
         let basis = {
             crate::prof!(FinFactor);
             let mut builder = BasisBuilder::default();
-            for coefficient in factored.into_iter().flatten() {
+            for coefficient in factored.iter().flatten() {
                 // Factoring a denominator is a CAS call: one checkpoint each.
                 symbolica::utils::resources::checkpoint()?;
-                builder.push(&coefficient)?;
+                builder.push(coefficient)?;
             }
             builder.finish()
         };
         let factor_seconds = factoring.elapsed().as_secs_f64();
+        // prof-j11: over a large factor basis the polynomial replay costs more
+        // than sampling (one-thread p requests of the six-loop pipeline: 278
+        // factors, replay 146 s polynomial vs 52 s sampled; 4L top cells with
+        // 84-102 factors are faster polynomial): such a lift replays as
+        // `ModularSampled` with its default options, from the dense forms of
+        // the same coefficients. Both lifts return the same exact result.
+        let lifter = match self.lifter {
+            Lifter::Polynomial(_)
+                if polynomial_sampled_above().is_some_and(|above| basis.factor_count() > above) =>
+            {
+                for (index, coefficient) in factored.iter().enumerate() {
+                    if let Some(coefficient) = coefficient {
+                        polynomials[index] = DenseRational::from_coefficient(coefficient);
+                    }
+                }
+                Lifter::Sampled(SampledOptions::default())
+            }
+            lifter => lifter,
+        };
+        drop(factored);
         // p5l-library-3: the exact interned coefficients are not needed by
         // the replay or the lift (their dense / factored forms are); a 5L
         // trace interns ~10^6 of them.
@@ -1446,7 +1514,7 @@ impl ModularRecorder {
             ));
         }
         let mut statistics = ModularStatistics {
-            arithmetic: self.lifter.name(),
+            arithmetic: lifter.name(),
             trace_digest: statistics_requested().then(|| trace.digest()),
             ops: trace.ops.len(),
             constants: constant_total,
@@ -1587,9 +1655,7 @@ impl ModularRecorder {
         }
         let executor = Executor::new(self.common.threads)?;
         let lift_with =
-            |program: Option<&compose::Program>, statistics: &mut ModularStatistics| match self
-                .lifter
-            {
+            |program: Option<&compose::Program>, statistics: &mut ModularStatistics| match lifter {
                 Lifter::Sampled(options) => {
                     // Resumable replay: a point store bound to the final saved
                     // state of this request (its own digest) and the seed.
