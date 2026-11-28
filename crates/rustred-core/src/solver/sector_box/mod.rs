@@ -89,6 +89,7 @@ mod output;
 mod probe;
 mod router;
 mod router_census;
+mod router_orbit;
 #[cfg(test)]
 mod router_tests;
 mod rows;
@@ -117,6 +118,7 @@ pub use output::{BoxProvenance, BoxRules, BoxSolution, ExactSolution};
 pub use probe::LaneFailure;
 pub use router::{IdentityRouter, Route, SectorRouter};
 pub use router_census::CensusRouter;
+pub use router_orbit::{MAX_ORBIT_GROUP_ORDER, ORBIT_ROUTER_VERSION, OrbitRouter};
 pub use seeds::{SeedBox, SeedRegion, tube_seeds};
 
 /// Default structure prime of the modular samples, `2^61 - 1`.

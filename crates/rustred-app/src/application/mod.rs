@@ -54,6 +54,7 @@ pub use routed_campaign::finite_demand::lifecycle::{
 };
 mod saved_application;
 mod sector_box;
+mod sector_box_merge;
 pub use routed_campaign::{
     OwnerDomainWalkCensusSource, OwnerDomainWalkInventory, OwnerDomainWalkInventoryOptions,
     owner_domain_walk_inventory,
