@@ -1218,11 +1218,29 @@ fn orbit_base(dir: &Path) -> Value {
 /// incomplete on request; `merge_runs` over the class directories reproduces the merge.
 #[test]
 fn orbit_cut_classes_merge_to_the_uncut_reduction() {
-    let dir = scratch("orbit-uncut");
+    orbit_classes_merge(false);
+}
+
+/// The same with basis cuts (the minimal s-t cuts): the class-preserving census maps join the automorphism group,
+/// in the uncut run and in every class run alike.
+#[test]
+fn orbit_cut_classes_with_basis_cuts_merge_to_the_uncut_reduction() {
+    orbit_classes_merge(true);
+}
+
+fn orbit_classes_merge(basis: bool) {
+    let orbit_base = |dir: &Path| {
+        let mut spec = orbit_base(dir);
+        if basis {
+            spec["basis_cuts"] = json!(P3L_NO_CUTS);
+        }
+        spec
+    };
+    let dir = scratch(&format!("orbit-uncut-{basis}"));
     let (code, report) = run(&dir, &orbit_base(&dir));
     assert_eq!(code, 0, "{report}");
     assert_eq!(report["region"]["complete"], true, "{report}");
-    let cdir = scratch("orbit-classes");
+    let cdir = scratch(&format!("orbit-classes-{basis}"));
     let mut spec = orbit_base(&cdir);
     spec["cut_classes"] = json!(P3L_NO_CUTS);
     let (code, creport) = run(&cdir, &spec);
@@ -1256,12 +1274,12 @@ fn orbit_cut_classes_merge_to_the_uncut_reduction() {
         }
     }
     // one class does not span: refused before any run, or written as incomplete on request
-    let idir = scratch("orbit-incomplete");
+    let idir = scratch(&format!("orbit-incomplete-{basis}"));
     let mut spec = orbit_base(&idir);
     spec["cut_classes"] = json!([[0, 4]]);
     let (code, _) = run(&idir, &spec);
     assert_eq!(code, 4);
-    let adir = scratch("orbit-allow-incomplete");
+    let adir = scratch(&format!("orbit-allow-incomplete-{basis}"));
     let mut spec = orbit_base(&adir);
     spec["cut_classes"] = json!([[0, 4]]);
     spec["allow_incomplete"] = json!(true);
@@ -1279,7 +1297,7 @@ fn orbit_cut_classes_merge_to_the_uncut_reduction() {
         assert_eq!(uncut.get(&key), Some(&value), "{key:?}");
     }
     // merge_runs over the class directories reproduces the in-process merge
-    let mdir = scratch("orbit-merge-runs");
+    let mdir = scratch(&format!("orbit-merge-runs-{basis}"));
     let mut spec = orbit_base(&mdir);
     spec["merge_runs"] = json!(
         classes

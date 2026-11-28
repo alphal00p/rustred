@@ -135,6 +135,14 @@ pub struct SectorBoxReduceSpec {
     /// coefficients are unknown, NOT zero). Default: refuse.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_incomplete: bool,
+    /// With `router = "orbit"`: the cut classes of the spanning set (line lists; their orbits under the family's
+    /// automorphism group are the classes). The router then also uses the census maps (sector routes composed with
+    /// automorphisms, and census automorphisms of representatives) that send every basis cut inside a sector to a
+    /// basis cut of the same class: such maps preserve every region built from whole classes, so one basis serves
+    /// the uncut run and every class run. Runs merged together must have the same basis cuts (`cut_classes` passes
+    /// it to every class run; it must contain the classes' cuts). Empty (default): the automorphism group only.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub basis_cuts: Vec<Vec<usize>>,
     /// Maximal closure rounds after the first modular phase (default 8); an
     /// unclosed demand after them is an error.
     #[serde(default)]
@@ -540,6 +548,24 @@ fn region_block(router: &str, cuts: Option<Vec<u64>>, group_order: usize, arity:
         "cuts": cuts.as_ref().map(|cuts| cuts.iter().map(|&c| bits_lines(c, arity)).collect::<Vec<_>>()),
         "complete": cuts.is_none(),
     })
+}
+
+/// The region block with the basis cuts (sorted, normalised line lists) and the number of basis classes.
+fn with_basis_block(mut region: Value, basis: &[Vec<usize>], classes: usize) -> Value {
+    let mut cuts: Vec<Vec<usize>> = basis
+        .iter()
+        .map(|c| {
+            let mut c = c.clone();
+            c.sort_unstable();
+            c.dedup();
+            c
+        })
+        .collect();
+    cuts.sort();
+    cuts.dedup();
+    region["basis_cuts"] = json!(cuts);
+    region["basis_classes"] = json!(classes);
+    region
 }
 
 /// Run one `sector-box-reduce` request.
@@ -1029,6 +1055,7 @@ fn run_classes<const N: usize>(
             classes.push((lines.clone(), minimal));
         }
     } else {
+        let mut basis_seen: Option<Value> = None;
         for dir in &spec.merge_runs {
             let report = read_json(&dir.join("report.json"))?;
             let other = &report["region"];
@@ -1059,6 +1086,18 @@ fn run_classes<const N: usize>(
                     dir.display(),
                     report["status"]
                 )));
+            }
+            let theirs = other.get("basis_cuts").cloned().unwrap_or(json!([]));
+            match &basis_seen {
+                None => basis_seen = Some(theirs),
+                Some(seen) if *seen != theirs => {
+                    return Err(AppError::input(format!(
+                        "merge_runs: {} used other basis cuts ({theirs}) than the first run ({seen}); runs of different \
+                         bases do not merge",
+                        dir.display()
+                    )));
+                }
+                _ => {}
             }
             regions.push(sector_merge::region_of(other, dir)?);
         }
@@ -1295,16 +1334,25 @@ fn run_phases<const N: usize>(
     let region: Value;
     let router: Arc<dyn SectorRouter<N>> = match spec.router.as_deref() {
         Some("orbit") => {
+            let basis = cut_bits(&spec.basis_cuts, arity)?;
             let orbit = Arc::new(
-                OrbitRouter::new(family.clone(), top, &generators).map_err(engine("orbit router"))?,
+                OrbitRouter::with_basis(family.clone(), top, &generators, &basis)
+                    .map_err(engine("orbit router"))?,
             );
-            region = region_block(
-                "orbit",
-                orbit.region_cuts().map(<[u64]>::to_vec),
-                orbit.group_order(),
-                arity,
+            region = with_basis_block(
+                region_block(
+                    "orbit",
+                    orbit.region_cuts().map(<[u64]>::to_vec),
+                    orbit.group_order(),
+                    arity,
+                ),
+                &spec.basis_cuts,
+                orbit.basis_classes(),
             );
             orbit
+        }
+        _ if !spec.basis_cuts.is_empty() => {
+            return Err(AppError::input("basis_cuts need router \"orbit\""));
         }
         _ if generators.is_empty() => {
             region = region_block("uncut", None, 1, arity);
