@@ -3808,7 +3808,14 @@ mod tests {
     fn a_polynomial_lift_over_a_large_basis_replays_sampled_with_the_same_terms() {
         // prof-j11: above the threshold the polynomial request is lifted by
         // sampling; the terms are those of the polynomial and exact lifts.
-        let exact = run_reported(OrderedWeightArithmetic::Exact).0;
+        let (mut kernel, initial, conditions) = ladder();
+        let exact = run(
+            &mut kernel,
+            &mut ReductionRequest::default(),
+            initial,
+            conditions,
+        )
+        .unwrap();
         let set = |above| modular::TEST_SAMPLED_ABOVE.with(|cell| cell.set(above));
         set(Some(None));
         let (by_polynomial, polynomial_stats) =
