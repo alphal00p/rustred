@@ -31,9 +31,9 @@ use rustred::family::IntegralFamily;
 use rustred::sector::CutConstraint;
 use rustred::solver::SolverError;
 use rustred::solver::sector_box::{
-    BoxLaportaSession, BoxLimits, BoxOptions, CensusRouter, ColumnOrder, DEFAULT_PRIME, ExplicitSample,
-    FfOptions, IdentityRouter,
-    MasterCheckMode, ModularReport, Route, SectorRouter, Seeding, SlotPriority, TubeOptions,
+    BoxLaportaSession, BoxLimits, BoxOptions, CensusRouter, ColumnOrder, DEFAULT_PRIME,
+    ExplicitSample, FfOptions, IdentityRouter, MasterCheckMode, ModularReport, Route, SectorRouter,
+    Seeding, SlotPriority, TubeOptions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -532,11 +532,17 @@ impl CutRouter {
     }
 
     fn sector_bits<const N: usize>(sector: &[bool; N]) -> u64 {
-        (0..N).filter(|&slot| sector[slot]).map(|slot| 1u64 << slot).sum()
+        (0..N)
+            .filter(|&slot| sector[slot])
+            .map(|slot| 1u64 << slot)
+            .sum()
     }
 
     fn integral_bits<const N: usize>(n: &[i16; N]) -> u64 {
-        (0..N).filter(|&slot| n[slot] > 0).map(|slot| 1u64 << slot).sum()
+        (0..N)
+            .filter(|&slot| n[slot] > 0)
+            .map(|slot| 1u64 << slot)
+            .sum()
     }
 
     /// The terms of `route` inside the cut.
@@ -557,7 +563,9 @@ impl<const N: usize> SectorRouter<N> for CutRouter {
             CutInner::Identity(inner) => {
                 <IdentityRouter as SectorRouter<N>>::representative(inner, sector)
             }
-            CutInner::Census(inner) => <CensusRouter as SectorRouter<N>>::representative(inner, sector),
+            CutInner::Census(inner) => {
+                <CensusRouter as SectorRouter<N>>::representative(inner, sector)
+            }
         }?;
         self.keeps(Self::sector_bits(&representative))
             .then_some(representative)
@@ -582,11 +590,13 @@ impl<const N: usize> SectorRouter<N> for CutRouter {
                 if !self.keeps(Self::integral_bits(n)) {
                     return Ok(Vec::new());
                 }
-                Ok(<CensusRouter as SectorRouter<N>>::automorphism_rows(inner, n)?
-                    .into_iter()
-                    .map(|row| self.project(row))
-                    .filter(|row| !row.is_empty())
-                    .collect())
+                Ok(
+                    <CensusRouter as SectorRouter<N>>::automorphism_rows(inner, n)?
+                        .into_iter()
+                        .map(|row| self.project(row))
+                        .filter(|row| !row.is_empty())
+                        .collect(),
+                )
             }
         }
     }
@@ -1308,7 +1318,10 @@ fn run_phases<const N: usize>(
                             .map(|line| serde_json::from_str::<Vec<i64>>(line))
                             .collect::<Result<_, _>>()
                             .map_err(|e| {
-                                AppError::input(format!("explicit_seeds_file {}: {e}", path.display()))
+                                AppError::input(format!(
+                                    "explicit_seeds_file {}: {e}",
+                                    path.display()
+                                ))
                             })?,
                     };
                     for values in &lists {
@@ -1404,8 +1417,10 @@ fn run_phases<const N: usize>(
                 "point": point.values, "masters": table.masters.iter().map(|m| m[..arity].to_vec()).collect::<Vec<_>>(),
                 "rules": rules});
             write_atomic(&file, body.to_string().as_bytes())?;
-            summaries.push(json!({"file": file, "prime": sample.prime.to_string(), "point": point.values,
-                "seconds": clock.elapsed().as_secs_f64()}));
+            summaries.push(
+                json!({"file": file, "prime": sample.prime.to_string(), "point": point.values,
+                "seconds": clock.elapsed().as_secs_f64()}),
+            );
         }
         out.set("explicit", json!(summaries));
     }

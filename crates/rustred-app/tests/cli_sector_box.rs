@@ -1031,3 +1031,152 @@ fn plan_only_counts_the_seeds_of_the_first_round() {
         std::fs::remove_dir_all(path).unwrap();
     }
 }
+
+/// solve-core: `(target, master) -> value` of an `explicit-<i>.json` file.
+fn explicit_values(path: &Path) -> BTreeMap<(Vec<i64>, Vec<i64>), String> {
+    let file: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let mut out = BTreeMap::new();
+    for rule in file["rules"].as_array().unwrap() {
+        let target: Vec<i64> = serde_json::from_value(rule["target"].clone()).unwrap();
+        for term in rule["terms"].as_array().unwrap() {
+            let master: Vec<i64> = serde_json::from_value(term[0].clone()).unwrap();
+            out.insert(
+                (target.clone(), master),
+                term[1].as_str().unwrap().to_string(),
+            );
+        }
+    }
+    out
+}
+
+/// Every key of `sector` (bits over 9 slots) with total dots <= `dots`, numerator rank <= `rank` and
+/// lines + dots <= `r` (Kira's box).
+fn box_keys(sector: u32, r: i64, rank: i64, dots: i64) -> Vec<Vec<i64>> {
+    fn rec(
+        slot: usize,
+        sector: u32,
+        left: (i64, i64),
+        cur: &mut Vec<i64>,
+        out: &mut Vec<Vec<i64>>,
+    ) {
+        if slot == 9 {
+            out.push(cur.clone());
+            return;
+        }
+        if sector >> slot & 1 == 1 {
+            for extra in 0..=left.0 {
+                cur.push(1 + extra);
+                rec(slot + 1, sector, (left.0 - extra, left.1), cur, out);
+                cur.pop();
+            }
+        } else {
+            for extra in 0..=left.1 {
+                cur.push(-extra);
+                rec(slot + 1, sector, (left.0, left.1 - extra), cur, out);
+                cur.pop();
+            }
+        }
+    }
+    let lines = i64::from(sector.count_ones());
+    let mut out = Vec::new();
+    if lines <= r {
+        rec(
+            0,
+            sector,
+            (dots.min(r - lines), rank),
+            &mut Vec::new(),
+            &mut out,
+        );
+    }
+    out
+}
+
+/// `explicit_points`, and `explicit_seeds` equal to a Kira box over the corner-only box: the same masters and
+/// the same values at the explicit point as the plain Kira-box run (three-loop NO, mass z on line 0).
+#[test]
+fn explicit_seeds_of_a_box_reproduce_the_box() {
+    let base = |dir: &Path| {
+        json!({
+            "schema": "rustred.sector-box-reduce-spec.v1",
+            "family": format!("{FIXTURES}/p3l_no/family.toml"),
+            "out_dir": dir.join("out"),
+            "targets": [[1, 1, 1, 1, 1, 1, 1, 2, 0], [1, 1, 1, 1, 1, 1, 1, 1, -1]],
+            "router": "identity",
+            "lp_gate": false,
+            "modular_only": true,
+            "workers": 2,
+            "explicit_points": [{"values": {"d": "37/11", "z": "3/7"}}],
+        })
+    };
+    let dir = scratch("explicit-box");
+    let mut spec = base(&dir);
+    spec["seeding"] = json!({"kind": "kira-box", "r": 9, "s": 1, "d": 1});
+    let (code, report) = run(&dir, &spec);
+    assert_eq!(code, 0, "{report}");
+    let edir = scratch("explicit-seeds");
+    let mut seeds = Vec::new();
+    for sector in 1u32..256 {
+        seeds.extend(box_keys(sector, 9, 1, 1));
+    }
+    let mut spec = base(&edir);
+    spec["seeding"] = json!({"kind": "kira-box", "r": 8, "s": 0, "d": 0});
+    spec["explicit_seeds"] = json!(seeds);
+    let (code, ereport) = run(&edir, &spec);
+    assert_eq!(code, 0, "{ereport}");
+    assert_eq!(report["modular"]["masters"], ereport["modular"]["masters"]);
+    assert_eq!(report["modular"]["seeds"], ereport["modular"]["seeds"]);
+    assert!(
+        ereport["modular"]["explicit_seeds_skipped"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    let plain = explicit_values(&dir.join("out").join("explicit-0.json"));
+    assert!(!plain.is_empty());
+    assert_eq!(
+        plain,
+        explicit_values(&edir.join("out").join("explicit-0.json"))
+    );
+}
+
+/// `cut_symmetry`: on a cut the census router's representatives are kept, so every master of the cut
+/// reduction is a master of the uncut census reduction, with the same value at an explicit point.
+#[test]
+fn cut_symmetry_agrees_with_the_uncut_census_reduction() {
+    let base = |dir: &Path| {
+        json!({
+            "schema": "rustred.sector-box-reduce-spec.v1",
+            "family": format!("{FIXTURES}/p3l_no/family.toml"),
+            "out_dir": dir.join("out"),
+            "targets": [[1, 1, 1, 1, 1, 1, 1, 2, 0], [1, 1, 1, 1, 1, 1, 1, 1, -1]],
+            "router": "census-top",
+            "seeding": {"kind": "kira-box", "r": 9, "s": 1, "d": 1},
+            "lp_gate": false,
+            "modular_only": true,
+            "workers": 2,
+            "explicit_points": [{"values": {"d": "37/11", "z": "3/7"}}],
+        })
+    };
+    let dir = scratch("cut-sym-uncut");
+    let (code, report) = run(&dir, &base(&dir));
+    assert_eq!(code, 0, "{report}");
+    let uncut = explicit_values(&dir.join("out").join("explicit-0.json"));
+    let cdir = scratch("cut-sym-cut");
+    let mut spec = base(&cdir);
+    spec["cut_lines"] = json!([0, 4]);
+    spec["cut_symmetry"] = json!(true);
+    let (code, creport) = run(&cdir, &spec);
+    assert_eq!(code, 0, "{creport}");
+    let cut = explicit_values(&cdir.join("out").join("explicit-0.json"));
+    assert!(!cut.is_empty());
+    for (key, value) in &cut {
+        assert!(contains_cut(&key.1, &[0, 4]), "{key:?}");
+        assert_eq!(uncut.get(key), Some(value), "{key:?}");
+    }
+    // without cut_symmetry a census router on a cut is refused
+    let rdir = scratch("cut-sym-refused");
+    let mut spec = base(&rdir);
+    spec["cut_lines"] = json!([0, 4]);
+    let (code, _) = run(&rdir, &spec);
+    assert_eq!(code, 4);
+}
