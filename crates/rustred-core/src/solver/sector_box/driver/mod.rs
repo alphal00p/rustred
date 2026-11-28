@@ -409,6 +409,18 @@ impl<const N: usize> BoxLaportaSession<N> {
         })
     }
 
+    /// solve-t266: drop the modular system of the last round (U, L, row
+    /// provenance) once only materialisation follows: explicit points, the
+    /// lanes and the certificates read the selection, not the system, so the
+    /// explicit point no longer carries the elimination's memory. The session
+    /// is then materialise-only, as one decoded from a checkpoint (`extend`
+    /// and `plan` are refused). Statistics already reported are unchanged.
+    pub fn release_modular(&mut self) {
+        let field = self.modular.discovery.field().clone();
+        self.modular = GlobalDiscovery::new(self.order.clone(), field, self.options.elimination);
+        self.restored = true;
+    }
+
     /// Register `targets` and `preferred` as demand (routes onto
     /// representative sectors, preferred representatives, a reorder when the
     /// preferred set changes), as the start of [`Self::extend`] does.
@@ -1319,6 +1331,16 @@ impl<const N: usize> BoxLaportaSession<N> {
                     .map(integral_bits)
                     .filter(|bits| wanted.contains(bits))
                     .collect();
+                // solve-t266: growth (BoxOptions::kira_growth) enlarges a grown
+                // sector's own box; with kira_growth_inherit a subsector also
+                // takes the dot growth of its seeded supersectors' boxes.
+                let parents = if self.options.kira_growth > 0 && self.options.kira_growth_inherit {
+                    self.parents(level, boxes)
+                } else {
+                    BTreeMap::new()
+                };
+                let base_d = i16::from(d) + delta_d;
+                let base_r = i16::from(r) + delta_r;
                 Ok(level
                     .iter()
                     .map(|&bits| {
@@ -1329,12 +1351,19 @@ impl<const N: usize> BoxLaportaSession<N> {
                             Self::truncation_cap(truncate, lines_here as i16, 0)
                                 .map_or(s, |cap| s.min(cap))
                         };
+                        let (grow_d, grow_s) = self.growth.get(&bits).copied().unwrap_or((0, 0));
+                        let mut extra_d = i16::from(grow_d);
+                        for parent in parents.get(&bits).into_iter().flatten() {
+                            if let Some(parent_box) = boxes.get(parent).and_then(SeedRegion::hull) {
+                                extra_d = extra_d.max(parent_box.d - base_d);
+                            }
+                        }
                         (
                             bits,
                             SeedRegion::from_box(SeedBox {
-                                r: i16::from(r) + delta_r,
-                                s,
-                                d: i16::from(d) + delta_d,
+                                r: base_r + extra_d,
+                                s: s + i16::from(grow_s),
+                                d: base_d + extra_d,
                             }),
                         )
                     })

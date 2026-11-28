@@ -312,327 +312,17 @@ impl Compiled {
         system: &ExactSystem<N>,
         points: &[Vec<Zp>; K],
     ) -> Bunch<K> {
-        let field = &self.field;
-        let zero = [field.zero(); K];
-        let ncols = system.columns.len();
         let monomials = self.monomial_values(points);
-        let mut failures: [Option<LaneFailure>; K] = [None; K];
-        let mut accumulator = vec![zero; ncols];
-        let mut queued = vec![false; ncols];
-        let mut heap: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
-        let mut pivot_row = vec![NONE; ncols];
-        // solve-elim: dead-column pruning. A column that is neither the
-        // prescribed pivot of a selected row nor a master nor a target-route
-        // column is never substituted and never read back: its entries cannot
-        // reach a (target, master) value, so they are dropped at once instead
-        // of being carried through every U row (the non-pivot "boundary"
-        // integrals of a truncated box: ~800 per top-sector row at T266 L23).
-        // The independent reference probe keeps every column.
-        let mut live = vec![true; ncols];
-        if std::env::var_os("RUSTRED_SB_KERNEL_KEEP_DEAD").is_none() {
-            live.iter_mut().for_each(|flag| *flag = false);
-            for &column in &system.pivots {
-                live[column as usize] = true;
-            }
-            for &column in &system.masters {
-                live[column as usize] = true;
-            }
-            for route in &self.targets {
-                for (column, _) in route {
-                    live[*column as usize] = true;
-                }
-            }
-        }
-        let mut u_ptr: Vec<usize> = vec![0];
-        let mut u_col: Vec<u32> = Vec::new();
-        let mut u_val: Vec<[Zp; K]> = Vec::new();
-        // Forward elimination along the prescribed pivots.
-        for (row, entries) in self.rows.iter().enumerate() {
-            let expected = system.pivots[row];
-            for (column, entry) in entries {
-                let c = *column as usize;
-                if !live[c] {
-                    continue;
-                }
-                let value = self.evaluate(entry, &monomials, &mut failures);
-                let slot = &mut accumulator[c];
-                for lane in 0..K {
-                    field.add_assign(&mut slot[lane], &value[lane]);
-                }
-                if !queued[c] {
-                    queued[c] = true;
-                    heap.push(Reverse(*column));
-                }
-            }
-            let mut found = false;
-            if system.full {
-                // solve-elim: full-reduction step in acceptance order: every
-                // column with a pivot is substituted; the first column
-                // without one must be the prescribed pivot, later ones are
-                // the tail of the new U row.
-                let mut row_cols: Vec<u32> = Vec::new();
-                let mut row_vals: Vec<[Zp; K]> = Vec::new();
-                while let Some(Reverse(column)) = heap.pop() {
-                    let c = column as usize;
-                    queued[c] = false;
-                    let value = std::mem::replace(&mut accumulator[c], zero);
-                    if lanes_zero(field, &value) {
-                        continue;
-                    }
-                    let pivot = pivot_row[c];
-                    if pivot != NONE {
-                        let (start, end) = (u_ptr[pivot as usize], u_ptr[pivot as usize + 1]);
-                        for position in start + 1..end {
-                            let next = u_col[position] as usize;
-                            let u = &u_val[position];
-                            let slot = &mut accumulator[next];
-                            for lane in 0..K {
-                                field.sub_mul_assign(&mut slot[lane], &value[lane], &u[lane]);
-                            }
-                            if !queued[next] {
-                                queued[next] = true;
-                                heap.push(Reverse(next as u32));
-                            }
-                        }
-                    } else if found {
-                        row_cols.push(column);
-                        row_vals.push(value);
-                    } else if column == expected {
-                        found = true;
-                        row_cols.push(column);
-                        row_vals.push(value);
-                    } else {
-                        for lane in 0..K {
-                            if !field.is_zero(&value[lane]) {
-                                failures[lane].get_or_insert(LaneFailure::Structure);
-                            }
-                        }
-                    }
-                }
-                if found {
-                    let mut inverse = [field.one(); K];
-                    for lane in 0..K {
-                        match field.try_inv(&row_vals[0][lane]) {
-                            Some(value) => inverse[lane] = value,
-                            None => {
-                                failures[lane].get_or_insert(LaneFailure::Pivot);
-                            }
-                        }
-                    }
-                    u_col.push(row_cols[0]);
-                    u_val.push([field.one(); K]);
-                    for (column, value) in row_cols.iter().zip(&row_vals).skip(1) {
-                        u_col.push(*column);
-                        u_val.push(std::array::from_fn(|lane| {
-                            field.mul(&value[lane], &inverse[lane])
-                        }));
-                    }
-                    u_ptr.push(u_col.len());
-                    pivot_row[expected as usize] = (u_ptr.len() - 2) as u32;
-                }
-            }
-            while !system.full {
-                let Some(Reverse(column)) = heap.pop() else {
-                    break;
-                };
-                let c = column as usize;
-                queued[c] = false;
-                let value = std::mem::replace(&mut accumulator[c], zero);
-                if lanes_zero(field, &value) {
-                    continue;
-                }
-                let pivot = pivot_row[c];
-                if pivot != NONE {
-                    let (start, end) = (u_ptr[pivot as usize], u_ptr[pivot as usize + 1]);
-                    for position in start + 1..end {
-                        let next = u_col[position] as usize;
-                        let u = &u_val[position];
-                        let slot = &mut accumulator[next];
-                        for lane in 0..K {
-                            field.sub_mul_assign(&mut slot[lane], &value[lane], &u[lane]);
-                        }
-                        if !queued[next] {
-                            queued[next] = true;
-                            heap.push(Reverse(next as u32));
-                        }
-                    }
-                } else if column == expected {
-                    let mut inverse = [field.one(); K];
-                    for lane in 0..K {
-                        match field.try_inv(&value[lane]) {
-                            Some(value) => inverse[lane] = value,
-                            None => {
-                                failures[lane].get_or_insert(LaneFailure::Pivot);
-                            }
-                        }
-                    }
-                    u_col.push(column);
-                    u_val.push([field.one(); K]);
-                    while let Some(Reverse(next)) = heap.pop() {
-                        let n = next as usize;
-                        queued[n] = false;
-                        let value = std::mem::replace(&mut accumulator[n], zero);
-                        if lanes_zero(field, &value) {
-                            continue;
-                        }
-                        u_col.push(next);
-                        u_val.push(std::array::from_fn(|lane| {
-                            field.mul(&value[lane], &inverse[lane])
-                        }));
-                    }
-                    u_ptr.push(u_col.len());
-                    pivot_row[c] = (u_ptr.len() - 2) as u32;
-                    found = true;
-                    break;
-                } else {
-                    // Nonzero left of the prescribed pivot: these lanes
-                    // specialise to another pivot structure.
-                    for lane in 0..K {
-                        if !field.is_zero(&value[lane]) {
-                            failures[lane].get_or_insert(LaneFailure::Structure);
-                        }
-                    }
-                }
-            }
-            if !found {
-                // The prescribed pivot vanished in every lane.
-                for failure in failures.iter_mut() {
-                    failure.get_or_insert(LaneFailure::Pivot);
-                }
-                return Bunch {
-                    failures,
-                    values: Vec::new(),
-                };
-            }
-        }
-        // Back substitution restricted to the closure of the targets.
-        let mut seen = vec![false; ncols];
-        let mut stack: Vec<u32> = Vec::new();
-        for route in &self.targets {
-            for (column, _) in route {
-                if !seen[*column as usize] {
-                    seen[*column as usize] = true;
-                    stack.push(*column);
-                }
-            }
-        }
-        let mut closure_pivots: Vec<u32> = Vec::new();
-        let mut candidates: Vec<u32> = Vec::new();
-        while let Some(column) = stack.pop() {
-            let pivot = pivot_row[column as usize];
-            if pivot == NONE {
-                candidates.push(column);
-                continue;
-            }
-            closure_pivots.push(column);
-            let (start, end) = (u_ptr[pivot as usize], u_ptr[pivot as usize + 1]);
-            for &next in &u_col[start + 1..end] {
-                if !seen[next as usize] {
-                    seen[next as usize] = true;
-                    stack.push(next);
-                }
-            }
-        }
-        candidates.sort_unstable();
-        closure_pivots.sort_unstable();
-        let mut candidate_slot = vec![NONE; ncols];
-        for (slot, &column) in candidates.iter().enumerate() {
-            candidate_slot[column as usize] = slot as u32;
-        }
-        let mut reduced_slot = vec![NONE; ncols];
-        let mut reduced: Vec<Vec<(u32, [Zp; K])>> = Vec::with_capacity(closure_pivots.len());
-        let mut dense = vec![zero; candidates.len()];
-        let mut touched_flag = vec![false; candidates.len()];
-        let mut touched: Vec<u32> = Vec::new();
-        for &column in closure_pivots.iter().rev() {
-            let pivot = pivot_row[column as usize] as usize;
-            for position in u_ptr[pivot] + 1..u_ptr[pivot + 1] {
-                let next = u_col[position] as usize;
-                let u = &u_val[position];
-                let slot = candidate_slot[next];
-                if slot != NONE {
-                    let target = &mut dense[slot as usize];
-                    for lane in 0..K {
-                        field.sub_assign(&mut target[lane], &u[lane]);
-                    }
-                    if !touched_flag[slot as usize] {
-                        touched_flag[slot as usize] = true;
-                        touched.push(slot);
-                    }
-                } else {
-                    let tail = reduced_slot[next];
-                    debug_assert!(tail != NONE, "closure pivots are reduced easiest first");
-                    for (candidate, weight) in &reduced[tail as usize] {
-                        let target = &mut dense[*candidate as usize];
-                        for lane in 0..K {
-                            field.sub_mul_assign(&mut target[lane], &u[lane], &weight[lane]);
-                        }
-                        if !touched_flag[*candidate as usize] {
-                            touched_flag[*candidate as usize] = true;
-                            touched.push(*candidate);
-                        }
-                    }
-                }
-            }
-            touched.sort_unstable();
-            let mut row = Vec::with_capacity(touched.len());
-            for &slot in &touched {
-                touched_flag[slot as usize] = false;
-                let value = std::mem::replace(&mut dense[slot as usize], zero);
-                if !lanes_zero(field, &value) {
-                    row.push((slot, value));
-                }
-            }
-            touched.clear();
-            reduced_slot[column as usize] = reduced.len() as u32;
-            reduced.push(row);
-        }
-        // Targets over the masters.
-        let masters = &system.masters;
-        let mut master_position = vec![NONE; candidates.len()];
-        for (slot, column) in candidates.iter().enumerate() {
-            if let Ok(position) = masters.binary_search(column) {
-                master_position[slot] = position as u32;
-            }
-        }
-        let mut values = vec![zero; self.targets.len() * masters.len()];
-        let mut stray = [false; K];
-        let one = [field.one(); K];
-        for (target, route) in self.targets.iter().enumerate() {
-            let base = target * masters.len();
-            for (column, entry) in route {
-                let factor = self.evaluate(entry, &monomials, &mut failures);
-                let c = *column as usize;
-                let terms: Vec<(u32, &[Zp; K])> = if candidate_slot[c] != NONE {
-                    vec![(candidate_slot[c], &one)]
-                } else {
-                    reduced[reduced_slot[c] as usize]
-                        .iter()
-                        .map(|(slot, weight)| (*slot, weight))
-                        .collect()
-                };
-                for (slot, weight) in terms {
-                    let position = master_position[slot as usize];
-                    if position == NONE {
-                        for lane in 0..K {
-                            if !field.is_zero(&weight[lane]) && !field.is_zero(&factor[lane]) {
-                                stray[lane] = true;
-                            }
-                        }
-                        continue;
-                    }
-                    let out = &mut values[base + position as usize];
-                    for lane in 0..K {
-                        field.add_mul_assign(&mut out[lane], &factor[lane], &weight[lane]);
-                    }
-                }
-            }
-        }
-        for lane in 0..K {
-            if stray[lane] {
-                failures[lane].get_or_insert(LaneFailure::Master);
-            }
-        }
+        let shape = KernelShape {
+            ncols: system.columns.len(),
+            pivots: &system.pivots,
+            masters: &system.masters,
+            full: system.full,
+        };
+        let (failures, values) =
+            kernel::<K, CompiledEntry>(&self.field, &shape, &self.rows, &self.targets, |entry, failures| {
+                self.evaluate(entry, &monomials, failures)
+            });
         Bunch { failures, values }
     }
 
@@ -667,6 +357,365 @@ impl Compiled {
             }
         }
         out
+    }
+}
+
+/// solve-t266: the shape of a kernel system: column count, the prescribed
+/// pivot column of every row, the master columns (ascending) and the step.
+pub(crate) struct KernelShape<'a> {
+    pub ncols: usize,
+    pub pivots: &'a [u32],
+    pub masters: &'a [u32],
+    pub full: bool,
+}
+
+/// The bunch kernel (forward elimination along the prescribed pivots, back
+/// substitution restricted to the closure of the targets, `(target, master)`
+/// values), generic in the row entry: `eval` gives an entry's values in the
+/// `K` lanes. Returns the lane failures and the row-major `targets x masters`
+/// values (empty when every lane lost a prescribed pivot).
+/// solve-t266: factored out of [`Compiled::probe`] so that the explicit point
+/// can run it on rows built modulo the prime at the point
+/// ([`zp_kernel`]) instead of compiled exact rows.
+fn kernel<const K: usize, E>(
+    field: &Zp64,
+    shape: &KernelShape<'_>,
+    rows: &[Vec<(u32, E)>],
+    targets: &[Vec<(u32, E)>],
+    mut eval: impl FnMut(&E, &mut [Option<LaneFailure>; K]) -> [Zp; K],
+) -> ([Option<LaneFailure>; K], Vec<[Zp; K]>) {
+    let zero = [field.zero(); K];
+    let ncols = shape.ncols;
+    let mut failures: [Option<LaneFailure>; K] = [None; K];
+    let mut accumulator = vec![zero; ncols];
+    let mut queued = vec![false; ncols];
+    let mut heap: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
+    let mut pivot_row = vec![NONE; ncols];
+    // solve-elim: dead-column pruning. A column that is neither the
+    // prescribed pivot of a selected row nor a master nor a target-route
+    // column is never substituted and never read back: its entries cannot
+    // reach a (target, master) value, so they are dropped at once instead
+    // of being carried through every U row (the non-pivot "boundary"
+    // integrals of a truncated box: ~800 per top-sector row at T266 L23).
+    // The independent reference probe keeps every column.
+    let mut live = vec![true; ncols];
+    if std::env::var_os("RUSTRED_SB_KERNEL_KEEP_DEAD").is_none() {
+        live.iter_mut().for_each(|flag| *flag = false);
+        for &column in shape.pivots {
+            live[column as usize] = true;
+        }
+        for &column in shape.masters {
+            live[column as usize] = true;
+        }
+        for route in targets {
+            for (column, _) in route {
+                live[*column as usize] = true;
+            }
+        }
+    }
+    let mut u_ptr: Vec<usize> = vec![0];
+    let mut u_col: Vec<u32> = Vec::new();
+    let mut u_val: Vec<[Zp; K]> = Vec::new();
+    // Forward elimination along the prescribed pivots.
+    for (row, entries) in rows.iter().enumerate() {
+        let expected = shape.pivots[row];
+        for (column, entry) in entries {
+            let c = *column as usize;
+            if !live[c] {
+                continue;
+            }
+            let value = eval(entry, &mut failures);
+            let slot = &mut accumulator[c];
+            for lane in 0..K {
+                field.add_assign(&mut slot[lane], &value[lane]);
+            }
+            if !queued[c] {
+                queued[c] = true;
+                heap.push(Reverse(*column));
+            }
+        }
+        let mut found = false;
+        if shape.full {
+            // solve-elim: full-reduction step in acceptance order: every
+            // column with a pivot is substituted; the first column
+            // without one must be the prescribed pivot, later ones are
+            // the tail of the new U row.
+            let mut row_cols: Vec<u32> = Vec::new();
+            let mut row_vals: Vec<[Zp; K]> = Vec::new();
+            while let Some(Reverse(column)) = heap.pop() {
+                let c = column as usize;
+                queued[c] = false;
+                let value = std::mem::replace(&mut accumulator[c], zero);
+                if lanes_zero(field, &value) {
+                    continue;
+                }
+                let pivot = pivot_row[c];
+                if pivot != NONE {
+                    let (start, end) = (u_ptr[pivot as usize], u_ptr[pivot as usize + 1]);
+                    for position in start + 1..end {
+                        let next = u_col[position] as usize;
+                        let u = &u_val[position];
+                        let slot = &mut accumulator[next];
+                        for lane in 0..K {
+                            field.sub_mul_assign(&mut slot[lane], &value[lane], &u[lane]);
+                        }
+                        if !queued[next] {
+                            queued[next] = true;
+                            heap.push(Reverse(next as u32));
+                        }
+                    }
+                } else if found {
+                    row_cols.push(column);
+                    row_vals.push(value);
+                } else if column == expected {
+                    found = true;
+                    row_cols.push(column);
+                    row_vals.push(value);
+                } else {
+                    for lane in 0..K {
+                        if !field.is_zero(&value[lane]) {
+                            failures[lane].get_or_insert(LaneFailure::Structure);
+                        }
+                    }
+                }
+            }
+            if found {
+                let mut inverse = [field.one(); K];
+                for lane in 0..K {
+                    match field.try_inv(&row_vals[0][lane]) {
+                        Some(value) => inverse[lane] = value,
+                        None => {
+                            failures[lane].get_or_insert(LaneFailure::Pivot);
+                        }
+                    }
+                }
+                u_col.push(row_cols[0]);
+                u_val.push([field.one(); K]);
+                for (column, value) in row_cols.iter().zip(&row_vals).skip(1) {
+                    u_col.push(*column);
+                    u_val.push(std::array::from_fn(|lane| {
+                        field.mul(&value[lane], &inverse[lane])
+                    }));
+                }
+                u_ptr.push(u_col.len());
+                pivot_row[expected as usize] = (u_ptr.len() - 2) as u32;
+            }
+        }
+        while !shape.full {
+            let Some(Reverse(column)) = heap.pop() else {
+                break;
+            };
+            let c = column as usize;
+            queued[c] = false;
+            let value = std::mem::replace(&mut accumulator[c], zero);
+            if lanes_zero(field, &value) {
+                continue;
+            }
+            let pivot = pivot_row[c];
+            if pivot != NONE {
+                let (start, end) = (u_ptr[pivot as usize], u_ptr[pivot as usize + 1]);
+                for position in start + 1..end {
+                    let next = u_col[position] as usize;
+                    let u = &u_val[position];
+                    let slot = &mut accumulator[next];
+                    for lane in 0..K {
+                        field.sub_mul_assign(&mut slot[lane], &value[lane], &u[lane]);
+                    }
+                    if !queued[next] {
+                        queued[next] = true;
+                        heap.push(Reverse(next as u32));
+                    }
+                }
+            } else if column == expected {
+                let mut inverse = [field.one(); K];
+                for lane in 0..K {
+                    match field.try_inv(&value[lane]) {
+                        Some(value) => inverse[lane] = value,
+                        None => {
+                            failures[lane].get_or_insert(LaneFailure::Pivot);
+                        }
+                    }
+                }
+                u_col.push(column);
+                u_val.push([field.one(); K]);
+                while let Some(Reverse(next)) = heap.pop() {
+                    let n = next as usize;
+                    queued[n] = false;
+                    let value = std::mem::replace(&mut accumulator[n], zero);
+                    if lanes_zero(field, &value) {
+                        continue;
+                    }
+                    u_col.push(next);
+                    u_val.push(std::array::from_fn(|lane| {
+                        field.mul(&value[lane], &inverse[lane])
+                    }));
+                }
+                u_ptr.push(u_col.len());
+                pivot_row[c] = (u_ptr.len() - 2) as u32;
+                found = true;
+                break;
+            } else {
+                // Nonzero left of the prescribed pivot: these lanes
+                // specialise to another pivot structure.
+                for lane in 0..K {
+                    if !field.is_zero(&value[lane]) {
+                        failures[lane].get_or_insert(LaneFailure::Structure);
+                    }
+                }
+            }
+        }
+        if !found {
+            // The prescribed pivot vanished in every lane.
+            for failure in failures.iter_mut() {
+                failure.get_or_insert(LaneFailure::Pivot);
+            }
+            return (failures, Vec::new());
+        }
+    }
+    // Back substitution restricted to the closure of the targets.
+    let mut seen = vec![false; ncols];
+    let mut stack: Vec<u32> = Vec::new();
+    for route in targets {
+        for (column, _) in route {
+            if !seen[*column as usize] {
+                seen[*column as usize] = true;
+                stack.push(*column);
+            }
+        }
+    }
+    let mut closure_pivots: Vec<u32> = Vec::new();
+    let mut candidates: Vec<u32> = Vec::new();
+    while let Some(column) = stack.pop() {
+        let pivot = pivot_row[column as usize];
+        if pivot == NONE {
+            candidates.push(column);
+            continue;
+        }
+        closure_pivots.push(column);
+        let (start, end) = (u_ptr[pivot as usize], u_ptr[pivot as usize + 1]);
+        for &next in &u_col[start + 1..end] {
+            if !seen[next as usize] {
+                seen[next as usize] = true;
+                stack.push(next);
+            }
+        }
+    }
+    candidates.sort_unstable();
+    closure_pivots.sort_unstable();
+    let mut candidate_slot = vec![NONE; ncols];
+    for (slot, &column) in candidates.iter().enumerate() {
+        candidate_slot[column as usize] = slot as u32;
+    }
+    let mut reduced_slot = vec![NONE; ncols];
+    let mut reduced: Vec<Vec<(u32, [Zp; K])>> = Vec::with_capacity(closure_pivots.len());
+    let mut dense = vec![zero; candidates.len()];
+    let mut touched_flag = vec![false; candidates.len()];
+    let mut touched: Vec<u32> = Vec::new();
+    for &column in closure_pivots.iter().rev() {
+        let pivot = pivot_row[column as usize] as usize;
+        for position in u_ptr[pivot] + 1..u_ptr[pivot + 1] {
+            let next = u_col[position] as usize;
+            let u = &u_val[position];
+            let slot = candidate_slot[next];
+            if slot != NONE {
+                let target = &mut dense[slot as usize];
+                for lane in 0..K {
+                    field.sub_assign(&mut target[lane], &u[lane]);
+                }
+                if !touched_flag[slot as usize] {
+                    touched_flag[slot as usize] = true;
+                    touched.push(slot);
+                }
+            } else {
+                let tail = reduced_slot[next];
+                debug_assert!(tail != NONE, "closure pivots are reduced easiest first");
+                for (candidate, weight) in &reduced[tail as usize] {
+                    let target = &mut dense[*candidate as usize];
+                    for lane in 0..K {
+                        field.sub_mul_assign(&mut target[lane], &u[lane], &weight[lane]);
+                    }
+                    if !touched_flag[*candidate as usize] {
+                        touched_flag[*candidate as usize] = true;
+                        touched.push(*candidate);
+                    }
+                }
+            }
+        }
+        touched.sort_unstable();
+        let mut row = Vec::with_capacity(touched.len());
+        for &slot in &touched {
+            touched_flag[slot as usize] = false;
+            let value = std::mem::replace(&mut dense[slot as usize], zero);
+            if !lanes_zero(field, &value) {
+                row.push((slot, value));
+            }
+        }
+        touched.clear();
+        reduced_slot[column as usize] = reduced.len() as u32;
+        reduced.push(row);
+    }
+    // Targets over the masters.
+    let masters = shape.masters;
+    let mut master_position = vec![NONE; candidates.len()];
+    for (slot, column) in candidates.iter().enumerate() {
+        if let Ok(position) = masters.binary_search(column) {
+            master_position[slot] = position as u32;
+        }
+    }
+    let mut values = vec![zero; targets.len() * masters.len()];
+    let mut stray = [false; K];
+    let one = [field.one(); K];
+    for (target, route) in targets.iter().enumerate() {
+        let base = target * masters.len();
+        for (column, entry) in route {
+            let factor = eval(entry, &mut failures);
+            let c = *column as usize;
+            let terms: Vec<(u32, &[Zp; K])> = if candidate_slot[c] != NONE {
+                vec![(candidate_slot[c], &one)]
+            } else {
+                reduced[reduced_slot[c] as usize]
+                    .iter()
+                    .map(|(slot, weight)| (*slot, weight))
+                    .collect()
+            };
+            for (slot, weight) in terms {
+                let position = master_position[slot as usize];
+                if position == NONE {
+                    for lane in 0..K {
+                        if !field.is_zero(&weight[lane]) && !field.is_zero(&factor[lane]) {
+                            stray[lane] = true;
+                        }
+                    }
+                    continue;
+                }
+                let out = &mut values[base + position as usize];
+                for lane in 0..K {
+                    field.add_mul_assign(&mut out[lane], &factor[lane], &weight[lane]);
+                }
+            }
+        }
+    }
+    for lane in 0..K {
+        if stray[lane] {
+            failures[lane].get_or_insert(LaneFailure::Master);
+        }
+    }
+    (failures, values)
+}
+
+/// solve-t266: the kernel at one point on rows whose entries are already
+/// values modulo the prime (the explicit point's rows from the Zp row
+/// factory at that point): `targets x masters` values, or the failure.
+pub(crate) fn zp_kernel(
+    field: &Zp64,
+    shape: &KernelShape<'_>,
+    rows: &[Vec<(u32, Zp)>],
+    targets: &[Vec<(u32, Zp)>],
+) -> Result<Vec<Zp>, LaneFailure> {
+    let (failures, values) = kernel::<1, Zp>(field, shape, rows, targets, |value, _| [*value]);
+    match failures[0] {
+        Some(failure) => Err(failure),
+        None => Ok(values.into_iter().map(|[value]| value).collect()),
     }
 }
 
@@ -714,21 +763,51 @@ pub(crate) fn reference_probe<const N: usize>(
         .iter()
         .map(|&column| system.columns[column as usize])
         .collect();
+    let masters: Vec<Integral<N>> = system
+        .masters
+        .iter()
+        .map(|&column| system.columns[column as usize])
+        .collect();
+    let mut routes: Vec<Vec<(Integral<N>, Zp)>> = Vec::with_capacity(request.routes.len());
+    for route in &request.routes {
+        let mut terms = Vec::with_capacity(route.len());
+        for (column, coefficient) in route {
+            terms.push((system.columns[*column as usize], evaluate(coefficient)?));
+        }
+        routes.push(terms);
+    }
+    reference_values(&system.order, system.full, field, &rows, &expected, &masters, &routes)
+}
+
+/// solve-t266: the reference elimination on rows given as values modulo the
+/// prime (Symbolica's sparse row reducer WITH pivot search; the replay guard
+/// only compares the pivot it finds): `routes` are the targets' images on
+/// system integrals, `masters` in column order. Returns `targets x masters`
+/// values, or the failure.
+pub(crate) fn reference_values<const N: usize>(
+    order: &Arc<super::order::BoxOrder<N>>,
+    full: bool,
+    field: &Zp64,
+    rows: &[Vec<Term<N, Zp>>],
+    expected: &[Integral<N>],
+    masters: &[Integral<N>],
+    routes: &[Vec<(Integral<N>, Zp)>],
+) -> Result<Vec<Zp>, LaneFailure> {
     // An independent elimination WITH pivot search (Symbolica's reducer; the
     // replay guard only compares the pivot it finds): the lead-only step for
     // a pivot-ordered selection, the full step for an acceptance-ordered one
     // (solve-elim: the lead-only step over a long full-session selection costs
     // what the profile measured for lead-only).
-    let replay = if system.full {
-        Replay::new_full(system.order.clone(), field.clone(), &rows, &expected)
+    let replay = if full {
+        Replay::new_full(order.clone(), field.clone(), rows, expected)
     } else {
-        Replay::new(system.order.clone(), field.clone(), &rows, &expected)
+        Replay::new(order.clone(), field.clone(), rows, expected)
     }
     .map_err(|_| LaneFailure::Pivot)?;
     let mut demand = Vec::new();
-    for route in &request.routes {
-        for (column, _) in route {
-            if let Some(index) = replay.column_index(&system.columns[*column as usize]) {
+    for route in routes {
+        for (integral, _) in route {
+            if let Some(index) = replay.column_index(integral) {
                 demand.push(index);
             }
         }
@@ -741,33 +820,26 @@ pub(crate) fn reference_probe<const N: usize>(
     for (index, &column) in demand.iter().enumerate() {
         by_column.insert(replay.column(column), &reduced[index]);
     }
-    let masters: Vec<Integral<N>> = system
-        .masters
-        .iter()
-        .map(|&column| system.columns[column as usize])
-        .collect();
-    let mut values = vec![field.zero(); request.routes.len() * masters.len()];
-    for (target, route) in request.routes.iter().enumerate() {
-        for (column, coefficient) in route {
-            let factor = evaluate(coefficient)?;
-            let integral = system.columns[*column as usize];
-            let terms: Vec<(Integral<N>, Zp)> = match by_column.get(&integral) {
+    let mut values = vec![field.zero(); routes.len() * masters.len()];
+    for (target, route) in routes.iter().enumerate() {
+        for (integral, factor) in route {
+            let terms: Vec<(Integral<N>, Zp)> = match by_column.get(integral) {
                 Some(row) => row
                     .iter()
                     .map(|(candidate, weight)| (replay.column(*candidate), *weight))
                     .collect(),
                 // In no selected row: a master by itself.
-                None => vec![(integral, field.one())],
+                None => vec![(*integral, field.one())],
             };
             for (integral, weight) in terms {
-                if field.is_zero(&weight) || field.is_zero(&factor) {
+                if field.is_zero(&weight) || field.is_zero(factor) {
                     continue;
                 }
                 let position = masters
-                    .binary_search_by(|master| system.order.compare(master, &integral))
+                    .binary_search_by(|master| order.compare(master, &integral))
                     .map_err(|_| LaneFailure::Master)?;
                 let out = &mut values[target * masters.len() + position];
-                field.add_mul_assign(out, &factor, &weight);
+                field.add_mul_assign(out, factor, &weight);
             }
         }
     }

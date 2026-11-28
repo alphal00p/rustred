@@ -212,7 +212,7 @@ impl<const N: usize> BoxLaportaSession<N> {
     /// For every sector of one level, the seeded sectors with more lines
     /// that pass their regions down to it: those containing it, and those
     /// containing a routed sector of its class with the same lines.
-    fn parents(&self, level: &[u64], boxes: &BTreeMap<u64, SeedRegion>) -> BTreeMap<u64, Vec<u64>> {
+    pub(super) fn parents(&self, level: &[u64], boxes: &BTreeMap<u64, SeedRegion>) -> BTreeMap<u64, Vec<u64>> {
         let Some(&first) = level.first() else {
             return BTreeMap::new();
         };

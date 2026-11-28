@@ -302,6 +302,29 @@ pub struct SectorBoxReduceSpec {
     /// expanded in every row ([`BoxOptions::route_rows`]). Same masters and values.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub route_rows: bool,
+    /// solve-t266: with kira-box growth (`max_growth > 0`), a grown sector's dots pass down to its subsectors
+    /// ([`BoxOptions::kira_growth_inherit`]). Default off: the growth stays in the grown sector's own box.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub growth_inherit: bool,
+    /// solve-t266: demand seeding grows only the sectors above their expected (or LP) count
+    /// ([`BoxOptions::growth_excess_only`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub growth_excess_only: bool,
+    /// solve-t266: how explicit points build the selected rows: `"zp"` (default; rows built modulo the prime at the
+    /// point by the modular pass's row factory, [`BoxLaportaSession::probe_explicit_zp`]) or `"exact"` (exact rows over
+    /// Q(params) compiled at the point, [`BoxLaportaSession::probe_explicit`]: also checks the row instantiation, at the
+    /// memory of the exact system). The values do not depend on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_rows: Option<String>,
+    /// solve-t266: with `explicit_rows = "zp"`, eliminate the rows a second time with the independent reference
+    /// elimination (Symbolica's reducer with pivot search) and refuse a disagreement. Default true; false skips it
+    /// (the bunch kernel's own guards stay: prescribed pivots, structure, masters).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explicit_reference: Option<bool>,
+    /// solve-t266: drop the modular system (U, L) before the explicit points when nothing else needs it (no
+    /// finite-field lane follows, i.e. `modular_only`). Default true; the values do not depend on it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_modular: Option<bool>,
 }
 
 /// One explicit sample point: an odd prime below 2^63 (default 2^61 - 1) and every parameter's value
@@ -331,7 +354,15 @@ pub enum SeedingSpec {
         r: u8,
         s: u8,
         d: u8,
+        /// solve-t266: growth steps per sector above its expected count
+        /// ([`BoxOptions::kira_growth`]); 0 (default): final boxes.
+        #[serde(default, skip_serializing_if = "is_zero_u8")]
+        max_growth: u8,
     },
+}
+
+fn is_zero_u8(value: &u8) -> bool {
+    *value == 0
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
@@ -448,8 +479,20 @@ fn box_options(
             extra_s,
             max_growth,
         },
-        SeedingSpec::KiraBox { r, s, d } => Seeding::KiraBox { r, s, d },
+        SeedingSpec::KiraBox { r, s, d, .. } => Seeding::KiraBox { r, s, d },
     };
+    let kira_growth = match spec.seeding {
+        Some(SeedingSpec::KiraBox { max_growth, .. }) => max_growth,
+        _ => 0,
+    };
+    if spec.growth_inherit && kira_growth == 0 {
+        return Err(AppError::input("growth_inherit applies to kira-box seeding with max_growth > 0"));
+    }
+    if spec.growth_excess_only && !matches!(spec.seeding, Some(SeedingSpec::Demand { .. })) {
+        return Err(AppError::input(
+            "growth_excess_only applies to demand seeding (kira-box growth always uses the excess rule)",
+        ));
+    }
     let master_check = match spec.master_check.as_deref() {
         None | Some("report") => MasterCheckMode::Report,
         Some("grow") => MasterCheckMode::Grow,
@@ -516,6 +559,9 @@ fn box_options(
         growth_budget_seeds: spec.growth_budget_seeds,
         elimination,
         route_rows: spec.route_rows,
+        kira_growth,
+        kira_growth_inherit: spec.growth_inherit,
+        growth_excess_only: spec.growth_excess_only,
         ..Default::default()
     })
 }
@@ -1752,6 +1798,26 @@ fn run_phases<const N: usize>(
     out.set("zero_targets", json!(zero_by_region));
     out.set("modular", modular);
     if !spec.explicit_points.is_empty() {
+        let zp_rows = match spec.explicit_rows.as_deref() {
+            None | Some("zp") => true,
+            Some("exact") => false,
+            Some(other) => {
+                return Err(AppError::input(format!("unknown explicit_rows {other:?} (zp, exact)")));
+            }
+        };
+        let reference = spec.explicit_reference.unwrap_or(true);
+        if !zp_rows && !reference {
+            return Err(AppError::input(
+                "explicit_reference = false applies to explicit_rows = \"zp\" (the exact path always runs the reference)",
+            ));
+        }
+        if spec.modular_only && spec.release_modular.unwrap_or(true) {
+            let clock = Instant::now();
+            session.release_modular();
+            out.set("released_modular_seconds", json!(clock.elapsed().as_secs_f64()));
+        }
+        out.set("explicit_rows", json!(if zp_rows { "zp" } else { "exact" }));
+        out.set("explicit_reference", json!(reference));
         let mut summaries = Vec::new();
         for (i, point) in spec.explicit_points.iter().enumerate() {
             let clock = Instant::now();
@@ -1763,9 +1829,12 @@ fn run_phases<const N: usize>(
                 prime: point.prime.unwrap_or(DEFAULT_PRIME),
                 point: values,
             };
-            let table = session
-                .probe_explicit(&final_targets, &sample)
-                .map_err(engine("explicit point"))?;
+            let table = if zp_rows {
+                session.probe_explicit_zp(&final_targets, &sample, reference)
+            } else {
+                session.probe_explicit(&final_targets, &sample)
+            }
+            .map_err(engine("explicit point"))?;
             let rules: Vec<Value> = table
                 .targets
                 .iter()

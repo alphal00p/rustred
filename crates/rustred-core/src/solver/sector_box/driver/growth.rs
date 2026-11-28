@@ -1,8 +1,10 @@
 //! Growth between seeding rounds of [`BoxLaportaSession::extend`], and the
 //! master check that drives it.
 //!
-//! With Kira boxes ([`Seeding::KiraBox`]) the seeded boxes are final: no
-//! sector grows and `extend` stops after one round. Demand and staircase
+//! With Kira boxes ([`Seeding::KiraBox`]) the seeded boxes are final (no
+//! sector grows, `extend` stops after one round) unless
+//! `BoxOptions::kira_growth` is set (solve-t266: growth of the sectors above
+//! their count, [`BoxLaportaSession::grow_excess`]). Demand and staircase
 //! seeding grow from the masters found (Kira 3's tuning recipe,
 //! arXiv:2505.20197 §3.1.2); the master check is the analogue of Kira 3
 //! `check_masters` (arXiv:2505.20197 §3.6).
@@ -26,7 +28,11 @@ impl<const N: usize> BoxLaportaSession<N> {
         reports: &[SectorReport],
     ) -> Result<Vec<u64>, SolverError> {
         match self.options.seeding {
-            Seeding::KiraBox { .. } => Ok(Vec::new()),
+            Seeding::KiraBox { .. } if self.options.kira_growth == 0 => Ok(Vec::new()),
+            Seeding::KiraBox { .. } => {
+                let check = self.master_check(masters);
+                self.grow_excess(masters, reports, &check, self.options.kira_growth)
+            }
             Seeding::Demand { max_growth, .. } => {
                 let check = self.master_check(masters);
                 self.grow(masters, reports, &check, max_growth)
@@ -103,6 +109,9 @@ impl<const N: usize> BoxLaportaSession<N> {
         check: &MasterCheckReport<N>,
         max_growth: u8,
     ) -> Result<Vec<u64>, SolverError> {
+        if self.options.growth_excess_only {
+            return self.grow_excess(masters, reports, check, max_growth);
+        }
         let mut wanted: BTreeMap<u64, (bool, bool)> = BTreeMap::new();
         for master in masters {
             let bits = integral_bits(master);
@@ -148,6 +157,83 @@ impl<const N: usize> BoxLaportaSession<N> {
                 entry.1 += 1;
             }
             grown.push(bits);
+        }
+        Ok(grown)
+    }
+
+    /// solve-t266: growth of the sectors above their count only (Kira-box
+    /// growth, and demand growth with `growth_excess_only`). A class is above
+    /// its count when it has more masters than its expected count (else than
+    /// its Lee-Pomeransky count). Such a class grows by one dot (and `r`)
+    /// when one of its masters lies on the dot limit of its box, by one
+    /// numerator when one lies on the numerator limit, and in both directions
+    /// when all its masters lie inside the box; a class that has used
+    /// `max_growth` steps does not grow. Returns the grown sectors (empty:
+    /// converged or exhausted).
+    pub(super) fn grow_excess(
+        &mut self,
+        masters: &[[i16; N]],
+        reports: &[SectorReport],
+        check: &MasterCheckReport<N>,
+        max_growth: u8,
+    ) -> Result<Vec<u64>, SolverError> {
+        let mut excess: BTreeSet<u64> = check.excess.iter().map(|&(class, _, _)| u64::from(class)).collect();
+        for report in reports {
+            let expected = self
+                .options
+                .expected_counts
+                .as_ref()
+                .and_then(|counts| counts.get(&u64::from(report.id)).copied());
+            if expected.is_none()
+                && let Some(lp) = report.lp
+                && report.masters > lp
+            {
+                excess.insert(u64::from(report.id));
+            }
+        }
+        let mut wanted: BTreeMap<u64, (bool, bool)> = BTreeMap::new();
+        for master in masters {
+            let bits = integral_bits(master);
+            if !excess.contains(&bits) {
+                continue;
+            }
+            let (lines, dots, numerators) = box_coordinates(master);
+            let entry = wanted.entry(bits).or_default();
+            let on_dots = match self.boxes.get(&bits) {
+                Some(region) => !region.contains(lines, dots + 1, numerators),
+                None => true,
+            };
+            let on_s = numerators > 0
+                && self
+                    .boxes
+                    .get(&bits)
+                    .is_none_or(|region| !region.contains(lines, dots, numerators + 1));
+            entry.0 |= on_dots;
+            entry.1 |= on_s;
+        }
+        let mut grown = Vec::new();
+        for (bits, (mut dots, mut s)) in wanted {
+            if !dots && !s {
+                // Every master inside the box and still above the count: the
+                // box gives too few relations in both directions.
+                dots = true;
+                s = true;
+            }
+            let entry = self.growth.entry(bits).or_insert((0, 0));
+            if entry.0.max(entry.1) >= max_growth {
+                continue;
+            }
+            if dots {
+                entry.0 += 1;
+            }
+            if s {
+                entry.1 += 1;
+            }
+            grown.push(bits);
+        }
+        if self.progress.is_some() {
+            let (count, steps) = (grown.len(), excess.len());
+            self.note(|| format!("growth (excess rule): {steps} classes above their count, {count} grown"));
         }
         Ok(grown)
     }

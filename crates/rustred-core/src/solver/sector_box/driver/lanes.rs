@@ -6,12 +6,13 @@
 use std::sync::Arc;
 
 use rand::{Rng, SeedableRng};
-use symbolica::domains::finite_field::Zp64;
+use symbolica::domains::finite_field::{FiniteFieldCore, Zp64};
 use symbolica::prelude::{Integer, Rational};
 
 use crate::algebra::reconstruct::rational_image;
 use crate::algebra::{Coefficient, CoefficientPolynomial};
 
+use super::super::super::discovery::ColumnComparator;
 use super::super::super::{Integral, SolverError};
 use super::super::BoxPhase;
 use super::super::exact::{self, BoxCertificate};
@@ -144,6 +145,203 @@ impl<const N: usize> BoxLaportaSession<N> {
             targets: targets.to_vec(),
             values: split_rows(values, targets.len(), masters.len()),
             masters,
+        })
+    }
+
+    /// solve-t266: the `(target, master)` values at one explicit point modulo
+    /// one prime, with the selected rows built modulo the prime AT the point
+    /// by the Zp row factory ([`ZpRowFactory::at_parameters`], the template
+    /// compiler of the modular pass) instead of exact rows over Q(params)
+    /// compiled at the point: no exact system, no compiled coefficients. The
+    /// rows are eliminated by the bunch kernel along the modular pivots
+    /// ([`probe::zp_kernel`]); with `reference` the same rows are eliminated
+    /// again by the independent reference elimination (Symbolica's sparse row
+    /// reducer with pivot search) and a disagreement is refused. The exact
+    /// path ([`Self::probe_explicit`]) stays available: it also checks the
+    /// row instantiation (exact rows) against the modular one.
+    ///
+    /// Errors: as [`Self::probe_explicit`].
+    pub fn probe_explicit_zp(
+        &mut self,
+        targets: &[[i16; N]],
+        sample: &ExplicitSample,
+        reference: bool,
+    ) -> Result<ExplicitTable<N>, SolverError> {
+        use rayon::prelude::*;
+        let started = std::time::Instant::now();
+        let progress = std::env::var_os("RUSTRED_SB_PROGRESS").is_some();
+        let prime = sample.prime;
+        if !is_odd_prime_below_2_63(prime) {
+            return Err(SolverError::InvalidInput(format!(
+                "explicit sample prime {prime} is not an odd prime below 2^63"
+            )));
+        }
+        let selection = self.selection.as_ref().ok_or_else(|| {
+            SolverError::InvalidInput(
+                "materialisation needs a modular selection; extend first".into(),
+            )
+        })?;
+        for values in targets {
+            self.check_powers(values)?;
+            for key in self.factory.route_keys(values)? {
+                if !self.demand.contains(&key) {
+                    return Err(SolverError::InvalidInput(format!(
+                        "target {values:?} was not demanded (route key {key:?}); extend first"
+                    )));
+                }
+            }
+        }
+        let context = self.family.coefficient_context().clone();
+        let names = context.parameter_names();
+        let mut fixed: Vec<Option<Rational>> = vec![None; names.len()];
+        for (name, value) in &sample.point {
+            let index = names
+                .iter()
+                .position(|candidate| candidate == name)
+                .ok_or_else(|| {
+                    SolverError::InvalidInput(format!("unknown family parameter {name}"))
+                })?;
+            if fixed[index].replace(value.clone()).is_some() {
+                return Err(SolverError::InvalidInput(format!(
+                    "parameter {name} fixed twice"
+                )));
+            }
+        }
+        if let Some(index) = fixed.iter().position(Option::is_none) {
+            return Err(SolverError::InvalidInput(format!(
+                "an explicit sample fixes every parameter ({} is free)",
+                names[index]
+            )));
+        }
+        let field = Zp64::new(prime);
+        let unlucky = |phase| SolverError::UnluckyBoxSample { phase };
+        let mut parameters = Vec::with_capacity(fixed.len());
+        for value in &fixed {
+            let value = value.as_ref().expect("checked above");
+            parameters.push(rational_image(value, &field).ok_or_else(|| unlucky(BoxPhase::Conditions))?);
+        }
+        let factory = ZpRowFactory::at_parameters(
+            &self.sources,
+            self.arity,
+            self.order.clone(),
+            self.router.clone(),
+            prime,
+            &parameters,
+            // The same (no) extra conditions as the session's factories.
+            &[],
+        )?;
+        // Rows at the point, in selection order, on the session pool.
+        let rows: Vec<Vec<super::super::super::Term<N, super::super::rows::Zp>>> =
+            self.pool.install(|| {
+                selection
+                    .rows
+                    .par_iter()
+                    .map(|(seed, source)| factory.row(seed, *source))
+                    .collect::<Result<_, SolverError>>()
+            })?;
+        let mut routes = Vec::with_capacity(targets.len());
+        for target in targets {
+            let mut route = Vec::new();
+            for (image, value) in factory.route_image(target)? {
+                route.push((Integral::numeric(image)?, value));
+            }
+            routes.push(route);
+        }
+        let rows_seconds = started.elapsed().as_secs_f64();
+        // Columns: every integral of the rows, pivots, masters, demand and routes, hardest first.
+        let order = self.order.clone();
+        let mut columns: Vec<Integral<N>> = self.pool.install(|| {
+            let mut columns: Vec<Integral<N>> = rows
+                .par_iter()
+                .flat_map_iter(|row| row.iter().map(|term| term.integral))
+                .collect();
+            columns.extend_from_slice(&selection.pivots);
+            columns.extend_from_slice(&selection.masters);
+            columns.extend_from_slice(&selection.demand);
+            for route in &routes {
+                columns.extend(route.iter().map(|(integral, _)| *integral));
+            }
+            columns.par_sort_unstable_by(|left, right| order.compare(left, right));
+            columns
+        });
+        columns.dedup_by(|a, b| order.compare(a, b) == std::cmp::Ordering::Equal);
+        let index = |integral: &Integral<N>| -> u32 {
+            columns
+                .binary_search_by(|column| order.compare(column, integral))
+                .expect("every row, pivot, master, demand and route integral is a column")
+                as u32
+        };
+        let kernel_rows: Vec<Vec<(u32, super::super::rows::Zp)>> = self.pool.install(|| {
+            rows.par_iter()
+                .map(|row| row.iter().map(|term| (index(&term.integral), term.coefficient)).collect())
+                .collect()
+        });
+        let terms: usize = kernel_rows.iter().map(Vec::len).sum();
+        // The reference needs the rows by integral; without it they are dropped now.
+        let reference_rows = if reference { Some(rows) } else { drop(rows); None };
+        let kernel_routes: Vec<Vec<(u32, super::super::rows::Zp)>> = routes
+            .iter()
+            .map(|route| route.iter().map(|(integral, value)| (index(integral), *value)).collect())
+            .collect();
+        let pivots: Vec<u32> = selection.pivots.iter().map(index).collect();
+        let mut master_columns: Vec<u32> = selection.masters.iter().map(index).collect();
+        master_columns.sort_unstable();
+        let masters: Vec<Integral<N>> = master_columns
+            .iter()
+            .map(|&column| columns[column as usize])
+            .collect();
+        let shape = probe::KernelShape {
+            ncols: columns.len(),
+            pivots: &pivots,
+            masters: &master_columns,
+            full: selection.acceptance_order,
+        };
+        let index_seconds = started.elapsed().as_secs_f64() - rows_seconds;
+        let failure = |failure: probe::LaneFailure| {
+            unlucky(match failure {
+                probe::LaneFailure::Pole => BoxPhase::Conditions,
+                probe::LaneFailure::Master => BoxPhase::MasterTest,
+                _ => BoxPhase::Replay,
+            })
+        };
+        let clock = std::time::Instant::now();
+        let kernel = probe::zp_kernel(&field, &shape, &kernel_rows, &kernel_routes).map_err(failure)?;
+        let kernel_seconds = clock.elapsed().as_secs_f64();
+        drop(kernel_rows);
+        let mut reference_seconds = None;
+        if let Some(rows) = reference_rows {
+            let clock = std::time::Instant::now();
+            let reference = probe::reference_values(
+                &self.order,
+                selection.acceptance_order,
+                &field,
+                &rows,
+                &selection.pivots,
+                &masters,
+                &routes,
+            )
+            .map_err(failure)?;
+            reference_seconds = Some(clock.elapsed().as_secs_f64());
+            if kernel != reference {
+                return Err(SolverError::Certification(format!(
+                    "explicit sample at prime {prime}: bunch kernel and reference elimination disagree (rows modulo the prime)"
+                )));
+            }
+        }
+        if progress {
+            eprintln!(
+                "[sector-box] explicit sample (rows mod p at the point) at prime {prime}: rows {rows_seconds:.2}s ({} rows, {terms} terms, {} columns), index {index_seconds:.2}s, kernel {kernel_seconds:.2}s, reference {}",
+                pivots.len(),
+                columns.len(),
+                reference_seconds.map_or_else(|| "off".to_string(), |seconds| format!("{seconds:.2}s")),
+            );
+        }
+        let values: Vec<u64> = kernel.iter().map(|value| field.from_element(value)).collect();
+        Ok(ExplicitTable {
+            sample: sample.clone(),
+            targets: targets.to_vec(),
+            values: split_rows(values, targets.len(), masters.len()),
+            masters: masters.iter().map(powers).collect(),
         })
     }
 

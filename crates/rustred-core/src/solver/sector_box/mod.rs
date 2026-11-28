@@ -255,6 +255,28 @@ pub struct BoxOptions {
     /// sectors with the same number of lines, so the pivots and masters on
     /// representative columns are those of the routed system. Off by default.
     pub route_rows: bool,
+    /// solve-t266: growth of Kira-box seeding ([`Seeding::KiraBox`]): at most
+    /// this many growth steps per sector (0, the default: the boxes are final,
+    /// as before). A sector grows when it holds more masters than its
+    /// expected count ([`Self::expected_counts`], else its Lee-Pomeransky
+    /// count): one more dot (and `r`) when one of its masters lies on the dot
+    /// limit of its box or carries no numerator, one more numerator when one
+    /// lies on the numerator limit. Rounds repeat (with
+    /// [`Self::rebuild_rounds`]: one fresh bottom-up batch each) until no
+    /// sector is above its count or every such sector has used its steps.
+    pub kira_growth: u8,
+    /// solve-t266: with [`Self::kira_growth`], a grown sector's dots pass
+    /// down to its subsectors (every subsector gets at least the dot growth
+    /// of its grown supersectors); off: the growth stays in the grown
+    /// sector's own box and a subsector grows only when it is itself above
+    /// its count in a later round.
+    pub kira_growth_inherit: bool,
+    /// solve-t266: demand seeding ([`Seeding::Demand`]) grows only the
+    /// sectors above their expected (or Lee-Pomeransky) count, not every
+    /// sector with a master on its box boundary (a sector whose masters are
+    /// all genuine, e.g. the dotted corners of the top, would otherwise grow
+    /// and pass its larger box down to its whole subsector cone).
+    pub growth_excess_only: bool,
 }
 
 /// Row insertion schedule. Pivots and masters do not depend on it (one row
@@ -317,6 +339,9 @@ impl Default for BoxOptions {
             growth_budget_seeds: None,
             elimination: Elimination::Lead,
             route_rows: false,
+            kira_growth: 0,
+            kira_growth_inherit: false,
+            growth_excess_only: false,
         }
     }
 }
