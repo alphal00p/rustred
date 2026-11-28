@@ -31,8 +31,7 @@
 //! from the exact rows. [`probe_explicit`] runs both at one explicit point
 //! and refuses a disagreement.
 
-use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use symbolica::domains::RingOps;
@@ -230,7 +229,7 @@ struct Bunch<const K: usize> {
     values: Vec<[Zp; K]>,
 }
 
-fn lanes_zero<const K: usize>(field: &Zp64, values: &[Zp; K]) -> bool {
+fn lanes_zero<const K: usize, F: KernelField>(field: &F, values: &[F::E; K]) -> bool {
     values.iter().all(|value| field.is_zero(value))
 }
 
@@ -319,8 +318,8 @@ impl Compiled {
             masters: &system.masters,
             full: system.full,
         };
-        let (failures, values) = kernel::<K, CompiledEntry>(
-            &self.field,
+        let (failures, values) = kernel::<K, Mont<'_>, CompiledEntry>(
+            &Mont(&self.field),
             &shape,
             &self.rows,
             &self.targets,
@@ -363,6 +362,230 @@ impl Compiled {
     }
 }
 
+/// solve-rank: the field operations of the bunch kernel. [`Mont`] (Montgomery
+/// form, any prime) and [`M61`] (the prime `2^61 - 1` in standard form, a
+/// Mersenne reduction instead of Montgomery's) give identical values.
+pub(crate) trait KernelField {
+    type E: Copy;
+    fn zero(&self) -> Self::E;
+    fn one(&self) -> Self::E;
+    fn is_zero(&self, a: &Self::E) -> bool;
+    fn add_assign(&self, a: &mut Self::E, b: &Self::E);
+    fn sub_assign(&self, a: &mut Self::E, b: &Self::E);
+    fn mul(&self, a: &Self::E, b: &Self::E) -> Self::E;
+    fn try_inv(&self, a: &Self::E) -> Option<Self::E>;
+    #[inline(always)]
+    fn sub_mul_assign(&self, a: &mut Self::E, b: &Self::E, c: &Self::E) {
+        let product = self.mul(b, c);
+        self.sub_assign(a, &product);
+    }
+    #[inline(always)]
+    fn add_mul_assign(&self, a: &mut Self::E, b: &Self::E, c: &Self::E) {
+        let product = self.mul(b, c);
+        self.add_assign(a, &product);
+    }
+}
+
+/// solve-rank: [`Zp64`] seen through [`KernelField`] (a wrapper, so that the
+/// field's own `Ring` / `RingOps` methods stay unambiguous elsewhere).
+#[derive(Clone, Copy)]
+pub(crate) struct Mont<'a>(pub &'a Zp64);
+
+impl KernelField for Mont<'_> {
+    type E = Zp;
+    #[inline(always)]
+    fn zero(&self) -> Zp {
+        Ring::zero(self.0)
+    }
+    #[inline(always)]
+    fn one(&self) -> Zp {
+        Ring::one(self.0)
+    }
+    #[inline(always)]
+    fn is_zero(&self, a: &Zp) -> bool {
+        Ring::is_zero(self.0, a)
+    }
+    #[inline(always)]
+    fn add_assign(&self, a: &mut Zp, b: &Zp) {
+        RingOps::add_assign(self.0, a, b)
+    }
+    #[inline(always)]
+    fn sub_assign(&self, a: &mut Zp, b: &Zp) {
+        RingOps::sub_assign(self.0, a, b)
+    }
+    #[inline(always)]
+    fn mul(&self, a: &Zp, b: &Zp) -> Zp {
+        RingOps::mul(self.0, a, b)
+    }
+    #[inline(always)]
+    fn sub_mul_assign(&self, a: &mut Zp, b: &Zp, c: &Zp) {
+        RingOps::sub_mul_assign(self.0, a, b, c)
+    }
+    #[inline(always)]
+    fn add_mul_assign(&self, a: &mut Zp, b: &Zp, c: &Zp) {
+        RingOps::add_mul_assign(self.0, a, b, c)
+    }
+    fn try_inv(&self, a: &Zp) -> Option<Zp> {
+        Ring::try_inv(self.0, a)
+    }
+}
+
+/// solve-rank: arithmetic modulo the Mersenne prime `2^61 - 1` on standard
+/// representatives in `[0, p)`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct M61;
+
+impl M61 {
+    pub(crate) const P: u64 = (1u64 << 61) - 1;
+}
+
+impl KernelField for M61 {
+    type E = u64;
+    #[inline(always)]
+    fn zero(&self) -> u64 {
+        0
+    }
+    #[inline(always)]
+    fn one(&self) -> u64 {
+        1
+    }
+    #[inline(always)]
+    fn is_zero(&self, a: &u64) -> bool {
+        *a == 0
+    }
+    #[inline(always)]
+    fn add_assign(&self, a: &mut u64, b: &u64) {
+        let sum = *a + *b;
+        *a = if sum >= Self::P { sum - Self::P } else { sum };
+    }
+    #[inline(always)]
+    fn sub_assign(&self, a: &mut u64, b: &u64) {
+        *a = if *a >= *b { *a - *b } else { *a + Self::P - *b };
+    }
+    #[inline(always)]
+    fn mul(&self, a: &u64, b: &u64) -> u64 {
+        // a, b < p: the product is below 2^122; its low 61 bits plus the
+        // rest is below 2p - 1, so one conditional subtraction is canonical.
+        let product = u128::from(*a) * u128::from(*b);
+        let folded = (product as u64 & Self::P) + (product >> 61) as u64;
+        if folded >= Self::P {
+            folded - Self::P
+        } else {
+            folded
+        }
+    }
+    fn try_inv(&self, a: &u64) -> Option<u64> {
+        if *a == 0 {
+            return None;
+        }
+        // Fermat: a^(p - 2).
+        let (mut base, mut exponent, mut result) = (*a, Self::P - 2, 1u64);
+        while exponent > 0 {
+            if exponent & 1 == 1 {
+                result = self.mul(&result, &base);
+            }
+            base = self.mul(&base, &base);
+            exponent >>= 1;
+        }
+        Some(result)
+    }
+}
+
+/// solve-rank: `accumulator[c] -= value * u` for every tail entry `(c, u)` of
+/// a U row, queueing each `c`. The accumulator entries of later tail
+/// positions are prefetched: the tails jump across the whole column range,
+/// so the loop waits on memory, not on arithmetic.
+#[inline(always)]
+fn substitute<const K: usize, F: KernelField>(
+    field: &F,
+    accumulator: &mut [[F::E; K]],
+    queue: &mut ColumnQueue,
+    columns: &[u32],
+    values: &[[F::E; K]],
+    value: &[F::E; K],
+) {
+    const AHEAD: usize = 12;
+    for (position, (&next, u)) in columns.iter().zip(values).enumerate() {
+        #[cfg(target_arch = "x86_64")]
+        if let Some(&later) = columns.get(position + AHEAD) {
+            // SAFETY: a prefetch is a hint and never faults; the address is
+            // inside the accumulator (every tail column is below ncols).
+            unsafe {
+                use std::arch::x86_64::{_MM_HINT_T0, _mm_prefetch};
+                _mm_prefetch::<_MM_HINT_T0>(accumulator.as_ptr().add(later as usize).cast::<i8>());
+            }
+        }
+        let slot = &mut accumulator[next as usize];
+        for lane in 0..K {
+            field.sub_mul_assign(&mut slot[lane], &value[lane], &u[lane]);
+        }
+        queue.insert(next);
+    }
+}
+
+/// solve-rank: a set of column indices below `n` with ascending extraction:
+/// a 64-ary tree of bitsets (level 0 holds one bit per column, a bit of
+/// level `l + 1` says that the word below it is nonzero). Insert and
+/// pop-min touch one word per level (four levels up to 16.7 M columns).
+pub(crate) struct ColumnQueue {
+    levels: Vec<Vec<u64>>,
+}
+
+impl ColumnQueue {
+    pub(crate) fn new(n: usize) -> Self {
+        let mut levels = Vec::new();
+        let mut size = n.max(1);
+        loop {
+            let words = size.div_ceil(64);
+            levels.push(vec![0u64; words]);
+            if words == 1 {
+                break;
+            }
+            size = words;
+        }
+        Self { levels }
+    }
+
+    /// Insert `column`; a column already present stays once.
+    #[inline]
+    pub(crate) fn insert(&mut self, column: u32) {
+        let mut position = column as usize;
+        for level in self.levels.iter_mut() {
+            let word = &mut level[position >> 6];
+            let was = *word;
+            *word = was | (1u64 << (position & 63));
+            if was != 0 {
+                return;
+            }
+            position >>= 6;
+        }
+    }
+
+    /// Remove and return the smallest column.
+    #[inline]
+    pub(crate) fn pop_min(&mut self) -> Option<u32> {
+        let top = self.levels.len() - 1;
+        if self.levels[top][0] == 0 {
+            return None;
+        }
+        let mut position = 0usize;
+        for level in self.levels.iter().rev() {
+            let word = level[position];
+            position = (position << 6) | word.trailing_zeros() as usize;
+        }
+        let column = position;
+        for level in self.levels.iter_mut() {
+            let word = &mut level[position >> 6];
+            *word &= !(1u64 << (position & 63));
+            if *word != 0 {
+                break;
+            }
+            position >>= 6;
+        }
+        Some(column as u32)
+    }
+}
+
 /// solve-t266: the shape of a kernel system: column count, the prescribed
 /// pivot column of every row, the master columns (ascending) and the step.
 pub(crate) struct KernelShape<'a> {
@@ -380,19 +603,22 @@ pub(crate) struct KernelShape<'a> {
 /// solve-t266: factored out of [`Compiled::probe`] so that the explicit point
 /// can run it on rows built modulo the prime at the point
 /// ([`zp_kernel`]) instead of compiled exact rows.
-fn kernel<const K: usize, E>(
-    field: &Zp64,
+fn kernel<const K: usize, F: KernelField, E>(
+    field: &F,
     shape: &KernelShape<'_>,
     rows: &[Vec<(u32, E)>],
     targets: &[Vec<(u32, E)>],
-    mut eval: impl FnMut(&E, &mut [Option<LaneFailure>; K]) -> [Zp; K],
-) -> ([Option<LaneFailure>; K], Vec<[Zp; K]>) {
+    mut eval: impl FnMut(&E, &mut [Option<LaneFailure>; K]) -> [F::E; K],
+) -> ([Option<LaneFailure>; K], Vec<[F::E; K]>) {
     let zero = [field.zero(); K];
     let ncols = shape.ncols;
     let mut failures: [Option<LaneFailure>; K] = [None; K];
     let mut accumulator = vec![zero; ncols];
-    let mut queued = vec![false; ncols];
-    let mut heap: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
+    // solve-rank: the pending columns of the row being reduced. Columns are
+    // popped in ascending order and a substitution only adds columns right
+    // of the popped one (U tails), so a 64-ary bitset tree serves as the
+    // priority queue (it replaced a binary heap: same pop order).
+    let mut queue = ColumnQueue::new(ncols);
     let mut pivot_row = vec![NONE; ncols];
     // solve-elim: dead-column pruning. A column that is neither the
     // prescribed pivot of a selected row nor a master nor a target-route
@@ -418,7 +644,7 @@ fn kernel<const K: usize, E>(
     }
     let mut u_ptr: Vec<usize> = vec![0];
     let mut u_col: Vec<u32> = Vec::new();
-    let mut u_val: Vec<[Zp; K]> = Vec::new();
+    let mut u_val: Vec<[F::E; K]> = Vec::new();
     // Forward elimination along the prescribed pivots.
     for (row, entries) in rows.iter().enumerate() {
         let expected = shape.pivots[row];
@@ -432,10 +658,7 @@ fn kernel<const K: usize, E>(
             for lane in 0..K {
                 field.add_assign(&mut slot[lane], &value[lane]);
             }
-            if !queued[c] {
-                queued[c] = true;
-                heap.push(Reverse(*column));
-            }
+            queue.insert(*column);
         }
         let mut found = false;
         if shape.full {
@@ -444,10 +667,9 @@ fn kernel<const K: usize, E>(
             // without one must be the prescribed pivot, later ones are
             // the tail of the new U row.
             let mut row_cols: Vec<u32> = Vec::new();
-            let mut row_vals: Vec<[Zp; K]> = Vec::new();
-            while let Some(Reverse(column)) = heap.pop() {
+            let mut row_vals: Vec<[F::E; K]> = Vec::new();
+            while let Some(column) = queue.pop_min() {
                 let c = column as usize;
-                queued[c] = false;
                 let value = std::mem::replace(&mut accumulator[c], zero);
                 if lanes_zero(field, &value) {
                     continue;
@@ -455,18 +677,14 @@ fn kernel<const K: usize, E>(
                 let pivot = pivot_row[c];
                 if pivot != NONE {
                     let (start, end) = (u_ptr[pivot as usize], u_ptr[pivot as usize + 1]);
-                    for position in start + 1..end {
-                        let next = u_col[position] as usize;
-                        let u = &u_val[position];
-                        let slot = &mut accumulator[next];
-                        for lane in 0..K {
-                            field.sub_mul_assign(&mut slot[lane], &value[lane], &u[lane]);
-                        }
-                        if !queued[next] {
-                            queued[next] = true;
-                            heap.push(Reverse(next as u32));
-                        }
-                    }
+                    substitute(
+                        field,
+                        &mut accumulator,
+                        &mut queue,
+                        &u_col[start + 1..end],
+                        &u_val[start + 1..end],
+                        &value,
+                    );
                 } else if found {
                     row_cols.push(column);
                     row_vals.push(value);
@@ -505,10 +723,9 @@ fn kernel<const K: usize, E>(
             }
         }
         while !shape.full
-            && let Some(Reverse(column)) = heap.pop()
+            && let Some(column) = queue.pop_min()
         {
             let c = column as usize;
-            queued[c] = false;
             let value = std::mem::replace(&mut accumulator[c], zero);
             if lanes_zero(field, &value) {
                 continue;
@@ -516,18 +733,14 @@ fn kernel<const K: usize, E>(
             let pivot = pivot_row[c];
             if pivot != NONE {
                 let (start, end) = (u_ptr[pivot as usize], u_ptr[pivot as usize + 1]);
-                for position in start + 1..end {
-                    let next = u_col[position] as usize;
-                    let u = &u_val[position];
-                    let slot = &mut accumulator[next];
-                    for lane in 0..K {
-                        field.sub_mul_assign(&mut slot[lane], &value[lane], &u[lane]);
-                    }
-                    if !queued[next] {
-                        queued[next] = true;
-                        heap.push(Reverse(next as u32));
-                    }
-                }
+                substitute(
+                    field,
+                    &mut accumulator,
+                    &mut queue,
+                    &u_col[start + 1..end],
+                    &u_val[start + 1..end],
+                    &value,
+                );
             } else if column == expected {
                 let mut inverse = [field.one(); K];
                 for lane in 0..K {
@@ -540,9 +753,8 @@ fn kernel<const K: usize, E>(
                 }
                 u_col.push(column);
                 u_val.push([field.one(); K]);
-                while let Some(Reverse(next)) = heap.pop() {
+                while let Some(next) = queue.pop_min() {
                     let n = next as usize;
-                    queued[n] = false;
                     let value = std::mem::replace(&mut accumulator[n], zero);
                     if lanes_zero(field, &value) {
                         continue;
@@ -609,7 +821,7 @@ fn kernel<const K: usize, E>(
         candidate_slot[column as usize] = slot as u32;
     }
     let mut reduced_slot = vec![NONE; ncols];
-    let mut reduced: Vec<Vec<(u32, [Zp; K])>> = Vec::with_capacity(closure_pivots.len());
+    let mut reduced: Vec<Vec<(u32, [F::E; K])>> = Vec::with_capacity(closure_pivots.len());
     let mut dense = vec![zero; candidates.len()];
     let mut touched_flag = vec![false; candidates.len()];
     let mut touched: Vec<u32> = Vec::new();
@@ -672,7 +884,7 @@ fn kernel<const K: usize, E>(
         for (column, entry) in route {
             let factor = eval(entry, &mut failures);
             let c = *column as usize;
-            let terms: Vec<(u32, &[Zp; K])> = if candidate_slot[c] != NONE {
+            let terms: Vec<(u32, &[F::E; K])> = if candidate_slot[c] != NONE {
                 vec![(candidate_slot[c], &one)]
             } else {
                 reduced[reduced_slot[c] as usize]
@@ -714,7 +926,22 @@ pub(crate) fn zp_kernel(
     rows: &[Vec<(u32, Zp)>],
     targets: &[Vec<(u32, Zp)>],
 ) -> Result<Vec<Zp>, LaneFailure> {
-    let (failures, values) = kernel::<1, Zp>(field, shape, rows, targets, |value, _| [*value]);
+    if field.get_prime() == M61::P && std::env::var_os("RUSTRED_SB_KERNEL_MONTGOMERY").is_none() {
+        // solve-rank: the Mersenne kernel on standard representatives; the
+        // entries are converted as they are read, the values back at the end.
+        let (failures, values) = kernel::<1, M61, Zp>(&M61, shape, rows, targets, |value, _| {
+            [field.from_element(value)]
+        });
+        return match failures[0] {
+            Some(failure) => Err(failure),
+            None => Ok(values
+                .into_iter()
+                .map(|[value]| field.to_element(value))
+                .collect()),
+        };
+    }
+    let (failures, values) =
+        kernel::<1, Mont<'_>, Zp>(&Mont(field), shape, rows, targets, |value, _| [*value]);
     match failures[0] {
         Some(failure) => Err(failure),
         None => Ok(values.into_iter().map(|[value]| value).collect()),
@@ -992,4 +1219,156 @@ pub(crate) fn probe_explicit<const N: usize>(
         .iter()
         .map(|value| field.from_element(value))
         .collect())
+}
+
+#[cfg(test)]
+mod queue_tests {
+    use super::ColumnQueue;
+    use std::collections::BTreeSet;
+
+    /// The bitset queue pops exactly what an ordered set pops, for arbitrary
+    /// inserts, duplicates, and the kernel's pattern (pop, then insert
+    /// columns right of the popped one), at sizes around the level edges.
+    #[test]
+    fn column_queue_pops_like_an_ordered_set() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for &n in &[1usize, 63, 64, 65, 4095, 4096, 4097, 262_145, 300_000] {
+            let mut queue = ColumnQueue::new(n);
+            let mut reference = BTreeSet::new();
+            for _round in 0..20 {
+                for _ in 0..50 {
+                    let column = (next() % n as u64) as u32;
+                    queue.insert(column);
+                    reference.insert(column);
+                }
+                // kernel pattern: pop the smallest, insert larger ones
+                for _ in 0..30 {
+                    let expected = reference.pop_first();
+                    assert_eq!(queue.pop_min(), expected);
+                    let Some(popped) = expected else { break };
+                    for _ in 0..3 {
+                        let span = n as u64 - u64::from(popped);
+                        if span > 1 {
+                            let column = popped + 1 + (next() % (span - 1)) as u32;
+                            queue.insert(column);
+                            reference.insert(column);
+                        }
+                    }
+                }
+            }
+            while let Some(expected) = reference.pop_first() {
+                assert_eq!(queue.pop_min(), Some(expected));
+            }
+            assert_eq!(queue.pop_min(), None);
+        }
+    }
+}
+
+#[cfg(test)]
+mod m61_tests {
+    use super::{KernelField, KernelShape, M61, Mont, kernel};
+    use symbolica::domains::RingOps;
+    use symbolica::domains::finite_field::{FiniteFieldCore, Zp64};
+
+    fn xorshift(state: &mut u64) -> u64 {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        *state
+    }
+
+    /// M61 arithmetic on standard representatives equals Zp64's Montgomery
+    /// arithmetic at the prime 2^61 - 1 (edges included).
+    #[test]
+    fn m61_equals_montgomery() {
+        let field = Zp64::new(M61::P);
+        let mut state = 0x1234_5678_9abc_def1u64;
+        let mut samples: Vec<u64> = vec![0, 1, 2, M61::P - 1, M61::P - 2, 1 << 60, (1 << 61) - 3];
+        for _ in 0..2000 {
+            samples.push(xorshift(&mut state) % M61::P);
+        }
+        for (i, &a) in samples.iter().enumerate() {
+            let b = samples[(i * 7 + 3) % samples.len()];
+            let (ma, mb) = (field.to_element(a), field.to_element(b));
+            assert_eq!(M61.mul(&a, &b), field.from_element(&field.mul(&ma, &mb)));
+            let mut x = a;
+            M61.add_assign(&mut x, &b);
+            assert_eq!(x, field.from_element(&field.add(&ma, &mb)));
+            let mut y = a;
+            M61.sub_assign(&mut y, &b);
+            assert_eq!(y, field.from_element(&field.sub(&ma, &mb)));
+            if a != 0 {
+                let inverse = M61.try_inv(&a).unwrap();
+                assert_eq!(M61.mul(&a, &inverse), 1);
+            }
+        }
+        assert_eq!(M61.try_inv(&0), None);
+    }
+
+    /// The kernel gives the same values with the Mersenne field as with the
+    /// Montgomery field, full and lead steps, on random systems with
+    /// prescribed pivots (row i pivots column i; entries left of it are
+    /// earlier pivots, entries right of it random; the last columns are the
+    /// masters).
+    #[test]
+    fn kernel_m61_equals_kernel_montgomery() {
+        let field = Zp64::new(M61::P);
+        let mut state = 0x0fed_cba9_8765_4321u64;
+        for full in [true, false] {
+            let (n, m) = (300usize, 20usize);
+            let ncols = n + m;
+            let mut rows: Vec<Vec<(u32, u64)>> = Vec::new();
+            for i in 0..n {
+                let mut columns = std::collections::BTreeSet::new();
+                columns.insert(i as u32);
+                for _ in 0..6 {
+                    if i > 0 {
+                        columns.insert((xorshift(&mut state) % i as u64) as u32);
+                    }
+                    let right = i as u64 + 1 + xorshift(&mut state) % (ncols - i - 1) as u64;
+                    columns.insert(right as u32);
+                }
+                rows.push(
+                    columns
+                        .into_iter()
+                        .map(|c| (c, 1 + xorshift(&mut state) % (M61::P - 1)))
+                        .collect(),
+                );
+            }
+            let targets: Vec<Vec<(u32, u64)>> = (0..5)
+                .map(|t| vec![(t as u32 * 7, 1 + t as u64), (t as u32 * 11 + 3, 5)])
+                .collect();
+            let pivots: Vec<u32> = (0..n as u32).collect();
+            let masters: Vec<u32> = (n as u32..ncols as u32).collect();
+            let shape = KernelShape {
+                ncols,
+                pivots: &pivots,
+                masters: &masters,
+                full,
+            };
+            let to_mont = |rows: &[Vec<(u32, u64)>]| -> Vec<Vec<(u32, super::Zp)>> {
+                rows.iter()
+                    .map(|row| row.iter().map(|&(c, v)| (c, field.to_element(v))).collect())
+                    .collect()
+            };
+            let (mont_rows, mont_targets) = (to_mont(&rows), to_mont(&targets));
+            let (fail_m, values_m) =
+                kernel::<1, Mont<'_>, super::Zp>(&Mont(&field), &shape, &mont_rows, &mont_targets, |v, _| [*v]);
+            let (fail_s, values_s) =
+                kernel::<1, M61, u64>(&M61, &shape, &rows, &targets, |v, _| [*v]);
+            assert_eq!(fail_m, fail_s);
+            assert!(fail_m[0].is_none(), "random system lost a pivot: {fail_m:?}");
+            assert_eq!(values_m.len(), values_s.len());
+            assert!(values_s.iter().any(|[v]| *v != 0));
+            for ([a], [b]) in values_m.iter().zip(&values_s) {
+                assert_eq!(field.from_element(a), *b);
+            }
+        }
+    }
 }

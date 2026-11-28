@@ -812,6 +812,43 @@ enum PhaseError {
 }
 
 /// The final modular report, the closed target list and the per-round log.
+/// solve-rank (diagnostic, `RUSTRED_SB_ROUTE_BENCH=<file>`): route every
+/// integral of the file (one index list per line, in file order, so the
+/// router's memo is warm from the earlier lines as in a run) and print, per
+/// integral, the route's terms and seconds and the automorphism rows' count,
+/// terms and seconds. Results do not depend on it.
+fn route_bench<const N: usize>(
+    router: &dyn SectorRouter<N>,
+    path: &std::path::Path,
+    arity: usize,
+) -> Result<(), AppError> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| AppError::input(format!("route bench {}: {e}", path.display())))?;
+    eprintln!("[route-bench] key\tlines\tdots\trank\troute_terms\troute_s\tauto_rows\tauto_terms\tauto_s");
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+        let values: Vec<i64> = serde_json::from_str(line)
+            .map_err(|e| AppError::input(format!("route bench line {line:?}: {e}")))?;
+        let n = powers::<N>(&values, arity)?;
+        let lines = values.iter().filter(|&&p| p > 0).count();
+        let dots: i64 = values.iter().filter(|&&p| p > 0).map(|&p| p - 1).sum();
+        let rank: i64 = values.iter().filter(|&&p| p < 0).map(|&p| -p).sum();
+        let clock = Instant::now();
+        let route = router.route(&n).map_err(engine("route bench"))?;
+        let route_s = clock.elapsed().as_secs_f64();
+        let clock = Instant::now();
+        let rows = router.automorphism_rows(&n).map_err(engine("route bench"))?;
+        let auto_s = clock.elapsed().as_secs_f64();
+        let auto_terms: usize = rows.iter().map(Vec::len).sum();
+        eprintln!(
+            "[route-bench] {}\t{lines}\t{dots}\t{rank}\t{}\t{route_s:.6}\t{}\t{auto_terms}\t{auto_s:.6}",
+            line.trim(),
+            route.len(),
+            rows.len()
+        );
+    }
+    Ok(())
+}
+
 type ModularPhase<const N: usize> = (ModularReport<N>, Vec<[i16; N]>, Vec<Value>);
 
 /// The modular phase with the derivative closure.
@@ -1607,6 +1644,9 @@ fn run_phases<const N: usize>(
             "[sector-box] router ready after {:.1} s",
             clock.elapsed().as_secs_f64()
         );
+    }
+    if let Some(path) = std::env::var_os("RUSTRED_SB_ROUTE_BENCH") {
+        route_bench::<N>(router.as_ref(), std::path::Path::new(&path), arity)?;
     }
     let router_fingerprint: String = router
         .fingerprint()
