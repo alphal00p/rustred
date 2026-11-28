@@ -118,6 +118,10 @@ pub struct BoxLaportaSession<const N: usize> {
     /// Representative sectors of the down-closure of the demand and the
     /// seeded sectors, through routes (recomputed per seeding round).
     visited: BTreeSet<u64>,
+    /// solve-elim (route rows): routed integrals with a route row in the
+    /// current modular system (provenance seed = index, source ROUTE_SOURCE).
+    route_integrals: Vec<[i16; N]>,
+    route_index: HashMap<[i16; N], u32>,
     /// Truncation parameter `l` in force (staircase growth may lower it).
     truncate: Option<i16>,
     /// Times growth lowered `l`.
@@ -325,12 +329,7 @@ impl<const N: usize> BoxLaportaSession<N> {
         }
         let truncate = options.truncate;
         let sources = SourceSystem::<N>::from_family_with_capacity(&family, false)?;
-        let order = Arc::new(BoxOrder::with_slot_priority(
-            &options.order,
-            arity,
-            &[],
-            &options.slot_priority,
-        )?);
+        let order = Arc::new(Self::column_order(&options, arity, &[], &router)?);
         let factory = ZpRowFactory::new(
             &sources,
             arity,
@@ -390,6 +389,8 @@ impl<const N: usize> BoxLaportaSession<N> {
             round_hook: None,
             preferred_zero: BTreeSet::new(),
             visited: BTreeSet::new(),
+            route_integrals: Vec::new(),
+            route_index: HashMap::new(),
             truncate,
             truncate_steps: 0,
             generated_terms: 0,
@@ -942,16 +943,37 @@ impl<const N: usize> BoxLaportaSession<N> {
 
     /// A new preferred set changes the column order: rebuild the modular
     /// system from the recorded seeds (no seed is generated twice).
+    /// The session's column order: preset, slot priority, preferred masters
+    /// and, with route rows (solve-elim), routed sectors before
+    /// representative ones of the same number of lines.
+    fn column_order(
+        options: &BoxOptions,
+        arity: usize,
+        preferred: &[Integral<N>],
+        router: &Arc<dyn SectorRouter<N>>,
+    ) -> Result<BoxOrder<N>, SolverError> {
+        let order =
+            BoxOrder::with_slot_priority(&options.order, arity, preferred, &options.slot_priority)?;
+        Ok(if options.route_rows && !router.is_identity() {
+            order.with_routed(Arc::new(super::order::RoutedSectors::new(
+                router.clone(),
+                arity,
+            )))
+        } else {
+            order
+        })
+    }
+
     fn reorder(&mut self, preferred: Vec<[i16; N]>) -> Result<(), SolverError> {
         let preferred_integrals = preferred
             .iter()
             .map(|values| integral(*values))
             .collect::<Result<Vec<_>, _>>()?;
-        self.order = Arc::new(BoxOrder::with_slot_priority(
-            &self.options.order,
+        self.order = Arc::new(Self::column_order(
+            &self.options,
             self.arity,
             &preferred_integrals,
-            &self.options.slot_priority,
+            &self.router,
         )?);
         self.preferred = preferred;
         self.factory = ZpRowFactory::new(
@@ -977,6 +999,8 @@ impl<const N: usize> BoxLaportaSession<N> {
             self.factory.field().clone(),
             &mut self.modular,
         )?;
+        self.route_integrals.clear();
+        self.route_index.clear();
         // The rebuilt system replaces the old one: size totals describe the
         // current system (and feed the row limit), so they restart here.
         // Work timings stay cumulative.
@@ -1247,6 +1271,8 @@ impl<const N: usize> BoxLaportaSession<N> {
             self.factory.field().clone(),
             &mut self.modular,
         )?;
+        self.route_integrals.clear();
+        self.route_index.clear();
         // Size totals describe the current system; work timings stay
         // cumulative (as after a reorder).
         self.stats.seeds = 0;
@@ -1361,9 +1387,10 @@ impl<const N: usize> BoxLaportaSession<N> {
         let generation = Instant::now();
         let factory = &self.factory;
         let tube_ids = &self.tube_ids;
-        let (rows, empty) = self
+        let (mut rows, empty) = self
             .pool
             .install(|| factory.rows_for(seeds, &|id| !tube_ids.contains(&id)))?;
+        let route_rows = self.add_route_rows(&mut rows)?;
         let generation_seconds = generation.elapsed().as_secs_f64();
         self.check_automorphism_closure(&rows)?;
         self.check_row_sectors(&rows)?;
@@ -1464,11 +1491,12 @@ impl<const N: usize> BoxLaportaSession<N> {
             bytes: self.modular.bytes(),
         };
         let line = format!(
-            "{}: seeds {} rows {} ({} automorphism, +{} empty) gen {:.2}s elim {:.2}s | cols {} rank {} u_nnz {} l {} bytes {}",
+            "{}: seeds {} rows {} ({} automorphism, {} route, +{} empty) gen {:.2}s elim {:.2}s | cols {} rank {} u_nnz {} l {} bytes {}",
             phase.phase,
             phase.seeds,
             phase.rows,
             phase.automorphism_rows,
+            route_rows,
             empty,
             phase.generation_seconds,
             phase.seconds,
@@ -1487,6 +1515,64 @@ impl<const N: usize> BoxLaportaSession<N> {
         Ok(())
     }
 
+    /// solve-elim (route rows): one row `J - route(J)` for every routed
+    /// integral `J` of `rows` that has none yet in the current system,
+    /// appended to the batch (in parallel on the session pool). Returns the
+    /// number of route rows added.
+    fn add_route_rows(&mut self, rows: &mut Vec<super::rows::ZpRow<N>>) -> Result<usize, SolverError> {
+        if !self.factory.routes_rows() {
+            return Ok(0);
+        }
+        let mut fresh: Vec<[i16; N]> = Vec::new();
+        {
+            let mut seen: std::collections::HashSet<[i16; N]> = std::collections::HashSet::new();
+            for row in rows.iter() {
+                for term in &row.terms {
+                    let values = powers(&term.integral);
+                    if self.route_index.contains_key(&values) || seen.contains(&values) {
+                        continue;
+                    }
+                    if self.factory.sector_state(integral_bits(&values))
+                        == super::rows::SectorState::Routed
+                    {
+                        seen.insert(values);
+                        fresh.push(values);
+                    }
+                }
+            }
+        }
+        fresh.sort_unstable();
+        let factory = &self.factory;
+        let built: Vec<Result<Vec<super::super::Term<N, super::rows::Zp>>, SolverError>> =
+            self.pool.install(|| {
+                use rayon::prelude::*;
+                fresh.par_iter().map(|values| factory.route_row(values)).collect()
+            });
+        let mut added = 0;
+        for (values, terms) in fresh.into_iter().zip(built) {
+            let terms = terms?;
+            let index = u32::try_from(self.route_integrals.len()).map_err(|_| SolverError::Limit {
+                kind: LimitKind::Rows,
+                estimate: self.route_integrals.len() as u64,
+                cap: u32::MAX as u64,
+            })?;
+            self.route_integrals.push(values);
+            self.route_index.insert(values, index);
+            if terms.is_empty() {
+                continue;
+            }
+            rows.push(super::rows::ZpRow {
+                provenance: super::rows::Provenance {
+                    seed: index,
+                    source: super::rows::ROUTE_SOURCE,
+                },
+                terms,
+            });
+            added += 1;
+        }
+        Ok(added)
+    }
+
     /// Every term of a generated row lies in a representative sector of the
     /// seeded down-closure (routes never leave it).
     fn check_row_sectors(&self, rows: &[super::rows::ZpRow<N>]) -> Result<(), SolverError> {
@@ -1498,9 +1584,17 @@ impl<const N: usize> BoxLaportaSession<N> {
                 mask[bits as usize] = true;
             }
         }
+        let route_rows = self.factory.routes_rows();
         for row in rows {
             for term in &row.terms {
-                let bits = integral_bits(&powers(&term.integral));
+                let mut bits = integral_bits(&powers(&term.integral));
+                if route_rows {
+                    // A routed integral is a column of its own: its
+                    // representative sector must be seeded.
+                    if let Some(representative) = self.factory.representative_bits(bits) {
+                        bits = representative;
+                    }
+                }
                 let inside = if dense {
                     mask[bits as usize]
                 } else {
@@ -1508,8 +1602,8 @@ impl<const N: usize> BoxLaportaSession<N> {
                 };
                 if !inside {
                     return Err(SolverError::SeedingInvariant(format!(
-                        "row of seed {:?} reaches sector {bits} outside the seeded down-closure",
-                        self.seeds[row.provenance.seed as usize]
+                        "row {:?} reaches sector {bits} outside the seeded down-closure",
+                        row.provenance
                     )));
                 }
             }
@@ -1589,20 +1683,35 @@ impl<const N: usize> BoxLaportaSession<N> {
             self.options.limits.max_selected,
         )?;
         let mut hasher = blake3::Hasher::new();
-        let mut rows = Vec::with_capacity(selected.len());
         let mut expected = Vec::with_capacity(selected.len());
         let mut provenance_rows = Vec::with_capacity(selected.len());
         for &row in &selected {
             let provenance = self.modular.provenance[row];
-            let seed = &self.seeds[provenance.seed as usize];
+            let seed = if provenance.source == super::rows::ROUTE_SOURCE {
+                &self.route_integrals[provenance.seed as usize]
+            } else {
+                &self.seeds[provenance.seed as usize]
+            };
             for value in seed {
                 hasher.update(&value.to_le_bytes());
             }
             hasher.update(&provenance.source.to_le_bytes());
-            rows.push(self.replay.row(seed, provenance.source)?);
             provenance_rows.push((*seed, provenance.source));
             expected.push(discovery.columns()[discovery.u_row_columns(row)[0] as usize]);
         }
+        // The second-sample rows, generated on the session pool (automorphism
+        // rows and first routes are exact census work: solve-elim measured it
+        // as the serial bottleneck of the selection at rank 3).
+        let rows_started = Instant::now();
+        let replay_factory = &self.replay;
+        let rows: Vec<Vec<super::super::Term<N, super::rows::Zp>>> = self.pool.install(|| {
+            use rayon::prelude::*;
+            provenance_rows
+                .par_iter()
+                .map(|(seed, source)| replay_factory.row(seed, *source))
+                .collect::<Result<_, SolverError>>()
+        })?;
+        let rows_seconds = rows_started.elapsed().as_secs_f64();
         let replay_started = Instant::now();
         let replay = if full {
             Replay::new_full(
@@ -1688,7 +1797,7 @@ impl<const N: usize> BoxLaportaSession<N> {
         let seconds = started.elapsed().as_secs_f64();
         self.stats.selection_seconds += seconds;
         let line = format!(
-            "select: closure {} cols / {} pivots / {} candidates ({closure_seconds:.2}s), back-sub {backsub_seconds:.2}s, trace {} rows ({trace_seconds:.2}s), replay {replay_seconds:.2}s u_nnz {replay_u}, masters {} | {} (total {seconds:.2}s)",
+            "select: closure {} cols / {} pivots / {} candidates ({closure_seconds:.2}s), back-sub {backsub_seconds:.2}s, trace {} rows ({trace_seconds:.2}s), second-sample rows {rows_seconds:.2}s, replay {replay_seconds:.2}s u_nnz {replay_u}, masters {} | {} (total {seconds:.2}s)",
             reached.columns.len(),
             reached.pivots.len(),
             reached.candidates.len(),

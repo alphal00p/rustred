@@ -883,6 +883,8 @@ fn generator_quotients_equal_the_uncut_reduction_on_their_sectors() {
 /// Spec fields added after the first spec schema, at their default value, are
 /// not serialised: specs without them keep their checkpoint key.
 const UNSET_FIELDS: &[&str] = &[
+    "elimination",
+    "route_rows",
     "cut_lines",
     "cut_generators",
     "rebuild_rounds",
@@ -1187,5 +1189,78 @@ fn cut_symmetry_agrees_with_the_uncut_census_reduction() {
     let mut spec = base(&rdir);
     spec["cut_lines"] = json!([0, 4]);
     let (code, _) = run(&rdir, &spec);
+    assert_eq!(code, 4);
+}
+
+/// solve-elim: `elimination: "full"` (every pivot column of an inserted row substituted) gives the same masters
+/// and the same values at the explicit points as the default lead-only step, with the identity and the census
+/// router (three-loop NO, mass z on line 0), at two points and two primes, also with `route_rows` (census router);
+/// an unknown value is an input error.
+#[test]
+fn full_reduction_equals_the_lead_only_elimination() {
+    for router in ["identity", "census-top"] {
+        let base = |dir: &Path| {
+            json!({
+                "schema": "rustred.sector-box-reduce-spec.v1",
+                "family": format!("{FIXTURES}/p3l_no/family.toml"),
+                "out_dir": dir.join("out"),
+                "targets": [[1, 1, 1, 1, 1, 1, 1, 2, 0], [1, 1, 1, 1, 1, 1, 1, 1, -1], [2, 1, 1, 1, 1, 1, 1, 1, -1]],
+                "router": router,
+                "seeding": {"kind": "kira-box", "r": 10, "s": 1, "d": 2},
+                "lp_gate": false,
+                "modular_only": true,
+                "workers": 2,
+                "explicit_points": [
+                    {"values": {"d": "37/11", "z": "3/7"}},
+                    {"prime": 4611686018427387847u64, "values": {"d": "-29/3", "z": "5/2"}}
+                ],
+            })
+        };
+        let ldir = scratch(&format!("elim-lead-{router}"));
+        let (code, lead) = run(&ldir, &base(&ldir));
+        assert_eq!(code, 0, "{lead}");
+        let fdir = scratch(&format!("elim-full-{router}"));
+        let mut spec = base(&fdir);
+        spec["elimination"] = json!("full");
+        let (code, full) = run(&fdir, &spec);
+        assert_eq!(code, 0, "{full}");
+        assert_eq!(lead["modular"]["masters"], full["modular"]["masters"]);
+        for point in 0..2 {
+            let file = format!("explicit-{point}.json");
+            let values = explicit_values(&ldir.join("out").join(&file));
+            assert!(!values.is_empty());
+            assert_eq!(values, explicit_values(&fdir.join("out").join(&file)), "{router} {file}");
+        }
+        if router == "census-top" {
+            // route rows: routed integrals stay columns with one route row each; same masters and values
+            for elimination in ["lead", "full"] {
+                let rdir = scratch(&format!("elim-route-rows-{elimination}"));
+                let mut spec = base(&rdir);
+                spec["elimination"] = json!(elimination);
+                spec["route_rows"] = json!(true);
+                let (code, routed) = run(&rdir, &spec);
+                assert_eq!(code, 0, "{routed}");
+                assert_eq!(lead["modular"]["masters"], routed["modular"]["masters"]);
+                for point in 0..2 {
+                    let file = format!("explicit-{point}.json");
+                    assert_eq!(
+                        explicit_values(&ldir.join("out").join(&file)),
+                        explicit_values(&rdir.join("out").join(&file)),
+                        "route rows {elimination} {file}"
+                    );
+                }
+            }
+        }
+    }
+    let bad = scratch("elim-unknown");
+    let mut spec = json!({
+        "schema": "rustred.sector-box-reduce-spec.v1",
+        "family": format!("{FIXTURES}/p3l_no/family.toml"),
+        "out_dir": bad.join("out"),
+        "targets": [[1, 1, 1, 1, 1, 1, 1, 2, 0]],
+        "modular_only": true,
+    });
+    spec["elimination"] = json!("sideways");
+    let (code, _) = run(&bad, &spec);
     assert_eq!(code, 4);
 }

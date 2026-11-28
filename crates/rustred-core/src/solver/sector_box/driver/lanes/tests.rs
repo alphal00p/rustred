@@ -181,7 +181,7 @@ fn exact_rows_specialise_to_the_template_rows() {
     let field = Zp64::new(PRIME);
     let point = point(&field, &q(37, 11), &q(5, 13));
     let template = template_factory(&session, &point);
-    let mut builder = ExactRowBuilder::new(
+    let builder = ExactRowBuilder::new(
         &session.sources,
         &session.factory,
         &*session.router,

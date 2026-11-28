@@ -547,7 +547,7 @@ impl<const N: usize> BoxLaportaSession<N> {
                 )));
             }
         }
-        let mut builder = ExactRowBuilder::new(
+        let builder = ExactRowBuilder::new(
             &self.sources,
             &self.factory,
             &*self.router,
@@ -570,7 +570,8 @@ impl<const N: usize> BoxLaportaSession<N> {
         let system = match &self.exact_system {
             Some((key, system)) if *key == cache_key => system.clone(),
             _ => {
-                let system = Arc::new(builder.system(selection, self.order.clone())?);
+                let order = self.order.clone();
+                let system = Arc::new(self.pool.install(|| builder.system(selection, order))?);
                 self.exact_system = Some((cache_key, system.clone()));
                 system
             }

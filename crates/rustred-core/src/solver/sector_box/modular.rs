@@ -138,7 +138,7 @@ impl<const N: usize> GlobalDiscovery<N> {
             profile_input_rows(&rows);
         }
         let sort_started = std::time::Instant::now();
-        if parallel.is_some() {
+        if parallel.is_some() || rows.len() >= 100_000 {
             // provenance is unique within a batch, so the order is total and any sort agrees
             use rayon::slice::ParallelSliceMut;
             rows.par_sort_unstable_by(compare);
@@ -162,9 +162,30 @@ impl<const N: usize> GlobalDiscovery<N> {
             }
             None if self.discovery.full_reduction() => {
                 self.last_parallel = None;
-                let (pivots, stages) = self.discovery.add_rows_full(&rows);
-                self.last_full_stages = [sort_seconds, stages[0], stages[1], stages[2]];
-                pivots
+                let (values, column_ids, row_ptrs, stages) = self.discovery.csr_rows(&rows);
+                // The generated rows are not needed past their native copy:
+                // keep the provenance only (the rows were the batch's largest
+                // allocation, 48 bytes per term).
+                let provenance: Vec<Provenance> = rows.iter().map(|row| row.provenance).collect();
+                let count = rows.len();
+                drop(rows);
+                let (pivots, seconds) =
+                    self.discovery
+                        .eliminate_csr_full(&values, &column_ids, &row_ptrs);
+                drop((values, column_ids, row_ptrs));
+                self.last_full_stages = [sort_seconds, stages[0], stages[1], seconds];
+                let mut outcome = BatchOutcome {
+                    rows: count,
+                    accepted: 0,
+                };
+                for (provenance, pivot) in provenance.into_iter().zip(pivots) {
+                    if pivot.is_some() {
+                        self.provenance.push(provenance);
+                        outcome.accepted += 1;
+                    }
+                }
+                debug_assert_eq!(self.provenance.len(), self.discovery.basis_len());
+                return Ok(outcome);
             }
             None => {
                 self.last_parallel = None;

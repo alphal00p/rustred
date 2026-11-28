@@ -321,6 +321,28 @@ impl Compiled {
         let mut queued = vec![false; ncols];
         let mut heap: BinaryHeap<Reverse<u32>> = BinaryHeap::new();
         let mut pivot_row = vec![NONE; ncols];
+        // solve-elim: dead-column pruning. A column that is neither the
+        // prescribed pivot of a selected row nor a master nor a target-route
+        // column is never substituted and never read back: its entries cannot
+        // reach a (target, master) value, so they are dropped at once instead
+        // of being carried through every U row (the non-pivot "boundary"
+        // integrals of a truncated box: ~800 per top-sector row at T266 L23).
+        // The independent reference probe keeps every column.
+        let mut live = vec![true; ncols];
+        if std::env::var_os("RUSTRED_SB_KERNEL_KEEP_DEAD").is_none() {
+            live.iter_mut().for_each(|flag| *flag = false);
+            for &column in &system.pivots {
+                live[column as usize] = true;
+            }
+            for &column in &system.masters {
+                live[column as usize] = true;
+            }
+            for route in &self.targets {
+                for (column, _) in route {
+                    live[*column as usize] = true;
+                }
+            }
+        }
         let mut u_ptr: Vec<usize> = vec![0];
         let mut u_col: Vec<u32> = Vec::new();
         let mut u_val: Vec<[Zp; K]> = Vec::new();
@@ -328,8 +350,11 @@ impl Compiled {
         for (row, entries) in self.rows.iter().enumerate() {
             let expected = system.pivots[row];
             for (column, entry) in entries {
-                let value = self.evaluate(entry, &monomials, &mut failures);
                 let c = *column as usize;
+                if !live[c] {
+                    continue;
+                }
+                let value = self.evaluate(entry, &monomials, &mut failures);
                 let slot = &mut accumulator[c];
                 for lane in 0..K {
                     field.add_assign(&mut slot[lane], &value[lane]);

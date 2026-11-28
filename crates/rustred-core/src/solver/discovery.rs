@@ -797,7 +797,7 @@ impl<const N: usize, O: ColumnComparator<N> + Sync> Discovery<N, O> {
     /// the column lookups in parallel on the current rayon pool (once per
     /// distinct integral of each chunk of rows). Seconds of the two stages.
     #[allow(clippy::type_complexity)]
-    fn csr_rows<R: AsRef<[Term<N, NumericalCoefficient>]> + Sync>(
+    pub(crate) fn csr_rows<R: AsRef<[Term<N, NumericalCoefficient>]> + Sync>(
         &mut self,
         rows: &[R],
     ) -> (Vec<NumericalCoefficient>, Vec<u32>, Vec<usize>, [f64; 2]) {
@@ -914,24 +914,26 @@ impl<const N: usize, O: ColumnComparator<N> + Sync> Discovery<N, O> {
     }
 
     /// solve-elim: [`Self::add_rows`] with the full-reduction forward step
-    /// (numerica `add_row_with_back_subs`): parallel column lookups, serial
-    /// elimination in the given order. Seconds: lookups/CSR, elimination.
-    pub(crate) fn add_rows_full<R: AsRef<[Term<N, NumericalCoefficient>]> + Sync>(
+    /// (numerica `add_row_with_back_subs`) over native CSR rows from
+    /// [`Self::csr_rows`] (parallel column lookups), serial, in row order,
+    /// so the caller may drop its generated rows first. Wall seconds.
+    pub(crate) fn eliminate_csr_full(
         &mut self,
-        rows: &[R],
-    ) -> (Vec<Option<Integral<N>>>, [f64; 3]) {
-        debug_assert!(self.full_reduction);
-        let (values, column_ids, row_ptrs, stages) = self.csr_rows(rows);
+        values: &[NumericalCoefficient],
+        column_ids: &[u32],
+        row_ptrs: &[usize],
+    ) -> (Vec<Option<Integral<N>>>, f64) {
+        let rows = row_ptrs.len().saturating_sub(1);
         let started = std::time::Instant::now();
-        let progress = std::env::var_os("RUSTRED_SB_PROGRESS").is_some() && rows.len() >= 10_000;
-        let step = (rows.len() / 50).max(1);
-        let mut pivots = Vec::with_capacity(rows.len());
-        for index in 0..rows.len() {
+        let progress = std::env::var_os("RUSTRED_SB_PROGRESS").is_some() && rows >= 10_000;
+        let step = (rows / 50).max(1);
+        let mut pivots = Vec::with_capacity(rows);
+        for index in 0..rows {
             if progress && index > 0 && index % step == 0 {
                 eprintln!(
                     "[sector-box elim] {:>6.1}s rows {index}/{} rank {} u_nnz {} l {} subtracted(acc) {} rss_kb {}",
                     started.elapsed().as_secs_f64(),
-                    rows.len(),
+                    rows,
                     self.basis_len(),
                     self.u_nnz(),
                     self.l_entries(),
@@ -942,7 +944,7 @@ impl<const N: usize, O: ColumnComparator<N> + Sync> Discovery<N, O> {
             let (from, to) = (row_ptrs[index], row_ptrs[index + 1]);
             pivots.push(self.add_native_row(&values[from..to], &column_ids[from..to]));
         }
-        (pivots, [stages[0], stages[1], started.elapsed().as_secs_f64()])
+        (pivots, started.elapsed().as_secs_f64())
     }
 
     /// One native row (nonzero values, live column ids): forward step, L and

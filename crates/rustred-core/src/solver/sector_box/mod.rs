@@ -246,6 +246,13 @@ pub struct BoxOptions {
     pub growth_budget_seeds: Option<usize>,
     /// Forward step of the modular elimination ([`Elimination`]).
     pub elimination: Elimination,
+    /// solve-elim: with a routing router, keep every routed integral `J` as
+    /// a column of its own with ONE row `J - route(J)` per system, instead
+    /// of expanding its route in every row that touches it (Kira's symmetry
+    /// equations). Routed sectors are ordered harder than representative
+    /// sectors with the same number of lines, so the pivots and masters on
+    /// representative columns are those of the routed system. Off by default.
+    pub route_rows: bool,
 }
 
 /// Row insertion schedule. Pivots and masters do not depend on it (one row
@@ -307,6 +314,7 @@ impl Default for BoxOptions {
             closure_no_own_box: false,
             growth_budget_seeds: None,
             elimination: Elimination::Lead,
+            route_rows: false,
         }
     }
 }

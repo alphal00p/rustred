@@ -269,6 +269,10 @@ pub struct SectorBoxReduceSpec {
     /// column of an inserted row substituted: the bottom-up Laporta / Kira pass; serial). Values do not depend on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elimination: Option<String>,
+    /// solve-elim: with a routing router, routed integrals stay columns with one route row each instead of being
+    /// expanded in every row ([`BoxOptions::route_rows`]). Same masters and values.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub route_rows: bool,
 }
 
 /// One explicit sample point: an odd prime below 2^63 (default 2^61 - 1) and every parameter's value
@@ -482,6 +486,7 @@ fn box_options(
         closure_no_own_box: spec.closure_no_own_box,
         growth_budget_seeds: spec.growth_budget_seeds,
         elimination,
+        route_rows: spec.route_rows,
         ..Default::default()
     })
 }

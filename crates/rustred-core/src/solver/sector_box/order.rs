@@ -6,7 +6,78 @@
 
 use super::super::discovery::ColumnComparator;
 use super::super::{Integral, IntegralOrder, SolverError};
+use super::router::SectorRouter;
 use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
+use std::sync::{Arc, RwLock};
+
+/// solve-elim (route rows): which sectors the router maps onto another
+/// representative, decided by the router on first use and memoised. With
+/// route rows a routed integral `J` stays a column of its own with one row
+/// `J - route(J)`; the column order puts routed sectors harder than every
+/// representative sector with the same number of lines, so `J` is the pivot
+/// of its route row and the pivots (masters) on representative columns are
+/// those of the routed system.
+pub(crate) struct RoutedSectors<const N: usize> {
+    router: Arc<dyn SectorRouter<N>>,
+    arity: usize,
+    /// 0 unknown, 1 not routed, 2 routed (arity <= 24).
+    dense: Vec<AtomicU8>,
+    sparse: RwLock<HashMap<u64, bool>>,
+}
+
+impl<const N: usize> std::fmt::Debug for RoutedSectors<N> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RoutedSectors")
+            .field("arity", &self.arity)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<const N: usize> RoutedSectors<N> {
+    pub(crate) fn new(router: Arc<dyn SectorRouter<N>>, arity: usize) -> Self {
+        let dense = if arity <= 24 {
+            (0..1usize << arity).map(|_| AtomicU8::new(0)).collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            router,
+            arity,
+            dense,
+            sparse: RwLock::new(HashMap::new()),
+        }
+    }
+
+    fn decide(&self, bits: u64) -> bool {
+        let sector: [bool; N] =
+            std::array::from_fn(|slot| slot < self.arity && bits >> slot & 1 == 1);
+        matches!(self.router.representative(&sector), Some(representative) if representative != sector)
+    }
+
+    pub(crate) fn is_routed(&self, bits: u64) -> bool {
+        if let Some(cell) = self.dense.get(bits as usize) {
+            match cell.load(AtomicOrdering::Relaxed) {
+                1 => return false,
+                2 => return true,
+                _ => {}
+            }
+            let routed = self.decide(bits);
+            cell.store(if routed { 2 } else { 1 }, AtomicOrdering::Relaxed);
+            return routed;
+        }
+        if let Some(&routed) = self.sparse.read().expect("routed memo lock").get(&bits) {
+            return routed;
+        }
+        let routed = self.decide(bits);
+        self.sparse
+            .write()
+            .expect("routed memo lock")
+            .insert(bits, routed);
+        routed
+    }
+}
 
 /// Column-order presets (hardest first).
 #[derive(Clone, Debug)]
@@ -108,6 +179,8 @@ pub(crate) struct BoxOrder<const N: usize> {
     /// Sorted by the derived key order, for allocation-free lookups.
     preferred: Vec<Integral<N>>,
     fingerprint: Vec<u8>,
+    /// solve-elim (route rows): `(lines, routed)` decides first.
+    routed: Option<Arc<RoutedSectors<N>>>,
 }
 
 impl<const N: usize> BoxOrder<N> {
@@ -171,7 +244,20 @@ impl<const N: usize> BoxOrder<N> {
             slots,
             preferred: sorted,
             fingerprint,
+            routed: None,
         })
+    }
+
+    /// solve-elim (route rows): routed sectors are harder than every
+    /// representative sector with the same number of lines.
+    pub(crate) fn with_routed(mut self, routed: Arc<RoutedSectors<N>>) -> Self {
+        self.fingerprint.extend_from_slice(b"\xfdroute-rows");
+        self.routed = Some(routed);
+        self
+    }
+
+    pub(crate) fn routes_rows(&self) -> bool {
+        self.routed.is_some()
     }
 
     /// Canonical bytes binding the preset and the preferred set.
@@ -181,6 +267,33 @@ impl<const N: usize> BoxOrder<N> {
     }
 
     fn compare_base(&self, left: &Integral<N>, right: &Integral<N>) -> Ordering {
+        if let Some(routed) = &self.routed {
+            let key = |integral: &Integral<N>| {
+                let mut lines = 0u32;
+                let mut bits = 0u64;
+                for (slot, power) in integral.powers().iter().enumerate() {
+                    if power.value() > 0 {
+                        lines += 1;
+                        bits |= 1 << slot;
+                    }
+                }
+                (lines, bits)
+            };
+            let (left_lines, left_bits) = key(left);
+            let (right_lines, right_bits) = key(right);
+            let first = left_lines.cmp(&right_lines).then_with(|| {
+                if left_bits == right_bits {
+                    Ordering::Equal
+                } else {
+                    routed
+                        .is_routed(left_bits)
+                        .cmp(&routed.is_routed(right_bits))
+                }
+            });
+            if first != Ordering::Equal {
+                return first.reverse();
+            }
+        }
         match &self.base {
             Base::Integral(order) => order.compare(left, right),
             Base::LinesDotsRank => lines_dots_rank(left, self.slots.as_deref())

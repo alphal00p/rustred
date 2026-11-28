@@ -78,6 +78,9 @@ fn options_digest(options: &BoxOptions) -> [u8; 32] {
     if options.elimination == Elimination::Full {
         hasher.update(b"elimination-full\0");
     }
+    if options.route_rows {
+        hasher.update(b"route-rows\0");
+    }
     *hasher.finalize().as_bytes()
 }
 
