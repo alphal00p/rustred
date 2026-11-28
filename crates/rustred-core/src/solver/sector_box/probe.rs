@@ -319,10 +319,13 @@ impl Compiled {
             masters: &system.masters,
             full: system.full,
         };
-        let (failures, values) =
-            kernel::<K, CompiledEntry>(&self.field, &shape, &self.rows, &self.targets, |entry, failures| {
-                self.evaluate(entry, &monomials, failures)
-            });
+        let (failures, values) = kernel::<K, CompiledEntry>(
+            &self.field,
+            &shape,
+            &self.rows,
+            &self.targets,
+            |entry, failures| self.evaluate(entry, &monomials, failures),
+        );
         Bunch { failures, values }
     }
 
@@ -501,10 +504,9 @@ fn kernel<const K: usize, E>(
                 pivot_row[expected as usize] = (u_ptr.len() - 2) as u32;
             }
         }
-        while !shape.full {
-            let Some(Reverse(column)) = heap.pop() else {
-                break;
-            };
+        while !shape.full
+            && let Some(Reverse(column)) = heap.pop()
+        {
             let c = column as usize;
             queued[c] = false;
             let value = std::mem::replace(&mut accumulator[c], zero);
@@ -757,12 +759,21 @@ pub(crate) fn zp_rows_values<const N: usize>(
     let index = |integral: &Integral<N>| -> u32 { lookup[integral] };
     let kernel_rows: Vec<Vec<(u32, Zp)>> = rows
         .par_iter()
-        .map(|row| row.iter().map(|term| (index(&term.integral), term.coefficient)).collect())
+        .map(|row| {
+            row.iter()
+                .map(|term| (index(&term.integral), term.coefficient))
+                .collect()
+        })
         .collect();
     let terms = kernel_rows.iter().map(Vec::len).sum();
     let kernel_routes: Vec<Vec<(u32, Zp)>> = routes
         .iter()
-        .map(|route| route.iter().map(|(integral, value)| (index(integral), *value)).collect())
+        .map(|route| {
+            route
+                .iter()
+                .map(|(integral, value)| (index(integral), *value))
+                .collect()
+        })
         .collect();
     let pivot_columns: Vec<u32> = pivots.iter().map(index).collect();
     let mut master_columns: Vec<u32> = masters.iter().map(index).collect();
@@ -775,7 +786,10 @@ pub(crate) fn zp_rows_values<const N: usize>(
         full,
     };
     let values = zp_kernel(field, &shape, &kernel_rows, &kernel_routes)?;
-    let ordered = master_columns.iter().map(|&column| columns[column as usize]).collect();
+    let ordered = master_columns
+        .iter()
+        .map(|&column| columns[column as usize])
+        .collect();
     Ok((values, ordered, (columns.len(), terms)))
 }
 
@@ -836,7 +850,15 @@ pub(crate) fn reference_probe<const N: usize>(
         }
         routes.push(terms);
     }
-    reference_values(&system.order, system.full, field, &rows, &expected, &masters, &routes)
+    reference_values(
+        &system.order,
+        system.full,
+        field,
+        &rows,
+        &expected,
+        &masters,
+        &routes,
+    )
 }
 
 /// solve-t266: the reference elimination on rows given as values modulo the

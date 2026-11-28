@@ -55,9 +55,8 @@ pub(super) fn region_of(block: &Value, dir: &Path) -> Result<Option<Vec<u64>>, A
         Value::Array(cuts) => cuts
             .iter()
             .map(|cut| {
-                let lines: Vec<usize> = serde_json::from_value(cut.clone()).map_err(|e| {
-                    AppError::input(format!("{}: region cut: {e}", dir.display()))
-                })?;
+                let lines: Vec<usize> = serde_json::from_value(cut.clone())
+                    .map_err(|e| AppError::input(format!("{}: region cut: {e}", dir.display())))?;
                 Ok(lines.iter().map(|&l| 1u64 << l).sum())
             })
             .collect::<Result<Vec<u64>, AppError>>()
@@ -157,9 +156,14 @@ pub(super) fn merge_point(
             }
         }
     }
-    let masters: BTreeSet<Vec<i64>> = runs.iter().flat_map(|r| r.masters.iter().cloned()).collect();
-    let mut merged: BTreeMap<Vec<i64>, BTreeMap<Vec<i64>, String>> =
-        targets.iter().map(|t| (t.clone(), BTreeMap::new())).collect();
+    let masters: BTreeSet<Vec<i64>> = runs
+        .iter()
+        .flat_map(|r| r.masters.iter().cloned())
+        .collect();
+    let mut merged: BTreeMap<Vec<i64>, BTreeMap<Vec<i64>, String>> = targets
+        .iter()
+        .map(|t| (t.clone(), BTreeMap::new()))
+        .collect();
     let mut sources = Vec::new();
     for master in &masters {
         let bits = bits_of(master);
@@ -206,7 +210,10 @@ pub(super) fn merge_point(
         "point": first.point,
         "masters": ordered,
         "rules": rules,
-        "complete": undetermined.is_empty(),
+        // solve-t266 (gate of c9a2f178d): never complete; `spanning` says whether every reachable sector is covered.
+        "complete": false,
+        "spanning": undetermined.is_empty(),
+        "exactness": super::sector_box::UNVERIFIED_CUTS_EXACTNESS,
         "undetermined_sectors": undetermined,
         "merge": {
             "runs": runs.iter().map(|r| r.dir.display().to_string()).collect::<Vec<_>>(),

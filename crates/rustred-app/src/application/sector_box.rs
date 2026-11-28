@@ -31,9 +31,9 @@ use rustred::family::IntegralFamily;
 use rustred::sector::CutConstraint;
 use rustred::solver::SolverError;
 use rustred::solver::sector_box::{
-    BoxLaportaSession, BoxLimits, BoxOptions, CensusRouter, ColumnOrder, DEFAULT_PRIME, Elimination,
-    ExplicitSample, FfOptions, IdentityRouter, MasterCheckMode, ModularReport, OrbitRouter, Route,
-    SectorRouter, Seeding, SlotPriority, TubeOptions,
+    BoxLaportaSession, BoxLimits, BoxOptions, CensusRouter, ColumnOrder, DEFAULT_PRIME,
+    Elimination, ExplicitSample, FfOptions, IdentityRouter, MasterCheckMode, ModularReport,
+    OrbitRouter, Route, SectorRouter, Seeding, SlotPriority, TubeOptions,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -41,10 +41,10 @@ use symbolica::domains::integer::Integer;
 use symbolica::domains::rational::Rational;
 
 use super::AppError;
-use super::sector_box_merge as sector_merge;
 use super::input::prepare_input;
 use super::lowering::lower_project;
 use super::options::InputFormat;
+use super::sector_box_merge as sector_merge;
 
 pub const SECTOR_BOX_REDUCE_SPEC_SCHEMA: &str = "rustred.sector-box-reduce-spec.v1";
 pub const SECTOR_BOX_REDUCE_REPORT_SCHEMA: &str = "rustred.sector-box-reduce-report.v1";
@@ -294,14 +294,17 @@ pub struct SectorBoxReduceSpec {
     pub explicit_seeds: Vec<Vec<i64>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_seeds_file: Option<PathBuf>,
-    /// solve-elim: forward step of the modular elimination, `"lead"` (GPLU, the default) or `"full"` (every pivot
-    /// column of an inserted row substituted: the bottom-up Laporta / Kira pass; serial). Values do not depend on it.
+    /// solve-elim: forward step of the modular elimination, `"full"` (every pivot column of an inserted row
+    /// substituted: the bottom-up Laporta / Kira pass; serial; the default since solve-t266, on the gate's evidence:
+    /// P4L_NO1 census 271 s / 4.4 GB against 1,525 s / 15.3 GB, identical values everywhere) or `"lead"` (GPLU, the
+    /// default before). Values do not depend on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub elimination: Option<String>,
     /// solve-elim: with a routing router, routed integrals stay columns with one route row each instead of being
-    /// expanded in every row ([`BoxOptions::route_rows`]). Same masters and values.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub route_rows: bool,
+    /// expanded in every row ([`BoxOptions::route_rows`]). Same masters and values. Default (solve-t266): on with the
+    /// census and orbit routers, off with the identity router (no routes).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route_rows: Option<bool>,
     /// solve-t266: with kira-box growth (`max_growth > 0`), a grown sector's dots pass down to its subsectors
     /// ([`BoxOptions::kira_growth_inherit`]). Default off: the growth stays in the grown sector's own box.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -329,6 +332,15 @@ pub struct SectorBoxReduceSpec {
     /// (the bunch kernel's own guards stay: prescribed pivots, structure, masters).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explicit_reference: Option<bool>,
+    /// solve-t266 (gate of c9a2f178d): explicit opt-in for every cut path that cannot guarantee its result: `cut_classes`,
+    /// `merge_runs`, and `cut_lines` / `cut_generators` with router `"orbit"`. A cut region gives the uncut coefficients
+    /// of its masters only if every same-level relation cluster (integrals of non-nested sectors tied by relations from
+    /// common supersectors, e.g. T266's 9-line corners or a massive line's tadpole-type relations) lies wholly inside
+    /// or wholly outside it; the engine does not check this. Without the opt-in these requests are refused; with it the
+    /// outputs never say `complete: true` and carry `exactness: "unverified"`. Families with a massive line are refused
+    /// for orbit cuts and every merge even with the opt-in.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unverified_cuts: bool,
     /// solve-t266: drop the modular system (U, L) before the explicit points when nothing else needs it (no
     /// finite-field lane follows, i.e. `modular_only`). Default true; the values do not depend on it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -492,14 +504,20 @@ fn box_options(
     let second_sample_kernel = match spec.second_sample.as_deref() {
         None | Some("replay") => false,
         Some("kernel") => true,
-        Some(other) => return Err(AppError::input(format!("unknown second_sample {other:?} (replay, kernel)"))),
+        Some(other) => {
+            return Err(AppError::input(format!(
+                "unknown second_sample {other:?} (replay, kernel)"
+            )));
+        }
     };
     let kira_growth = match spec.seeding {
         Some(SeedingSpec::KiraBox { max_growth, .. }) => max_growth,
         _ => 0,
     };
     if spec.growth_inherit && kira_growth == 0 {
-        return Err(AppError::input("growth_inherit applies to kira-box seeding with max_growth > 0"));
+        return Err(AppError::input(
+            "growth_inherit applies to kira-box seeding with max_growth > 0",
+        ));
     }
     if spec.growth_excess_only && !matches!(spec.seeding, Some(SeedingSpec::Demand { .. })) {
         return Err(AppError::input(
@@ -524,9 +542,13 @@ fn box_options(
         Some(other) => return Err(AppError::input(format!("unknown slot_priority {other:?}"))),
     };
     let elimination = match spec.elimination.as_deref() {
-        None | Some("lead") => Elimination::Lead,
-        Some("full") => Elimination::Full,
-        Some(other) => return Err(AppError::input(format!("unknown elimination {other:?} (lead, full)"))),
+        Some("lead") => Elimination::Lead,
+        None | Some("full") => Elimination::Full,
+        Some(other) => {
+            return Err(AppError::input(format!(
+                "unknown elimination {other:?} (lead, full)"
+            )));
+        }
     };
     let mut sample = BoxOptions::default().sample;
     if let Some(seed) = spec.seed {
@@ -571,7 +593,9 @@ fn box_options(
         closure_no_own_box: spec.closure_no_own_box,
         growth_budget_seeds: spec.growth_budget_seeds,
         elimination,
-        route_rows: spec.route_rows,
+        route_rows: spec
+            .route_rows
+            .unwrap_or(spec.router.as_deref() != Some("identity")),
         kira_growth,
         kira_growth_inherit: spec.growth_inherit,
         growth_excess_only: spec.growth_excess_only,
@@ -623,6 +647,8 @@ fn region_block(router: &str, cuts: Option<Vec<u64>>, group_order: usize, arity:
         "group_order": group_order,
         "cuts": cuts.as_ref().map(|cuts| cuts.iter().map(|&c| bits_lines(c, arity)).collect::<Vec<_>>()),
         "complete": cuts.is_none(),
+        // solve-t266: a cut region's coefficients are the uncut ones only without relation clusters across it (unchecked).
+        "exactness": if cuts.is_none() { "uncut" } else { UNVERIFIED_CUTS_EXACTNESS },
     })
 }
 
@@ -942,10 +968,74 @@ fn verdict<T>(result: &Result<T, SolverError>) -> &'static str {
 /// Runs the request with a report whose final state is always terminal: a
 /// run that fails after the first report write leaves `status: "failed"`
 /// with the error, never `"running"`.
+/// solve-t266: the wording carried by every cut output with the `unverified_cuts` opt-in.
+pub const UNVERIFIED_CUTS_EXACTNESS: &str = "unverified: the coefficients equal the uncut ones only if every same-level \
+relation cluster lies wholly inside or wholly outside each region; the engine does not check this";
+
+/// solve-t266: refusal text of the cut paths without the opt-in.
+pub const UNVERIFIED_CUTS_REFUSED: &str = "cut_classes, merge_runs and orbit cut_lines / cut_generators are refused without \
+\"unverified_cuts\": true: a cut region gives the uncut coefficients of its masters only if every same-level relation cluster \
+(integrals of non-nested sectors tied by relations from common supersectors) lies wholly inside or wholly outside it, which is \
+not checked (a merge of such regions was measured to drop or change masters: T266 key B, the massive P3L_NO fixture); reduce \
+uncut, or set unverified_cuts to accept an unverified result";
+
+/// solve-t266: refusal text for families with a massive line.
+pub const MASSIVE_CUTS_REFUSED: &str = "orbit cuts and merges are refused on families with a massive line (a denominator whose \
+constant term depends on a parameter that is not an external invariant): their relation clusters cross cut regions (measured \
+on the massive P3L_NO fixture: a master silently missing in a spanning merge); reduce uncut";
+
+/// Whether a denominator's constant term depends on a family parameter that does not occur in the external Gram matrix
+/// (a mass): `(k)^2 - z` is massive, `(k + q)^2` (constant q.q) is not.
+fn has_massive_line(family: &IntegralFamily) -> bool {
+    let nparams = family.coefficient_context().parameter_names().len();
+    let mark = |coefficient: &rustred::algebra::Coefficient, used: &mut Vec<bool>| {
+        for polynomial in [&coefficient.numerator, &coefficient.denominator] {
+            for term in polynomial {
+                for (variable, &exponent) in term.exponents.iter().enumerate() {
+                    if exponent > 0 && variable < nparams {
+                        used[variable] = true;
+                    }
+                }
+            }
+        }
+    };
+    let mut gram = vec![false; nparams];
+    for row in family.external_gram() {
+        for entry in row {
+            mark(entry, &mut gram);
+        }
+    }
+    let mut constants = vec![false; nparams];
+    for denominator in family.denominators() {
+        mark(denominator.constant(), &mut constants);
+    }
+    (0..nparams).any(|variable| constants[variable] && !gram[variable])
+}
+
+/// solve-t266: the cut paths that cannot guarantee their result need the opt-in; massive families are refused.
+fn check_cut_paths(spec: &SectorBoxReduceSpec, family: &IntegralFamily) -> Result<(), AppError> {
+    let merge = !spec.cut_classes.is_empty() || !spec.merge_runs.is_empty();
+    let orbit_cut = spec.router.as_deref() == Some("orbit")
+        && (!spec.cut_lines.is_empty()
+            || !spec.cut_generators.is_empty()
+            || !spec.cut_classes.is_empty());
+    if !merge && !orbit_cut {
+        return Ok(());
+    }
+    if has_massive_line(family) {
+        return Err(AppError::input(MASSIVE_CUTS_REFUSED));
+    }
+    if !spec.unverified_cuts {
+        return Err(AppError::input(UNVERIFIED_CUTS_REFUSED));
+    }
+    Ok(())
+}
+
 fn run<const N: usize>(
     spec: &SectorBoxReduceSpec,
     family: Arc<IntegralFamily>,
 ) -> Result<SectorBoxReduceOutcome, AppError> {
+    check_cut_paths(spec, &family)?;
     std::fs::create_dir_all(&spec.out_dir)
         .map_err(|e| AppError::input(format!("cannot create {}: {e}", spec.out_dir.display())))?;
     let mut out = Report {
@@ -1043,7 +1133,11 @@ fn coverage(
     let uncovered: Vec<u64> = reach
         .iter()
         .copied()
-        .filter(|&bits| !regions.iter().any(|region| sector_merge::in_region(region, bits)))
+        .filter(|&bits| {
+            !regions
+                .iter()
+                .any(|region| sector_merge::in_region(region, bits))
+        })
         .collect();
     Ok((reach.len(), uncovered))
 }
@@ -1072,7 +1166,9 @@ fn run_classes<const N: usize>(
         ));
     }
     if spec.plan_only && !spec.merge_runs.is_empty() {
-        return Err(AppError::input("plan_only applies to cut_classes, not merge_runs"));
+        return Err(AppError::input(
+            "plan_only applies to cut_classes, not merge_runs",
+        ));
     }
     if spec.derivative_slot.is_some() || !spec.derivative_slots.is_empty() || spec.two_pass {
         return Err(AppError::input(
@@ -1109,7 +1205,10 @@ fn run_classes<const N: usize>(
     let mut duplicates = Vec::new();
     let mut regions: Vec<Option<Vec<u64>>> = Vec::new();
     if !spec.cut_classes.is_empty() {
-        for (bits, lines) in cut_bits(&spec.cut_classes, arity)?.into_iter().zip(&spec.cut_classes) {
+        for (bits, lines) in cut_bits(&spec.cut_classes, arity)?
+            .into_iter()
+            .zip(&spec.cut_classes)
+        {
             if bits & !top != 0 {
                 return Err(AppError::input(format!(
                     "cut class {lines:?} is not inside the top sector"
@@ -1266,12 +1365,19 @@ fn run_classes<const N: usize>(
         let merged = sector_merge::merge_point(&tables, &spec.targets, &undetermined_lines)?;
         let file = spec.out_dir.join(format!("explicit-{index}.json"));
         write_atomic(&file, merged.to_string().as_bytes())?;
-        summary.push(json!({"file": file, "masters": merged["masters"].as_array().map_or(0, Vec::len),
-            "complete": merged["complete"]}));
+        summary.push(
+            json!({"file": file, "masters": merged["masters"].as_array().map_or(0, Vec::len),
+            "complete": merged["complete"], "spanning": merged["spanning"]}),
+        );
         merged_files.push(file);
     }
-    out.set("merge", json!({"runs": dirs, "points": summary, "complete": undetermined_lines.is_empty(),
-        "undetermined_sectors": undetermined_lines}));
+    // solve-t266: a merge is never complete: its exactness depends on relation clusters the engine does not check.
+    out.set(
+        "merge",
+        json!({"runs": dirs, "points": summary, "complete": false,
+        "spanning": undetermined_lines.is_empty(), "exactness": UNVERIFIED_CUTS_EXACTNESS,
+        "undetermined_sectors": undetermined_lines}),
+    );
     out.set("status", json!("modular-only"));
     out.write()?;
     Ok(SectorBoxReduceOutcome {
@@ -1286,7 +1392,9 @@ fn explicit_mode(spec: &SectorBoxReduceSpec) -> Result<(bool, bool), AppError> {
         None | Some("zp") => true,
         Some("exact") => false,
         Some(other) => {
-            return Err(AppError::input(format!("unknown explicit_rows {other:?} (zp, exact)")));
+            return Err(AppError::input(format!(
+                "unknown explicit_rows {other:?} (zp, exact)"
+            )));
         }
     };
     let reference = spec.explicit_reference.unwrap_or(true);
@@ -1751,7 +1859,7 @@ fn run_phases<const N: usize>(
                         Err(_) => text
                             .lines()
                             .filter(|line| !line.trim().is_empty())
-                            .map(|line| serde_json::from_str::<Vec<i64>>(line))
+                            .map(serde_json::from_str::<Vec<i64>>)
                             .collect::<Result<_, _>>()
                             .map_err(|e| {
                                 AppError::input(format!(
@@ -1837,7 +1945,10 @@ fn run_phases<const N: usize>(
         if spec.modular_only && spec.release_modular.unwrap_or(true) {
             let clock = Instant::now();
             session.release_modular();
-            out.set("released_modular_seconds", json!(clock.elapsed().as_secs_f64()));
+            out.set(
+                "released_modular_seconds",
+                json!(clock.elapsed().as_secs_f64()),
+            );
         }
         out.set("explicit_rows", json!(if zp_rows { "zp" } else { "exact" }));
         out.set("explicit_reference", json!(reference));

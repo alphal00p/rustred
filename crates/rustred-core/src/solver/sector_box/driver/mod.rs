@@ -350,7 +350,8 @@ impl<const N: usize> BoxLaportaSession<N> {
             replay_seed(options.sample.seed),
             &[],
         )?;
-        let modular = GlobalDiscovery::new(order.clone(), factory.field().clone(), options.elimination);
+        let modular =
+            GlobalDiscovery::new(order.clone(), factory.field().clone(), options.elimination);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(options.workers.max(1))
             .build()
@@ -1563,7 +1564,10 @@ impl<const N: usize> BoxLaportaSession<N> {
     /// integral `J` of `rows` that has none yet in the current system,
     /// appended to the batch (in parallel on the session pool). Returns the
     /// number of route rows added.
-    fn add_route_rows(&mut self, rows: &mut Vec<super::rows::ZpRow<N>>) -> Result<usize, SolverError> {
+    fn add_route_rows(
+        &mut self,
+        rows: &mut Vec<super::rows::ZpRow<N>>,
+    ) -> Result<usize, SolverError> {
         if !self.factory.routes_rows() {
             return Ok(0);
         }
@@ -1590,16 +1594,20 @@ impl<const N: usize> BoxLaportaSession<N> {
         let built: Vec<Result<Vec<super::super::Term<N, super::rows::Zp>>, SolverError>> =
             self.pool.install(|| {
                 use rayon::prelude::*;
-                fresh.par_iter().map(|values| factory.route_row(values)).collect()
+                fresh
+                    .par_iter()
+                    .map(|values| factory.route_row(values))
+                    .collect()
             });
         let mut added = 0;
         for (values, terms) in fresh.into_iter().zip(built) {
             let terms = terms?;
-            let index = u32::try_from(self.route_integrals.len()).map_err(|_| SolverError::Limit {
-                kind: LimitKind::Rows,
-                estimate: self.route_integrals.len() as u64,
-                cap: u32::MAX as u64,
-            })?;
+            let index =
+                u32::try_from(self.route_integrals.len()).map_err(|_| SolverError::Limit {
+                    kind: LimitKind::Rows,
+                    estimate: self.route_integrals.len() as u64,
+                    cap: u32::MAX as u64,
+                })?;
             self.route_integrals.push(values);
             self.route_index.insert(values, index);
             if terms.is_empty() {
@@ -1807,7 +1815,15 @@ impl<const N: usize> BoxLaportaSession<N> {
             let (values, ordered, (_, terms)) = self
                 .pool
                 .install(|| {
-                    super::probe::zp_rows_values(order, full, &field, &rows, &expected, &candidate_list, &routes)
+                    super::probe::zp_rows_values(
+                        order,
+                        full,
+                        &field,
+                        &rows,
+                        &expected,
+                        &candidate_list,
+                        &routes,
+                    )
                 })
                 .map_err(|failure| SolverError::UnluckyBoxSample {
                     phase: match failure {

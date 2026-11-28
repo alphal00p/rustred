@@ -414,9 +414,10 @@ impl<const N: usize> ZpRowFactory<N> {
         u16::try_from(self.templates.len() + ordinal)
             .ok()
             .filter(|&source| source != ROUTE_SOURCE)
-            .ok_or(()).map_err(|_| {
-            SolverError::InvalidInput("too many automorphism rows for one seed".into())
-        })
+            .ok_or(())
+            .map_err(|_| {
+                SolverError::InvalidInput("too many automorphism rows for one seed".into())
+            })
     }
 
     /// Whether a provenance source is an automorphism row (not an IBP).

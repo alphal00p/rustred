@@ -177,7 +177,11 @@ impl<const N: usize> BoxLaportaSession<N> {
         check: &MasterCheckReport<N>,
         max_growth: u8,
     ) -> Result<Vec<u64>, SolverError> {
-        let mut excess: BTreeSet<u64> = check.excess.iter().map(|&(class, _, _)| u64::from(class)).collect();
+        let mut excess: BTreeSet<u64> = check
+            .excess
+            .iter()
+            .map(|&(class, _, _)| u64::from(class))
+            .collect();
         for report in reports {
             let expected = self
                 .options
@@ -233,7 +237,9 @@ impl<const N: usize> BoxLaportaSession<N> {
         }
         if self.progress.is_some() {
             let (count, steps) = (grown.len(), excess.len());
-            self.note(|| format!("growth (excess rule): {steps} classes above their count, {count} grown"));
+            self.note(|| {
+                format!("growth (excess rule): {steps} classes above their count, {count} grown")
+            });
         }
         Ok(grown)
     }

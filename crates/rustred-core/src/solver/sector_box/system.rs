@@ -255,11 +255,7 @@ impl<'a, const N: usize> ExactRowBuilder<'a, N> {
     }
 
     /// The exact row of `(seed, source)`: harder first, merged, nonzero.
-    pub(crate) fn row(
-        &self,
-        seed: &[i16; N],
-        source: u16,
-    ) -> Result<ExactTerms<N>, SolverError> {
+    pub(crate) fn row(&self, seed: &[i16; N], source: u16) -> Result<ExactTerms<N>, SolverError> {
         let mut terms = Vec::new();
         if source == ROUTE_SOURCE {
             // solve-elim: the route row J - route(J) of a routed integral.

@@ -90,8 +90,14 @@ fn close_group(arity: usize, generators: &[Vec<usize>]) -> Result<Vec<Element>, 
 }
 
 /// Generator slot actions from a census class's line permutations (images of the representative's active slots).
-fn generator_slots(arity: usize, representative: &Mask, images: &[Box<[usize]>]) -> Vec<Vec<usize>> {
-    let active: Vec<usize> = (0..arity).filter(|&s| representative.active_bits()[s]).collect();
+fn generator_slots(
+    arity: usize,
+    representative: &Mask,
+    images: &[Box<[usize]>],
+) -> Vec<Vec<usize>> {
+    let active: Vec<usize> = (0..arity)
+        .filter(|&s| representative.active_bits()[s])
+        .collect();
     images
         .iter()
         .map(|images| {
@@ -144,8 +150,14 @@ pub struct OrbitRouter {
     one: Coefficient,
     /// Per sector: `None` zero or outside the region, else (representative, plan).
     sectors: RwLock<HashMap<u64, Option<(u64, Plan)>>>,
-    routes: RwLock<HashMap<Vec<i64>, Vec<(Vec<i64>, Coefficient)>>>,
+    routes: RwLock<HashMap<Vec<i64>, ExactRoute>>,
 }
+
+/// An exact route of one integral: `(representative integral, factor)` terms.
+type ExactRoute = Vec<(Vec<i64>, Coefficient)>;
+
+/// Transports of one self-map, as a word over the top generators.
+type SelfMap = Vec<(Arc<Prepared>, ())>;
 
 fn expansion_limits() -> ExpansionLimits {
     ExpansionLimits::default()
@@ -234,7 +246,8 @@ impl OrbitRouter {
                 .map(|s| 1u64 << element.slots[s])
                 .sum()
         };
-        let orbit_of = |cut: u64| -> BTreeSet<u64> { elements.iter().map(|e| image(e, cut)).collect() };
+        let orbit_of =
+            |cut: u64| -> BTreeSet<u64> { elements.iter().map(|e| image(e, cut)).collect() };
         for &cut in cuts.iter().chain(basis) {
             if cut == 0 || cut & !top != 0 {
                 return Err(SolverError::InvalidInput(format!(
@@ -332,7 +345,8 @@ impl OrbitRouter {
                 hasher.update(b"no-basis");
             }
             Some(part) => {
-                let mut cuts: Vec<(u64, usize)> = part.cut_class.iter().map(|(&c, &k)| (c, k)).collect();
+                let mut cuts: Vec<(u64, usize)> =
+                    part.cut_class.iter().map(|(&c, &k)| (c, k)).collect();
                 cuts.sort_unstable();
                 hasher.update(&(cuts.len() as u64).to_le_bytes());
                 for (cut, class) in cuts {
@@ -376,9 +390,9 @@ impl OrbitRouter {
 
     /// Number of basis classes (0 without basis cuts: no census maps).
     pub fn basis_classes(&self) -> usize {
-        self.census
-            .as_ref()
-            .map_or(0, |part| part.cut_class.values().collect::<BTreeSet<_>>().len())
+        self.census.as_ref().map_or(0, |part| {
+            part.cut_class.values().collect::<BTreeSet<_>>().len()
+        })
     }
 
     /// The top sector (bits).
@@ -404,8 +418,17 @@ impl OrbitRouter {
     }
 
     /// The automorphism group elements of census class `class` (lazily closed).
-    fn class_automorphisms(&self, part: &CensusPart, class: usize) -> Result<Arc<Vec<Element>>, SolverError> {
-        if let Some(found) = part.automorphisms.read().expect("orbit automorphism lock").get(&class) {
+    fn class_automorphisms(
+        &self,
+        part: &CensusPart,
+        class: usize,
+    ) -> Result<Arc<Vec<Element>>, SolverError> {
+        if let Some(found) = part
+            .automorphisms
+            .read()
+            .expect("orbit automorphism lock")
+            .get(&class)
+        {
             return Ok(found.clone());
         }
         let info = &part.census.classes()[class];
@@ -422,7 +445,12 @@ impl OrbitRouter {
 
     /// Whether the line map `map` (slot -> slot on the lines of `bits`) sends every basis cut inside `bits` to a
     /// basis cut of the same class.
-    fn preserves_classes(&self, part: &CensusPart, bits: u64, map: &dyn Fn(usize) -> usize) -> bool {
+    fn preserves_classes(
+        &self,
+        part: &CensusPart,
+        bits: u64,
+        map: &dyn Fn(usize) -> usize,
+    ) -> bool {
         part.cut_class.iter().all(|(&cut, &class)| {
             if cut & !bits != 0 {
                 return true;
@@ -436,7 +464,11 @@ impl OrbitRouter {
     }
 
     /// A class-preserving map of `bits` onto its census representative, if any.
-    fn census_plan(&self, part: &CensusPart, bits: u64) -> Result<Option<(u64, Plan)>, SolverError> {
+    fn census_plan(
+        &self,
+        part: &CensusPart,
+        bits: u64,
+    ) -> Result<Option<(u64, Plan)>, SolverError> {
         let mask = mask_of(self.arity, bits)?;
         let Some(member) = part.census.member(&mask) else {
             return Ok(None);
@@ -485,9 +517,11 @@ impl OrbitRouter {
         if let Some(&state) = self.sectors.read().expect("orbit sector lock").get(&bits) {
             return Ok(state);
         }
-        let state = if bits == 0 || bits & !self.top != 0 || !self.in_region(bits) {
-            None
-        } else if self.zero.is_zero_bits(bits)? {
+        let state = if bits == 0
+            || bits & !self.top != 0
+            || !self.in_region(bits)
+            || self.zero.is_zero_bits(bits)?
+        {
             None
         } else {
             let census = match &self.census {
@@ -528,8 +562,8 @@ impl OrbitRouter {
 
     /// Self-maps of a representative used for automorphism rows: the stabiliser in `G` (as transports by words
     /// over the top generators) and, with basis cuts, the class-preserving census automorphisms.
-    fn self_maps(&self, bits: u64) -> Result<Vec<Vec<(Arc<Prepared>, ())>>, SolverError> {
-        let mut out: Vec<Vec<(Arc<Prepared>, ())>> = Vec::new();
+    fn self_maps(&self, bits: u64) -> Result<Vec<SelfMap>, SolverError> {
+        let mut out: Vec<SelfMap> = Vec::new();
         let mut seen: BTreeSet<Vec<usize>> = BTreeSet::new();
         for index in 1..self.elements.len() {
             if self.image(index, bits) == bits && seen.insert(self.elements[index].slots.clone()) {
@@ -551,8 +585,16 @@ impl OrbitRouter {
                 let generators = part.census.classes()[class].automorphisms();
                 for element in self.class_automorphisms(part, class)?.iter().skip(1) {
                     let map = |s: usize| element.slots[s];
-                    if self.preserves_classes(part, bits, &map) && seen.insert(element.slots.clone()) {
-                        out.push(element.word.iter().map(|&g| (generators[g].clone(), ())).collect());
+                    if self.preserves_classes(part, bits, &map)
+                        && seen.insert(element.slots.clone())
+                    {
+                        out.push(
+                            element
+                                .word
+                                .iter()
+                                .map(|&g| (generators[g].clone(), ()))
+                                .collect(),
+                        );
                     }
                 }
             }
@@ -742,7 +784,8 @@ impl<const N: usize> SectorRouter<N> for OrbitRouter {
         let mut rows: Vec<BTreeMap<Vec<i64>, Coefficient>> = Vec::new();
         for chain in self.self_maps(bits)? {
             let chain: Vec<&Prepared> = chain.iter().map(|(p, ())| p.as_ref()).collect();
-            let image = self.transport_chain(BTreeMap::from([(key.clone(), self.one.clone())]), &chain)?;
+            let image =
+                self.transport_chain(BTreeMap::from([(key.clone(), self.one.clone())]), &chain)?;
             let mut row = BTreeMap::from([(key.clone(), self.one.clone())]);
             for (term, coefficient) in image {
                 let negated = context
@@ -764,6 +807,7 @@ impl<const N: usize> SectorRouter<N> for OrbitRouter {
     }
 
     fn automorphism_bound(&self, sector: &[bool; N]) -> usize {
-        self.self_maps(sector_bits(sector)).map_or(0, |maps| maps.len())
+        self.self_maps(sector_bits(sector))
+            .map_or(0, |maps| maps.len())
     }
 }

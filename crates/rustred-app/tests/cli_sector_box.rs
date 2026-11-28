@@ -899,6 +899,14 @@ const UNSET_FIELDS: &[&str] = &[
     "round_state_dir",
     "plan_only",
     "plan_closure_targets",
+    "unverified_cuts",
+    "growth_inherit",
+    "growth_excess_only",
+    "explicit_seeds_asymmetric",
+    "second_sample",
+    "explicit_rows",
+    "explicit_reference",
+    "release_modular",
 ];
 
 #[test]
@@ -1242,12 +1250,30 @@ fn orbit_classes_merge(basis: bool) {
     let (code, report) = run(&dir, &orbit_base(&dir));
     assert_eq!(code, 0, "{report}");
     assert_eq!(report["region"]["complete"], true, "{report}");
+    // solve-t266 (gate of c9a2f178d): without the opt-in the cut-class path is refused
+    let rdir = scratch(&format!("orbit-classes-refused-{basis}"));
+    let mut spec = orbit_base(&rdir);
+    spec["cut_classes"] = json!(P3L_NO_CUTS);
+    let (code, _) = run(&rdir, &spec);
+    assert_eq!(
+        code, 4,
+        "cut_classes without unverified_cuts must be refused"
+    );
     let cdir = scratch(&format!("orbit-classes-{basis}"));
     let mut spec = orbit_base(&cdir);
     spec["cut_classes"] = json!(P3L_NO_CUTS);
+    spec["unverified_cuts"] = json!(true);
     let (code, creport) = run(&cdir, &spec);
     assert_eq!(code, 0, "{creport}");
-    assert_eq!(creport["merge"]["complete"], true, "{creport}");
+    // a merge never claims completeness: it spans, and its exactness is unverified
+    assert_eq!(creport["merge"]["complete"], false, "{creport}");
+    assert_eq!(creport["merge"]["spanning"], true, "{creport}");
+    assert!(
+        creport["merge"]["exactness"]
+            .as_str()
+            .unwrap()
+            .starts_with("unverified")
+    );
     let classes = creport["classes"].as_array().unwrap();
     let duplicates = creport["duplicate_classes"].as_array().unwrap();
     assert_eq!(classes.len() + duplicates.len(), P3L_NO_CUTS.len());
@@ -1257,15 +1283,33 @@ fn orbit_classes_merge(basis: bool) {
         let uncut_masters = explicit_masters(&dir.join("out").join(&name));
         let uncut = explicit_values(&dir.join("out").join(&name));
         assert!(!uncut.is_empty());
-        // the merge: every master, every target
-        assert_eq!(explicit_masters(&cdir.join("out").join(&name)), uncut_masters);
+        // the merge: every master, every target (this massless family has no relation cluster across the regions)
+        let merged: Value =
+            serde_json::from_str(&std::fs::read_to_string(cdir.join("out").join(&name)).unwrap())
+                .unwrap();
+        assert_eq!(merged["complete"], false);
+        assert_eq!(merged["spanning"], true);
+        assert!(
+            merged["exactness"]
+                .as_str()
+                .unwrap()
+                .starts_with("unverified")
+        );
+        assert_eq!(
+            explicit_masters(&cdir.join("out").join(&name)),
+            uncut_masters
+        );
         assert_eq!(explicit_values(&cdir.join("out").join(&name)), uncut);
         // each class: no omission inside its region, nothing outside it
         for class in classes {
             let file = Path::new(class["dir"].as_str().unwrap()).join(&name);
             let cuts = region_cuts(&file).expect("a class run has a region");
             let inside = |m: &Vec<i64>| cuts.iter().any(|&c| c & !sector_of(m) == 0);
-            let want: BTreeSet<Vec<i64>> = uncut_masters.iter().filter(|m| inside(m)).cloned().collect();
+            let want: BTreeSet<Vec<i64>> = uncut_masters
+                .iter()
+                .filter(|m| inside(m))
+                .cloned()
+                .collect();
             assert_eq!(explicit_masters(&file), want, "{}", file.display());
             let restricted: BTreeMap<_, _> = uncut
                 .iter()
@@ -1279,21 +1323,29 @@ fn orbit_classes_merge(basis: bool) {
     let idir = scratch(&format!("orbit-incomplete-{basis}"));
     let mut spec = orbit_base(&idir);
     spec["cut_classes"] = json!([[0, 4]]);
+    spec["unverified_cuts"] = json!(true);
     let (code, _) = run(&idir, &spec);
     assert_eq!(code, 4);
     let adir = scratch(&format!("orbit-allow-incomplete-{basis}"));
     let mut spec = orbit_base(&adir);
     spec["cut_classes"] = json!([[0, 4]]);
     spec["allow_incomplete"] = json!(true);
+    spec["unverified_cuts"] = json!(true);
     let (code, areport) = run(&adir, &spec);
     assert_eq!(code, 0, "{areport}");
     assert_eq!(areport["merge"]["complete"], false);
+    assert_eq!(areport["merge"]["spanning"], false);
     let merged: Value = serde_json::from_str(
         &std::fs::read_to_string(adir.join("out").join("explicit-0.json")).unwrap(),
     )
     .unwrap();
     assert_eq!(merged["complete"], false);
-    assert!(!merged["undetermined_sectors"].as_array().unwrap().is_empty());
+    assert!(
+        !merged["undetermined_sectors"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
     let uncut = explicit_values(&dir.join("out").join("explicit-0.json"));
     for (key, value) in explicit_values(&adir.join("out").join("explicit-0.json")) {
         assert_eq!(uncut.get(&key), Some(&value), "{key:?}");
@@ -1301,55 +1353,92 @@ fn orbit_classes_merge(basis: bool) {
     // merge_runs over the class directories reproduces the in-process merge
     let mdir = scratch(&format!("orbit-merge-runs-{basis}"));
     let mut spec = orbit_base(&mdir);
-    spec["merge_runs"] = json!(
-        classes
-            .iter()
-            .map(|c| c["dir"].clone())
-            .collect::<Vec<_>>()
-    );
+    spec["merge_runs"] = json!(classes.iter().map(|c| c["dir"].clone()).collect::<Vec<_>>());
+    spec["unverified_cuts"] = json!(true);
     let (code, mreport) = run(&mdir, &spec);
     assert_eq!(code, 0, "{mreport}");
     assert_eq!(
         explicit_values(&mdir.join("out").join("explicit-1.json")),
         explicit_values(&dir.join("out").join("explicit-1.json"))
     );
-    for path in [dir, cdir, idir, adir, mdir] {
+    for path in [dir, rdir, cdir, idir, adir, mdir] {
         std::fs::remove_dir_all(path).unwrap();
     }
 }
 
-/// solve-cut: the massive fixture (mass z on line 0) is where the union merge does not apply. (1) Massive
-/// sectors without an s-t cut are non-zero, so the minimal s-t cuts do not span: refused before any run.
-/// (2) With that sector added, IBP seeds of the 6-line sector {0,2,3,5,6,7} relate integrals of three
-/// incomparable 5-line sectors, so the orbit basis is not compatible with every region: two classes covering
-/// the master [1,0,1,1,0,1,1,0,0] disagree, and the merge refuses (execution error) instead of writing a table.
+/// solve-cut / solve-t266 (gate of c9a2f178d): the massive fixture (mass z on line 0) is where the union merge does not
+/// apply (relation clusters of non-nested sectors cross the regions: the gate's class set [[2,3,5,7],[1],[4]] passed the
+/// spanning check and wrote `complete: true` with a master silently missing). Orbit cuts and every merge are refused on a
+/// family with a massive line, with or without `unverified_cuts`; the identity router's single cut stays available.
 #[test]
-fn massive_fixture_merge_refuses_instead_of_answering() {
+fn massive_fixture_cuts_and_merges_are_refused() {
     let base = |dir: &Path| {
         let mut spec = orbit_base(dir);
         spec["family"] = json!(format!("{FIXTURES}/p3l_no/family.toml"));
-        spec["targets"] = json!([[1, 1, 1, 1, 1, 1, 1, 2, 0], [1, 1, 1, 1, 1, 1, 1, 1, -1],
-                                 [1, 1, 1, 1, 1, 1, 1, 1, -2]]);
+        spec["targets"] = json!([
+            [1, 1, 1, 1, 1, 1, 1, 2, 0],
+            [1, 1, 1, 1, 1, 1, 1, 1, -1],
+            [1, 1, 1, 1, 1, 1, 1, 1, -2]
+        ]);
         spec["seeding"] = json!({"kind": "kira-box", "r": 9, "s": 2, "d": 1});
         spec["explicit_points"] = json!([{"values": {"d": "37/11", "z": "3/7"}}]);
         spec
     };
-    let gdir = scratch("massive-gap");
-    let mut spec = base(&gdir);
-    spec["cut_classes"] = json!(P3L_NO_CUTS);
-    let (code, _) = run(&gdir, &spec);
-    assert_eq!(code, 4, "the minimal s-t cuts do not span the massive family");
-    let cdir = scratch("massive-classes");
-    let mut spec = base(&cdir);
-    let mut cuts: Vec<Vec<usize>> = P3L_NO_CUTS.iter().map(|c| c.to_vec()).collect();
-    cuts.push(vec![0, 1, 3, 5]);
-    spec["cut_classes"] = json!(cuts);
-    let (code, _) = run(&cdir, &spec);
-    assert_eq!(code, 8, "inconsistent covering runs must be refused");
-    assert!(!cdir.join("out").join("explicit-0.json").exists());
-    for path in [gdir, cdir] {
-        std::fs::remove_dir_all(path).unwrap();
+    let mut all: Vec<Vec<usize>> = P3L_NO_CUTS.iter().map(|c| c.to_vec()).collect();
+    all.push(vec![0, 1, 3, 5]);
+    for (name, router, extra) in [
+        (
+            "gate-reproducer",
+            "orbit",
+            json!({"cut_classes": [[2, 3, 5, 7], [1], [4]]}),
+        ),
+        ("all-classes", "orbit", json!({"cut_classes": all})),
+        ("orbit-cut", "orbit", json!({"cut_lines": [0, 4]})),
+        (
+            "identity-classes",
+            "identity",
+            json!({"cut_classes": [[2, 3, 5, 7], [1], [4]]}),
+        ),
+        (
+            "identity-merge-runs",
+            "identity",
+            json!({"merge_runs": ["/nonexistent"]}),
+        ),
+    ] {
+        for opt_in in [false, true] {
+            let dir = scratch(&format!("massive-{name}-{opt_in}"));
+            let mut spec = base(&dir);
+            spec["router"] = json!(router);
+            for (key, value) in extra.as_object().unwrap() {
+                spec[key] = value.clone();
+            }
+            if opt_in {
+                spec["unverified_cuts"] = json!(true);
+            }
+            let (code, report) = run(&dir, &spec);
+            assert_eq!(
+                code, 4,
+                "{name} (opt-in {opt_in}) must be refused: {report}"
+            );
+            assert!(!dir.join("out").join("explicit-0.json").exists());
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
+    // the identity router's single cut is not a merge: still available (complete false, exactness unverified)
+    let dir = scratch("massive-identity-cut");
+    let mut spec = base(&dir);
+    spec["router"] = json!("identity");
+    spec["cut_lines"] = json!([0, 4]);
+    let (code, report) = run(&dir, &spec);
+    assert_eq!(code, 0, "{report}");
+    assert_eq!(report["region"]["complete"], false);
+    assert!(
+        report["region"]["exactness"]
+            .as_str()
+            .unwrap()
+            .starts_with("unverified")
+    );
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// solve-cut: round 1's `cut_symmetry` (census router projected onto a cut) is withdrawn, and census routers are
@@ -1357,9 +1446,18 @@ fn massive_fixture_merge_refuses_instead_of_answering() {
 #[test]
 fn cut_symmetry_is_withdrawn_and_census_cuts_are_refused() {
     for (name, extra) in [
-        ("cutsym", json!({"router": "census-top", "cut_lines": [0, 4], "cut_symmetry": true})),
-        ("census-cut", json!({"router": "census-top", "cut_lines": [0, 4]})),
-        ("census-classes", json!({"router": "census-top", "cut_classes": [[0, 4]]})),
+        (
+            "cutsym",
+            json!({"router": "census-top", "cut_lines": [0, 4], "cut_symmetry": true}),
+        ),
+        (
+            "census-cut",
+            json!({"router": "census-top", "cut_lines": [0, 4]}),
+        ),
+        (
+            "census-classes",
+            json!({"router": "census-top", "cut_classes": [[0, 4]]}),
+        ),
     ] {
         let dir = scratch(name);
         let mut spec = orbit_base(&dir);
@@ -1397,11 +1495,16 @@ fn full_reduction_equals_the_lead_only_elimination() {
             })
         };
         let ldir = scratch(&format!("elim-lead-{router}"));
-        let (code, lead) = run(&ldir, &base(&ldir));
+        // solve-t266: the defaults are now full + route rows (routing routers): ask for the old step explicitly
+        let mut spec = base(&ldir);
+        spec["elimination"] = json!("lead");
+        spec["route_rows"] = json!(false);
+        let (code, lead) = run(&ldir, &spec);
         assert_eq!(code, 0, "{lead}");
         let fdir = scratch(&format!("elim-full-{router}"));
         let mut spec = base(&fdir);
         spec["elimination"] = json!("full");
+        spec["route_rows"] = json!(false);
         let (code, full) = run(&fdir, &spec);
         assert_eq!(code, 0, "{full}");
         assert_eq!(lead["modular"]["masters"], full["modular"]["masters"]);
@@ -1409,7 +1512,11 @@ fn full_reduction_equals_the_lead_only_elimination() {
             let file = format!("explicit-{point}.json");
             let values = explicit_values(&ldir.join("out").join(&file));
             assert!(!values.is_empty());
-            assert_eq!(values, explicit_values(&fdir.join("out").join(&file)), "{router} {file}");
+            assert_eq!(
+                values,
+                explicit_values(&fdir.join("out").join(&file)),
+                "{router} {file}"
+            );
         }
         if router == "census-top" {
             // route rows: routed integrals stay columns with one route row each; same masters and values
@@ -1477,7 +1584,10 @@ fn orbit_explicit_seeds_closed_under_the_stabiliser_reproduce_the_box() {
         }
         let (code, report) = run(&vdir, &spec);
         assert_eq!(code, 0, "{report}");
-        assert_eq!(plain["modular"]["masters"], report["modular"]["masters"], "{variant}");
+        assert_eq!(
+            plain["modular"]["masters"], report["modular"]["masters"],
+            "{variant}"
+        );
         for point in 0..2 {
             let file = format!("explicit-{point}.json");
             assert_eq!(
@@ -1491,7 +1601,11 @@ fn orbit_explicit_seeds_closed_under_the_stabiliser_reproduce_the_box() {
         let file = format!("explicit-{point}.json");
         let values = explicit_values(&dir.join("out").join(&file));
         assert!(!values.is_empty());
-        assert_eq!(values, explicit_values(&edir.join("out").join(&file)), "{file}");
+        assert_eq!(
+            values,
+            explicit_values(&edir.join("out").join(&file)),
+            "{file}"
+        );
     }
 }
 
@@ -1528,9 +1642,7 @@ fn explicit_rows_modulo_the_prime_equal_the_exact_rows() {
                 })
             };
             spec["elimination"] = json!(elimination);
-            if route_rows {
-                spec["route_rows"] = json!(true);
-            }
+            spec["route_rows"] = json!(route_rows);
             spec
         };
         let label = format!("{router}-{elimination}-{route_rows}");
@@ -1548,12 +1660,19 @@ fn explicit_rows_modulo_the_prime_equal_the_exact_rows() {
             assert_eq!(code, 0, "{zp}");
             assert_eq!(zp["explicit_rows"], "zp");
             assert_eq!(zp["explicit_reference"], json!(reference));
-            assert_eq!(exact["modular"]["masters"], zp["modular"]["masters"], "{label}");
+            assert_eq!(
+                exact["modular"]["masters"], zp["modular"]["masters"],
+                "{label}"
+            );
             for point in 0..2 {
                 let file = format!("explicit-{point}.json");
                 let values = explicit_values(&edir.join("out").join(&file));
                 assert!(!values.is_empty());
-                assert_eq!(values, explicit_values(&zdir.join("out").join(&file)), "{label} {reference} {file}");
+                assert_eq!(
+                    values,
+                    explicit_values(&zdir.join("out").join(&file)),
+                    "{label} {reference} {file}"
+                );
             }
         }
     }
@@ -1576,8 +1695,10 @@ fn kira_box_growth_closes_the_sectors_above_their_count() {
     let rdir = scratch("kgrow-ref");
     let (code, reference) = run(&rdir, &orbit_base(&rdir));
     assert_eq!(code, 0, "{reference}");
-    let masters: Vec<Vec<i64>> = serde_json::from_value(reference["modular"]["masters"].clone()).unwrap();
-    let mut expected: BTreeMap<String, usize> = (1u64..256).map(|bits| (bits.to_string(), 0)).collect();
+    let masters: Vec<Vec<i64>> =
+        serde_json::from_value(reference["modular"]["masters"].clone()).unwrap();
+    let mut expected: BTreeMap<String, usize> =
+        (1u64..256).map(|bits| (bits.to_string(), 0)).collect();
     for master in &masters {
         *expected.get_mut(&sector_of(master).to_string()).unwrap() += 1;
     }
@@ -1600,7 +1721,10 @@ fn kira_box_growth_closes_the_sectors_above_their_count() {
         }
         let (code, grown) = run(&gdir, &spec);
         assert_eq!(code, 0, "{grown}");
-        assert_eq!(grown["modular"]["masters"], reference["modular"]["masters"], "inherit {inherit}");
+        assert_eq!(
+            grown["modular"]["masters"], reference["modular"]["masters"],
+            "inherit {inherit}"
+        );
         assert!(grown["modular"]["rounds"].as_u64().unwrap() >= 2);
         for point in 0..2 {
             let file = format!("explicit-{point}.json");
@@ -1638,12 +1762,19 @@ fn second_sample_kernel_gives_the_masters_of_the_replay() {
         spec["second_sample"] = json!("kernel");
         let (code, kernel) = run(&kdir, &spec);
         assert_eq!(code, 0, "{kernel}");
-        assert_eq!(replay["modular"]["masters"], kernel["modular"]["masters"], "{router}");
+        assert_eq!(
+            replay["modular"]["masters"], kernel["modular"]["masters"],
+            "{router}"
+        );
         for point in 0..2 {
             let file = format!("explicit-{point}.json");
             let values = explicit_values(&rdir.join("out").join(&file));
             assert!(!values.is_empty());
-            assert_eq!(values, explicit_values(&kdir.join("out").join(&file)), "{router} {file}");
+            assert_eq!(
+                values,
+                explicit_values(&kdir.join("out").join(&file)),
+                "{router} {file}"
+            );
         }
     }
 }

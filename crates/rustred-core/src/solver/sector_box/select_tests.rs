@@ -285,7 +285,10 @@ fn full_reduction_matches_the_reference_and_its_selection_replays() {
         let columns = discovery.columns().to_vec();
         let (pivot_of, dense) = dense_reduced(&field, &columns, &rows);
         for target in 0..columns.len() {
-            assert_eq!(discovery.pivot_row(target).is_some(), pivot_of[target].is_some());
+            assert_eq!(
+                discovery.pivot_row(target).is_some(),
+                pivot_of[target].is_some()
+            );
             let reach = closure(&discovery, &[target]);
             let reduced = reduced_rows(&discovery, &reach, &[target]).remove(0);
             let expected: Vec<(usize, Zp)> = match pivot_of[target] {

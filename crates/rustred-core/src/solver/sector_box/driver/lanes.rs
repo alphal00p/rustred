@@ -12,7 +12,6 @@ use symbolica::prelude::{Integer, Rational};
 use crate::algebra::reconstruct::rational_image;
 use crate::algebra::{Coefficient, CoefficientPolynomial};
 
-use super::super::super::discovery::ColumnComparator;
 use super::super::super::{Integral, SolverError};
 use super::super::BoxPhase;
 use super::super::exact::{self, BoxCertificate};
@@ -218,7 +217,8 @@ impl<const N: usize> BoxLaportaSession<N> {
         let mut parameters = Vec::with_capacity(fixed.len());
         for value in &fixed {
             let value = value.as_ref().expect("checked above");
-            parameters.push(rational_image(value, &field).ok_or_else(|| unlucky(BoxPhase::Conditions))?);
+            parameters
+                .push(rational_image(value, &field).ok_or_else(|| unlucky(BoxPhase::Conditions))?);
         }
         let factory = ZpRowFactory::at_parameters(
             &self.sources,
@@ -271,7 +271,12 @@ impl<const N: usize> BoxLaportaSession<N> {
             })
             .map_err(failure)?;
         let kernel_seconds = clock.elapsed().as_secs_f64();
-        let reference_rows = if reference { Some(rows) } else { drop(rows); None };
+        let reference_rows = if reference {
+            Some(rows)
+        } else {
+            drop(rows);
+            None
+        };
         let mut reference_seconds = None;
         if let Some(rows) = reference_rows {
             let clock = std::time::Instant::now();
@@ -296,10 +301,14 @@ impl<const N: usize> BoxLaportaSession<N> {
             eprintln!(
                 "[sector-box] explicit sample (rows mod p at the point) at prime {prime}: rows {rows_seconds:.2}s ({} rows, {terms} terms, {columns} columns), index + kernel {kernel_seconds:.2}s, reference {}",
                 selection.pivots.len(),
-                reference_seconds.map_or_else(|| "off".to_string(), |seconds| format!("{seconds:.2}s")),
+                reference_seconds
+                    .map_or_else(|| "off".to_string(), |seconds| format!("{seconds:.2}s")),
             );
         }
-        let values: Vec<u64> = kernel.iter().map(|value| field.from_element(value)).collect();
+        let values: Vec<u64> = kernel
+            .iter()
+            .map(|value| field.from_element(value))
+            .collect();
         Ok(ExplicitTable {
             sample: sample.clone(),
             targets: targets.to_vec(),
