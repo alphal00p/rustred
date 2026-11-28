@@ -3811,7 +3811,7 @@ mod tests {
         let exact = run_reported(OrderedWeightArithmetic::Exact).0;
         let set = |above| modular::TEST_SAMPLED_ABOVE.with(|cell| cell.set(above));
         set(Some(None));
-        let (polynomial, polynomial_stats) =
+        let (by_polynomial, polynomial_stats) =
             run_reported(polynomial(1, 4, PolynomialDenominators::Factorized, false));
         set(Some(Some(0)));
         let (switched, switched_stats) =
@@ -3826,7 +3826,7 @@ mod tests {
         assert_eq!(switched_stats.arithmetic, "modular_sampled");
         assert_eq!(switched_stats.passes, 0);
         assert!(switched_stats.points_replayed > 0);
-        assert_eq!(polynomial.terms, exact.terms);
+        assert_eq!(by_polynomial.terms, exact.terms);
         assert_eq!(switched.terms, exact.terms);
     }
 
