@@ -109,14 +109,19 @@ pub(super) fn collect(
     // default expression field samples every coefficient product in finite
     // fields, which dominated five-loop vacuum lowering. A coefficient that is
     // zero but not literally so only keeps a term with a vanishing weight.
+    // The forced-generic reference (tests and diagnostics only) keeps the
+    // statistical zero test: as the exact reference of the optimized lanes it
+    // must cancel exact symbolic zeros before checked integral keying, like
+    // they do. Production (`force_generic` is constant false there) is unchanged.
     let field = AtomField {
-        statistical_zero_test: false,
+        statistical_zero_test: force_generic,
         ..AtomField::new()
     };
     let polynomial = native("whole denominator polynomial conversion", || {
-        translated
-            .atom
-            .to_polynomial_in_vars_with_field::<u32>(prepared.scalar_product_variables.clone(), &field)
+        translated.atom.to_polynomial_in_vars_with_field::<u32>(
+            prepared.scalar_product_variables.clone(),
+            &field,
+        )
     })?;
     Ok(Collected {
         polynomial,
