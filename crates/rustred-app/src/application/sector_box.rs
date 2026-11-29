@@ -1040,8 +1040,10 @@ spanning merge); reduce uncut";
 /// matrix `G`, i.e. `sum_{e,f} c_ie c_if G_ef / (4 c_ii)` for any loop `i` with `c_ii != 0`. A denominator whose constant differs
 /// from that (a mass `(k)^2 - z`, a numeric mass `(k)^2 - 1`, a mass equal to an external invariant `(k)^2 - z` with `q.q = -z`),
 /// one without a `k_i.k_i` term (a linear propagator) and any failed exact operation count as massive (solve-rank, gate 2 R1;
-/// before, only a constant depending on a parameter absent from the Gram matrix was detected).
-fn has_massive_line(family: &IntegralFamily) -> bool {
+/// before, only a constant depending on a parameter absent from the Gram matrix was detected). Only the LINES are checked
+/// (the slots of `top`): a numerator never takes a positive power, so any quadratic form may serve as one (symmetry-adapted
+/// numerators such as `k1.q` have no `k_i.k_i` term).
+fn has_massive_line(family: &IntegralFamily, top: u64) -> bool {
     use rustred::family::ScalarProductCoordinate;
     let context = family.coefficient_context();
     let limits = rustred::algebra::ExactAlgebraLimits::default();
@@ -1092,7 +1094,9 @@ fn has_massive_line(family: &IntegralFamily) -> bool {
     family
         .denominators()
         .iter()
-        .any(|denominator| massless(denominator) != Some(true))
+        .enumerate()
+        .filter(|(slot, _)| top >> slot & 1 == 1)
+        .any(|(_, denominator)| massless(denominator) != Some(true))
 }
 
 /// solve-t266: the cut paths that cannot guarantee their result need the opt-in; massive families are refused.
@@ -1105,7 +1109,8 @@ fn check_cut_paths(spec: &SectorBoxReduceSpec, family: &IntegralFamily) -> Resul
     if !merge && !orbit_cut {
         return Ok(());
     }
-    if has_massive_line(family) {
+    let top = request_top(spec, family.denominator_count())?;
+    if has_massive_line(family, top) {
         return Err(AppError::input(MASSIVE_CUTS_REFUSED));
     }
     if !spec.unverified_cuts {

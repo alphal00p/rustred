@@ -1489,6 +1489,21 @@ fn numeric_and_external_invariant_masses_refuse_orbit_cuts() {
     let (code, report) = run(&dir, &spec);
     assert_eq!(code, 0, "{report}");
     std::fs::remove_dir_all(dir).unwrap();
+    // only the lines are checked: a numerator slot may be any quadratic form (here k1.k2, no square term)
+    let massless = std::fs::read_to_string(format!("{FIXTURES}/p3l_no_massless/family.toml")).unwrap();
+    assert!(massless.contains("expression = \"(k1-k2)^2\""));
+    let dir = scratch("massless-non-square-numerator");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("family.toml");
+    std::fs::write(&path, massless.replace("expression = \"(k1-k2)^2\"", "expression = \"k1*k2\"")).unwrap();
+    let mut spec = orbit_base(&dir);
+    spec["family"] = json!(path);
+    spec["seeding"] = json!({"kind": "kira-box", "r": 9, "s": 1, "d": 1});
+    spec["cut_lines"] = json!([0, 4]);
+    spec["unverified_cuts"] = json!(true);
+    let (code, report) = run(&dir, &spec);
+    assert_eq!(code, 0, "non-square numerator: {report}");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 /// solve-cut: round 1's `cut_symmetry` (census router projected onto a cut) is withdrawn, and census routers are
