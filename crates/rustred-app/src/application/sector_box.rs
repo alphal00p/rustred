@@ -837,7 +837,9 @@ fn route_bench<const N: usize>(
 ) -> Result<(), AppError> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| AppError::input(format!("route bench {}: {e}", path.display())))?;
-    eprintln!("[route-bench] key\tlines\tdots\trank\troute_terms\troute_s\tauto_rows\tauto_terms\tauto_s");
+    eprintln!(
+        "[route-bench] key\tlines\tdots\trank\troute_terms\troute_s\tauto_rows\tauto_terms\tauto_s"
+    );
     for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let values: Vec<i64> = serde_json::from_str(line)
             .map_err(|e| AppError::input(format!("route bench line {line:?}: {e}")))?;
@@ -849,7 +851,9 @@ fn route_bench<const N: usize>(
         let route = router.route(&n).map_err(engine("route bench"))?;
         let route_s = clock.elapsed().as_secs_f64();
         let clock = Instant::now();
-        let rows = router.automorphism_rows(&n).map_err(engine("route bench"))?;
+        let rows = router
+            .automorphism_rows(&n)
+            .map_err(engine("route bench"))?;
         let auto_s = clock.elapsed().as_secs_f64();
         let auto_terms: usize = rows.iter().map(Vec::len).sum();
         eprintln!(
@@ -1052,16 +1056,18 @@ fn has_massive_line(family: &IntegralFamily, top: u64) -> bool {
     let externals = family.external_count();
     let massless = |denominator: &rustred::family::AffineDenominator| -> Option<bool> {
         let coefficients = denominator.coefficients();
-        let (diagonal, loop_index) = coordinates.iter().enumerate().find_map(|(slot, coordinate)| {
-            match coordinate {
-                ScalarProductCoordinate::LoopLoop { left, right }
-                    if left == right && !coefficients[slot].is_zero() =>
-                {
-                    Some((slot, *left))
-                }
-                _ => None,
-            }
-        })?;
+        let (diagonal, loop_index) =
+            coordinates
+                .iter()
+                .enumerate()
+                .find_map(|(slot, coordinate)| match coordinate {
+                    ScalarProductCoordinate::LoopLoop { left, right }
+                        if left == right && !coefficients[slot].is_zero() =>
+                    {
+                        Some((slot, *left))
+                    }
+                    _ => None,
+                })?;
         let external: Vec<rustred::algebra::Coefficient> = (0..externals)
             .map(|e| {
                 coordinates
@@ -1088,7 +1094,9 @@ fn has_massive_line(family: &IntegralFamily, top: u64) -> bool {
             .try_mul(&context.integer(4), &coefficients[diagonal], limits)
             .ok()?;
         let expected = context.try_div(&sum, &four_diagonal, limits).ok()?;
-        let difference = context.try_sub(denominator.constant(), &expected, limits).ok()?;
+        let difference = context
+            .try_sub(denominator.constant(), &expected, limits)
+            .ok()?;
         Some(difference.is_zero())
     };
     family
@@ -1111,12 +1119,10 @@ fn check_cut_paths(spec: &SectorBoxReduceSpec, family: &IntegralFamily) -> Resul
     }
     // The lines of every target count, not only those of the top sector (which defaults to the first target's sector):
     // a later target, or a top sector set too small, may hold a massive line.
-    let lines = spec
-        .targets
-        .iter()
-        .fold(request_top(spec, family.denominator_count())?, |lines, target| {
-            lines | sector_merge::bits_of(target)
-        });
+    let lines = spec.targets.iter().fold(
+        request_top(spec, family.denominator_count())?,
+        |lines, target| lines | sector_merge::bits_of(target),
+    );
     if has_massive_line(family, lines) {
         return Err(AppError::input(MASSIVE_CUTS_REFUSED));
     }
@@ -1596,7 +1602,9 @@ fn run_phases<const N: usize>(
     // The orbit router knows only the subsectors of the top sector and treats every other sector as zero, so a target
     // outside it would silently reduce to zero (with `complete: true`).
     if spec.router.as_deref() == Some("orbit")
-        && let Some(target) = targets.iter().find(|target| sector_id(&target[..arity]) & !top != 0)
+        && let Some(target) = targets
+            .iter()
+            .find(|target| sector_id(&target[..arity]) & !top != 0)
     {
         return Err(AppError::input(format!(
             "router \"orbit\": target {:?} is not inside the top sector {top} (it would reduce to zero); set top_sector to a \

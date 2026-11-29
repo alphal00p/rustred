@@ -1075,7 +1075,11 @@ impl KernelVariant {
     fn mersenne(self) -> bool {
         matches!(
             self,
-            Self::HeapM61 | Self::BitsM61 | Self::BitsM61NoPrefetch | Self::Lanes4M61 | Self::Lanes8M61
+            Self::HeapM61
+                | Self::BitsM61
+                | Self::BitsM61NoPrefetch
+                | Self::Lanes4M61
+                | Self::Lanes8M61
         )
     }
     fn lanes(self) -> usize {
@@ -1120,11 +1124,23 @@ fn zp_kernel_variant(
     let back = |value: u64| field.to_element(value);
     match variant {
         KernelVariant::HeapMont => finish(
-            kernel_with::<1, Mont<'_>, Zp, HeapQueue, false>(&mont, shape, rows, targets, |v, _| [*v]),
+            kernel_with::<1, Mont<'_>, Zp, HeapQueue, false>(
+                &mont,
+                shape,
+                rows,
+                targets,
+                |v, _| [*v],
+            ),
             |v| v,
         ),
         KernelVariant::BitsMont => finish(
-            kernel_with::<1, Mont<'_>, Zp, ColumnQueue, true>(&mont, shape, rows, targets, |v, _| [*v]),
+            kernel_with::<1, Mont<'_>, Zp, ColumnQueue, true>(
+                &mont,
+                shape,
+                rows,
+                targets,
+                |v, _| [*v],
+            ),
             |v| v,
         ),
         KernelVariant::HeapM61 => finish(
@@ -1155,13 +1171,15 @@ fn zp_kernel_variant(
             |v, _| [field.from_element(v); 8],
         ))
         .map(|values| values.into_iter().map(back).collect()),
-        KernelVariant::Lanes8Mont => finish_lanes(kernel_with::<8, Mont<'_>, Zp, ColumnQueue, true>(
-            &mont,
-            shape,
-            rows,
-            targets,
-            |v, _| [*v; 8],
-        )),
+        KernelVariant::Lanes8Mont => {
+            finish_lanes(kernel_with::<8, Mont<'_>, Zp, ColumnQueue, true>(
+                &mont,
+                shape,
+                rows,
+                targets,
+                |v, _| [*v; 8],
+            ))
+        }
     }
 }
 
@@ -1173,11 +1191,17 @@ fn finish_lanes<T: Copy + PartialEq + std::fmt::Debug, const K: usize>(
     if let Some(failure) = failures[0] {
         return Err(failure);
     }
-    assert!(failures.iter().all(Option::is_none), "identical lanes failed differently");
+    assert!(
+        failures.iter().all(Option::is_none),
+        "identical lanes failed differently"
+    );
     Ok(values
         .into_iter()
         .map(|lanes| {
-            assert!(lanes.iter().all(|value| *value == lanes[0]), "identical lanes disagree");
+            assert!(
+                lanes.iter().all(|value| *value == lanes[0]),
+                "identical lanes disagree"
+            );
             lanes[0]
         })
         .collect())
@@ -1593,12 +1617,20 @@ mod m61_tests {
                     .collect()
             };
             let (mont_rows, mont_targets) = (to_mont(&rows), to_mont(&targets));
-            let (fail_m, values_m) =
-                kernel::<1, Mont<'_>, super::Zp>(&Mont(&field), &shape, &mont_rows, &mont_targets, |v, _| [*v]);
+            let (fail_m, values_m) = kernel::<1, Mont<'_>, super::Zp>(
+                &Mont(&field),
+                &shape,
+                &mont_rows,
+                &mont_targets,
+                |v, _| [*v],
+            );
             let (fail_s, values_s) =
                 kernel::<1, M61, u64>(&M61, &shape, &rows, &targets, |v, _| [*v]);
             assert_eq!(fail_m, fail_s);
-            assert!(fail_m[0].is_none(), "random system lost a pivot: {fail_m:?}");
+            assert!(
+                fail_m[0].is_none(),
+                "random system lost a pivot: {fail_m:?}"
+            );
             assert_eq!(values_m.len(), values_s.len());
             assert!(values_s.iter().any(|[v]| *v != 0));
             for ([a], [b]) in values_m.iter().zip(&values_s) {
