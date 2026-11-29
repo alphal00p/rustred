@@ -4,8 +4,9 @@
 that never raise a denominator power. It is meant for the hardest propagator
 integrals, whose ordinary Laporta systems are dominated by integrals with more
 dots than the seeds. The module sits beside `solver::sector_box`; it has no CLI
-command yet. The present step contains the field generator and the solve of a
-single sector; the sweep over all sectors is not part of it.
+command yet. It has the field generator, the solve of a single sector, the replay of its
+structure, the certificate of a reduction and the sweep over the sectors of a
+top sector.
 
 ## What it does
 
@@ -58,6 +59,50 @@ let reduction = sector.reduce(&[(vec![1, 1, 1, 1, 1, 1, -2, 1, 0], 1)])?;
 Integrals are lists of powers as long as the family has denominators; positive
 entries are denominator powers, nonpositive entries are numerator powers.
 Coefficients are canonical residues modulo the prime.
+
+## Replay at other points
+
+`LearnedSector::structure` gives the learned structure of a sector: which
+relations, in which order, solve which columns, and which columns are free. It
+does not depend on the dimension or on the prime. `SectorStructure::to_bytes`
+and `from_bytes` store it (the version must be the present one).
+`LearnedSector::replay` re-derives every number at another value of the dimension
+or prime: it never pivots on a free column of the learn, and it refuses any
+difference:
+
+- the structure is of another box, other fields (number, degree, component
+  counts) or other dot states;
+- a recorded block or front row does not solve its columns at this point;
+- the free columns of any level, the number of parameters or of late relations,
+  or the final free columns differ from the learn's;
+- a late relation has no parameter as its pivot;
+- a random relation of the box, or a late relation, does not hold.
+
+## Certificate
+
+`reduce_with(demand, true)` also returns the multipliers of the relations that
+were used. `certify` checks them against the integrand: at random points of the
+coordinates, `demand - masters - pushes` must equal the divergence of the fields
+times their seeds. The divergence is computed from the components of the fields
+by the chain rule, not from the rows that the solver used. This is the only check
+that sees a wrong sign in a field of a sector without local masters, where the
+solver's own checks compare nothing. It needs a reduction learned without a
+cut.
+
+## Sweep over sectors
+
+`sweep` reduces demands (several right-hand sides) down through the sectors of a
+top sector at one value of the dimension and one prime. The demand of a sector is
+the demand of the sectors above it plus the pinched terms of their reductions;
+scaleless sectors are dropped. The box of a sector is the demand's degree plus
+the margin of `BoxRules` (a box that stays open at the demanded degrees is
+enlarged and learned again), and the dotted lines of the demand. Structures are
+read from and written to a directory, a checkpoint is written after every line
+count. The local masters of all sectors are the terminals of the sweep; they are
+not independent. The relations among them come from `nulls`: further right-hand
+sides that are zero, random relations of every sector; `SweepResult::eliminate`
+eliminates the dependent terminals with them. The example
+`tangent_sweep_point` runs one value.
 
 ## Checks
 

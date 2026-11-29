@@ -32,6 +32,13 @@ use super::boxes::{MAX_DOTTED, MAX_SLOTS, Powers, SectorBox, pack, unpack};
 use super::fields::TangentFields;
 use super::point::{Arith, Fe, SweepPoint};
 use super::rows::{PinchTerm, RowField, Rows, Templates};
+use super::structure::{
+    BlockRecord, FrontRecord, LateRecord, LevelRecord, ReplayRefusal, SECTOR_STRUCTURE_VERSION,
+    SectorStructure,
+};
+
+/// Sectors of at most this many lines are peeled by default.
+const MAX_PEEL_LINES: usize = 11;
 
 /// Version of the learning algorithm and its order of columns.
 pub const SECTOR_SOLVE_VERSION: u32 = 1;
@@ -45,7 +52,8 @@ pub struct LearnOptions {
     /// Whether to peel seed blocks first; the default peels in sectors of at
     /// most ten lines, where it is faster.
     pub peel: Option<bool>,
-    /// Threads of the scan. The result does not depend on it.
+    /// Threads of the scan; 0 uses the current thread pool. The result does
+    /// not depend on it.
     pub workers: usize,
     /// Random numbers of the solution and of the sampling of late relations.
     pub seed: u64,
@@ -84,6 +92,16 @@ pub struct LearnReport {
     pub free_by_level: BTreeMap<(usize, usize), usize>,
 }
 
+/// A relation that a reduction subtracted: the relation of the field at
+/// position `field` of the fields that were learned with, at the integral
+/// `seed`, with this weight.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Multiplier {
+    pub field: u32,
+    pub seed: Vec<i16>,
+    pub weight: u64,
+}
+
 /// Result of one demand.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SectorReduction {
@@ -92,6 +110,9 @@ pub struct SectorReduction {
     /// Integrals with a line of the sector pinched, and demand integrals of
     /// other sectors, sorted.
     pub pushes: Vec<WeightedIntegral>,
+    /// The relations that were subtracted (empty unless they were asked for):
+    /// `demand = masters + pushes + sum weight * relation`.
+    pub multipliers: Vec<Multiplier>,
     /// Pinched terms summed (before merging).
     pub pinched_terms: usize,
     /// Relations used by the demand.
@@ -364,6 +385,8 @@ pub struct LearnedSector {
     targets: Vec<Vec<i32>>,
     shift_pattern: Vec<u32>,
     options: LearnOptions,
+    /// Component counts of the fields.
+    field_sizes: Vec<u32>,
 }
 
 /// A row over the columns in a level: `rowdot` terms of one part.
@@ -386,10 +409,47 @@ impl LearnedSector {
         cut: &[usize],
         options: &LearnOptions,
     ) -> Result<Self, SolverError> {
-        let input = |message: &str| SolverError::InvalidInput(message.into());
-        if options.workers == 0 {
-            return Err(input("the number of workers must be positive"));
+        let mut learner = Self::prepare(fields, point, bx, cut, options)?;
+        learner.in_pool(|learner| learner.run(None))?;
+        Ok(learner)
+    }
+
+    /// Rebuild the solution from a learned structure at `point` (any value of
+    /// the dimension, any prime): no search, every pivot is the recorded one.
+    ///
+    /// A recorded free column is never a pivot; the free columns of every
+    /// level and the final ones, the number of parameters and of late
+    /// relations must equal the learn's; `relations` random relations of the
+    /// box and all late relations are tested. Any difference is an error.
+    pub fn replay(
+        structure: &SectorStructure,
+        fields: &TangentFields,
+        point: &SweepPoint,
+        bx: &SectorBox,
+        cut: &[usize],
+        options: &LearnOptions,
+        relations: usize,
+    ) -> Result<Self, SolverError> {
+        if structure.version != SECTOR_STRUCTURE_VERSION {
+            return Err(
+                ReplayRefusal::Mismatch.error(format!("structure version {}", structure.version))
+            );
         }
+        let mut learner = Self::prepare(fields, point, bx, cut, options)?;
+        learner.check_structure(structure, fields)?;
+        learner.in_pool(|learner| learner.run(Some((structure, relations))))?;
+        Ok(learner)
+    }
+
+    /// The state before the first level.
+    fn prepare(
+        fields: &TangentFields,
+        point: &SweepPoint,
+        bx: &SectorBox,
+        cut: &[usize],
+        options: &LearnOptions,
+    ) -> Result<Self, SolverError> {
+        let input = |message: &str| SolverError::InvalidInput(message.into());
         if fields.prime() != point.prime() {
             return Err(input("the fields and the point have different primes"));
         }
@@ -434,7 +494,7 @@ impl LearnedSector {
             })
             .collect();
         let count = columns.count;
-        let mut learner = Self {
+        Ok(Self {
             bx: bx.clone(),
             small: (0..=96).map(|value| arith.from_u64(value)).collect(),
             solved: vec![false; count],
@@ -454,13 +514,134 @@ impl LearnedSector {
             rows,
             columns,
             options: options.clone(),
-        };
+            field_sizes: fields_sizes(fields),
+        })
+    }
+
+    /// Run in the thread pool of the options.
+    fn in_pool(
+        &mut self,
+        work: impl FnOnce(&mut Self) -> Result<(), SolverError> + Send,
+    ) -> Result<(), SolverError> {
+        if self.options.workers == 0 {
+            return work(self);
+        }
         let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(options.workers)
+            .num_threads(self.options.workers)
             .build()
             .map_err(|error| SolverError::InvalidInput(format!("thread pool: {error}")))?;
-        pool.install(|| learner.run())?;
-        Ok(learner)
+        pool.install(|| work(self))
+    }
+
+    /// The structure of a learned sector, to replay it at other points.
+    pub fn structure(&self) -> SectorStructure {
+        let mut levels: Vec<LevelRecord> = self
+            .levels
+            .iter()
+            .map(|level| {
+                let mut free = level.free.clone();
+                free.sort_unstable();
+                LevelRecord {
+                    degree: level.degree as u32,
+                    state: level.state as u32,
+                    blocks: level
+                        .blocks
+                        .iter()
+                        .map(|block| BlockRecord {
+                            seed: block.seed.monomial as u32,
+                            fields: block.rows.clone(),
+                            solved: block.solved.clone(),
+                        })
+                        .collect(),
+                    front: level
+                        .front
+                        .rows
+                        .iter()
+                        .map(|&(field, seed)| FrontRecord {
+                            field,
+                            seed: seed.monomial as u32,
+                        })
+                        .collect(),
+                    free,
+                    late: Vec::new(),
+                }
+            })
+            .collect();
+        for late in &self.late {
+            let position = self.levels.iter().position(|level| {
+                level.degree == late.seed.degree && level.state == late.seed.state
+            });
+            if let Some(position) = position {
+                levels[position].late.push(LateRecord {
+                    field: late.field,
+                    seed: late.seed.monomial as u32,
+                    pivot: self.parameters[late.pivot],
+                });
+            }
+        }
+        let mut free: Vec<u32> = self.final_free();
+        free.sort_unstable();
+        SectorStructure {
+            version: SECTOR_STRUCTURE_VERSION,
+            slots: self.bx.slots() as u32,
+            lines: self.bx.lines().iter().map(|&l| l as u32).collect(),
+            dotted: self
+                .bx
+                .dotted()
+                .iter()
+                .zip(self.bx.maxima())
+                .map(|(&line, &power)| (line as u32, power as u32))
+                .collect(),
+            states: (0..self.bx.state_count())
+                .map(|s| *self.bx.state(s))
+                .collect(),
+            rank: self.bx.rank() as u32,
+            field_degree: self.rows.degree as u32,
+            field_sizes: self.field_sizes.clone(),
+            levels,
+            free,
+            parameters: self.parameters.len() as u32,
+            late: self.late.len() as u32,
+        }
+    }
+
+    /// Whether the structure is of this box and these fields.
+    fn check_structure(
+        &self,
+        structure: &SectorStructure,
+        fields: &TangentFields,
+    ) -> Result<(), SolverError> {
+        let same = structure.slots as usize == self.bx.slots()
+            && structure
+                .lines
+                .iter()
+                .map(|&l| l as usize)
+                .eq(self.bx.lines().iter().copied())
+            && structure
+                .dotted
+                .iter()
+                .map(|&(line, power)| (line as usize, power as usize))
+                .eq(self
+                    .bx
+                    .dotted()
+                    .iter()
+                    .copied()
+                    .zip(self.bx.maxima().iter().copied()))
+            && structure.states
+                == (0..self.bx.state_count())
+                    .map(|s| *self.bx.state(s))
+                    .collect::<Vec<_>>()
+            && structure.rank as usize == self.bx.rank()
+            && structure.field_degree as usize == self.rows.degree
+            && structure.field_sizes == fields_sizes(fields)
+            && structure.levels.len()
+                == (self.bx.rank() - self.rows.degree + 1) * self.bx.state_count();
+        if same {
+            Ok(())
+        } else {
+            Err(ReplayRefusal::Mismatch
+                .error("the structure is of another box, other fields or another degree"))
+        }
     }
 
     pub fn report(&self) -> &LearnReport {
@@ -627,7 +808,7 @@ impl LearnedSector {
 
     // ---------------------------------------------------------------- learn
 
-    fn run(&mut self) -> Result<(), SolverError> {
+    fn run(&mut self, replay: Option<(&SectorStructure, usize)>) -> Result<(), SolverError> {
         let degree = self.rows.degree;
         let mut random = StdRng::seed_from_u64(self.options.seed);
         // Columns below the degree of the relations have no seed of their own.
@@ -640,12 +821,104 @@ impl LearnedSector {
             }
         }
         let top = self.bx.rank() - degree;
+        let mut position = 0;
         for r in 0..=top {
             for state in 0..self.bx.state_count() {
-                self.solve_level(r, state, &mut random)?;
+                let record = replay.map(|(structure, _)| &structure.levels[position]);
+                position += 1;
+                self.solve_level(r, state, &mut random, record)?;
             }
         }
-        self.finish()
+        self.finish()?;
+        match replay {
+            None => Ok(()),
+            Some((structure, relations)) => self.check_replay(structure, relations, &mut random),
+        }
+    }
+
+    /// The free columns that stay after the late relations.
+    fn final_free(&self) -> Vec<u32> {
+        let pivots: BTreeSet<usize> = self.late.iter().map(|late| late.pivot).collect();
+        let mut free: Vec<u32> = self
+            .parameters
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| !pivots.contains(position))
+            .map(|(_, &column)| column)
+            .collect();
+        free.sort_by_key(|&column| std::cmp::Reverse(self.columns.hardness[column as usize]));
+        free
+    }
+
+    /// A replay must end where the learn ended, and a random sample of the
+    /// relations of the box must hold on a random solution.
+    fn check_replay(
+        &mut self,
+        structure: &SectorStructure,
+        relations: usize,
+        random: &mut StdRng,
+    ) -> Result<(), SolverError> {
+        let mut free = self.final_free();
+        free.sort_unstable();
+        if self.parameters.len() != structure.parameters as usize
+            || self.late.len() != structure.late as usize
+            || free != structure.free
+        {
+            return Err(ReplayRefusal::Free.error(format!(
+                "{} parameters, {} late relations, {} free columns; the learn had {}, {} and {}",
+                self.parameters.len(),
+                self.late.len(),
+                free.len(),
+                structure.parameters,
+                structure.late,
+                structure.free.len()
+            )));
+        }
+        self.refresh_solution()?;
+        let mut violated = 0usize;
+        let mut columns = Vec::new();
+        for late in &self.late {
+            self.shift_columns(late.seed, false, &mut columns);
+            let values = self.shift_values(&columns, &self.solution);
+            if !self
+                .arith
+                .is_zero(self.relation_value(late.field, late.seed, &values))
+            {
+                violated += 1;
+            }
+        }
+        let fields = self.rows.fields.len() as u32;
+        let mut last: Option<Seed> = None;
+        let mut values: Vec<Fe> = Vec::new();
+        for _ in 0..relations.div_ceil(40) {
+            let level = &self.levels[random.random_range(0..self.levels.len())];
+            let seeds = self.columns.monomials[level.degree].len();
+            let seed = Seed {
+                degree: level.degree,
+                state: level.state,
+                monomial: random.random_range(0..seeds),
+            };
+            if last != Some(seed) {
+                self.shift_columns(seed, false, &mut columns);
+                values = self.shift_values(&columns, &self.solution);
+                last = Some(seed);
+            }
+            for _ in 0..40 {
+                let field = random.random_range(0..fields);
+                if !self
+                    .arith
+                    .is_zero(self.relation_value(field, seed, &values))
+                {
+                    violated += 1;
+                }
+            }
+        }
+        if violated > 0 {
+            return Err(ReplayRefusal::Relation.error(format!(
+                "{violated} tested relations of the box do not hold"
+            )));
+        }
+        Ok(())
     }
 
     fn add_parameter(&mut self, column: u32, random: &mut StdRng) {
@@ -665,7 +938,13 @@ impl LearnedSector {
         r: usize,
         state: usize,
         random: &mut StdRng,
+        record: Option<&LevelRecord>,
     ) -> Result<(), SolverError> {
+        if let Some(record) = record
+            && (record.degree as usize != r || record.state as usize != state)
+        {
+            return Err(ReplayRefusal::Mismatch.error("the levels are in another order"));
+        }
         let g = r + self.rows.degree;
         let first = self.columns.offsets[g][state];
         let size = self.columns.monomials[g].len();
@@ -716,20 +995,165 @@ impl LearnedSector {
         let peel = self
             .options
             .peel
-            .unwrap_or_else(|| self.bx.lines().len() <= 10);
+            .unwrap_or_else(|| self.bx.lines().len() <= MAX_PEEL_LINES);
         let mut solved = 0usize;
-        if peel {
-            solved = self.peel(&mut level, first, size, &reach, &users, &leading, &usable)?;
+        match record {
+            None if peel => {
+                solved = self.peel(&mut level, first, size, &reach, &users, &leading, &usable)?;
+            }
+            None => {}
+            Some(record) => {
+                for block in &record.blocks {
+                    let monomial = block.seed as usize;
+                    if monomial >= seeds
+                        || block
+                            .fields
+                            .iter()
+                            .any(|&f| f as usize >= self.rows.fields.len())
+                    {
+                        return Err(ReplayRefusal::Mismatch.error("a block of another box"));
+                    }
+                    let seed = Seed {
+                        degree: r,
+                        state,
+                        monomial,
+                    };
+                    let found = self
+                        .block(seed, first, &reach[monomial], &leading, &block.fields)?
+                        .ok_or_else(|| ReplayRefusal::Row.error("a block solves nothing"))?;
+                    let (mut a, mut b) = (found.solved.clone(), block.solved.clone());
+                    a.sort_unstable();
+                    b.sort_unstable();
+                    if a != b {
+                        return Err(ReplayRefusal::Row.error(format!(
+                            "a block solves {} columns, the learn {}",
+                            a.len(),
+                            b.len()
+                        )));
+                    }
+                    for &column in &found.solved {
+                        solved += 1;
+                        if std::mem::replace(&mut self.solved[column as usize], true) {
+                            return Err(ReplayRefusal::Row.error("a column is solved twice"));
+                        }
+                    }
+                    level.blocks.push(found);
+                }
+            }
         }
         // Values of the peeled columns, in order (they use the parameters and the
         // solved columns of lower levels).
         self.evaluate_blocks(&level)?;
         if solved < size {
-            self.front(&mut level, first, size, &reach, &users, &usable, random)?;
+            self.front(
+                &mut level, first, size, &reach, &users, &usable, random, record,
+            )?;
+        } else if record.is_some_and(|record| !record.front.is_empty()) {
+            return Err(ReplayRefusal::Row.error("the learn solved columns of a full level"));
+        }
+        if let Some(record) = record {
+            let mut free = level.free.clone();
+            free.sort_unstable();
+            if free != record.free {
+                return Err(ReplayRefusal::Free.error(format!(
+                    "{} free columns in a level, the learn {}",
+                    free.len(),
+                    record.free.len()
+                )));
+            }
         }
         self.levels.push(level);
-        self.scan(random)?;
+        match record {
+            None => self.scan(random),
+            Some(record) => self.apply_late(&record.late, r, state),
+        }
+    }
+
+    /// Append the recorded late relations of a level.
+    fn apply_late(
+        &mut self,
+        records: &[LateRecord],
+        degree: usize,
+        state: usize,
+    ) -> Result<(), SolverError> {
+        for record in records {
+            let seed = Seed {
+                degree,
+                state,
+                monomial: record.seed as usize,
+            };
+            if record.field as usize >= self.rows.fields.len()
+                || seed.monomial >= self.columns.monomials[degree].len()
+                || record.pivot as usize >= self.columns.count
+            {
+                return Err(ReplayRefusal::Mismatch.error("a relation of another box"));
+            }
+            let pivot = self.parameter_of[record.pivot as usize];
+            if pivot < 0 {
+                return Err(
+                    ReplayRefusal::Late.error("the pivot of a late relation is no parameter")
+                );
+            }
+            let weights = self.late_row(record.field, seed)?;
+            if !self.add_late(record.field, seed, weights, Some(pivot as usize))? {
+                return Err(ReplayRefusal::Late
+                    .error("a late relation does not fix its recorded parameter"));
+            }
+        }
         Ok(())
+    }
+
+    /// Reduce a relation against the late ones and add it. With `pivot` the
+    /// relation must have that parameter; otherwise it is its hardest
+    /// parameter. Whether the relation is independent.
+    fn add_late(
+        &mut self,
+        field: u32,
+        seed: Seed,
+        weights: Vec<Fe>,
+        pivot: Option<usize>,
+    ) -> Result<bool, SolverError> {
+        let mut reduced = weights.clone();
+        for late in &self.late {
+            let value = reduced[late.pivot];
+            if !self.arith.is_zero(value) {
+                let factor = self.arith.neg(value);
+                self.arith.axpy(&mut reduced, &late.weights, factor);
+            }
+        }
+        let pivot = match pivot {
+            Some(pivot) if self.arith.is_zero(reduced[pivot]) => return Ok(false),
+            Some(pivot) => pivot,
+            None => {
+                let hardest = (0..reduced.len())
+                    .filter(|&p| !self.arith.is_zero(reduced[p]))
+                    .max_by_key(|&p| self.columns.hardness[self.parameters[p] as usize]);
+                match hardest {
+                    Some(pivot) => pivot,
+                    None => return Ok(false),
+                }
+            }
+        };
+        let inverse = self
+            .arith
+            .inv(reduced[pivot])
+            .ok_or_else(|| internal("pivot of a late relation"))?;
+        self.arith.scale(&mut reduced, inverse);
+        for late in &mut self.late {
+            let value = late.weights[pivot];
+            if !self.arith.is_zero(value) {
+                let factor = self.arith.neg(value);
+                self.arith.axpy(&mut late.weights, &reduced, factor);
+            }
+        }
+        self.late.push(Late {
+            field,
+            seed,
+            raw: weights,
+            weights: reduced,
+            pivot,
+        });
+        Ok(true)
     }
 
     /// Peel blocks: seeds that solve columns of the level alone.
@@ -1019,9 +1443,39 @@ impl LearnedSector {
         users: &[Vec<usize>],
         usable: &[u32],
         random: &mut StdRng,
+        record: Option<&LevelRecord>,
     ) -> Result<(), SolverError> {
         let arith = self.arith.clone();
         let seeds = reach.len();
+        // A replay never pivots on a free column of the learn.
+        let mut is_free = vec![false; size];
+        if let Some(record) = record {
+            for &column in &record.free {
+                if let Some(entry) = (column as usize)
+                    .checked_sub(first)
+                    .and_then(|position| is_free.get_mut(position))
+                {
+                    *entry = true;
+                }
+            }
+        }
+        let mut groups: Option<std::vec::IntoIter<(usize, Vec<u32>)>> = match record {
+            None => None,
+            Some(record) => {
+                let mut list: Vec<(usize, Vec<u32>)> = Vec::new();
+                for row in &record.front {
+                    let monomial = row.seed as usize;
+                    if monomial >= seeds || row.field as usize >= self.rows.fields.len() {
+                        return Err(ReplayRefusal::Mismatch.error("a front row of another box"));
+                    }
+                    match list.last_mut() {
+                        Some((last, fields)) if *last == monomial => fields.push(row.field),
+                        _ => list.push((monomial, vec![row.field])),
+                    }
+                }
+                Some(list.into_iter())
+            }
+        };
         let mut front = Front {
             columns: (0..size)
                 .map(|position| (first + position) as u32)
@@ -1059,12 +1513,24 @@ impl LearnedSector {
         let mut value_of = vec![arith.zero(); self.rows.shifts.len()];
         let mut open = front.columns.len();
         let mut peak = 0usize;
-        while let Some(&(count, monomial)) = queue.iter().next() {
-            if open == 0 {
-                break;
-            }
-            queue.remove(&(count, monomial));
-            used[monomial] = true;
+        loop {
+            let (monomial, list): (usize, Vec<u32>) = match &mut groups {
+                Some(groups) => match groups.next() {
+                    Some(group) => group,
+                    None => break,
+                },
+                None => {
+                    let Some(&(count, monomial)) = queue.iter().next() else {
+                        break;
+                    };
+                    if open == 0 {
+                        break;
+                    }
+                    queue.remove(&(count, monomial));
+                    used[monomial] = true;
+                    (monomial, usable.to_vec())
+                }
+            };
             let seed = Seed {
                 degree: level.degree,
                 state: level.state,
@@ -1086,6 +1552,9 @@ impl LearnedSector {
                     }
                 };
                 slot_of[column] = slot;
+                if record.is_some() {
+                    continue;
+                }
                 for &other in &users[column] {
                     if !used[other] {
                         queue.remove(&(counts[other], other));
@@ -1113,7 +1582,7 @@ impl LearnedSector {
             }
             let mut zeros = 0;
             let mut added = 0;
-            for &field in usable {
+            for &field in &list {
                 row.fill(arith.zero());
                 let mut any = false;
                 self.visit_leading(field, seed, |shift, value| {
@@ -1129,6 +1598,11 @@ impl LearnedSector {
                     }
                 });
                 if !any {
+                    if record.is_some() {
+                        return Err(
+                            ReplayRefusal::Row.error("a front row does not touch the level")
+                        );
+                    }
                     continue;
                 }
                 let mut subtracted: Vec<(usize, Fe)> = Vec::new();
@@ -1141,9 +1615,12 @@ impl LearnedSector {
                     arith.axpy(&mut row, &rows[index], arith.neg(value));
                 }
                 let pivot = (0..width)
-                    .filter(|&slot| !arith.is_zero(row[slot]))
+                    .filter(|&slot| !arith.is_zero(row[slot]) && !is_free[slot_column[slot]])
                     .max_by_key(|&slot| self.columns.hardness[first + slot_column[slot]]);
                 let Some(pivot) = pivot else {
+                    if record.is_some() {
+                        return Err(ReplayRefusal::Row.error("a front row is dependent"));
+                    }
                     zeros += 1;
                     if zeros > 40 && added > 0 {
                         break;
@@ -1339,43 +1816,11 @@ impl LearnedSector {
                     monomial,
                 };
                 let weights = self.late_row(field, seed)?;
-                let mut reduced = weights.clone();
-                for late in &self.late {
-                    let value = reduced[late.pivot];
-                    if !self.arith.is_zero(value) {
-                        for (entry, other) in reduced.iter_mut().zip(&late.weights) {
-                            *entry = self.arith.sub_mul(*entry, value, *other);
-                        }
-                    }
-                }
-                let pivot = (0..reduced.len())
-                    .filter(|&p| !self.arith.is_zero(reduced[p]))
-                    .max_by_key(|&p| self.columns.hardness[self.parameters[p] as usize]);
-                let Some(pivot) = pivot else {
+                if !self.add_late(field, seed, weights, None)? {
                     dependent += 1;
                     continue;
-                };
-                dependent = 0;
-                let inverse = self
-                    .arith
-                    .inv(reduced[pivot])
-                    .ok_or_else(|| internal("pivot of a late relation"))?;
-                self.arith.scale(&mut reduced, inverse);
-                for late in &mut self.late {
-                    let value = late.weights[pivot];
-                    if !self.arith.is_zero(value) {
-                        for (entry, other) in late.weights.iter_mut().zip(&reduced) {
-                            *entry = self.arith.sub_mul(*entry, value, *other);
-                        }
-                    }
                 }
-                self.late.push(Late {
-                    field,
-                    seed,
-                    raw: weights,
-                    weights: reduced,
-                    pivot,
-                });
+                dependent = 0;
                 made += 1;
             }
             if made == 0 {
@@ -1670,15 +2115,7 @@ impl LearnedSector {
             .into_iter()
             .map(|row| row[count..].to_vec())
             .collect();
-        let pivots: BTreeSet<usize> = self.late.iter().map(|late| late.pivot).collect();
-        let mut free: Vec<u32> = self
-            .parameters
-            .iter()
-            .enumerate()
-            .filter(|(position, _)| !pivots.contains(position))
-            .map(|(_, &column)| column)
-            .collect();
-        free.sort_by_key(|&column| std::cmp::Reverse(self.columns.hardness[column as usize]));
+        let free = self.final_free();
         let mut report = LearnReport {
             columns: self.columns.count,
             relations: self.relations(),
@@ -1737,6 +2174,28 @@ impl LearnedSector {
     /// An integral of the sector outside the box is an error: the box must be
     /// large enough for the demand.
     pub fn reduce(&self, demand: &[WeightedIntegral]) -> Result<SectorReduction, SolverError> {
+        self.reduce_with(demand, false)
+    }
+
+    /// Reduce several demands with the same solution.
+    pub fn reduce_all(
+        &self,
+        demands: &[Vec<WeightedIntegral>],
+        multipliers: bool,
+    ) -> Result<Vec<SectorReduction>, SolverError> {
+        demands
+            .iter()
+            .map(|demand| self.reduce_with(demand, multipliers))
+            .collect()
+    }
+
+    /// As [`Self::reduce`], and with `multipliers` also the relations that were
+    /// used ([`SectorReduction::multipliers`]), for a certificate.
+    pub fn reduce_with(
+        &self,
+        demand: &[WeightedIntegral],
+        multipliers: bool,
+    ) -> Result<SectorReduction, SolverError> {
         let arith = &self.arith;
         let input = |message: String| SolverError::InvalidInput(message);
         let mut weights = vec![arith.zero(); self.columns.count];
@@ -1856,19 +2315,32 @@ impl LearnedSector {
             pushes: pushes.sorted(arith, self.bx.slots()),
             pinched_terms,
             relations: used.len(),
+            multipliers: if multipliers {
+                used.iter()
+                    .map(|entry| Multiplier {
+                        field: entry.field,
+                        seed: powers_i16(
+                            &bx_powers(&self.bx, entry.seed.state, self.monomial(entry.seed)),
+                            self.bx.slots(),
+                        ),
+                        weight: arith.to_u64(entry.weight),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
         })
     }
 
-    /// Add the pinched terms of one used relation: `- weight` times every
-    /// term of the relation that pinches an uncut line.
-    fn push(&self, used: &Used, pushes: &mut Pushes) -> usize {
+    /// Visit the pinched terms of the relation of `field` at `seed`:
+    /// `(packed integral, coefficient)`, the pinching terms that pinch a cut
+    /// line dropped.
+    fn visit_pinched(&self, field: u32, seed: Seed, mut visit: impl FnMut(u128, Fe)) {
         let arith = &self.arith;
-        let row = &self.rows.fields[used.field as usize];
-        let state = self.bx.state(used.seed.state);
-        let monomial = self.monomial(used.seed);
-        let seed_key = pack(&bx_powers(&self.bx, used.seed.state, monomial));
-        let weight = arith.neg(used.weight);
-        let mut count = 0;
+        let row = &self.rows.fields[field as usize];
+        let state = self.bx.state(seed.state);
+        let monomial = self.monomial(seed);
+        let seed_key = pack(&bx_powers(&self.bx, seed.state, monomial));
         let mut part = |terms: &[PinchTerm], factor: Fe| {
             for term in terms {
                 let mut pinched = term.other;
@@ -1882,9 +2354,8 @@ impl LearnedSector {
                 if !pinched || dead {
                     continue;
                 }
-                count += 1;
-                let value = arith.mul(arith.mul(weight, factor), term.coefficient);
-                pushes.add(arith, seed_key.wrapping_sub(term.delta), value);
+                let value = arith.mul(factor, term.coefficient);
+                visit(seed_key.wrapping_sub(term.delta), value);
             }
         };
         part(&row.pinch_constant, self.small[1]);
@@ -1897,7 +2368,62 @@ impl LearnedSector {
                 part(terms, self.small[exponent as usize]);
             }
         }
+    }
+
+    /// Add the pinched terms of one used relation: `- weight` times every
+    /// term of the relation that pinches an uncut line.
+    fn push(&self, used: &Used, pushes: &mut Pushes) -> usize {
+        let arith = &self.arith;
+        let weight = arith.neg(used.weight);
+        let mut count = 0;
+        self.visit_pinched(used.field, used.seed, |key, value| {
+            count += 1;
+            pushes.add(arith, key, arith.mul(weight, value));
+        });
         count
+    }
+
+    /// All terms of one relation of the box, as a demand that is zero: the
+    /// in-sector terms and the pinched ones. The seed is `(degree, state,
+    /// monomial)` by position modulo the number of seeds.
+    pub(super) fn relation_demand(&self, field: u32, seed: u64) -> Vec<WeightedIntegral> {
+        let levels = (self.bx.rank() - self.rows.degree + 1) as u64;
+        let states = self.bx.state_count() as u64;
+        let degree = (seed % levels) as usize;
+        let state = ((seed / levels) % states) as usize;
+        let count = self.columns.monomials[degree].len() as u64;
+        let monomial = ((seed / (levels * states)) % count) as usize;
+        let seed = Seed {
+            degree,
+            state,
+            monomial,
+        };
+        let arith = &self.arith;
+        let mut terms: BTreeMap<u128, Fe> = BTreeMap::new();
+        let mut columns = Vec::new();
+        self.shift_columns(seed, false, &mut columns);
+        self.visit_terms(field, seed, |shift, value| {
+            let column = columns[shift as usize];
+            if column >= 0 {
+                let key = pack(&self.columns.powers[column as usize]);
+                let entry = terms.entry(key).or_insert(arith.zero());
+                *entry = arith.add(*entry, value);
+            }
+        });
+        self.visit_pinched(field, seed, |key, value| {
+            let entry = terms.entry(key).or_insert(arith.zero());
+            *entry = arith.add(*entry, value);
+        });
+        terms
+            .into_iter()
+            .filter(|(_, value)| !arith.is_zero(*value))
+            .map(|(key, value)| {
+                (
+                    powers_i16(&unpack(key), self.bx.slots()),
+                    arith.to_u64(value),
+                )
+            })
+            .collect()
     }
 }
 
@@ -1954,6 +2480,15 @@ impl Pushes {
             .map(|(key, value)| (powers_i16(&unpack(key), slots), arith.to_u64(value)))
             .collect()
     }
+}
+
+/// The component counts of the fields, to recognise them in a replay.
+fn fields_sizes(fields: &TangentFields) -> Vec<u32> {
+    fields
+        .component_sizes()
+        .into_iter()
+        .map(|size| size as u32)
+        .collect()
 }
 
 /// The first `slots` powers as `i16`.

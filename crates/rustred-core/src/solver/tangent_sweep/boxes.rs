@@ -47,11 +47,26 @@ pub struct BoxRules {
 
 impl BoxRules {
     /// The rules of the closure runs of the five-loop propagator topologies:
-    /// rank margin 2 at 13 and 14 lines and 1 below, no dot margin.
+    /// rank margin 2 at 13 and 14 lines, 1 at 11 and 12 lines, none below (the
+    /// received rank of a pushed term falls by the number of pinched lines), no
+    /// dot margin. A sector whose box is open with this margin is enlarged by
+    /// one more degree ([`super::sweep`] detects it), which happens for a few
+    /// sectors of at most ten lines.
     pub fn measured() -> Self {
         Self {
             version: BOX_RULES_VERSION,
-            rank_margin: [(13, 2), (14, 2)].into(),
+            rank_margin: [
+                (4, 0),
+                (5, 0),
+                (6, 0),
+                (7, 0),
+                (8, 0),
+                (9, 0),
+                (10, 0),
+                (13, 2),
+                (14, 2),
+            ]
+            .into(),
             dot_margin: BTreeMap::new(),
             default_rank_margin: 1,
         }
@@ -346,6 +361,7 @@ mod tests {
         assert_eq!(rules.rank_margin(14), 2);
         assert_eq!(rules.rank_margin(13), 2);
         assert_eq!(rules.rank_margin(12), 1);
+        assert_eq!(rules.rank_margin(8), 0);
         assert_eq!(rules.dot_margin(14), 1);
         assert_eq!(rules.dot_margin(11), 0);
         assert_eq!(rules.with_rank_margin(12, 2).rank_margin(12), 2);

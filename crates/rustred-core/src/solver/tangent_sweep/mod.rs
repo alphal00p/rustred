@@ -15,17 +15,28 @@
 //!   on it.
 
 mod boxes;
+mod certificate;
 mod fields;
 mod geometry;
 mod local;
 mod monomials;
 mod point;
 mod rows;
+mod structure;
+mod sweep;
 
 pub use boxes::{BOX_RULES_VERSION, BoxRules, SectorBox};
+pub use certificate::{CertificateOptions, certify};
 pub use fields::{ProductQuotient, TANGENT_FIELDS_VERSION, TangentFields, TangentOptions};
 pub use local::{
-    LearnOptions, LearnReport, LearnedSector, SECTOR_SOLVE_VERSION, SectorReduction,
+    LearnOptions, LearnReport, LearnedSector, Multiplier, SECTOR_SOLVE_VERSION, SectorReduction,
     WeightedIntegral,
 };
 pub use point::SweepPoint;
+pub use structure::{
+    BlockRecord, FrontRecord, LateRecord, LevelRecord, ReplayRefusal, SECTOR_STRUCTURE_VERSION,
+    SectorStructure,
+};
+pub use sweep::{
+    Demand, Elimination, SWEEP_VERSION, SectorReport, SweepOptions, SweepResult, Terminals, sweep,
+};

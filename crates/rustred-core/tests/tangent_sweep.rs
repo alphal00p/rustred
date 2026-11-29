@@ -26,8 +26,9 @@ use rustred::solver::sector_box::{
     BoxLaportaSession, BoxOptions, ExplicitSample, IdentityRouter, Seeding,
 };
 use rustred::solver::tangent_sweep::{
-    BoxRules, LearnOptions, LearnedSector, SectorBox, SweepPoint, TangentFields, TangentOptions,
-    WeightedIntegral,
+    BoxRules, CertificateOptions, LearnOptions, LearnedSector, SectorBox, SectorReduction,
+    SectorStructure, SweepOptions, SweepPoint, SweepResult, TangentFields, TangentOptions,
+    WeightedIntegral, certify, sweep,
 };
 use symbolica::domains::rational::Rational;
 
@@ -85,12 +86,33 @@ fn engine<const N: usize>(
     family: Arc<IntegralFamily>,
     integrals: &[[i16; N]],
 ) -> (Vec<[i16; N]>, BTreeMap<[i16; N], Vec<u64>>) {
-    let options = BoxOptions {
-        seeding: Seeding::Demand {
+    engine_with(
+        family,
+        integrals,
+        Seeding::Demand {
             extra_r: 0,
             extra_s: 0,
             max_growth: 2,
         },
+    )
+}
+
+/// As [`engine`] with a box that closes the whole family, so that its masters
+/// are independent.
+fn closed_engine<const N: usize>(
+    family: Arc<IntegralFamily>,
+    integrals: &[[i16; N]],
+) -> (Vec<[i16; N]>, BTreeMap<[i16; N], Vec<u64>>) {
+    engine_with(family, integrals, Seeding::KiraBox { r: 16, s: 2, d: 2 })
+}
+
+fn engine_with<const N: usize>(
+    family: Arc<IntegralFamily>,
+    integrals: &[[i16; N]],
+    seeding: Seeding,
+) -> (Vec<[i16; N]>, BTreeMap<[i16; N], Vec<u64>>) {
+    let options = BoxOptions {
+        seeding,
         workers: 2,
         ..BoxOptions::default()
     };
@@ -792,9 +814,702 @@ fn one_sector_per_line_count_closes_like_the_prototype() {
     }
 }
 
+// ------------------------------------------------------- replay, certificate
+
+/// Everything needed to solve one sector of a small family.
+struct Sector {
+    family: Arc<IntegralFamily>,
+    lines: Vec<usize>,
+    bx: SectorBox,
+    degree: usize,
+}
+
+impl Sector {
+    fn new(
+        family: &PFamily,
+        lines: &[usize],
+        dotted: &[(usize, usize)],
+        rank: usize,
+        degree: usize,
+    ) -> Self {
+        let family = family.family();
+        Self {
+            bx: SectorBox::new(family.denominator_count(), lines, dotted, rank, None).unwrap(),
+            lines: lines.to_vec(),
+            degree,
+            family,
+        }
+    }
+
+    fn point(&self, prime: u64, d: u64) -> SweepPoint {
+        SweepPoint::new(&self.family, prime, &[("d", d)]).unwrap()
+    }
+
+    fn fields(&self, point: &SweepPoint) -> TangentFields {
+        TangentFields::generate(
+            &self.family,
+            point,
+            &self.lines,
+            &TangentOptions {
+                degree: self.degree,
+                workers: 2,
+            },
+        )
+        .unwrap()
+    }
+
+    fn learn(&self, point: &SweepPoint, fields: &TangentFields) -> LearnedSector {
+        LearnedSector::learn(fields, point, &self.bx, &[], &LearnOptions::default()).unwrap()
+    }
+
+    fn replay(
+        &self,
+        structure: &SectorStructure,
+        point: &SweepPoint,
+        fields: &TangentFields,
+    ) -> Result<LearnedSector, SolverError> {
+        LearnedSector::replay(
+            structure,
+            fields,
+            point,
+            &self.bx,
+            &[],
+            &LearnOptions {
+                workers: 1,
+                seed: 3,
+                ..LearnOptions::default()
+            },
+            4_000,
+        )
+    }
+
+    /// A demand, and its reduction with the multipliers.
+    fn demand(
+        &self,
+        sector: &LearnedSector,
+        terms: usize,
+    ) -> (Vec<WeightedIntegral>, SectorReduction) {
+        let mut random = Random(0x1234_5678);
+        let demand = random_demand(sector, 2, sector.sector().state_count(), terms, &mut random);
+        let reduction = sector.reduce_with(&demand, true).unwrap();
+        (demand, reduction)
+    }
+
+    fn certify(
+        &self,
+        point: &SweepPoint,
+        fields: &TangentFields,
+        demand: &[WeightedIntegral],
+        reduction: &SectorReduction,
+    ) -> Result<(), SolverError> {
+        certify(
+            &self.family,
+            point,
+            fields,
+            demand,
+            reduction,
+            &CertificateOptions {
+                points: 3,
+                ..CertificateOptions::default()
+            },
+        )
+    }
+}
+
+fn three_loop_sectors() -> Vec<Sector> {
+    vec![
+        Sector::new(&LA, &[0, 1, 2, 3, 4, 5, 7], &[(0, 2)], 3, 2),
+        Sector::new(&NO, &[0, 1, 2, 3, 4, 5, 6], &[(1, 2)], 3, 2),
+        Sector::new(&BE, &[0, 1, 2, 3, 4, 6, 7], &[(2, 2)], 3, 2),
+        Sector::new(&LA, &[0, 1, 2, 3, 4, 5, 7], &[(0, 2), (3, 2)], 2, 2),
+    ]
+}
+
+const PRIME_2: u64 = 2_305_843_009_213_693_921;
+
+#[test]
+fn a_replay_equals_the_learn_at_its_point_and_holds_at_others() {
+    for sector in three_loop_sectors() {
+        let (d1, d2) = (d_value(), 1_234_567_890_123_456_789);
+        let point = sector.point(PRIME, d1);
+        let fields = sector.fields(&point);
+        let learned = sector.learn(&point, &fields);
+        let structure = learned.structure();
+        // Through bytes: every field is read again.
+        let bytes = structure.to_bytes().unwrap();
+        assert_eq!(SectorStructure::from_bytes(&bytes).unwrap(), structure);
+        // The same point: the same numbers, and the same structure again.
+        let again = sector.replay(&structure, &point, &fields).unwrap();
+        assert_eq!(again.structure(), structure);
+        assert_eq!(again.free_columns(), learned.free_columns());
+        let (demand, reduction) = sector.demand(&learned, 5);
+        assert_eq!(again.reduce_with(&demand, true).unwrap(), reduction);
+        sector
+            .certify(&point, &fields, &demand, &reduction)
+            .unwrap();
+        // Another value of the dimension, then another prime (with its own
+        // fields): the structure replays, the masters are those of a fresh
+        // learn, and the reduction passes the certificate.
+        for (prime, d) in [(PRIME, d2), (PRIME_2, d1)] {
+            let point = sector.point(prime, d);
+            let fields = sector.fields(&point);
+            let fresh = sector.learn(&point, &fields);
+            let replayed = sector.replay(&structure, &point, &fields).unwrap();
+            let (demand, reduction) = sector.demand(&fresh, 5);
+            let there = replayed.reduce_with(&demand, true).unwrap();
+            assert_eq!(there.masters, reduction.masters, "prime {prime} d {d}");
+            sector.certify(&point, &fields, &demand, &there).unwrap();
+            assert_eq!(replayed.free_columns(), fresh.free_columns());
+        }
+    }
+}
+
+#[test]
+fn several_right_hand_sides_share_one_solution() {
+    let sector = &three_loop_sectors()[0];
+    let point = sector.point(PRIME, d_value());
+    let fields = sector.fields(&point);
+    let learned = sector.learn(&point, &fields);
+    let mut random = Random(77);
+    let demands: Vec<Vec<WeightedIntegral>> = (0..3)
+        .map(|_| random_demand(&learned, 2, 1, 4, &mut random))
+        .collect();
+    let all = learned.reduce_all(&demands, true).unwrap();
+    for (demand, reduction) in demands.iter().zip(&all) {
+        assert_eq!(&learned.reduce_with(demand, true).unwrap(), reduction);
+        sector.certify(&point, &fields, demand, reduction).unwrap();
+    }
+}
+
+#[test]
+fn a_changed_structure_is_refused() {
+    let sector = &three_loop_sectors()[3];
+    let point = sector.point(PRIME, d_value());
+    let fields = sector.fields(&point);
+    // The elimination front, and the peel: their structures are different.
+    let with_peel = |peel: bool| {
+        LearnedSector::learn(
+            &fields,
+            &point,
+            &sector.bx,
+            &[],
+            &LearnOptions {
+                peel: Some(peel),
+                ..LearnOptions::default()
+            },
+        )
+        .unwrap()
+        .structure()
+    };
+    let good = with_peel(false);
+    let blocks = with_peel(true);
+    let refused = |structure: &SectorStructure| sector.replay(structure, &point, &fields).is_err();
+    assert!(!refused(&good));
+    assert!(!refused(&blocks));
+    assert!(good.late > 0, "the test sector has late relations");
+    let has_late = good.levels.iter().position(|l| !l.late.is_empty()).unwrap();
+    assert!(good.levels.iter().any(|l| !l.front.is_empty()));
+    assert!(blocks.levels.iter().any(|l| !l.blocks.is_empty()));
+    let edit = |change: &dyn Fn(&mut SectorStructure)| {
+        let mut structure = good.clone();
+        change(&mut structure);
+        structure
+    };
+    let cases: Vec<(&str, SectorStructure)> = vec![
+        ("version", edit(&|s| s.version += 1)),
+        ("another rank", edit(&|s| s.rank += 1)),
+        ("another dot state", edit(&|s| s.states[0][0] += 1)),
+        ("another field size", edit(&|s| s.field_sizes[0] += 1)),
+        (
+            "a late relation dropped",
+            edit(&|s| {
+                s.levels[has_late].late.pop();
+                s.late -= 1;
+            }),
+        ),
+        (
+            "a late relation with another pivot",
+            edit(&|s| {
+                let l = &mut s.levels[has_late].late;
+                l[0].pivot ^= 1;
+            }),
+        ),
+        (
+            "a free column moved",
+            edit(&|s| {
+                if let Some(level) = s.levels.iter_mut().find(|l| !l.free.is_empty()) {
+                    level.free[0] ^= 1;
+                } else {
+                    s.free.push(0);
+                }
+            }),
+        ),
+        ("the final free columns changed", edit(&|s| s.free.push(1))),
+        (
+            "a front row dropped",
+            edit(&|s| {
+                let level = s.levels.iter_mut().find(|l| !l.front.is_empty()).unwrap();
+                level.front.pop();
+            }),
+        ),
+        (
+            "a front row of another field",
+            edit(&|s| {
+                let level = s.levels.iter_mut().find(|l| !l.front.is_empty()).unwrap();
+                level.front[0].field = (level.front[0].field + 1) % s.field_sizes.len() as u32;
+            }),
+        ),
+        (
+            "a front that is cleared",
+            edit(&|s| {
+                let level = s.levels.iter_mut().find(|l| !l.front.is_empty()).unwrap();
+                level.front.clear();
+            }),
+        ),
+    ];
+    let mut without_block = blocks.clone();
+    let level = without_block
+        .levels
+        .iter_mut()
+        .find(|l| !l.blocks.is_empty())
+        .unwrap();
+    level.blocks.pop();
+    assert!(refused(&without_block), "a block dropped");
+    let mut other_block = blocks.clone();
+    let level = other_block
+        .levels
+        .iter_mut()
+        .find(|l| !l.blocks.is_empty())
+        .unwrap();
+    level.blocks[0].solved.pop();
+    assert!(refused(&other_block), "a solved column dropped");
+    for (name, structure) in &cases {
+        assert!(refused(structure), "{name} was accepted");
+    }
+    // Bytes: truncation, other version, trailing bytes.
+    let bytes = good.to_bytes().unwrap();
+    assert!(SectorStructure::from_bytes(&bytes[..bytes.len() / 2]).is_err());
+    assert!(SectorStructure::from_bytes(&[]).is_err());
+    let mut longer = bytes.clone();
+    longer.push(0);
+    assert!(SectorStructure::from_bytes(&longer).is_err());
+    // A structure for other fields.
+    let other_lines = Sector::new(&LA, &[0, 1, 2, 3, 4, 5, 6], &[(0, 2), (3, 2)], 2, 2);
+    let other_fields = other_lines.fields(&point);
+    assert!(
+        LearnedSector::replay(
+            &good,
+            &other_fields,
+            &point,
+            &sector.bx,
+            &[],
+            &LearnOptions::default(),
+            100,
+        )
+        .is_err()
+    );
+}
+
+/// The certificate sees every change of the output, and a wrong sign in a used
+/// field, in a sector without local masters (where every other check of the
+/// solver is blind: it has nothing to compare).
+#[test]
+fn the_certificate_sees_changed_outputs_and_wrong_fields() {
+    for sector in three_loop_sectors() {
+        let point = sector.point(PRIME, d_value());
+        let fields = sector.fields(&point);
+        let learned = sector.learn(&point, &fields);
+        let (demand, good) = sector.demand(&learned, 4);
+        sector.certify(&point, &fields, &demand, &good).unwrap();
+        let fails = |reduction: &SectorReduction| {
+            sector.certify(&point, &fields, &demand, reduction).is_err()
+        };
+        let mut changed = good.clone();
+        if let Some(entry) = changed.pushes.first_mut() {
+            entry.1 = (entry.1 + 1) % PRIME;
+            assert!(fails(&changed));
+        }
+        let mut dropped = good.clone();
+        if dropped.pushes.pop().is_some() {
+            assert!(fails(&dropped));
+        }
+        if let Some(entry) = dropped.masters.first_mut() {
+            entry.1 = (entry.1 + 1) % PRIME;
+        }
+        let mut weight = good.clone();
+        let used = weight.multipliers.first_mut().unwrap();
+        used.weight = (used.weight + 1) % PRIME;
+        assert!(fails(&weight));
+        let mut missing = good.clone();
+        missing.multipliers.pop();
+        assert!(fails(&missing));
+        // A wrong demand.
+        let mut demand_changed = demand.clone();
+        demand_changed[0].1 = (demand_changed[0].1 + 1) % PRIME;
+        assert!(
+            certify(
+                &sector.family,
+                &point,
+                &fields,
+                &demand_changed,
+                &good,
+                &CertificateOptions::default()
+            )
+            .is_err()
+        );
+    }
+}
+
+/// The certificate's reason to exist: a wrong sign in a used field of a sector
+/// without local masters passes the learn and all of its checks, and is seen
+/// only by the integrand identity.
+#[test]
+fn a_wrong_sign_without_local_masters_is_seen_by_the_certificate_only() {
+    let mut silent = 0;
+    let mut without_masters = 0;
+    let mut cases = 0;
+    for sector in three_loop_sectors() {
+        let point = sector.point(PRIME, d_value());
+        let fields = sector.fields(&point);
+        let learned = sector.learn(&point, &fields);
+        let (demand, good) = sector.demand(&learned, 5);
+        let used: std::collections::BTreeSet<u32> =
+            good.multipliers.iter().map(|m| m.field).collect();
+        for &field in used.iter().take(6) {
+            cases += 1;
+            let tampered = fields
+                .clone()
+                .with_negated_divergence(&point, field as usize);
+            let Ok(solver) =
+                LearnedSector::learn(&tampered, &point, &sector.bx, &[], &LearnOptions::default())
+            else {
+                continue;
+            };
+            let Ok(reduction) = solver.reduce_with(&demand, true) else {
+                continue;
+            };
+            // Learn and the solver's own checks accept it. The certificate must
+            // not: the components of the fields are the true ones.
+            let used_it = reduction.multipliers.iter().any(|m| m.field == field);
+            if used_it && reduction != good {
+                silent += 1;
+                without_masters += usize::from(good.masters.is_empty());
+                assert!(
+                    sector
+                        .certify(&point, &fields, &demand, &reduction)
+                        .is_err(),
+                    "field {field}: an accepted wrong reduction is not detected"
+                );
+            }
+        }
+    }
+    println!(
+        "{silent} silent wrong reductions of {cases} tampered fields, {without_masters} of them in sectors without local masters"
+    );
+    assert!(silent > 0, "no silent case: the test proves nothing");
+    assert!(
+        without_masters > 0,
+        "no silent case in a sector without local masters"
+    );
+}
+
+// ------------------------------------------------------------ whole sweeps
+
+/// The terminals of one right-hand side on the engine's masters.
+fn on_masters<const N: usize>(
+    terminals: &[WeightedIntegral],
+    values: &BTreeMap<[i16; N], Vec<u64>>,
+    masters: usize,
+) -> Vec<u64> {
+    weighted(terminals, values, masters)
+}
+
+/// A demand on all sectors of the family: random integrals of the top and of
+/// subsectors, of rank at most `rank`, the first line dotted once.
+fn family_demand(
+    family: &PFamily,
+    top: &[usize],
+    count: usize,
+    rank: usize,
+    seed: u64,
+) -> Vec<WeightedIntegral> {
+    let slots = family.lines.len();
+    let mut random = Random(seed);
+    let mut demand = Vec::new();
+    for _ in 0..count {
+        let mut powers = vec![0i16; slots];
+        // A subset of the lines that contains the first ones often.
+        let drop = random.next() as usize % 3;
+        for (position, &line) in top.iter().enumerate() {
+            if position >= drop || drop == 0 {
+                powers[line] = 1;
+            }
+        }
+        if random.next() % 2 == 0 {
+            powers[top[0]] = if powers[top[0]] > 0 { 2 } else { 0 };
+        }
+        for slot in 0..slots {
+            if powers[slot] <= 0 {
+                let exponent = random.next() as usize % (rank + 1);
+                powers[slot] = -((exponent % 2) as i16) * (random.next() % 2) as i16;
+            }
+        }
+        // Keep the total rank small.
+        let total: i32 = powers.iter().map(|&p| i32::from(-p.min(0))).sum();
+        if total as usize <= rank {
+            demand.push((powers, random.next() % PRIME));
+        }
+    }
+    demand
+}
+
+/// Every swept sector of a family: the demand and the terminals reduce to the
+/// same combination of the engine's masters.
+fn check_sweep<const N: usize>(
+    family: &PFamily,
+    count: usize,
+    rank: usize,
+    directory: Option<&std::path::Path>,
+) -> SweepResult {
+    let native = family.family();
+    let point = point(&native);
+    let top: Vec<usize> = (0..family.lines.len())
+        .filter(|&l| family.root[l])
+        .collect();
+    let first = family_demand(family, &top, count, rank, 0xABCD);
+    let second = family_demand(family, &top, 4, rank, 0x77);
+    assert!(!first.is_empty() && !second.is_empty());
+    let options = SweepOptions {
+        top: top.clone(),
+        workers: 4,
+        structures: directory.map(|d| d.join("structs")),
+        checkpoints: directory.map(|d| d.join("checkpoints")),
+        replay_relations: 400,
+        ..SweepOptions::default()
+    };
+    let result = sweep(&native, &point, &[first.clone(), second.clone()], &options).unwrap();
+    for (demand, terminals) in [&first, &second].into_iter().zip(&result.terminals) {
+        let terminals: Vec<WeightedIntegral> =
+            terminals.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        let mut all: Vec<[i16; N]> = demand
+            .iter()
+            .chain(&terminals)
+            .map(|(powers, _)| powers.as_slice().try_into().unwrap())
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        let (masters, values) = closed_engine(native.clone(), &all);
+        assert_eq!(
+            on_masters(demand, &values, masters.len()),
+            on_masters(&terminals, &values, masters.len()),
+            "{}: demand and terminals differ",
+            family.name
+        );
+        assert!(!terminals.is_empty());
+    }
+    result
+}
+
+#[test]
+fn a_whole_family_sweeps_like_the_engine() {
+    let result = check_sweep::<9>(&LA, 14, 2, None);
+    // Every reduction was certified, and no sector needed an enlarged box that
+    // it did not report.
+    assert!(result.sectors.iter().all(|s| s.certified > 0));
+    assert!(result.processor_seconds >= 0.0);
+    check_sweep::<9>(&NO, 10, 1, None);
+    check_sweep::<9>(&BE, 10, 1, None);
+}
+
+#[test]
+fn a_sweep_resumes_and_replays_its_structures() {
+    let dir = std::env::temp_dir().join(format!("tangent-sweep-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let first = check_sweep::<9>(&LA, 10, 1, Some(&dir));
+    assert!(first.sectors.iter().any(|s| !s.replayed));
+    // The checkpoint of the finished sweep is at its end: a rerun of the same
+    // request stops at once with the same terminals, the same sectors.
+    let again = check_sweep::<9>(&LA, 10, 1, Some(&dir));
+    assert_eq!(again.terminals, first.terminals);
+    // Without the checkpoint, the structures are replayed, and the terminals
+    // of the first demand are the same.
+    std::fs::remove_dir_all(dir.join("checkpoints")).unwrap();
+    let replayed = check_sweep::<9>(&LA, 10, 1, Some(&dir));
+    assert!(
+        replayed
+            .sectors
+            .iter()
+            .all(|s| s.replayed || s.enlarged > 0)
+    );
+    assert_eq!(replayed.terminals, first.terminals);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The relations among the terminals eliminate them, and the eliminated result
+/// still is the same element.
+#[test]
+fn dependent_terminals_are_eliminated_by_null_right_hand_sides() {
+    let native = LA.family();
+    let point = point(&native);
+    let top: Vec<usize> = (0..LA.lines.len()).filter(|&l| LA.root[l]).collect();
+    // Null demands from the engine: an integral minus its reduction to the
+    // engine's masters.
+    let mut random = Random(5);
+    let mut integrals = Vec::new();
+    for (powers, _) in family_demand(&LA, &top, 40, 2, random.next()) {
+        integrals.push(<[i16; 9]>::try_from(powers.as_slice()).unwrap());
+    }
+    integrals.sort_unstable();
+    integrals.dedup();
+    let (masters, values) = engine(native.clone(), &integrals);
+    let mut demands: Vec<Vec<WeightedIntegral>> = vec![
+        family_demand(&LA, &top, 8, 2, 0x55)
+            .into_iter()
+            .map(|(p, v)| (p, v))
+            .collect(),
+    ];
+    let reference = demands[0].clone();
+    for integral in integrals.iter().take(12) {
+        let mut null: Vec<WeightedIntegral> = vec![(integral.to_vec(), 1)];
+        for (master, value) in masters.iter().zip(&values[integral]) {
+            if *value != 0 {
+                null.push((master.to_vec(), PRIME - value));
+            }
+        }
+        demands.push(null);
+    }
+    let options = SweepOptions {
+        top: top.clone(),
+        workers: 4,
+        certificate: None,
+        ..SweepOptions::default()
+    };
+    let result = sweep(&native, &point, &demands, &options).unwrap();
+    let eliminated = result.eliminate(PRIME, 1);
+    assert_eq!(eliminated.terminals.len(), 1);
+    // The eliminated terminals give the same element on the engine's masters.
+    let before: Vec<WeightedIntegral> = result.terminals[0]
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    let after: Vec<WeightedIntegral> = eliminated.terminals[0]
+        .iter()
+        .map(|(k, v)| (k.clone(), *v))
+        .collect();
+    let mut all: Vec<[i16; 9]> = before
+        .iter()
+        .chain(&after)
+        .map(|(p, _)| <[i16; 9]>::try_from(p.as_slice()).unwrap())
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    let (engine_masters, values) = closed_engine(native, &all);
+    assert_eq!(
+        on_masters(&before, &values, engine_masters.len()),
+        on_masters(&after, &values, engine_masters.len())
+    );
+    println!(
+        "{} terminals, {} relations, {} independent",
+        result.terminals[0].len(),
+        eliminated.relations,
+        eliminated.independent.len()
+    );
+    let _ = reference;
+}
+
+/// Real five-loop sectors, without a cut: a replay at another point and the
+/// integrand certificate of the pushes (which no oracle of the local solve
+/// sees).
+#[test]
+#[ignore = "long: T266 sectors without a cut, learned, certified and replayed"]
+fn five_loop_sectors_are_certified_without_a_cut() {
+    let family = t266();
+    let cases: &[(&str, &[usize], usize, usize)] = &[
+        // (name, pinned lines, degree, box rank)
+        ("no7_8_13", &[7, 8, 13], 2, 6),
+        ("no5_7_8", &[5, 7, 8], 2, 6),
+        ("no3_5_7_8", &[3, 5, 7, 8], 2, 5),
+        ("no5", &[5], 2, 6),
+    ];
+    for &(name, pins, degree, rank) in cases {
+        let lines: Vec<usize> = (0..14).filter(|l| !pins.contains(l)).collect();
+        let sector = Sector {
+            bx: SectorBox::new(20, &lines, &[(10, 3)], rank, None).unwrap(),
+            lines: lines.clone(),
+            degree,
+            family: family.clone(),
+        };
+        let point = sector.point(PRIME, 1_685_832_758_911_667_695);
+        let fields = sector.fields(&point);
+        let started = std::time::Instant::now();
+        let learned = LearnedSector::learn(
+            &fields,
+            &point,
+            &sector.bx,
+            &[],
+            &LearnOptions {
+                workers: 8,
+                ..LearnOptions::default()
+            },
+        )
+        .unwrap();
+        let learn_seconds = started.elapsed().as_secs_f64();
+        let mut random = Random(0xC0FFEE);
+        let demand = random_demand(&learned, rank - 1, 3, 40, &mut random);
+        let started = std::time::Instant::now();
+        let reduction = learned.reduce_with(&demand, true).unwrap();
+        let reduce_seconds = started.elapsed().as_secs_f64();
+        let check = std::time::Instant::now();
+        sector
+            .certify(&point, &fields, &demand, &reduction)
+            .unwrap();
+        let check_seconds = check.elapsed().as_secs_f64();
+        // A push changed by one is detected.
+        let mut changed = reduction.clone();
+        if let Some(entry) = changed.pushes.first_mut() {
+            entry.1 = (entry.1 + 1) % PRIME;
+            assert!(sector.certify(&point, &fields, &demand, &changed).is_err());
+        }
+        // Replay at another dimension and prime, certified there.
+        let structure = learned.structure();
+        let bytes = structure.to_bytes().unwrap();
+        let prime_2 = PRIME_2;
+        let other = sector.point(prime_2, 777_777_777_777);
+        let other_fields = sector.fields(&other);
+        let replay_started = std::time::Instant::now();
+        let replayed = LearnedSector::replay(
+            &SectorStructure::from_bytes(&bytes).unwrap(),
+            &other_fields,
+            &other,
+            &sector.bx,
+            &[],
+            &LearnOptions {
+                workers: 8,
+                ..LearnOptions::default()
+            },
+            4_000,
+        )
+        .unwrap();
+        let replay_seconds = replay_started.elapsed().as_secs_f64();
+        let there = replayed.reduce_with(&demand, true).unwrap();
+        sector
+            .certify(&other, &other_fields, &demand, &there)
+            .unwrap();
+        println!(
+            "{name}: {} columns, {} relations used, {} pushes, {} masters, learn {learn_seconds:.1} s, replay {replay_seconds:.1} s, reduce {reduce_seconds:.2} s, certificate {check_seconds:.2} s, structure {} bytes",
+            learned.report().columns,
+            reduction.relations,
+            reduction.pushes.len(),
+            reduction.masters.len(),
+            bytes.len()
+        );
+    }
+}
+
 /// Unused here: keeps the box rules visible in one place.
 #[test]
 fn box_rules_size_the_box() {
     let rules = BoxRules::measured();
     assert_eq!(rules.rank_margin(11), 1);
+    assert_eq!(rules.rank_margin(10), 0);
 }

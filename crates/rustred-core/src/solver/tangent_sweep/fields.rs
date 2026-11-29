@@ -69,6 +69,10 @@ pub struct TangentFields {
     nullity: usize,
     prime: u64,
     pub(crate) actions: Vec<FieldAction>,
+    /// The components of the kept fields: `(column, value)` with
+    /// `column = monomial * components + component`, for checks that must not
+    /// use [`Self::actions`].
+    pub(crate) components: Vec<Vec<(u32, Fe)>>,
 }
 
 /// The quotient of the fields of a sector by products `x_j W` with fields `W`
@@ -237,6 +241,7 @@ impl TangentFields {
             .par_iter()
             .map(|&q| action(geometry, tables, arith, &kernel.vectors[q]))
             .collect::<Vec<_>>();
+        let components = kept.iter().map(|&q| kernel.vectors[q].clone()).collect();
         Ok(Self {
             lines: lines.to_vec(),
             degree: tables.degree,
@@ -246,6 +251,7 @@ impl TangentFields {
             nullity,
             prime,
             actions,
+            components,
         })
     }
 
@@ -283,6 +289,20 @@ impl TangentFields {
 
     pub fn prime(&self) -> u64 {
         self.prime
+    }
+
+    /// Negate the divergence part of one field's relations, leaving its
+    /// components as they are: a test of the certificate, which must notice.
+    /// Hidden from the documentation.
+    #[doc(hidden)]
+    pub fn with_negated_divergence(mut self, point: &SweepPoint, field: usize) -> Self {
+        let arith = point.arith();
+        if let Some(action) = self.actions.get_mut(field) {
+            for (_, value) in &mut action.divergence {
+                *value = arith.neg(*value);
+            }
+        }
+        self
     }
 
     /// Component monomials of the kept fields, in their order.
