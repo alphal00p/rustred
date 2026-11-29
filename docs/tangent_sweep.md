@@ -70,8 +70,12 @@ Coefficients are canonical residues modulo the prime.
   relations used so far, so the list of free columns is complete for the given
   fields, up to a probability of about 1/p per missed relation.
 - A demand: no weight is left on a solved column or a late parameter; and the
-  demand and its local masters agree on the random solution (independent of the
-  adjoint).
+  demand and its local masters agree on the random solution. This last check is
+  independent of the adjoint, but it sees only the in-sector part: in a sector
+  without local masters the random solution is zero and the check is blind, and
+  it never sees the pinched terms. The pushes need an independent verification
+  (a comparison with another reduction, or a check of the integrand identity
+  that uses the multipliers of the used relations).
 - Invalid requests are `SolverError::InvalidInput`; an internal check that fails
   is `SolverError::Certification`.
 
