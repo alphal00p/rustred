@@ -6,13 +6,13 @@
 //!   must be the same vector;
 //! - ignored: the five-loop sectors of the prototype, with the demand files
 //!   and results of its cascade (environment variable
-//!   `TANGENT_ORACLE_CASCADE`, a directory with `dem_<sector>.txt` and
-//!   `res_<sector>.txt`): the numbers of free columns per level and, after
+//!   `TANGENT_ORACLE_CASCADE`, a directory of cascades, each with
+//!   `dem_<sector>.txt` and `res_<sector>.txt`): the numbers of free columns per level and, after
 //!   rewriting the prototype's free columns in this solver's, the coefficients
 //!   of the local masters.
 //!
 //! ```text
-//! TANGENT_ORACLE_CASCADE=<dir> cargo test --release -p rustred --test tangent_sweep -- --ignored --nocapture
+//! TANGENT_ORACLE_CASCADE=<dir> TANGENT_ORACLE_ONLY=no5,no7 cargo test --release -p rustred --test tangent_sweep -- --ignored --nocapture
 //! ```
 mod support;
 
@@ -421,7 +421,51 @@ fn read_lines(
     out
 }
 
-/// The five-loop propagator family T266 of `tangent_fields.rs`, by source.
+const T282_ROWS: [[i64; 6]; 20] = [
+    [0, 0, -1, 0, 0, 0],
+    [0, 0, 0, 0, -1, 0],
+    [0, 0, 0, -1, 0, 0],
+    [1, -1, -1, 1, -1, 1],
+    [0, -1, -1, 1, 0, 1],
+    [0, 1, 1, -1, 1, -1],
+    [-1, 0, 1, -1, 1, -1],
+    [1, 0, -1, 1, 0, 1],
+    [0, 1, 1, 0, 0, 0],
+    [1, 0, 0, 0, 0, 1],
+    [0, -1, -1, 0, 0, 1],
+    [-1, 0, 0, 0, 0, 0],
+    [0, -1, 0, 0, 0, 0],
+    [-1, 0, 1, 0, 0, -1],
+    [1, -1, 0, 0, 0, 0],
+    [1, 0, -1, 0, 0, 0],
+    [1, 0, 0, -1, 0, 0],
+    [0, 0, 0, -1, 0, 1],
+    [0, 0, 0, 0, -1, 1],
+    [0, 0, 1, 0, -1, 0],
+];
+
+/// The five-loop propagator families of `tangent_fields.rs`, by source.
+fn five_loop(name: &str, rows: &[[i64; 6]; 20]) -> Arc<IntegralFamily> {
+    let names = ["k1", "k2", "k3", "k4", "k5", "q"];
+    let props: String = rows
+        .iter()
+        .enumerate()
+        .map(|(slot, row)| {
+            let momentum: String = row
+                .iter()
+                .zip(names)
+                .filter(|(c, _)| **c != 0)
+                .map(|(c, name)| format!("{c:+}*{name}"))
+                .collect();
+            format!("  prop(D{},({momentum})^2,1),\n", slot + 1)
+        })
+        .collect();
+    let source = format!(
+        "I(\n  name({name}),\n  loops(k1,k2,k3,k4,k5),\n  externals(q),\n  dimension(d),\n{props}  gram(q,q,1)\n)"
+    );
+    Arc::new(compile(&source))
+}
+
 fn t266() -> Arc<IntegralFamily> {
     const ROWS: [[i64; 6]; 20] = [
         [-1, -1, 0, 1, 1, -1],
@@ -445,27 +489,12 @@ fn t266() -> Arc<IntegralFamily> {
         [1, 0, 0, -1, 0, 0],
         [0, 1, 0, -1, 0, 0],
     ];
-    let names = ["k1", "k2", "k3", "k4", "k5", "q"];
-    let props: String = ROWS
-        .iter()
-        .enumerate()
-        .map(|(slot, row)| {
-            let momentum: String = row
-                .iter()
-                .zip(names)
-                .filter(|(c, _)| **c != 0)
-                .map(|(c, name)| format!("{c:+}*{name}"))
-                .collect();
-            format!("  prop(D{},({momentum})^2,1),\n", slot + 1)
-        })
-        .collect();
-    let source = format!(
-        "I(\n  name(p266),\n  loops(k1,k2,k3,k4,k5),\n  externals(q),\n  dimension(d),\n{props}  gram(q,q,1)\n)"
-    );
-    Arc::new(compile(&source))
+    five_loop("p266", &ROWS)
 }
 
 struct Case {
+    /// Subdirectory of the oracle directory with the demand and result files.
+    dir: &'static str,
     name: &'static str,
     pins: &'static [usize],
     degree: usize,
@@ -477,6 +506,7 @@ struct Case {
 /// 8: box of rank 8, line 10 dotted up to power 3, one value of `d`.
 const CASES: &[Case] = &[
     Case {
+        dir: "c11d0",
         name: "top",
         pins: &[],
         degree: 3,
@@ -492,6 +522,7 @@ const CASES: &[Case] = &[
         ],
     },
     Case {
+        dir: "c11d0",
         name: "no5",
         pins: &[5],
         degree: 2,
@@ -506,6 +537,7 @@ const CASES: &[Case] = &[
         ],
     },
     Case {
+        dir: "c11d0",
         name: "no7",
         pins: &[7],
         degree: 2,
@@ -521,6 +553,7 @@ const CASES: &[Case] = &[
         ],
     },
     Case {
+        dir: "c11d0",
         name: "no8",
         pins: &[8],
         degree: 2,
@@ -535,22 +568,62 @@ const CASES: &[Case] = &[
         ],
     },
     Case {
+        dir: "c11d0",
         name: "no5_8",
         pins: &[5, 8],
         degree: 2,
         free: &[((0, 0), 1), ((8, 0), 3), ((8, 1), 3), ((8, 2), 3)],
     },
     Case {
+        dir: "c11d0",
         name: "no7_8",
         pins: &[7, 8],
         degree: 2,
         free: &[((8, 0), 3), ((8, 1), 3), ((8, 2), 3)],
     },
     Case {
+        dir: "c11d0",
         name: "no5_7_8",
         pins: &[5, 7, 8],
         degree: 2,
         free: &[((8, 0), 1), ((8, 1), 1), ((8, 2), 1)],
+    },
+    // Without a triangle: the solve of the prototype's first version took
+    // 494 s (dense); its free columns: eight at degree 8 in every dot state.
+    Case {
+        dir: "c11d0",
+        name: "no5_7",
+        pins: &[5, 7],
+        degree: 2,
+        free: &[((8, 0), 8), ((8, 1), 8), ((8, 2), 8)],
+    },
+    Case {
+        dir: "c9d0",
+        name: "no7_8_13",
+        pins: &[7, 8, 13],
+        degree: 2,
+        free: &[],
+    },
+    Case {
+        dir: "c9d0",
+        name: "no5_7_8_13",
+        pins: &[5, 7, 8, 13],
+        degree: 2,
+        free: &[],
+    },
+    Case {
+        dir: "c10d0",
+        name: "no3_5_7_8",
+        pins: &[3, 5, 7, 8],
+        degree: 2,
+        free: &[],
+    },
+    Case {
+        dir: "c9d0",
+        name: "no3_5_7_8_13",
+        pins: &[3, 5, 7, 8, 13],
+        degree: 2,
+        free: &[((0, 0), 1)],
     },
 ];
 
@@ -610,6 +683,7 @@ fn run_cascade_case(
     let Some(dir) = dir else {
         return (report.columns, report.free.len(), 0);
     };
+    let dir = dir.join(case.dir);
     let demand = read_lines(&dir.join(format!("dem_{}.txt", case.name)), None);
     let result = read_lines(&dir.join(format!("res_{}.txt", case.name)), Some('M'));
     let mut compared = 0;
@@ -633,6 +707,14 @@ fn run_cascade_case(
     (report.columns, report.free.len(), compared)
 }
 
+/// All cases, or those named in `TANGENT_ORACLE_ONLY` (comma separated).
+fn selected(case: &Case) -> bool {
+    match std::env::var("TANGENT_ORACLE_ONLY") {
+        Ok(names) => names.split(',').any(|name| name == case.name),
+        Err(_) => true,
+    }
+}
+
 fn oracle_directory() -> Option<std::path::PathBuf> {
     std::env::var_os("TANGENT_ORACLE_CASCADE").map(std::path::PathBuf::from)
 }
@@ -644,13 +726,62 @@ fn the_cascade_sectors_reproduce_the_prototype() {
         println!("TANGENT_ORACLE_CASCADE is not set: only the levels are compared");
         return;
     };
-    for case in CASES {
+    for case in CASES.iter().filter(|case| selected(case)) {
         let (columns, free, compared) = run_cascade_case(case, 8, Some(&dir));
         println!(
             "{}: {columns} columns, {free} free, {compared} coefficients compared",
             case.name
         );
     }
+}
+
+/// The sector of T282 without the lines 5, 7 and 9, with two dotted lines
+/// (line 0 up to power 3, line 8 up to power 2), numerators up to degree 8.
+/// The prototype's solve leaves nine free columns at degree 8 in each of the
+/// six dot states and nothing below it.
+#[test]
+#[ignore = "long: a local solve of a T282 sector"]
+fn a_t282_sector_closes_like_the_prototype() {
+    let family = five_loop("p282", &T282_ROWS);
+    let point = SweepPoint::new(&family, PRIME, &[("d", 1_685_832_758_911_667_695)]).unwrap();
+    let lines: Vec<usize> = (0..14).filter(|l| ![5, 7, 9].contains(l)).collect();
+    let fields = TangentFields::generate(
+        &family,
+        &point,
+        &lines,
+        &TangentOptions {
+            degree: 2,
+            workers: 8,
+        },
+    )
+    .unwrap();
+    assert_eq!(fields.action_rank(), 185);
+    let bx = SectorBox::new(20, &lines, &[(0, 3), (8, 2)], 8, None).unwrap();
+    let started = std::time::Instant::now();
+    let sector = LearnedSector::learn(
+        &fields,
+        &point,
+        &bx,
+        &lines,
+        &LearnOptions {
+            workers: 8,
+            ..LearnOptions::default()
+        },
+    )
+    .unwrap();
+    let report = sector.report();
+    println!(
+        "T282 minus 5, 7, 9: {} columns, {} relations, {} used rows, {} free, {} late, {:.1} s",
+        report.columns,
+        report.relations,
+        report.used_rows,
+        report.free.len(),
+        report.late,
+        started.elapsed().as_secs_f64()
+    );
+    assert_eq!(report.columns, 145_860);
+    let expected: BTreeMap<(usize, usize), usize> = (0..6).map(|s| ((8, s), 9)).collect();
+    assert_eq!(report.free_by_level, expected);
 }
 
 #[test]
