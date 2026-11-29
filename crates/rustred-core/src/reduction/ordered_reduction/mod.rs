@@ -11,7 +11,7 @@ pub mod composition;
 mod frontier;
 mod layered;
 pub(crate) mod memstats;
-mod modular;
+pub(crate) mod modular;
 mod parallel;
 pub(crate) mod parstats;
 pub(crate) mod resume;

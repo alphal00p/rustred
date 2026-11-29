@@ -1,0 +1,1965 @@
+//! The local solve of one sector.
+//!
+//! The box of a sector ([`SectorBox`]) is solved level by level. A level is
+//! one numerator degree and one dot state; the relations of the seeds of
+//! degree `r` have their leading terms at degree `r + D` (`D` the degree of the
+//! fields), with the same dot state. Within a level:
+//!
+//! 1. *peel*: a seed whose relations solve some columns of the level without
+//!    the rest, after one elimination of its own, becomes a block;
+//! 2. *front*: the remaining columns are eliminated over the seeds, one after
+//!    the other; a row with a single column leaves the front. The pivot of a
+//!    row is its hardest column, so the free columns depend on the column
+//!    order alone, not on the order of the seeds;
+//! 3. *scan*: every relation of the level is tested against a random solution
+//!    of everything so far. A violated one is a *late relation* between the
+//!    free columns.
+//!
+//! The relations that are used are recorded with their row operations. A
+//! demand (a weighted sum of integrals of the box) is reduced by the adjoint of
+//! these operations: it becomes a sum of free columns (the local masters of the
+//! sector) and, through the pinching terms of the used relations, of integrals
+//! with a line of the sector pinched.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{BuildHasherDefault, Hasher};
+
+use rand::{Rng, SeedableRng, rngs::StdRng};
+use rayon::prelude::*;
+
+use super::super::SolverError;
+use super::boxes::{MAX_DOTTED, MAX_SLOTS, Powers, SectorBox, pack, unpack};
+use super::fields::TangentFields;
+use super::point::{Arith, Fe, SweepPoint};
+use super::rows::{PinchTerm, RowField, Rows, Templates};
+
+/// Version of the learning algorithm and its order of columns.
+pub const SECTOR_SOLVE_VERSION: u32 = 1;
+
+/// An integral with canonical residues as coefficients.
+pub type WeightedIntegral = (Vec<i16>, u64);
+
+/// Options of [`LearnedSector::learn`].
+#[derive(Clone, Debug)]
+pub struct LearnOptions {
+    /// Whether to peel seed blocks first; the default peels in sectors of at
+    /// most ten lines, where it is faster.
+    pub peel: Option<bool>,
+    /// Threads of the scan. The result does not depend on it.
+    pub workers: usize,
+    /// Random numbers of the solution and of the sampling of late relations.
+    pub seed: u64,
+}
+
+impl Default for LearnOptions {
+    fn default() -> Self {
+        Self {
+            peel: None,
+            workers: 1,
+            seed: 7,
+        }
+    }
+}
+
+/// What the learn found.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LearnReport {
+    /// Integrals of the box.
+    pub columns: usize,
+    /// Relations of the box (fields times seeds).
+    pub relations: usize,
+    /// Blocks of the peel.
+    pub blocks: usize,
+    /// Relations used by the blocks and the fronts.
+    pub used_rows: usize,
+    /// Largest front.
+    pub front: usize,
+    /// Free columns: the integrals no relation reaches.
+    pub free: Vec<Vec<i16>>,
+    /// Late relations.
+    pub late: usize,
+    /// Parameters (columns of the box that are no pivot in their level).
+    pub parameters: usize,
+    /// Free columns per (numerator degree, dot state).
+    pub free_by_level: BTreeMap<(usize, usize), usize>,
+}
+
+/// Result of one demand.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SectorReduction {
+    /// Local masters: free columns with their coefficients, hardest first.
+    pub masters: Vec<WeightedIntegral>,
+    /// Integrals with a line of the sector pinched, and demand integrals of
+    /// other sectors, sorted.
+    pub pushes: Vec<WeightedIntegral>,
+    /// Pinched terms summed (before merging).
+    pub pinched_terms: usize,
+    /// Relations used by the demand.
+    pub relations: usize,
+}
+
+/// A seed: a monomial of the numerators and a dot state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seed {
+    degree: usize,
+    state: usize,
+    monomial: usize,
+}
+
+/// The seed block of the peel: the relations that solve the columns.
+struct Block {
+    seed: Seed,
+    rows: Vec<u32>,
+    solved: Vec<u32>,
+    /// `[solved][row]`: the combination of the rows.
+    weights: Vec<Fe>,
+}
+
+/// One step of the elimination front.
+#[derive(Clone, Copy)]
+enum Event {
+    /// `row k <- weight * (raw row + pending)`.
+    Create { row: u32, raw: u32, weight: Fe },
+    /// `pending -= weight * row j`, of a row under creation.
+    Subtract { other: u32, weight: Fe },
+    /// `row k -= weight * row j`.
+    Eliminate { row: u32, other: u32, weight: Fe },
+    /// `column = -(row k without the column)`.
+    Solve { row: u32, column: u32 },
+}
+
+#[derive(Default)]
+struct Front {
+    rows: Vec<(u32, Seed)>,
+    events: Vec<Event>,
+    /// Number of rows created.
+    created: usize,
+    /// The columns of the level the front solves.
+    columns: Vec<u32>,
+}
+
+struct Level {
+    degree: usize,
+    state: usize,
+    blocks: Vec<Block>,
+    front: Front,
+    /// Free columns of this level.
+    free: Vec<u32>,
+}
+
+/// A relation between the parameters.
+struct Late {
+    field: u32,
+    seed: Seed,
+    /// Coefficients of the raw relation on the parameters, after the
+    /// elimination of everything that is solved.
+    raw: Vec<Fe>,
+    /// The same relation fully reduced against the other late relations: one
+    /// on its own pivot, zero on the other pivots.
+    weights: Vec<Fe>,
+    /// The parameter that the relation fixes.
+    pivot: usize,
+}
+
+/// A used relation with its weight in a demand.
+struct Used {
+    field: u32,
+    seed: Seed,
+    weight: Fe,
+}
+
+/// Geometry of the columns.
+struct Columns {
+    numerators: usize,
+    /// `[degree][index]` monomials of the numerators.
+    monomials: Vec<Vec<[i8; MAX_SLOTS]>>,
+    /// `[variables][degree]`: monomials of a degree below this one.
+    counts: Vec<Vec<usize>>,
+    /// `[degree][state]`: first column.
+    offsets: Vec<Vec<usize>>,
+    count: usize,
+    /// Powers per column.
+    powers: Vec<Powers>,
+    /// Hardness of each column (larger is harder).
+    hardness: Vec<u32>,
+    /// `(numerator degree, dot state)` of each column.
+    level: Vec<(u32, u32)>,
+}
+
+impl Columns {
+    fn new(bx: &SectorBox) -> Result<Self, SolverError> {
+        let numerators = bx.numerators().len();
+        let rank = bx.rank();
+        let binomial = |n: usize, k: usize| -> usize {
+            if k > n {
+                return 0;
+            }
+            (0..k).fold(1usize, |value, i| value * (n - i) / (i + 1))
+        };
+        let number = |degree: usize| -> usize {
+            if numerators == 0 {
+                usize::from(degree == 0)
+            } else {
+                binomial(degree + numerators - 1, numerators - 1)
+            }
+        };
+        let mut counts = vec![vec![0; rank + 2]; numerators + 1];
+        for (variables, row) in counts.iter_mut().enumerate().skip(1) {
+            for (t, entry) in row.iter_mut().enumerate().skip(1) {
+                *entry = binomial(t - 1 + variables, variables);
+            }
+        }
+        let mut monomials = Vec::with_capacity(rank + 1);
+        let mut offsets = Vec::with_capacity(rank + 1);
+        let mut count = 0;
+        fn fill(
+            list: &mut Vec<[i8; MAX_SLOTS]>,
+            current: &mut [i8; MAX_SLOTS],
+            position: usize,
+            numerators: usize,
+            left: usize,
+        ) {
+            if numerators == 0 {
+                if left == 0 {
+                    list.push(*current);
+                }
+                return;
+            }
+            if position + 1 == numerators {
+                current[position] = left as i8;
+                list.push(*current);
+                current[position] = 0;
+                return;
+            }
+            for exponent in 0..=left {
+                current[position] = exponent as i8;
+                fill(list, current, position + 1, numerators, left - exponent);
+            }
+            current[position] = 0;
+        }
+        for degree in 0..=rank {
+            // Colex order by ranks: generated, then sorted by rank.
+            let mut list = Vec::with_capacity(number(degree));
+            fill(&mut list, &mut [0; MAX_SLOTS], 0, numerators, degree);
+            if list.len() != number(degree) {
+                return Err(internal("monomial count"));
+            }
+            offsets.push(
+                (0..bx.state_count())
+                    .map(|_| {
+                        let first = count;
+                        count += list.len();
+                        first
+                    })
+                    .collect::<Vec<_>>(),
+            );
+            monomials.push(list);
+        }
+        let mut columns = Self {
+            numerators,
+            monomials,
+            counts,
+            offsets,
+            count,
+            powers: Vec::with_capacity(count),
+            hardness: vec![0; count],
+            level: Vec::with_capacity(count),
+        };
+        // The ranks must be the positions (the generation order).
+        for degree in 0..=rank {
+            let mut order: Vec<usize> = (0..columns.monomials[degree].len()).collect();
+            order.sort_by_key(|&position| {
+                columns.rank(&columns.monomials[degree][position], degree)
+            });
+            let sorted = order
+                .iter()
+                .map(|&position| columns.monomials[degree][position])
+                .collect::<Vec<_>>();
+            columns.monomials[degree] = sorted;
+            for (position, monomial) in columns.monomials[degree].iter().enumerate() {
+                if columns.rank(monomial, degree) != position {
+                    return Err(internal("monomial ranks"));
+                }
+            }
+        }
+        for degree in 0..=rank {
+            for state in 0..bx.state_count() {
+                for monomial in &columns.monomials[degree] {
+                    columns.powers.push(bx_powers(bx, state, monomial));
+                    columns.level.push((degree as u32, state as u32));
+                }
+            }
+        }
+        let mut order: Vec<u32> = (0..columns.count as u32).collect();
+        order.sort_by_key(|&column| {
+            let (degree, state) = columns.level[column as usize];
+            (degree, state, pack(&columns.powers[column as usize]))
+        });
+        for (rank, &column) in order.iter().enumerate() {
+            columns.hardness[column as usize] = rank as u32;
+        }
+        Ok(columns)
+    }
+
+    /// Rank of a monomial within the numerator monomials of one degree.
+    fn rank(&self, exponents: &[i8; MAX_SLOTS], degree: usize) -> usize {
+        if self.numerators == 0 {
+            return 0;
+        }
+        let mut left = degree as i64;
+        let mut rank = 0;
+        for variable in 0..self.numerators - 1 {
+            left -= i64::from(exponents[variable]);
+            rank += self.counts[self.numerators - 1 - variable][left as usize];
+        }
+        rank
+    }
+
+    fn column(&self, degree: usize, state: usize, exponents: &[i8; MAX_SLOTS]) -> usize {
+        self.offsets[degree][state] + self.rank(exponents, degree)
+    }
+}
+
+/// The powers of the integral with the numerator exponents `monomial` (in the
+/// box's numerator order) in a dot state.
+fn bx_powers(bx: &SectorBox, state: usize, monomial: &[i8; MAX_SLOTS]) -> Powers {
+    let mut powers = [0; MAX_SLOTS];
+    for (position, &slot) in bx.numerators().iter().enumerate() {
+        powers[slot] = -monomial[position];
+    }
+    for &line in bx.lines() {
+        powers[line] = 1;
+    }
+    for (position, &line) in bx.dotted().iter().enumerate() {
+        powers[line] = bx.state(state)[position] as i8;
+    }
+    powers
+}
+
+fn internal(what: &str) -> SolverError {
+    SolverError::Certification(format!("internal: {what}"))
+}
+
+/// The learned solution of one sector: which relations, in which order, solve
+/// which columns, and which columns stay free.
+pub struct LearnedSector {
+    bx: SectorBox,
+    arith: Arith,
+    rows: Rows,
+    columns: Columns,
+    /// Small integers as field elements.
+    small: Vec<Fe>,
+    solved: Vec<bool>,
+    levels: Vec<Level>,
+    late: Vec<Late>,
+    /// The parameters: columns of the box that are free in their level.
+    parameters: Vec<u32>,
+    parameter_of: Vec<i32>,
+    /// Random values: a solution of the box's relations.
+    solution: Vec<Fe>,
+    /// The matrix of the late relations, inverted.
+    inverse: Vec<Vec<Fe>>,
+    report: LearnReport,
+    /// Dot-state index after subtracting a dot pattern: `[state][pattern]`.
+    targets: Vec<Vec<i32>>,
+    shift_pattern: Vec<u32>,
+    options: LearnOptions,
+}
+
+/// A row over the columns in a level: `rowdot` terms of one part.
+fn dot(arith: &Arith, terms: &[(u32, Fe)], values: &[Fe]) -> Fe {
+    terms.iter().fold(arith.zero(), |sum, &(shift, value)| {
+        arith.add_mul(sum, value, values[shift as usize])
+    })
+}
+
+impl LearnedSector {
+    /// Learn the sector: solve its box with the relations of `fields`.
+    ///
+    /// `cut` lists lines whose pinching terms are dropped (the maximal cut is
+    /// the list of all lines). Without a cut every term that pinches a line is
+    /// kept.
+    pub fn learn(
+        fields: &TangentFields,
+        point: &SweepPoint,
+        bx: &SectorBox,
+        cut: &[usize],
+        options: &LearnOptions,
+    ) -> Result<Self, SolverError> {
+        let input = |message: &str| SolverError::InvalidInput(message.into());
+        if options.workers == 0 {
+            return Err(input("the number of workers must be positive"));
+        }
+        if fields.prime() != point.prime() {
+            return Err(input("the fields and the point have different primes"));
+        }
+        let arith = point.arith().clone();
+        if fields.actions.is_empty() {
+            return Err(input("the sector has no tangent field"));
+        }
+        let templates = Templates::new(&arith, fields, bx, cut)?;
+        let rows = templates.at(&arith, point.dimension());
+        let columns = Columns::new(bx)?;
+        let degree = rows.degree;
+        if bx.rank() < degree {
+            return Err(input("the box is smaller than the degree of the fields"));
+        }
+        let mut patterns: Vec<[u8; MAX_DOTTED]> = Vec::new();
+        let mut shift_pattern = Vec::with_capacity(rows.shifts.len());
+        for shift in &rows.shifts {
+            let position = patterns
+                .iter()
+                .position(|p| *p == shift.dots)
+                .unwrap_or_else(|| {
+                    patterns.push(shift.dots);
+                    patterns.len() - 1
+                });
+            shift_pattern.push(position as u32);
+        }
+        let targets: Vec<Vec<i32>> = (0..bx.state_count())
+            .map(|state| {
+                patterns
+                    .iter()
+                    .map(|dots| {
+                        let mut powers = *bx.state(state);
+                        for (power, &dot) in powers.iter_mut().zip(dots) {
+                            if *power <= dot {
+                                return -1;
+                            }
+                            *power -= dot;
+                        }
+                        bx.state_index(&powers).map_or(-1, |index| index as i32)
+                    })
+                    .collect()
+            })
+            .collect();
+        let count = columns.count;
+        let mut learner = Self {
+            bx: bx.clone(),
+            small: (0..=96).map(|value| arith.from_u64(value)).collect(),
+            solved: vec![false; count],
+            levels: Vec::new(),
+            late: Vec::new(),
+            parameters: Vec::new(),
+            parameter_of: vec![-1; count],
+            solution: vec![arith.zero(); count],
+            inverse: Vec::new(),
+            report: LearnReport {
+                columns: count,
+                ..LearnReport::default()
+            },
+            targets,
+            shift_pattern,
+            arith,
+            rows,
+            columns,
+            options: options.clone(),
+        };
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(options.workers)
+            .build()
+            .map_err(|error| SolverError::InvalidInput(format!("thread pool: {error}")))?;
+        pool.install(|| learner.run())?;
+        Ok(learner)
+    }
+
+    pub fn report(&self) -> &LearnReport {
+        &self.report
+    }
+
+    pub fn sector(&self) -> &SectorBox {
+        &self.bx
+    }
+
+    /// The free columns (local masters), hardest first.
+    pub fn free_columns(&self) -> &[Vec<i16>] {
+        &self.report.free
+    }
+
+    // ---------------------------------------------------------------- seeds
+
+    /// The monomial of a seed's numerators.
+    fn monomial(&self, seed: Seed) -> &[i8; MAX_SLOTS] {
+        &self.columns.monomials[seed.degree][seed.monomial]
+    }
+
+    /// Columns of all shifts of a seed (`-1`: outside the box or pinched).
+    /// Only the shifts of the leading degree with `leading`.
+    fn shift_columns(&self, seed: Seed, leading: bool, out: &mut Vec<i32>) {
+        let monomial = self.monomial(seed);
+        out.clear();
+        out.resize(self.rows.shifts.len(), -1);
+        for (index, shift) in self.rows.shifts.iter().enumerate() {
+            if leading && shift.degree != self.rows.degree as i32 {
+                continue;
+            }
+            let degree = seed.degree as i32 + shift.degree;
+            if degree < 0 || degree > self.bx.rank() as i32 {
+                continue;
+            }
+            let target = self.targets[seed.state][self.shift_pattern[index] as usize];
+            if target < 0 {
+                continue;
+            }
+            let mut exponents = *monomial;
+            let mut inside = true;
+            for position in 0..self.columns.numerators {
+                let exponent = exponents[position] + shift.numerators[position];
+                if exponent < 0 {
+                    inside = false;
+                    break;
+                }
+                exponents[position] = exponent;
+            }
+            if inside {
+                out[index] = self
+                    .columns
+                    .column(degree as usize, target as usize, &exponents)
+                    as i32;
+            }
+        }
+    }
+
+    /// Values of the shifts at `values` (zero outside the box).
+    fn shift_values(&self, columns: &[i32], values: &[Fe]) -> Vec<Fe> {
+        columns
+            .iter()
+            .map(|&column| {
+                if column >= 0 {
+                    values[column as usize]
+                } else {
+                    self.arith.zero()
+                }
+            })
+            .collect()
+    }
+
+    /// Value of the relation of `field` at `seed`, the shifts having the
+    /// values `values`.
+    fn relation_value(&self, field: u32, seed: Seed, values: &[Fe]) -> Fe {
+        let arith = &self.arith;
+        let row: &RowField = &self.rows.fields[field as usize];
+        let monomial = self.monomial(seed);
+        let mut total = dot(arith, &row.constant, values);
+        for (position, terms) in row.powers.iter().enumerate() {
+            let sum = dot(arith, terms, values);
+            let power = self.bx.state(seed.state)[position] as usize;
+            total = arith.add_mul(total, sum, self.small[power]);
+        }
+        for (position, terms) in row.numerators.iter().enumerate() {
+            let exponent = monomial[position];
+            if exponent != 0 {
+                let sum = dot(arith, terms, values);
+                total = arith.add_mul(total, sum, self.small[exponent as usize]);
+            }
+        }
+        total
+    }
+
+    /// Visit the `(shift, coefficient)` terms of the relation at a seed.
+    fn visit_terms(&self, field: u32, seed: Seed, mut visit: impl FnMut(u32, Fe)) {
+        let row = &self.rows.fields[field as usize];
+        let monomial = self.monomial(seed);
+        let arith = &self.arith;
+        for &(shift, value) in &row.constant {
+            visit(shift, value);
+        }
+        for (position, terms) in row.powers.iter().enumerate() {
+            let power = self.small[self.bx.state(seed.state)[position] as usize];
+            for &(shift, value) in terms {
+                visit(shift, arith.mul(value, power));
+            }
+        }
+        for (position, terms) in row.numerators.iter().enumerate() {
+            let exponent = monomial[position];
+            if exponent != 0 {
+                let power = self.small[exponent as usize];
+                for &(shift, value) in terms {
+                    visit(shift, arith.mul(value, power));
+                }
+            }
+        }
+    }
+
+    /// The leading relation terms of a seed (top degree, dots kept).
+    fn visit_leading(&self, field: u32, seed: Seed, mut visit: impl FnMut(u32, Fe)) {
+        let row = &self.rows.fields[field as usize].leading;
+        let monomial = self.monomial(seed);
+        let arith = &self.arith;
+        for &(shift, value) in &row.constant {
+            visit(shift, value);
+        }
+        for (position, terms) in row.powers.iter().enumerate() {
+            let power = self.small[self.bx.state(seed.state)[position] as usize];
+            for &(shift, value) in terms {
+                visit(shift, arith.mul(value, power));
+            }
+        }
+        for (position, terms) in row.numerators.iter().enumerate() {
+            let exponent = monomial[position];
+            if exponent != 0 {
+                let power = self.small[exponent as usize];
+                for &(shift, value) in terms {
+                    visit(shift, arith.mul(value, power));
+                }
+            }
+        }
+    }
+
+    /// `weights[column] -= weight * coefficient` for a relation at a seed.
+    fn subtract_relation(
+        &self,
+        field: u32,
+        seed: Seed,
+        weight: Fe,
+        columns: &[i32],
+        weights: &mut [Fe],
+    ) {
+        let arith = &self.arith;
+        self.visit_terms(field, seed, |shift, value| {
+            let column = columns[shift as usize];
+            if column >= 0 {
+                let entry = &mut weights[column as usize];
+                *entry = arith.sub_mul(*entry, weight, value);
+            }
+        });
+    }
+
+    // ---------------------------------------------------------------- learn
+
+    fn run(&mut self) -> Result<(), SolverError> {
+        let degree = self.rows.degree;
+        let mut random = StdRng::seed_from_u64(self.options.seed);
+        // Columns below the degree of the relations have no seed of their own.
+        for low in 0..degree.min(self.bx.rank() + 1) {
+            for state in 0..self.bx.state_count() {
+                let first = self.columns.offsets[low][state];
+                for position in 0..self.columns.monomials[low].len() {
+                    self.add_parameter((first + position) as u32, &mut random);
+                }
+            }
+        }
+        let top = self.bx.rank() - degree;
+        for r in 0..=top {
+            for state in 0..self.bx.state_count() {
+                self.solve_level(r, state, &mut random)?;
+            }
+        }
+        self.finish()
+    }
+
+    fn add_parameter(&mut self, column: u32, random: &mut StdRng) {
+        self.parameter_of[column as usize] = self.parameters.len() as i32;
+        self.parameters.push(column);
+        let value = self.arith.from_u64(random.random());
+        self.solution[column as usize] = value;
+        for late in &mut self.late {
+            late.weights
+                .resize(self.parameters.len(), self.arith.zero());
+            late.raw.resize(self.parameters.len(), self.arith.zero());
+        }
+    }
+
+    fn solve_level(
+        &mut self,
+        r: usize,
+        state: usize,
+        random: &mut StdRng,
+    ) -> Result<(), SolverError> {
+        let g = r + self.rows.degree;
+        let first = self.columns.offsets[g][state];
+        let size = self.columns.monomials[g].len();
+        let seeds = self.columns.monomials[r].len();
+        let mut level = Level {
+            degree: r,
+            state,
+            blocks: Vec::new(),
+            front: Front::default(),
+            free: Vec::new(),
+        };
+        // Columns of the level reachable from each seed.
+        let mut reach: Vec<Vec<usize>> = Vec::with_capacity(seeds);
+        let mut users: Vec<Vec<usize>> = vec![Vec::new(); size];
+        let mut columns = Vec::new();
+        let leading: Vec<usize> = (0..self.rows.shifts.len())
+            .filter(|&h| {
+                let shift = &self.rows.shifts[h];
+                shift.degree == self.rows.degree as i32 && shift.keeps_dots
+            })
+            .collect();
+        for monomial in 0..seeds {
+            let seed = Seed {
+                degree: r,
+                state,
+                monomial,
+            };
+            self.shift_columns(seed, true, &mut columns);
+            let mut own: Vec<usize> = leading
+                .iter()
+                .filter(|&&h| columns[h] >= 0)
+                .map(|&h| columns[h] as usize - first)
+                .collect();
+            own.sort_unstable();
+            own.dedup();
+            for &column in &own {
+                users[column].push(monomial);
+            }
+            reach.push(own);
+        }
+        let usable: Vec<u32> = self
+            .rows
+            .by_lead
+            .iter()
+            .copied()
+            .filter(|&field| self.rows.fields[field as usize].lead > 0)
+            .collect();
+        let peel = self
+            .options
+            .peel
+            .unwrap_or_else(|| self.bx.lines().len() <= 10);
+        let mut solved = 0usize;
+        if peel {
+            solved = self.peel(&mut level, first, size, &reach, &users, &leading, &usable)?;
+        }
+        // Values of the peeled columns, in order (they use the parameters and the
+        // solved columns of lower levels).
+        self.evaluate_blocks(&level)?;
+        if solved < size {
+            self.front(&mut level, first, size, &reach, &users, &usable, random)?;
+        }
+        self.levels.push(level);
+        self.scan(random)?;
+        Ok(())
+    }
+
+    /// Peel blocks: seeds that solve columns of the level alone.
+    #[allow(clippy::too_many_arguments)]
+    fn peel(
+        &mut self,
+        level: &mut Level,
+        first: usize,
+        size: usize,
+        reach: &[Vec<usize>],
+        users: &[Vec<usize>],
+        leading: &[usize],
+        usable: &[u32],
+    ) -> Result<usize, SolverError> {
+        let seeds = reach.len();
+        let mut unsolved: Vec<usize> = reach.iter().map(Vec::len).collect();
+        let mut queue: BTreeSet<(usize, usize)> = unsolved
+            .iter()
+            .enumerate()
+            .map(|(seed, &count)| (count, seed))
+            .collect();
+        let mut deferred: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let mut last_failure = vec![0usize; seeds];
+        // The seed order of the first dot state of this degree.
+        let mut guide: Vec<usize> = Vec::new();
+        if level.state > 0 {
+            let previous = self.levels.len() - level.state;
+            guide = self.levels[previous]
+                .blocks
+                .iter()
+                .map(|block| block.seed.monomial)
+                .collect();
+        }
+        let mut guided = 0;
+        let mut solved = 0;
+        let mut forced = false;
+        let mut progress = true;
+        loop {
+            if solved >= size {
+                break;
+            }
+            if guided >= guide.len() && queue.is_empty() {
+                if deferred.is_empty() || (forced && !progress) {
+                    break;
+                }
+                forced = true;
+                progress = false;
+                std::mem::swap(&mut queue, &mut deferred);
+                for &(_, seed) in &queue {
+                    last_failure[seed] = 0;
+                }
+            }
+            let monomial = if guided < guide.len() {
+                let seed = guide[guided];
+                guided += 1;
+                if unsolved[seed] == 0 {
+                    continue;
+                }
+                queue.remove(&(unsolved[seed], seed));
+                deferred.remove(&(unsolved[seed], seed));
+                seed
+            } else {
+                let &(count, seed) = queue.iter().next().ok_or_else(|| internal("peel queue"))?;
+                queue.remove(&(count, seed));
+                if count == 0 {
+                    continue;
+                }
+                seed
+            };
+            let seed = Seed {
+                degree: level.degree,
+                state: level.state,
+                monomial,
+            };
+            let tried = unsolved[monomial];
+            match self.block(seed, first, &reach[monomial], leading, usable)? {
+                None => {
+                    last_failure[monomial] = tried;
+                    deferred.insert((tried, monomial));
+                }
+                Some(block) => {
+                    progress = true;
+                    last_failure[monomial] = tried;
+                    for &column in &block.solved {
+                        solved += 1;
+                        self.solved[column as usize] = true;
+                        for &other in &users[column as usize - first] {
+                            let old = unsolved[other];
+                            unsolved[other] -= 1;
+                            queue.remove(&(old, other));
+                            deferred.remove(&(old, other));
+                            if unsolved[other] > 0 {
+                                let ready = last_failure[other] == 0
+                                    || unsolved[other] * 100 <= last_failure[other] * 85;
+                                if ready {
+                                    queue.insert((unsolved[other], other));
+                                } else {
+                                    deferred.insert((unsolved[other], other));
+                                }
+                            }
+                        }
+                    }
+                    level.blocks.push(block);
+                }
+            }
+        }
+        Ok(solved)
+    }
+
+    /// The block of one seed: an elimination on the unsolved columns of its
+    /// stencil; `None` when no column is solved.
+    fn block(
+        &self,
+        seed: Seed,
+        first: usize,
+        reach: &[usize],
+        leading: &[usize],
+        usable: &[u32],
+    ) -> Result<Option<Block>, SolverError> {
+        let arith = &self.arith;
+        let open: Vec<usize> = reach
+            .iter()
+            .copied()
+            .filter(|&column| !self.solved[first + column])
+            .collect();
+        let width = open.len();
+        if width == 0 {
+            return Ok(None);
+        }
+        let mut columns = Vec::new();
+        self.shift_columns(seed, true, &mut columns);
+        // Position of each leading shift among the open columns.
+        let mut place = vec![usize::MAX; self.rows.shifts.len()];
+        for &shift in leading {
+            if columns[shift] >= 0 {
+                let local = columns[shift] as usize - first;
+                if let Ok(position) = open.binary_search(&local) {
+                    place[shift] = position;
+                }
+            }
+        }
+        // Positions from hardest to easiest.
+        let mut hard: Vec<usize> = (0..width).collect();
+        hard.sort_by_key(|&position| {
+            std::cmp::Reverse(self.columns.hardness[first + open[position]])
+        });
+        let mut rows: Vec<Vec<Fe>> = Vec::new();
+        let mut combinations: Vec<Vec<Fe>> = Vec::new();
+        let mut pivots: Vec<usize> = Vec::new();
+        let mut used: Vec<u32> = Vec::new();
+        let mut row = vec![arith.zero(); width];
+        for &field in usable {
+            if rows.len() == width {
+                break;
+            }
+            row.fill(arith.zero());
+            self.visit_leading(field, seed, |shift, value| {
+                let position = place[shift as usize];
+                if position != usize::MAX {
+                    row[position] = arith.add(row[position], value);
+                }
+            });
+            let mut combination = vec![arith.zero(); rows.len() + 1];
+            let last = combination.len() - 1;
+            combination[last] = arith.one();
+            for (index, pivot) in pivots.iter().enumerate() {
+                let value = row[*pivot];
+                if arith.is_zero(value) {
+                    continue;
+                }
+                let factor = arith.neg(value);
+                arith.axpy(&mut row, &rows[index], factor);
+                for (entry, other) in combination.iter_mut().zip(&combinations[index]) {
+                    *entry = arith.add_mul(*entry, factor, *other);
+                }
+            }
+            let Some(pivot) = hard
+                .iter()
+                .copied()
+                .find(|&position| !arith.is_zero(row[position]))
+            else {
+                continue;
+            };
+            let inverse = arith
+                .inv(row[pivot])
+                .ok_or_else(|| internal("pivot of a peel block"))?;
+            arith.scale(&mut row, inverse);
+            arith.scale(&mut combination, inverse);
+            for (index, other) in rows.iter_mut().enumerate() {
+                let value = other[pivot];
+                if arith.is_zero(value) {
+                    continue;
+                }
+                arith.axpy(other, &row, arith.neg(value));
+                let weights = &mut combinations[index];
+                if weights.len() < combination.len() {
+                    weights.resize(combination.len(), arith.zero());
+                }
+                for (entry, other) in weights.iter_mut().zip(&combination) {
+                    *entry = arith.sub_mul(*entry, value, *other);
+                }
+            }
+            rows.push(row.clone());
+            combinations.push(combination);
+            pivots.push(pivot);
+            used.push(field);
+        }
+        let units: Vec<usize> = (0..rows.len())
+            .filter(|&index| rows[index].iter().filter(|v| !arith.is_zero(**v)).count() == 1)
+            .collect();
+        if units.is_empty() {
+            return Ok(None);
+        }
+        let count = used.len();
+        let mut needed = vec![false; count];
+        for &index in &units {
+            for (slot, weight) in combinations[index].iter().enumerate() {
+                if !arith.is_zero(*weight) {
+                    needed[slot] = true;
+                }
+            }
+        }
+        let kept: Vec<usize> = (0..count).filter(|&slot| needed[slot]).collect();
+        let mut weights = Vec::with_capacity(units.len() * kept.len());
+        for &index in &units {
+            for &slot in &kept {
+                weights.push(
+                    combinations[index]
+                        .get(slot)
+                        .copied()
+                        .unwrap_or(arith.zero()),
+                );
+            }
+        }
+        Ok(Some(Block {
+            seed,
+            rows: kept.iter().map(|&slot| used[slot]).collect(),
+            solved: units
+                .iter()
+                .map(|&index| (first + open[pivots[index]]) as u32)
+                .collect(),
+            weights,
+        }))
+    }
+
+    /// Values of the columns that the blocks of a level solve.
+    fn evaluate_blocks(&mut self, level: &Level) -> Result<(), SolverError> {
+        let mut columns = Vec::new();
+        for block in &level.blocks {
+            self.evaluate_block(block, &mut columns);
+        }
+        Ok(())
+    }
+
+    fn evaluate_block(&mut self, block: &Block, columns: &mut Vec<i32>) {
+        let arith = self.arith.clone();
+        for &column in &block.solved {
+            self.solution[column as usize] = arith.zero();
+        }
+        self.shift_columns(block.seed, false, columns);
+        let values = self.shift_values(columns, &self.solution);
+        let relation: Vec<Fe> = block
+            .rows
+            .iter()
+            .map(|&field| self.relation_value(field, block.seed, &values))
+            .collect();
+        for (index, &column) in block.solved.iter().enumerate() {
+            let mut sum = arith.zero();
+            for (slot, value) in relation.iter().enumerate() {
+                let weight = block.weights[index * block.rows.len() + slot];
+                if !arith.is_zero(weight) {
+                    sum = arith.add_mul(sum, weight, *value);
+                }
+            }
+            self.solution[column as usize] = arith.neg(sum);
+        }
+    }
+
+    /// The elimination front on the columns that no block solves.
+    #[allow(clippy::too_many_arguments)]
+    fn front(
+        &mut self,
+        level: &mut Level,
+        first: usize,
+        size: usize,
+        reach: &[Vec<usize>],
+        users: &[Vec<usize>],
+        usable: &[u32],
+        random: &mut StdRng,
+    ) -> Result<(), SolverError> {
+        let arith = self.arith.clone();
+        let seeds = reach.len();
+        let mut front = Front {
+            columns: (0..size)
+                .map(|position| (first + position) as u32)
+                .filter(|&column| !self.solved[column as usize])
+                .collect(),
+            ..Front::default()
+        };
+        // Seeds with the fewest open columns first.
+        let mut counts: Vec<usize> = reach
+            .iter()
+            .map(|own| {
+                own.iter()
+                    .filter(|&&column| !self.solved[first + column])
+                    .count()
+            })
+            .collect();
+        let mut queue: BTreeSet<(usize, usize)> = counts
+            .iter()
+            .enumerate()
+            .filter(|(_, count)| **count > 0)
+            .map(|(seed, &count)| (count, seed))
+            .collect();
+        let mut used = vec![false; seeds];
+        // Slots of the active columns: `slot_column[slot]` is a column of the
+        // level, `usize::MAX` for a free slot.
+        let mut slot_column: Vec<usize> = Vec::new();
+        let mut free_slots: Vec<usize> = Vec::new();
+        let mut slot_of = vec![usize::MAX; size];
+        let mut rows: Vec<Vec<Fe>> = Vec::new();
+        let mut values: Vec<Fe> = Vec::new();
+        let mut pivots: Vec<usize> = Vec::new();
+        let mut created: Vec<u32> = Vec::new();
+        let mut row: Vec<Fe> = Vec::new();
+        let mut columns = Vec::new();
+        let mut value_of = vec![arith.zero(); self.rows.shifts.len()];
+        let mut open = front.columns.len();
+        let mut peak = 0usize;
+        while let Some(&(count, monomial)) = queue.iter().next() {
+            if open == 0 {
+                break;
+            }
+            queue.remove(&(count, monomial));
+            used[monomial] = true;
+            let seed = Seed {
+                degree: level.degree,
+                state: level.state,
+                monomial,
+            };
+            // All leading columns of the seed become active.
+            for &column in &reach[monomial] {
+                if self.solved[first + column] || slot_of[column] != usize::MAX {
+                    continue;
+                }
+                let slot = match free_slots.pop() {
+                    Some(slot) => {
+                        slot_column[slot] = column;
+                        slot
+                    }
+                    None => {
+                        slot_column.push(column);
+                        slot_column.len() - 1
+                    }
+                };
+                slot_of[column] = slot;
+                for &other in &users[column] {
+                    if !used[other] {
+                        queue.remove(&(counts[other], other));
+                        counts[other] -= 1;
+                        queue.insert((counts[other], other));
+                    }
+                }
+            }
+            let width = slot_column.len();
+            let padded = width.div_ceil(8) * 8;
+            for other in &mut rows {
+                if other.len() < padded {
+                    other.resize(padded, arith.zero());
+                }
+            }
+            row.clear();
+            row.resize(padded, arith.zero());
+            self.shift_columns(seed, false, &mut columns);
+            for (shift, entry) in value_of.iter_mut().enumerate() {
+                *entry = if columns[shift] >= 0 {
+                    self.solution[columns[shift] as usize]
+                } else {
+                    arith.zero()
+                };
+            }
+            let mut zeros = 0;
+            let mut added = 0;
+            for &field in usable {
+                row.fill(arith.zero());
+                let mut any = false;
+                self.visit_leading(field, seed, |shift, value| {
+                    let column = columns[shift as usize];
+                    if column < 0 {
+                        return;
+                    }
+                    let local = column as usize - first;
+                    let slot = slot_of[local];
+                    if slot != usize::MAX {
+                        row[slot] = arith.add(row[slot], value);
+                        any = true;
+                    }
+                });
+                if !any {
+                    continue;
+                }
+                let mut subtracted: Vec<(usize, Fe)> = Vec::new();
+                for (index, pivot) in pivots.iter().enumerate() {
+                    let value = row[*pivot];
+                    if arith.is_zero(value) {
+                        continue;
+                    }
+                    subtracted.push((index, value));
+                    arith.axpy(&mut row, &rows[index], arith.neg(value));
+                }
+                let pivot = (0..width)
+                    .filter(|&slot| !arith.is_zero(row[slot]))
+                    .max_by_key(|&slot| self.columns.hardness[first + slot_column[slot]]);
+                let Some(pivot) = pivot else {
+                    zeros += 1;
+                    if zeros > 40 && added > 0 {
+                        break;
+                    }
+                    continue;
+                };
+                zeros = 0;
+                let raw = front.rows.len() as u32;
+                front.rows.push((field, seed));
+                let row_id = front.created as u32;
+                front.created += 1;
+                let mut value = self.relation_value(field, seed, &value_of);
+                for &(index, weight) in &subtracted {
+                    front.events.push(Event::Subtract {
+                        other: created[index],
+                        weight,
+                    });
+                    value = arith.sub_mul(value, weight, values[index]);
+                }
+                let inverse = arith
+                    .inv(row[pivot])
+                    .ok_or_else(|| internal("pivot of the front"))?;
+                front.events.push(Event::Create {
+                    row: row_id,
+                    raw,
+                    weight: inverse,
+                });
+                arith.scale(&mut row, inverse);
+                value = arith.mul(value, inverse);
+                for index in 0..rows.len() {
+                    let entry = rows[index][pivot];
+                    if arith.is_zero(entry) {
+                        continue;
+                    }
+                    let factor = arith.neg(entry);
+                    arith.axpy(&mut rows[index], &row, factor);
+                    values[index] = arith.sub_mul(values[index], entry, value);
+                    front.events.push(Event::Eliminate {
+                        row: created[index],
+                        other: row_id,
+                        weight: entry,
+                    });
+                }
+                rows.push(row.clone());
+                values.push(value);
+                pivots.push(pivot);
+                created.push(row_id);
+                added += 1;
+            }
+            peak = peak.max(width - free_slots.len());
+            // Rows that are left with one column leave the front.
+            let mut index = 0;
+            while index < rows.len() {
+                let nonzero = rows[index].iter().filter(|v| !arith.is_zero(**v)).count();
+                if nonzero != 1 {
+                    index += 1;
+                    continue;
+                }
+                let slot = pivots[index];
+                let column = (first + slot_column[slot]) as u32;
+                self.solution[column as usize] = arith.neg(values[index]);
+                self.solved[column as usize] = true;
+                open -= 1;
+                slot_of[slot_column[slot]] = usize::MAX;
+                slot_column[slot] = usize::MAX;
+                free_slots.push(slot);
+                front.events.push(Event::Solve {
+                    row: created[index],
+                    column,
+                });
+                rows.swap_remove(index);
+                values.swap_remove(index);
+                pivots.swap_remove(index);
+                created.swap_remove(index);
+            }
+        }
+        // Columns that stay unsolved and are no pivot are parameters.
+        let mut is_pivot = vec![false; size];
+        for &pivot in &pivots {
+            is_pivot[slot_column[pivot]] = true;
+        }
+        let mut free: Vec<u32> = front
+            .columns
+            .iter()
+            .copied()
+            .filter(|&column| !self.solved[column as usize] && !is_pivot[column as usize - first])
+            .collect();
+        free.sort_by_key(|&column| std::cmp::Reverse(self.columns.hardness[column as usize]));
+        for &column in &free {
+            self.add_parameter(column, random);
+        }
+        level.free = free;
+        for index in 0..rows.len() {
+            let slot = pivots[index];
+            let column = first + slot_column[slot];
+            let mut value = values[index];
+            for (other, entry) in rows[index].iter().enumerate() {
+                if other != slot && !arith.is_zero(*entry) {
+                    let other_column = first + slot_column[other];
+                    value = arith.add_mul(value, *entry, self.solution[other_column]);
+                }
+            }
+            self.solution[column] = arith.neg(value);
+            self.solved[column] = true;
+            front.events.push(Event::Solve {
+                row: created[index],
+                column: column as u32,
+            });
+        }
+        self.report.front = self.report.front.max(peak);
+        level.front = front;
+        Ok(())
+    }
+
+    /// Test all relations of the last level against the random solution and
+    /// extract the late relations.
+    fn scan(&mut self, random: &mut StdRng) -> Result<(), SolverError> {
+        let (degree, state) = {
+            let level = self.levels.last().ok_or_else(|| internal("no level"))?;
+            (level.degree, level.state)
+        };
+        let seeds = self.columns.monomials[degree].len();
+        let mut flagged: Option<Vec<(u32, usize)>> = None;
+        loop {
+            let current = flagged.take();
+            let violated = {
+                let this = &*self;
+                let test = |monomial: usize,
+                            field: u32,
+                            columns: &mut Vec<i32>,
+                            values: &mut Vec<Fe>,
+                            key: &mut usize|
+                 -> bool {
+                    let seed = Seed {
+                        degree,
+                        state,
+                        monomial,
+                    };
+                    if *key != monomial {
+                        this.shift_columns(seed, false, columns);
+                        *values = this.shift_values(columns, &this.solution);
+                        *key = monomial;
+                    }
+                    !this.arith.is_zero(this.relation_value(field, seed, values))
+                };
+                match &current {
+                    None => (0..seeds)
+                        .into_par_iter()
+                        .flat_map_iter(|monomial| {
+                            let (mut columns, mut values, mut key) =
+                                (Vec::new(), Vec::new(), usize::MAX);
+                            let mut found = Vec::new();
+                            for field in 0..this.rows.fields.len() as u32 {
+                                if test(monomial, field, &mut columns, &mut values, &mut key) {
+                                    found.push((field, monomial));
+                                }
+                            }
+                            found
+                        })
+                        .collect::<Vec<_>>(),
+                    Some(list) => list
+                        .par_chunks(64)
+                        .flat_map_iter(|chunk| {
+                            let (mut columns, mut values, mut key) =
+                                (Vec::new(), Vec::new(), usize::MAX);
+                            let mut found = Vec::new();
+                            for &(field, monomial) in chunk {
+                                if test(monomial, field, &mut columns, &mut values, &mut key) {
+                                    found.push((field, monomial));
+                                }
+                            }
+                            found
+                        })
+                        .collect::<Vec<_>>(),
+                }
+            };
+            if violated.is_empty() {
+                return Ok(());
+            }
+            let mut violated = violated;
+            violated.sort_by_key(|&(field, monomial)| (monomial, field));
+            // Sample relations until two in a row give nothing new.
+            let mut made = 0;
+            let mut dependent = 0;
+            for _ in 0..64 {
+                if dependent >= 2 {
+                    break;
+                }
+                let &(field, monomial) = &violated[random.random_range(0..violated.len())];
+                let seed = Seed {
+                    degree,
+                    state,
+                    monomial,
+                };
+                let weights = self.late_row(field, seed)?;
+                let mut reduced = weights.clone();
+                for late in &self.late {
+                    let value = reduced[late.pivot];
+                    if !self.arith.is_zero(value) {
+                        for (entry, other) in reduced.iter_mut().zip(&late.weights) {
+                            *entry = self.arith.sub_mul(*entry, value, *other);
+                        }
+                    }
+                }
+                let pivot = (0..reduced.len())
+                    .filter(|&p| !self.arith.is_zero(reduced[p]))
+                    .max_by_key(|&p| self.columns.hardness[self.parameters[p] as usize]);
+                let Some(pivot) = pivot else {
+                    dependent += 1;
+                    continue;
+                };
+                dependent = 0;
+                let inverse = self
+                    .arith
+                    .inv(reduced[pivot])
+                    .ok_or_else(|| internal("pivot of a late relation"))?;
+                self.arith.scale(&mut reduced, inverse);
+                for late in &mut self.late {
+                    let value = late.weights[pivot];
+                    if !self.arith.is_zero(value) {
+                        for (entry, other) in late.weights.iter_mut().zip(&reduced) {
+                            *entry = self.arith.sub_mul(*entry, value, *other);
+                        }
+                    }
+                }
+                self.late.push(Late {
+                    field,
+                    seed,
+                    raw: weights,
+                    weights: reduced,
+                    pivot,
+                });
+                made += 1;
+            }
+            if made == 0 {
+                return Err(SolverError::Certification(
+                    "relations are violated but none of the sampled ones is independent".into(),
+                ));
+            }
+            self.refresh_solution()?;
+            flagged = Some(violated);
+        }
+    }
+
+    /// The coefficients of a relation on the parameters: the relation minus
+    /// everything that the elimination solves.
+    fn late_row(&mut self, field: u32, seed: Seed) -> Result<Vec<Fe>, SolverError> {
+        let mut weights = vec![self.arith.zero(); self.columns.count];
+        let mut columns = Vec::new();
+        self.shift_columns(seed, false, &mut columns);
+        let one = self.arith.neg(self.arith.one());
+        // The weights carry minus the relation; only the span matters.
+        self.subtract_relation(field, seed, one, &columns, &mut weights);
+        self.adjoint(&mut weights, &mut None)?;
+        Ok(self
+            .parameters
+            .iter()
+            .map(|&column| weights[column as usize])
+            .collect())
+    }
+
+    /// Random values of the parameters that satisfy the late relations, and
+    /// the solution of everything that is solved.
+    fn refresh_solution(&mut self) -> Result<(), SolverError> {
+        let arith = self.arith.clone();
+        let mut values: Vec<Fe> = self
+            .parameters
+            .iter()
+            .map(|&column| self.solution[column as usize])
+            .collect();
+        // The relations are fully reduced against each other: fix the pivots.
+        for late in &self.late {
+            let mut sum = arith.zero();
+            for (position, weight) in late.weights.iter().enumerate() {
+                if position != late.pivot && !arith.is_zero(*weight) {
+                    sum = arith.add_mul(sum, *weight, values[position]);
+                }
+            }
+            values[late.pivot] = arith.neg(sum);
+        }
+        for (position, &column) in self.parameters.iter().enumerate() {
+            self.solution[column as usize] = values[position];
+        }
+        self.forward()
+    }
+
+    /// Recompute the solution of every solved column from the parameters.
+    fn forward(&mut self) -> Result<(), SolverError> {
+        let levels = std::mem::take(&mut self.levels);
+        let mut columns = Vec::new();
+        for level in &levels {
+            for block in &level.blocks {
+                self.evaluate_block(block, &mut columns);
+            }
+            self.forward_front(&level.front)?;
+        }
+        self.levels = levels;
+        Ok(())
+    }
+
+    fn forward_front(&mut self, front: &Front) -> Result<(), SolverError> {
+        let arith = self.arith.clone();
+        for &column in &front.columns {
+            if self.parameter_of[column as usize] < 0 {
+                self.solution[column as usize] = arith.zero();
+            }
+        }
+        let mut values = vec![arith.zero(); front.created];
+        let mut pending = arith.zero();
+        let mut columns = Vec::new();
+        let mut last: Option<Seed> = None;
+        let mut shifts: Vec<Fe> = Vec::new();
+        for &event in &front.events {
+            match event {
+                Event::Subtract { other, weight } => {
+                    pending = arith.sub_mul(pending, weight, values[other as usize]);
+                }
+                Event::Create { row, raw, weight } => {
+                    let (field, seed) = front.rows[raw as usize];
+                    if last != Some(seed) {
+                        self.shift_columns(seed, false, &mut columns);
+                        shifts = self.shift_values(&columns, &self.solution);
+                        last = Some(seed);
+                    }
+                    let value = arith.add(self.relation_value(field, seed, &shifts), pending);
+                    values[row as usize] = arith.mul(value, weight);
+                    pending = arith.zero();
+                }
+                Event::Eliminate { row, other, weight } => {
+                    let value = arith.mul(weight, values[other as usize]);
+                    values[row as usize] = arith.sub(values[row as usize], value);
+                }
+                Event::Solve { row, column } => {
+                    self.solution[column as usize] = arith.neg(values[row as usize]);
+                    // The columns of the level's seeds may change below.
+                    last = None;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // -------------------------------------------------------------- adjoint
+
+    /// Apply the transposed elimination to `weights`, level by level from the
+    /// top; `used` collects the relations.
+    fn adjoint(
+        &self,
+        weights: &mut [Fe],
+        used: &mut Option<&mut Vec<Used>>,
+    ) -> Result<(), SolverError> {
+        let arith = &self.arith;
+        for level in self.levels.iter().rev() {
+            self.adjoint_front(&level.front, weights, used)?;
+            for block in level.blocks.iter().rev() {
+                let nonzero = block
+                    .solved
+                    .iter()
+                    .any(|&column| !arith.is_zero(weights[column as usize]));
+                if !nonzero {
+                    continue;
+                }
+                let mut combination = vec![arith.zero(); block.rows.len()];
+                for (index, &column) in block.solved.iter().enumerate() {
+                    let weight = weights[column as usize];
+                    if arith.is_zero(weight) {
+                        continue;
+                    }
+                    for (slot, entry) in combination.iter_mut().enumerate() {
+                        let own = block.weights[index * block.rows.len() + slot];
+                        if !arith.is_zero(own) {
+                            *entry = arith.add_mul(*entry, weight, own);
+                        }
+                    }
+                }
+                let mut columns = Vec::new();
+                self.shift_columns(block.seed, false, &mut columns);
+                for (slot, &weight) in combination.iter().enumerate() {
+                    if arith.is_zero(weight) {
+                        continue;
+                    }
+                    self.subtract_relation(block.rows[slot], block.seed, weight, &columns, weights);
+                    if let Some(list) = used.as_deref_mut() {
+                        list.push(Used {
+                            field: block.rows[slot],
+                            seed: block.seed,
+                            weight,
+                        });
+                    }
+                }
+                for &column in &block.solved {
+                    if !arith.is_zero(weights[column as usize]) {
+                        return Err(SolverError::Certification(
+                            "a block leaves a weight on a column it solves".into(),
+                        ));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn adjoint_front(
+        &self,
+        front: &Front,
+        weights: &mut [Fe],
+        used: &mut Option<&mut Vec<Used>>,
+    ) -> Result<(), SolverError> {
+        let arith = &self.arith;
+        if front.created == 0 {
+            return Ok(());
+        }
+        let any = front
+            .columns
+            .iter()
+            .any(|&column| !arith.is_zero(weights[column as usize]));
+        if !any {
+            return Ok(());
+        }
+        let mut row_weight = vec![arith.zero(); front.created];
+        let mut lambda = arith.zero();
+        let mut columns = Vec::new();
+        let mut last: Option<Seed> = None;
+        for event in front.events.iter().rev() {
+            match *event {
+                Event::Solve { row, column } => {
+                    row_weight[row as usize] =
+                        arith.add(row_weight[row as usize], weights[column as usize]);
+                }
+                Event::Eliminate { row, other, weight } => {
+                    let value = row_weight[row as usize];
+                    if !arith.is_zero(value) {
+                        row_weight[other as usize] =
+                            arith.sub_mul(row_weight[other as usize], weight, value);
+                    }
+                }
+                Event::Create { row, raw, weight } => {
+                    let value = row_weight[row as usize];
+                    row_weight[row as usize] = arith.zero();
+                    lambda = if arith.is_zero(value) {
+                        arith.zero()
+                    } else {
+                        arith.mul(value, weight)
+                    };
+                    if !arith.is_zero(lambda) {
+                        let (field, seed) = front.rows[raw as usize];
+                        if last != Some(seed) {
+                            self.shift_columns(seed, false, &mut columns);
+                            last = Some(seed);
+                        }
+                        self.subtract_relation(field, seed, lambda, &columns, weights);
+                        if let Some(list) = used.as_deref_mut() {
+                            list.push(Used {
+                                field,
+                                seed,
+                                weight: lambda,
+                            });
+                        }
+                    }
+                }
+                Event::Subtract { other, weight } => {
+                    if !arith.is_zero(lambda) {
+                        row_weight[other as usize] =
+                            arith.sub_mul(row_weight[other as usize], weight, lambda);
+                    }
+                }
+            }
+        }
+        for &column in &front.columns {
+            if !arith.is_zero(weights[column as usize]) && self.parameter_of[column as usize] < 0 {
+                return Err(SolverError::Certification(
+                    "a front leaves a weight on a column it solves".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Inverse of the matrix of the late relations, and the report.
+    fn finish(&mut self) -> Result<(), SolverError> {
+        let arith = self.arith.clone();
+        let count = self.late.len();
+        // Two matrices: rows `late i`, columns `pivot j`.
+        let mut matrix: Vec<Vec<Fe>> = self
+            .late
+            .iter()
+            .map(|late| {
+                let mut row = self
+                    .late
+                    .iter()
+                    .map(|other| late.raw.get(other.pivot).copied().unwrap_or(arith.zero()))
+                    .collect::<Vec<_>>();
+                row.resize(count, arith.zero());
+                row
+            })
+            .collect();
+        for (position, row) in matrix.iter_mut().enumerate() {
+            row.extend((0..count).map(|c| {
+                if c == position {
+                    arith.one()
+                } else {
+                    arith.zero()
+                }
+            }));
+        }
+        for column in 0..count {
+            let pivot = (column..count)
+                .find(|&row| !arith.is_zero(matrix[row][column]))
+                .ok_or_else(|| internal("the late relations are dependent"))?;
+            matrix.swap(column, pivot);
+            let inverse = arith
+                .inv(matrix[column][column])
+                .ok_or_else(|| internal("pivot of the late relations"))?;
+            arith.scale(&mut matrix[column], inverse);
+            let pivot_row = matrix[column].clone();
+            for (row, entries) in matrix.iter_mut().enumerate() {
+                if row != column && !arith.is_zero(entries[column]) {
+                    let factor = arith.neg(entries[column]);
+                    arith.axpy(entries, &pivot_row, factor);
+                }
+            }
+        }
+        self.inverse = matrix
+            .into_iter()
+            .map(|row| row[count..].to_vec())
+            .collect();
+        let pivots: BTreeSet<usize> = self.late.iter().map(|late| late.pivot).collect();
+        let mut free: Vec<u32> = self
+            .parameters
+            .iter()
+            .enumerate()
+            .filter(|(position, _)| !pivots.contains(position))
+            .map(|(_, &column)| column)
+            .collect();
+        free.sort_by_key(|&column| std::cmp::Reverse(self.columns.hardness[column as usize]));
+        let mut report = LearnReport {
+            columns: self.columns.count,
+            relations: self.relations(),
+            blocks: self.levels.iter().map(|level| level.blocks.len()).sum(),
+            used_rows: self
+                .levels
+                .iter()
+                .map(|level| {
+                    level
+                        .blocks
+                        .iter()
+                        .map(|block| block.rows.len())
+                        .sum::<usize>()
+                        + level.front.rows.len()
+                })
+                .sum(),
+            front: self.report.front,
+            free: Vec::new(),
+            late: self.late.len(),
+            parameters: self.parameters.len(),
+            free_by_level: BTreeMap::new(),
+        };
+        for &column in &free {
+            let (degree, state) = self.columns.level[column as usize];
+            *report
+                .free_by_level
+                .entry((degree as usize, state as usize))
+                .or_insert(0) += 1;
+            report.free.push(powers_i16(
+                &self.columns.powers[column as usize],
+                self.bx.slots(),
+            ));
+        }
+        for column in 0..self.columns.count {
+            if !self.solved[column] && self.parameter_of[column] < 0 {
+                return Err(internal("a column is neither solved nor a parameter"));
+            }
+        }
+        self.report = report;
+        Ok(())
+    }
+
+    fn relations(&self) -> usize {
+        let seeds: usize = (0..=self.bx.rank() - self.rows.degree)
+            .map(|degree| self.columns.monomials[degree].len() * self.bx.state_count())
+            .sum();
+        seeds * self.rows.fields.len()
+    }
+
+    // --------------------------------------------------------------- reduce
+
+    /// Reduce a demand: a weighted sum of integrals of this sector (integrals of
+    /// other sectors are passed through to the pushes). Coefficients are
+    /// canonical residues modulo the prime of the point.
+    ///
+    /// An integral of the sector outside the box is an error: the box must be
+    /// large enough for the demand.
+    pub fn reduce(&self, demand: &[WeightedIntegral]) -> Result<SectorReduction, SolverError> {
+        let arith = &self.arith;
+        let input = |message: String| SolverError::InvalidInput(message);
+        let mut weights = vec![arith.zero(); self.columns.count];
+        let mut pushes = Pushes::default();
+        for (powers, coefficient) in demand {
+            let mut packed = [0i8; MAX_SLOTS];
+            if powers.len() != self.bx.slots() {
+                return Err(input(format!(
+                    "a demand integral has {} powers, not {}",
+                    powers.len(),
+                    self.bx.slots()
+                )));
+            }
+            for (slot, &power) in powers.iter().enumerate() {
+                if !(-30..=30).contains(&power) {
+                    return Err(input(format!("the power {power} is out of range")));
+                }
+                packed[slot] = power as i8;
+            }
+            let value = arith.from_u64(*coefficient);
+            match self.bx.place(&packed) {
+                Ok(place) => {
+                    let mut exponents = [0i8; MAX_SLOTS];
+                    for (position, &slot) in self.bx.numerators().iter().enumerate() {
+                        exponents[position] = -packed[slot];
+                    }
+                    let column = self.columns.column(place.degree, place.state, &exponents);
+                    weights[column] = arith.add(weights[column], value);
+                }
+                Err(super::boxes::OutsideBox::OtherSector) => {
+                    pushes.add(arith, pack(&packed), value);
+                }
+                Err(reason) => {
+                    return Err(input(format!(
+                        "a demand integral {powers:?} is outside the box of its sector ({reason:?})"
+                    )));
+                }
+            }
+        }
+        // Two passes: the late relations first, then the rest.
+        let start = weights.clone();
+        let mut used: Vec<Used> = Vec::new();
+        if !self.late.is_empty() {
+            let mut first = weights.clone();
+            self.adjoint(&mut first, &mut None)?;
+            let mut columns = Vec::new();
+            for (index, late) in self.late.iter().enumerate() {
+                // weight of the late relation
+                let mut sum = arith.zero();
+                for (position, other) in self.late.iter().enumerate() {
+                    let left = first[self.parameters[other.pivot] as usize];
+                    if !arith.is_zero(left) {
+                        sum = arith.add_mul(sum, left, self.inverse[position][index]);
+                    }
+                }
+                if arith.is_zero(sum) {
+                    continue;
+                }
+                self.shift_columns(late.seed, false, &mut columns);
+                self.subtract_relation(late.field, late.seed, sum, &columns, &mut weights);
+                used.push(Used {
+                    field: late.field,
+                    seed: late.seed,
+                    weight: sum,
+                });
+            }
+        }
+        self.adjoint(&mut weights, &mut Some(&mut used))?;
+        // Checks: no weight on a late pivot or a solved column.
+        for late in &self.late {
+            if !arith.is_zero(weights[self.parameters[late.pivot] as usize]) {
+                return Err(SolverError::Certification(
+                    "a late parameter is left in the reduction".into(),
+                ));
+            }
+        }
+        for column in 0..self.columns.count {
+            if self.solved[column] && !arith.is_zero(weights[column]) {
+                return Err(SolverError::Certification(
+                    "a solved column is left in the reduction".into(),
+                ));
+            }
+        }
+        // Independent of the adjoint: the demand and the masters agree on the
+        // random solution of the box.
+        let mut difference = arith.zero();
+        for (column, value) in self.solution.iter().enumerate() {
+            let a = arith.mul(start[column], *value);
+            let b = arith.mul(weights[column], *value);
+            difference = arith.add(difference, arith.sub(a, b));
+        }
+        if !arith.is_zero(difference) {
+            return Err(SolverError::Certification(
+                "the demand and its masters differ on a solution of the box".into(),
+            ));
+        }
+        let mut pinched_terms = 0;
+        for entry in &used {
+            pinched_terms += self.push(entry, &mut pushes);
+        }
+        let mut masters: Vec<(u32, Vec<i16>, u64)> = Vec::new();
+        for (column, weight) in weights.iter().enumerate() {
+            if !arith.is_zero(*weight) {
+                masters.push((
+                    self.columns.hardness[column],
+                    powers_i16(&self.columns.powers[column], self.bx.slots()),
+                    arith.to_u64(*weight),
+                ));
+            }
+        }
+        masters.sort_by_key(|&(hardness, _, _)| std::cmp::Reverse(hardness));
+        Ok(SectorReduction {
+            masters: masters
+                .into_iter()
+                .map(|(_, powers, value)| (powers, value))
+                .collect(),
+            pushes: pushes.sorted(arith, self.bx.slots()),
+            pinched_terms,
+            relations: used.len(),
+        })
+    }
+
+    /// Add the pinched terms of one used relation: `- weight` times every
+    /// term of the relation that pinches an uncut line.
+    fn push(&self, used: &Used, pushes: &mut Pushes) -> usize {
+        let arith = &self.arith;
+        let row = &self.rows.fields[used.field as usize];
+        let state = self.bx.state(used.seed.state);
+        let monomial = self.monomial(used.seed);
+        let seed_key = pack(&bx_powers(&self.bx, used.seed.state, monomial));
+        let weight = arith.neg(used.weight);
+        let mut count = 0;
+        let mut part = |terms: &[PinchTerm], factor: Fe| {
+            for term in terms {
+                let mut pinched = term.other;
+                let mut dead = false;
+                for position in 0..MAX_DOTTED {
+                    if term.dots[position] >= state[position] {
+                        pinched = true;
+                        dead |= self.rows.cut_dotted[position];
+                    }
+                }
+                if !pinched || dead {
+                    continue;
+                }
+                count += 1;
+                let value = arith.mul(arith.mul(weight, factor), term.coefficient);
+                pushes.add(arith, seed_key.wrapping_sub(term.delta), value);
+            }
+        };
+        part(&row.pinch_constant, self.small[1]);
+        for (position, terms) in row.pinch_powers.iter().enumerate() {
+            part(terms, self.small[state[position] as usize]);
+        }
+        for (position, terms) in row.pinch_numerators.iter().enumerate() {
+            let exponent = monomial[position];
+            if exponent != 0 {
+                part(terms, self.small[exponent as usize]);
+            }
+        }
+        count
+    }
+}
+
+/// Hash of a packed integral: the bits are spread by multiplication.
+#[derive(Default)]
+struct PackedHasher(u64);
+
+impl Hasher for PackedHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            self.0 = (self.0 ^ u64::from(byte)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        }
+    }
+
+    fn write_u128(&mut self, key: u128) {
+        let low = key as u64;
+        let high = (key >> 64) as u64;
+        let mixed =
+            low.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ high.wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+        self.0 = mixed ^ (mixed >> 29);
+    }
+}
+
+/// Integrals pushed to other sectors.
+#[derive(Default)]
+struct Pushes {
+    terms: HashMap<u128, Fe, BuildHasherDefault<PackedHasher>>,
+}
+
+impl Pushes {
+    fn add(&mut self, arith: &Arith, key: u128, value: Fe) {
+        match self.terms.get_mut(&key) {
+            Some(entry) => *entry = arith.add(*entry, value),
+            None => {
+                self.terms.insert(key, value);
+            }
+        }
+    }
+
+    /// The nonzero terms, sorted by the packed integral.
+    fn sorted(self, arith: &Arith, slots: usize) -> Vec<WeightedIntegral> {
+        let mut terms: Vec<(u128, Fe)> = self
+            .terms
+            .into_iter()
+            .filter(|(_, value)| !arith.is_zero(*value))
+            .collect();
+        terms.sort_by_key(|&(key, _)| key);
+        terms
+            .into_iter()
+            .map(|(key, value)| (powers_i16(&unpack(key), slots), arith.to_u64(value)))
+            .collect()
+    }
+}
+
+/// The first `slots` powers as `i16`.
+fn powers_i16(powers: &Powers, slots: usize) -> Vec<i16> {
+    powers[..slots]
+        .iter()
+        .map(|&power| i16::from(power))
+        .collect()
+}

@@ -1,0 +1,853 @@
+//! Vector fields tangent to the lines of a sector.
+//!
+//! A field is `V = sum f_{i v}(x) v . d/dk_i` with `f` homogeneous of one
+//! degree in the coordinates (see [`super::geometry`]). It is tangent to the
+//! line `x_j` when `V(x_j) = x_j C_j`. The integration-by-parts relation of a
+//! field tangent to every line of a sector never raises the power of any of
+//! these lines:
+//!
+//! `0 = int [d D + E - sum_{j line} a_j C_j + sum_{k numerator} n_k V(x_k)/x_k]`
+//!
+//! times the integrand, with `D = sum_i f_{i k_i}` and `E` the derivative
+//! part of the divergence. Fields do not depend on the dimension.
+
+use rayon::prelude::*;
+
+use rand::{Rng, SeedableRng, rngs::StdRng};
+
+use crate::family::IntegralFamily;
+
+use super::super::SolverError;
+use super::geometry::Geometry;
+use super::monomials::{Exponents, Monomials};
+use super::point::{Arith, Fe, SweepPoint};
+
+/// Version of the meaning and the order of a generated field set.
+pub const TANGENT_FIELDS_VERSION: u32 = 1;
+
+/// Seed of the evaluation points of the independence tests.
+const POINT_SEED: u64 = 0x5441_4e47;
+
+/// A polynomial as `(monomial position, coefficient)` terms.
+pub(crate) type Polynomial = Vec<(u32, Fe)>;
+
+/// The action of one field: what its relations need.
+#[derive(Clone)]
+pub(crate) struct FieldAction {
+    /// Number of component monomials of the field.
+    pub(crate) components: usize,
+    /// `D`, of the field's degree: the coefficient of the dimension.
+    pub(crate) dimension: Polynomial,
+    /// `E`, of the field's degree.
+    pub(crate) divergence: Polynomial,
+    /// `V(x_c)` per denominator, one degree higher.
+    pub(crate) derivatives: Vec<Polynomial>,
+}
+
+/// Options of [`TangentFields::generate`].
+#[derive(Clone, Copy, Debug)]
+pub struct TangentOptions {
+    /// Degree of the field components in the coordinates (1 to 3 in
+    /// practice).
+    pub degree: usize,
+    /// Threads of the kernel extraction and of the checks. The result does
+    /// not depend on it.
+    pub workers: usize,
+}
+
+/// The tangent fields of one sector at one point and degree.
+///
+/// Only the fields that act independently are kept
+/// ([`Self::action_rank`] of [`Self::nullity`]).
+#[derive(Clone)]
+pub struct TangentFields {
+    lines: Vec<usize>,
+    degree: usize,
+    denominators: usize,
+    unknowns: usize,
+    constraints: usize,
+    nullity: usize,
+    prime: u64,
+    pub(crate) actions: Vec<FieldAction>,
+}
+
+/// The quotient of the fields of a sector by products `x_j W` with fields `W`
+/// of the sector without the line `j`, one degree lower.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProductQuotient {
+    /// Dimension of the span of the products.
+    pub products: usize,
+    /// Positions (in order of increasing size) of fields that span the
+    /// quotient.
+    pub representatives: Vec<usize>,
+}
+
+/// Positions of the products and derivatives of the monomials of one degree.
+struct Tables {
+    coordinates: usize,
+    degree: usize,
+    /// Degrees `D - 1`, `D` and `D + 1`.
+    lower: Monomials,
+    middle: Monomials,
+    upper: Monomials,
+    /// `[t * coordinates + k]`: position of `x_k m_t` in `upper`.
+    raised: Vec<u32>,
+    /// `[p * coordinates + k]`: position of `x_k m_p` (degree `D - 1`) in
+    /// `middle`.
+    raised_lower: Vec<u32>,
+    /// `[t * coordinates + u]`: position of `m_t / x_u` in `lower`, or
+    /// `u32::MAX`.
+    divided: Vec<u32>,
+}
+
+impl Tables {
+    fn new(coordinates: usize, degree: usize) -> Result<Self, SolverError> {
+        if degree == 0 {
+            return Err(SolverError::InvalidInput(
+                "tangent fields need at least degree 1".into(),
+            ));
+        }
+        let lower = Monomials::new(coordinates, degree - 1)?;
+        let middle = Monomials::new(coordinates, degree)?;
+        let upper = Monomials::new(coordinates, degree + 1)?;
+        let raise = |from: &Monomials, to: &Monomials| -> Result<Vec<u32>, SolverError> {
+            let mut out = Vec::with_capacity(from.len() * coordinates);
+            for exponents in from.list() {
+                for variable in 0..coordinates {
+                    let mut product = *exponents;
+                    product[variable] += 1;
+                    out.push(to.position(&product).ok_or_else(missing)? as u32);
+                }
+            }
+            Ok(out)
+        };
+        let raised = raise(&middle, &upper)?;
+        let raised_lower = raise(&lower, &middle)?;
+        let mut divided = Vec::with_capacity(middle.len() * coordinates);
+        for exponents in middle.list() {
+            for variable in 0..coordinates {
+                divided.push(if exponents[variable] == 0 {
+                    u32::MAX
+                } else {
+                    let mut quotient = *exponents;
+                    quotient[variable] -= 1;
+                    lower.position(&quotient).ok_or_else(missing)? as u32
+                });
+            }
+        }
+        Ok(Self {
+            coordinates,
+            degree,
+            lower,
+            middle,
+            upper,
+            raised,
+            raised_lower,
+            divided,
+        })
+    }
+}
+
+fn missing() -> SolverError {
+    SolverError::InvalidInput("monomial tables are inconsistent".into())
+}
+
+fn input(message: String) -> SolverError {
+    SolverError::InvalidInput(message)
+}
+
+/// Solutions of a sparse homogeneous linear system.
+struct Kernel {
+    vectors: Vec<Vec<(u32, Fe)>>,
+}
+
+impl TangentFields {
+    /// The fields of `degree` tangent to every line of `lines`, at a point.
+    ///
+    /// The dimension does not enter, but the masses and invariants of the
+    /// family do (through the derivatives). Every basis vector of the kernel
+    /// is applied to every line of the sector and refused when it is not
+    /// tangent.
+    pub fn generate(
+        family: &IntegralFamily,
+        point: &SweepPoint,
+        lines: &[usize],
+        options: &TangentOptions,
+    ) -> Result<Self, SolverError> {
+        let geometry = Geometry::new(family, point)?;
+        let arith = point.arith();
+        check_lines(lines, geometry.denominators())?;
+        if options.workers == 0 {
+            return Err(input("the number of workers must be positive".into()));
+        }
+        let tables = Tables::new(geometry.coordinates(), options.degree)?;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(options.workers)
+            .build()
+            .map_err(|error| input(format!("thread pool: {error}")))?;
+        pool.install(|| Self::build(&geometry, &tables, arith, point.prime(), lines))
+    }
+
+    fn build(
+        geometry: &Geometry,
+        tables: &Tables,
+        arith: &Arith,
+        prime: u64,
+        lines: &[usize],
+    ) -> Result<Self, SolverError> {
+        let components = geometry.components();
+        let unknowns = components * tables.middle.len();
+        let rows = constraint_rows(geometry, tables, arith, lines);
+        let constraints = rows.len();
+        let kernel = kernel(arith, unknowns, rows)?;
+        let nullity = kernel.vectors.len();
+        // Tangency of every kernel vector, by application.
+        let failed = kernel
+            .vectors
+            .par_iter()
+            .filter(|vector| !is_tangent(geometry, tables, arith, lines, vector))
+            .count();
+        if failed > 0 {
+            return Err(SolverError::Certification(format!(
+                "{failed} of {nullity} fields are not tangent to the sector's lines"
+            )));
+        }
+        // Independent actions: greedy on evaluations, smallest fields first.
+        let evaluations = Evaluation::new(geometry, tables, arith, nullity);
+        let signatures = kernel
+            .vectors
+            .par_iter()
+            .map(|vector| evaluations.signature(geometry, tables, arith, vector))
+            .collect::<Vec<_>>();
+        let mut order: Vec<usize> = (0..nullity).collect();
+        order.sort_by_key(|&q| (kernel.vectors[q].len(), q));
+        let mut basis = Echelon::new(arith, evaluations.width(geometry));
+        let mut kept = Vec::new();
+        for &q in &order {
+            if basis.insert(signatures[q].clone()) {
+                kept.push(q);
+            }
+        }
+        if basis.rank() == basis.width() {
+            return Err(SolverError::Certification(
+                "the number of evaluation points caps the action rank".into(),
+            ));
+        }
+        let actions = kept
+            .par_iter()
+            .map(|&q| action(geometry, tables, arith, &kernel.vectors[q]))
+            .collect::<Vec<_>>();
+        Ok(Self {
+            lines: lines.to_vec(),
+            degree: tables.degree,
+            denominators: geometry.denominators(),
+            unknowns,
+            constraints,
+            nullity,
+            prime,
+            actions,
+        })
+    }
+
+    pub fn lines(&self) -> &[usize] {
+        &self.lines
+    }
+
+    pub fn degree(&self) -> usize {
+        self.degree
+    }
+
+    pub fn denominators(&self) -> usize {
+        self.denominators
+    }
+
+    /// Unknown coefficients of the linear system.
+    pub fn unknowns(&self) -> usize {
+        self.unknowns
+    }
+
+    /// Constraints of the linear system.
+    pub fn constraints(&self) -> usize {
+        self.constraints
+    }
+
+    /// Dimension of the space of tangent fields.
+    pub fn nullity(&self) -> usize {
+        self.nullity
+    }
+
+    /// Dimension of the tangent fields modulo those that act as zero.
+    pub fn action_rank(&self) -> usize {
+        self.actions.len()
+    }
+
+    pub fn prime(&self) -> u64 {
+        self.prime
+    }
+
+    /// Component monomials of the kept fields, in their order.
+    pub fn component_sizes(&self) -> Vec<usize> {
+        self.actions
+            .iter()
+            .map(|action| action.components)
+            .collect()
+    }
+
+    /// The quotient of these fields by the products `x_j W`, `W` a field of
+    /// `children` (pairs of the pinched line `j` and the fields of the sector
+    /// without it, one degree lower).
+    pub fn quotient_by_products(
+        &self,
+        family: &IntegralFamily,
+        point: &SweepPoint,
+        children: &[(usize, &TangentFields)],
+    ) -> Result<ProductQuotient, SolverError> {
+        let geometry = Geometry::new(family, point)?;
+        let arith = point.arith();
+        let mut products: Vec<(usize, Vec<Vec<Fe>>)> = Vec::new();
+        let top = Tables::new(geometry.coordinates(), self.degree)?;
+        let mut child_tables = None;
+        let evaluation = Evaluation::new(&geometry, &top, arith, self.nullity);
+        for &(line, child) in children {
+            let expected: Vec<usize> = self.lines.iter().copied().filter(|&l| l != line).collect();
+            if !self.lines.contains(&line) || child.lines != expected {
+                return Err(input(format!(
+                    "the fields of child {:?} are not those of the sector without line {line}",
+                    child.lines
+                )));
+            }
+            if child.degree + 1 != self.degree
+                || child.prime != self.prime
+                || self.prime != point.prime()
+            {
+                return Err(input(
+                    "product fields need a child of one degree less at the same prime".into(),
+                ));
+            }
+            if child_tables.is_none() {
+                child_tables = Some(Tables::new(geometry.coordinates(), child.degree)?);
+            }
+            let child_table = child_tables.as_ref().ok_or_else(missing)?;
+            let vectors = child
+                .actions
+                .iter()
+                .map(|action| evaluation.product(&geometry, child_table, arith, action, line))
+                .collect();
+            products.push((line, vectors));
+        }
+        let mut basis = Echelon::new(arith, evaluation.width(&geometry));
+        for (_, vectors) in &products {
+            for vector in vectors {
+                basis.insert(vector.clone());
+            }
+        }
+        let span = basis.rank();
+        let mut representatives = Vec::new();
+        for (position, action) in self.actions.iter().enumerate() {
+            let vector = evaluation.of_action(&geometry, &top, arith, action);
+            if basis.insert(vector) {
+                representatives.push(position);
+            }
+        }
+        if basis.rank() == basis.width() {
+            return Err(SolverError::Certification(
+                "the number of evaluation points caps the product span".into(),
+            ));
+        }
+        Ok(ProductQuotient {
+            products: span,
+            representatives,
+        })
+    }
+}
+
+fn check_lines(lines: &[usize], denominators: usize) -> Result<(), SolverError> {
+    let mut seen = vec![false; denominators];
+    if lines.is_empty() {
+        return Err(input("a sector needs at least one line".into()));
+    }
+    for &line in lines {
+        if line >= denominators || std::mem::replace(&mut seen[line], true) {
+            return Err(input(format!("line {line} is not a distinct denominator")));
+        }
+    }
+    Ok(())
+}
+
+/// One constraint per line `j` and monomial without `x_j`: the coefficient of
+/// that monomial in `V(x_j)` vanishes.
+fn constraint_rows(
+    geometry: &Geometry,
+    tables: &Tables,
+    arith: &Arith,
+    lines: &[usize],
+) -> Vec<Vec<(u32, Fe)>> {
+    let components = geometry.components();
+    let mut rows = Vec::new();
+    for &line in lines {
+        let mut by_monomial = vec![u32::MAX; tables.upper.len()];
+        for (t, exponents) in tables.middle.list().iter().enumerate() {
+            if exponents[line] > 0 {
+                // x_line divides every monomial of this unknown's image.
+                continue;
+            }
+            for component in 0..components {
+                for &(coordinate, value) in geometry.derivative(line, component) {
+                    if coordinate as usize == line {
+                        continue;
+                    }
+                    let target =
+                        tables.raised[t * tables.coordinates + coordinate as usize] as usize;
+                    if by_monomial[target] == u32::MAX {
+                        by_monomial[target] = rows.len() as u32;
+                        rows.push(Vec::new());
+                    }
+                    let row: &mut Vec<(u32, Fe)> = &mut rows[by_monomial[target] as usize];
+                    let column = (t * components + component) as u32;
+                    match row.last_mut() {
+                        Some((last, entry)) if *last == column => {
+                            *entry = arith.add(*entry, value);
+                        }
+                        _ => row.push((column, value)),
+                    }
+                }
+            }
+        }
+    }
+    // One column can meet one row through two coordinates.
+    for row in &mut rows {
+        row.sort_by_key(|&(column, _)| column);
+        let mut merged: Vec<(u32, Fe)> = Vec::with_capacity(row.len());
+        for &(column, value) in row.iter() {
+            match merged.last_mut() {
+                Some((last, entry)) if *last == column => *entry = arith.add(*entry, value),
+                _ => merged.push((column, value)),
+            }
+        }
+        merged.retain(|&(_, value)| !arith.is_zero(value));
+        *row = merged;
+    }
+    rows.retain(|row| !row.is_empty());
+    rows
+}
+
+/// The kernel of a sparse system, by elimination with the sparse columns
+/// last: columns in order of increasing use, rows in order of length.
+fn kernel(
+    arith: &Arith,
+    columns: usize,
+    mut rows: Vec<Vec<(u32, Fe)>>,
+) -> Result<Kernel, SolverError> {
+    let mut use_count = vec![0u32; columns];
+    for row in &rows {
+        for &(column, _) in row {
+            use_count[column as usize] += 1;
+        }
+    }
+    let mut order: Vec<u32> = (0..columns as u32).collect();
+    order.sort_by_key(|&column| use_count[column as usize]);
+    let mut place = vec![0u32; columns];
+    for (position, &column) in order.iter().enumerate() {
+        place[column as usize] = position as u32;
+    }
+    for row in &mut rows {
+        for entry in row.iter_mut() {
+            entry.0 = place[entry.0 as usize];
+        }
+        row.sort_by_key(|&(column, _)| column);
+    }
+    rows.sort_by_key(Vec::len);
+    let mut pivots: Vec<Vec<(u32, Fe)>> = vec![Vec::new(); columns];
+    let mut work = vec![arith.zero(); columns];
+    for row in rows {
+        for &(column, value) in &row {
+            work[column as usize] = value;
+        }
+        let mut column = row[0].0 as usize;
+        while column < columns {
+            let value = work[column];
+            if arith.is_zero(value) {
+                column += 1;
+                continue;
+            }
+            if pivots[column].is_empty() {
+                let inverse = arith.inv(value).ok_or_else(missing)?;
+                let mut pivot = Vec::new();
+                for (position, entry) in work.iter_mut().enumerate().skip(column) {
+                    if !arith.is_zero(*entry) {
+                        pivot.push((position as u32, arith.mul(*entry, inverse)));
+                        *entry = arith.zero();
+                    }
+                }
+                pivots[column] = pivot;
+                break;
+            }
+            for &(position, entry) in &pivots[column] {
+                let target = &mut work[position as usize];
+                *target = arith.sub_mul(*target, value, entry);
+            }
+            column += 1;
+        }
+    }
+    let free: Vec<usize> = (0..columns).filter(|&c| pivots[c].is_empty()).collect();
+    let vectors = free
+        .par_iter()
+        .map_init(
+            || vec![arith.zero(); columns],
+            |values, &column| {
+                values.fill(arith.zero());
+                values[column] = arith.one();
+                for position in (0..columns).rev() {
+                    let pivot = &pivots[position];
+                    if pivot.is_empty() {
+                        continue;
+                    }
+                    let mut sum = arith.zero();
+                    for &(other, entry) in &pivot[1..] {
+                        let value = values[other as usize];
+                        if !arith.is_zero(value) {
+                            sum = arith.add_mul(sum, entry, value);
+                        }
+                    }
+                    values[position] = arith.neg(sum);
+                }
+                let mut vector: Vec<(u32, Fe)> = Vec::new();
+                for (position, &value) in values.iter().enumerate() {
+                    if !arith.is_zero(value) {
+                        vector.push((order[position], value));
+                    }
+                }
+                vector.sort_by_key(|&(column, _)| column);
+                vector
+            },
+        )
+        .collect();
+    Ok(Kernel { vectors })
+}
+
+/// Whether `V(x_j)` is divisible by `x_j` for every line, by application.
+fn is_tangent(
+    geometry: &Geometry,
+    tables: &Tables,
+    arith: &Arith,
+    lines: &[usize],
+    vector: &[(u32, Fe)],
+) -> bool {
+    let components = geometry.components();
+    let mut image = vec![arith.zero(); tables.upper.len()];
+    lines.iter().all(|&line| {
+        image.fill(arith.zero());
+        for &(column, value) in vector {
+            let (t, component) = (column as usize / components, column as usize % components);
+            for &(coordinate, derivative) in geometry.derivative(line, component) {
+                let target = tables.raised[t * tables.coordinates + coordinate as usize] as usize;
+                image[target] = arith.add_mul(image[target], value, derivative);
+            }
+        }
+        image
+            .iter()
+            .zip(tables.upper.list())
+            .all(|(value, exponents)| exponents[line] > 0 || arith.is_zero(*value))
+    })
+}
+
+/// The action of one kernel vector.
+fn action(
+    geometry: &Geometry,
+    tables: &Tables,
+    arith: &Arith,
+    vector: &[(u32, Fe)],
+) -> FieldAction {
+    let components = geometry.components();
+    let coordinates = tables.coordinates;
+    let middle = tables.middle.list();
+    let mut dimension = vec![arith.zero(); tables.middle.len()];
+    let mut divergence = vec![arith.zero(); tables.middle.len()];
+    let mut derivatives = vec![vec![arith.zero(); tables.upper.len()]; geometry.denominators()];
+    for &(column, value) in vector {
+        let (t, component) = (column as usize / components, column as usize % components);
+        if geometry.is_diagonal(component) {
+            dimension[t] = arith.add(dimension[t], value);
+        }
+        for (variable, &exponent) in middle[t].iter().enumerate().take(geometry.denominators()) {
+            if exponent == 0 {
+                continue;
+            }
+            let lowered = tables.divided[t * coordinates + variable] as usize;
+            let factor = arith.mul(value, arith.from_u64(u64::from(exponent)));
+            for &(coordinate, derivative) in geometry.derivative(variable, component) {
+                let target =
+                    tables.raised_lower[lowered * coordinates + coordinate as usize] as usize;
+                divergence[target] = arith.add_mul(divergence[target], factor, derivative);
+            }
+        }
+        for (denominator, image) in derivatives.iter_mut().enumerate() {
+            for &(coordinate, derivative) in geometry.derivative(denominator, component) {
+                let target = tables.raised[t * coordinates + coordinate as usize] as usize;
+                image[target] = arith.add_mul(image[target], value, derivative);
+            }
+        }
+    }
+    let sparse = |dense: Vec<Fe>| -> Polynomial {
+        dense
+            .into_iter()
+            .enumerate()
+            .filter(|(_, value)| !arith.is_zero(*value))
+            .map(|(position, value)| (position as u32, value))
+            .collect()
+    };
+    FieldAction {
+        components: vector.len(),
+        dimension: sparse(dimension),
+        divergence: sparse(divergence),
+        derivatives: derivatives.into_iter().map(sparse).collect(),
+    }
+}
+
+/// Evaluation of actions at random points: two fields act alike exactly when
+/// their evaluations at enough points agree (up to a probability ~1/p).
+struct Evaluation {
+    points: Vec<[Fe; super::monomials::MAX_VARIABLES]>,
+    /// `[point][monomial of the degree]`, degrees D - 1, D, D + 1.
+    lower: Vec<Vec<Fe>>,
+    middle: Vec<Vec<Fe>>,
+    upper: Vec<Vec<Fe>>,
+}
+
+/// The value of a monomial.
+fn monomial_value(arith: &Arith, exponents: &Exponents, x: &[Fe]) -> Fe {
+    let mut value = arith.one();
+    for (variable, &exponent) in exponents.iter().enumerate() {
+        for _ in 0..exponent {
+            value = arith.mul(value, x[variable]);
+        }
+    }
+    value
+}
+
+impl Evaluation {
+    /// Enough points that a field space of dimension `fields` is never cut
+    /// off by the number of evaluations.
+    fn new(geometry: &Geometry, tables: &Tables, arith: &Arith, fields: usize) -> Self {
+        let per_point = geometry.denominators() + 2;
+        let count = fields.div_ceil(per_point) + 24;
+        let mut random = StdRng::seed_from_u64(POINT_SEED);
+        let points: Vec<_> = (0..count)
+            .map(|_| {
+                let mut point = [arith.zero(); super::monomials::MAX_VARIABLES];
+                for value in &mut point[..geometry.coordinates()] {
+                    *value = arith.from_u64(random.random());
+                }
+                point
+            })
+            .collect();
+        let table = |monomials: &Monomials| -> Vec<Vec<Fe>> {
+            points
+                .iter()
+                .map(|point| {
+                    monomials
+                        .list()
+                        .iter()
+                        .map(|exponents| monomial_value(arith, exponents, point))
+                        .collect()
+                })
+                .collect()
+        };
+        let (lower, middle, upper) = (
+            table(&tables.lower),
+            table(&tables.middle),
+            table(&tables.upper),
+        );
+        Self {
+            points,
+            lower,
+            middle,
+            upper,
+        }
+    }
+
+    /// Length of a signature: `(D, E, V(x_0), ...)` at every point.
+    fn width(&self, geometry: &Geometry) -> usize {
+        (geometry.denominators() + 2) * self.points.len()
+    }
+
+    /// `(D, E, V(x_c))` of a kernel vector, at every point.
+    fn signature(
+        &self,
+        geometry: &Geometry,
+        tables: &Tables,
+        arith: &Arith,
+        vector: &[(u32, Fe)],
+    ) -> Vec<Fe> {
+        let components = geometry.components();
+        let denominators = geometry.denominators();
+        let mut out = vec![arith.zero(); self.width(geometry)];
+        let per_point = denominators + 2;
+        // The derivative forms at every point.
+        let forms: Vec<Vec<Fe>> = self
+            .points
+            .iter()
+            .map(|point| {
+                let mut values = Vec::with_capacity(denominators * components);
+                for denominator in 0..denominators {
+                    for component in 0..components {
+                        let mut sum = arith.zero();
+                        for &(coordinate, derivative) in geometry.derivative(denominator, component)
+                        {
+                            sum = arith.add_mul(sum, derivative, point[coordinate as usize]);
+                        }
+                        values.push(sum);
+                    }
+                }
+                values
+            })
+            .collect();
+        for &(column, value) in vector {
+            let (t, component) = (column as usize / components, column as usize % components);
+            let exponents = &tables.middle.list()[t];
+            for (index, _) in self.points.iter().enumerate() {
+                let slot = &mut out[index * per_point..(index + 1) * per_point];
+                let monomial = self.middle[index][t];
+                if geometry.is_diagonal(component) {
+                    slot[0] = arith.add_mul(slot[0], value, monomial);
+                }
+                for (variable, &exponent) in exponents.iter().enumerate().take(denominators) {
+                    if exponent == 0 {
+                        continue;
+                    }
+                    let lowered = tables.divided[t * tables.coordinates + variable] as usize;
+                    let factor = arith.mul(
+                        arith.mul(value, arith.from_u64(u64::from(exponent))),
+                        self.lower[index][lowered],
+                    );
+                    let form = forms[index][variable * components + component];
+                    slot[1] = arith.add_mul(slot[1], factor, form);
+                }
+                let weight = arith.mul(value, monomial);
+                for denominator in 0..denominators {
+                    slot[2 + denominator] = arith.add_mul(
+                        slot[2 + denominator],
+                        weight,
+                        forms[index][denominator * components + component],
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// `(D, E, V(x_c))` of a stored action, at every point.
+    fn of_action(
+        &self,
+        geometry: &Geometry,
+        tables: &Tables,
+        arith: &Arith,
+        action: &FieldAction,
+    ) -> Vec<Fe> {
+        let _ = (geometry, tables);
+        let per_point = action.derivatives.len() + 2;
+        let mut out = vec![arith.zero(); per_point * self.points.len()];
+        let value = |polynomial: &Polynomial, table: &[Fe]| {
+            polynomial.iter().fold(arith.zero(), |sum, &(position, c)| {
+                arith.add_mul(sum, c, table[position as usize])
+            })
+        };
+        for index in 0..self.points.len() {
+            let slot = &mut out[index * per_point..(index + 1) * per_point];
+            slot[0] = value(&action.dimension, &self.middle[index]);
+            slot[1] = value(&action.divergence, &self.middle[index]);
+            for (denominator, polynomial) in action.derivatives.iter().enumerate() {
+                slot[2 + denominator] = value(polynomial, &self.upper[index]);
+            }
+        }
+        out
+    }
+
+    /// The signature of the product `x_line W`, `W` a field of one degree
+    /// less.
+    fn product(
+        &self,
+        geometry: &Geometry,
+        child: &Tables,
+        arith: &Arith,
+        action: &FieldAction,
+        line: usize,
+    ) -> Vec<Fe> {
+        let per_point = geometry.denominators() + 2;
+        let mut out = vec![arith.zero(); per_point * self.points.len()];
+        let _ = child;
+        for index in 0..self.points.len() {
+            // The child has degree D - 1: its components live on `lower`
+            // and its derivatives on `middle`, both tabulated here.
+            let value = |polynomial: &Polynomial, table: &[Fe]| {
+                polynomial.iter().fold(arith.zero(), |sum, &(position, c)| {
+                    arith.add_mul(sum, c, table[position as usize])
+                })
+            };
+            let x = self.points[index][line];
+            let dimension = value(&action.dimension, &self.lower[index]);
+            let divergence = value(&action.divergence, &self.lower[index]);
+            let derivatives: Vec<Fe> = action
+                .derivatives
+                .iter()
+                .map(|polynomial| value(polynomial, &self.middle[index]))
+                .collect();
+            let slot = &mut out[index * per_point..(index + 1) * per_point];
+            slot[0] = arith.mul(dimension, x);
+            // div(x W) = x div(W) + W(x).
+            slot[1] = arith.add(arith.mul(divergence, x), derivatives[line]);
+            for (denominator, &derivative) in derivatives.iter().enumerate() {
+                slot[2 + denominator] = arith.mul(derivative, x);
+            }
+        }
+        out
+    }
+}
+
+/// A row-echelon basis of evaluation vectors.
+struct Echelon {
+    arith: Arith,
+    width: usize,
+    rows: Vec<Vec<Fe>>,
+    pivots: Vec<usize>,
+}
+
+impl Echelon {
+    fn new(arith: &Arith, width: usize) -> Self {
+        Self {
+            arith: arith.clone(),
+            width,
+            rows: Vec::new(),
+            pivots: Vec::new(),
+        }
+    }
+
+    fn width(&self) -> usize {
+        self.width
+    }
+
+    fn rank(&self) -> usize {
+        self.rows.len()
+    }
+
+    /// Whether the vector extends the span (it is then a new basis row).
+    fn insert(&mut self, mut vector: Vec<Fe>) -> bool {
+        let arith = self.arith.clone();
+        for (row, &pivot) in self.rows.iter().zip(&self.pivots) {
+            let value = vector[pivot];
+            if !arith.is_zero(value) {
+                arith.axpy(&mut vector, row, arith.neg(value));
+            }
+        }
+        let Some(pivot) = vector.iter().position(|&value| !arith.is_zero(value)) else {
+            return false;
+        };
+        let Some(inverse) = arith.inv(vector[pivot]) else {
+            return false;
+        };
+        arith.scale(&mut vector, inverse);
+        self.rows.push(vector);
+        self.pivots.push(pivot);
+        true
+    }
+}

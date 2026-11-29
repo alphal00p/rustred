@@ -30,6 +30,7 @@ pub mod sector_box;
 mod seed;
 mod source;
 mod table_export;
+pub mod tangent_sweep;
 
 use std::time::{Duration, Instant};
 

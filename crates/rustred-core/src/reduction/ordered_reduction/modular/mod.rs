@@ -38,7 +38,7 @@ mod lift;
 mod polynomial;
 mod replay;
 mod sampled;
-mod simd;
+pub(crate) mod simd;
 mod spill;
 pub(super) mod tadic;
 
