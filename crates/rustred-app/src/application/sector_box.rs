@@ -1109,8 +1109,15 @@ fn check_cut_paths(spec: &SectorBoxReduceSpec, family: &IntegralFamily) -> Resul
     if !merge && !orbit_cut {
         return Ok(());
     }
-    let top = request_top(spec, family.denominator_count())?;
-    if has_massive_line(family, top) {
+    // The lines of every target count, not only those of the top sector (which defaults to the first target's sector):
+    // a later target, or a top sector set too small, may hold a massive line.
+    let lines = spec
+        .targets
+        .iter()
+        .fold(request_top(spec, family.denominator_count())?, |lines, target| {
+            lines | sector_merge::bits_of(target)
+        });
+    if has_massive_line(family, lines) {
         return Err(AppError::input(MASSIVE_CUTS_REFUSED));
     }
     if !spec.unverified_cuts {
@@ -1584,6 +1591,17 @@ fn run_phases<const N: usize>(
     if top >= 1u64 << arity {
         return Err(AppError::input(format!(
             "top_sector {top} is not a sector of the family"
+        )));
+    }
+    // The orbit router knows only the subsectors of the top sector and treats every other sector as zero, so a target
+    // outside it would silently reduce to zero (with `complete: true`).
+    if spec.router.as_deref() == Some("orbit")
+        && let Some(target) = targets.iter().find(|target| sector_id(&target[..arity]) & !top != 0)
+    {
+        return Err(AppError::input(format!(
+            "router \"orbit\": target {:?} is not inside the top sector {top} (it would reduce to zero); set top_sector to a \
+sector that contains every target",
+            &target[..arity]
         )));
     }
 
