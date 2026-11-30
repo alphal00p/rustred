@@ -15,7 +15,7 @@ use super::cache::{SweepCache, SweepCacheOptions, SweepCacheStatistics};
 use super::certificate::CertificateOptions;
 use super::point::SweepPoint;
 use super::sweep::{
-    Demand, NullRows, SweepOptions, SweepResult, Terminals, fields_of, sectors, sweep,
+    Demand, FIELD_DEGREES, NullRows, SweepOptions, SweepResult, Terminals, sectors, sweep_points,
 };
 
 /// How a value finds the relations among its terminals: a second sweep, of a
@@ -54,16 +54,39 @@ pub fn relations(
     options: &SweepOptions,
     relations: &RelationOptions,
 ) -> Result<(Vec<Terminals>, SweepResult), SolverError> {
-    let prime = point.prime();
+    one(relations_at(
+        family,
+        std::slice::from_ref(point),
+        options,
+        relations,
+    )?)
+}
+
+/// The only result of a list.
+fn one<T>(mut results: Vec<Result<T, SolverError>>) -> Result<T, SolverError> {
+    results
+        .pop()
+        .unwrap_or_else(|| Err(SolverError::Certification("no result of a point".into())))
+}
+
+type Found = (Vec<Terminals>, SweepResult);
+
+/// [`relations`] at several points of one prime.
+fn relations_at(
+    family: &IntegralFamily,
+    points: &[SweepPoint],
+    options: &SweepOptions,
+    relations: &RelationOptions,
+) -> Result<Vec<Result<Found, SolverError>>, SolverError> {
     let again: Vec<Demand> = relations
         .again
         .iter()
         .map(|terminal| vec![(terminal.clone(), 1)])
         .collect();
-    let result = sweep(
+    let results = sweep_points(
         family,
-        point,
-        &again,
+        points,
+        &vec![again; points.len()],
         &SweepOptions {
             top: options.top.clone(),
             min_lines: options.min_lines,
@@ -74,7 +97,7 @@ pub fn relations(
             class: "relations-".into(),
             learn: options.learn,
             checkpoints: None,
-            certificate: relations.certificate.clone(),
+            certificate: relations.certificate,
             replay_relations: options.replay_relations,
             seed: options.seed,
             nulls: NullRows {
@@ -84,14 +107,24 @@ pub fn relations(
             fault: None,
         },
     )?;
-    let mut found = result.terminals.clone();
-    for (sum, terminal) in found.iter_mut().zip(&relations.again) {
-        // terminal - its reduction = 0
-        let entry = sum.entry(terminal.clone()).or_insert(0);
-        *entry = if *entry == 0 { prime - 1 } else { *entry - 1 };
-        sum.retain(|_, value| *value != 0);
-    }
-    Ok((found, result))
+    Ok(results
+        .into_iter()
+        .zip(points)
+        .map(|(result, point)| {
+            let result = result?;
+            let mut found = result.terminals.clone();
+            for (sum, terminal) in found.iter_mut().zip(&relations.again) {
+                // terminal - its reduction = 0
+                let entry = sum.entry(terminal.clone()).or_insert(0);
+                *entry = match *entry {
+                    0 => point.prime() - 1,
+                    value => value - 1,
+                };
+                sum.retain(|_, value| *value != 0);
+            }
+            Ok((found, result))
+        })
+        .collect())
 }
 
 /// A value on fixed independent terminals.
@@ -113,19 +146,47 @@ pub fn value(
     options: &SweepOptions,
     relation_options: &RelationOptions,
 ) -> Result<SweepValue, SolverError> {
+    one(value_points(
+        family,
+        std::slice::from_ref(point),
+        &[demands.to_vec()],
+        basis,
+        options,
+        relation_options,
+    )?)
+}
+
+/// [`value`] at several points of one prime side by side ([`sweep_points`]).
+pub fn value_points(
+    family: &IntegralFamily,
+    points: &[SweepPoint],
+    demands: &[Vec<Demand>],
+    basis: &TerminalBasis,
+    options: &SweepOptions,
+    relation_options: &RelationOptions,
+) -> Result<Vec<Result<SweepValue, SolverError>>, SolverError> {
     if options.nulls.count > 0 {
         return Err(SolverError::InvalidInput(
             "a value finds its relations in a sweep of their own".into(),
         ));
     }
-    let result = sweep(family, point, demands, options)?;
-    let (found, relation_sweep) = relations(family, point, options, relation_options)?;
-    let expressed = basis.express(point.prime(), &result.terminals, &found)?;
-    Ok(SweepValue {
-        expressed,
-        sweep: result,
-        relations: relation_sweep,
-    })
+    let results = sweep_points(family, points, demands, options)?;
+    let found = relations_at(family, points, options, relation_options)?;
+    Ok(results
+        .into_iter()
+        .zip(found)
+        .zip(points)
+        .map(|((result, found), point)| {
+            let result = result?;
+            let (found, relations) = found?;
+            let expressed = basis.express(point.prime(), &result.terminals, &found)?;
+            Ok(SweepValue {
+                expressed,
+                sweep: result,
+                relations,
+            })
+        })
+        .collect())
 }
 
 /// The demands at a point (their coefficients may depend on the dimension).
@@ -135,8 +196,9 @@ pub type DemandAt = Arc<dyn Fn(&SweepPoint) -> Result<Vec<Demand>, SolverError> 
 /// parameter of the family: a black box for
 /// [`reconstruct_univariate`](crate::algebra::reconstruct::reconstruct_univariate).
 ///
-/// The fields of the sectors are made once per prime and kept; the structures
-/// must be known ([`SweepOptions::learn`] is off: a learn at every point would
+/// The points of one bunch are swept side by side, so the fields and the rows of
+/// a sector are made once per bunch (and kept between bunches with
+/// [`SweepCacheOptions::keep_fields`]); the structures must be known ([`SweepOptions::learn`] is off: a learn at every point would
 /// waste most of the work).
 pub struct SweepFunction {
     family: Arc<IntegralFamily>,
@@ -151,7 +213,8 @@ pub struct SweepFunction {
     hook: Option<ValueHook>,
 }
 
-/// Called after every value: prime, parameter, the value and its wall seconds.
+/// Called after every value: prime, parameter, the value and its share of the
+/// wall seconds of its bunch.
 pub type ValueHook = Arc<dyn Fn(u64, u64, &SweepValue, f64) + Send + Sync>;
 
 impl SweepFunction {
@@ -182,10 +245,7 @@ impl SweepFunction {
             basis,
             options,
             relations,
-            cache: SweepCacheOptions {
-                keep_fields: true,
-                ..cache
-            },
+            cache,
             error: Arc::new(Mutex::new(None)),
             hook: None,
         })
@@ -201,10 +261,13 @@ impl SweepFunction {
         &self.basis
     }
 
-    /// A cache with the fields of all sectors at a prime. (Values that run in
-    /// parallel would each generate the same ones.)
+    /// A cache with the fields of all sectors at a prime, when they are kept or
+    /// stored. (Bunches that run in parallel would each generate the same ones.)
     fn prepare(&self, prime: u64) -> Result<Arc<SweepCache>, SolverError> {
         let cache = SweepCache::new(&self.family, self.cache.clone())?;
+        if !self.cache.keep_fields && self.cache.fields.is_none() {
+            return Ok(Arc::new(cache));
+        }
         // The fields do not depend on the parameter.
         let point = SweepPoint::new(&self.family, prime, &[(&self.variable, 2)])?;
         let slots = self.family.denominator_count();
@@ -212,7 +275,7 @@ impl SweepFunction {
             .into_par_iter()
             .try_for_each(|mask| {
                 let lines: Vec<usize> = (0..slots).filter(|slot| mask >> slot & 1 == 1).collect();
-                fields_of(&cache, &self.family, &point, &lines).map(|_| ())
+                cache.prepare(&self.family, &point, &lines, FIELD_DEGREES)
             })?;
         Ok(Arc::new(cache))
     }
@@ -245,20 +308,29 @@ impl SweepFunctionAtPrime {
         self.cache.statistics()
     }
 
-    /// The coefficients at one value of the parameter.
-    pub fn value(&self, x: u64) -> Result<SweepValue, SolverError> {
-        let point = SweepPoint::new(&self.family, self.prime, &[(&self.variable, x)])?;
-        let demands = (self.demands)(&point)?;
-        if demands.len() != self.sums {
-            return Err(SolverError::InvalidInput(format!(
-                "{} demands, expected {}",
-                demands.len(),
-                self.sums
-            )));
-        }
-        value(
+    /// The coefficients at several values of the parameter.
+    pub fn values(&self, xs: &[u64]) -> Result<Vec<Result<SweepValue, SolverError>>, SolverError> {
+        let points = xs
+            .iter()
+            .map(|&x| SweepPoint::new(&self.family, self.prime, &[(&self.variable, x)]))
+            .collect::<Result<Vec<_>, _>>()?;
+        let demands = points
+            .iter()
+            .map(|point| {
+                let demands = (self.demands)(point)?;
+                if demands.len() == self.sums {
+                    return Ok(demands);
+                }
+                Err(SolverError::InvalidInput(format!(
+                    "{} demands, expected {}",
+                    demands.len(),
+                    self.sums
+                )))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        value_points(
             &self.family,
-            &point,
+            &points,
             &demands,
             &self.basis,
             &self.options,
@@ -306,29 +378,40 @@ impl BlackBox for SweepFunction {
 }
 
 impl PrimeBlackBox for SweepFunctionAtPrime {
+    /// The points of one bunch run side by side.
     fn probe(&self, xs: &[u64]) -> Vec<ProbeResult> {
-        xs.par_iter()
-            .map(|&x| {
-                let started = std::time::Instant::now();
-                match self.value(x) {
-                    Ok(value) => {
-                        if let Some(hook) = &self.hook {
-                            hook(self.prime, x, &value, started.elapsed().as_secs_f64());
-                        }
-                        Ok(value.expressed.coefficients.concat())
+        let started = std::time::Instant::now();
+        let keep = |error: &SolverError| {
+            self.error
+                .lock()
+                .expect("error")
+                .get_or_insert(format!("prime {}, {xs:?}: {error}", self.prime));
+        };
+        let values = match self.values(xs) {
+            Ok(values) => values,
+            Err(error) => {
+                keep(&error);
+                return vec![Err(ProbeFailure("error")); xs.len()];
+            }
+        };
+        let seconds = started.elapsed().as_secs_f64() / xs.len().max(1) as f64;
+        xs.iter()
+            .zip(values)
+            .map(|(&x, value)| match value {
+                Ok(value) => {
+                    if let Some(hook) = &self.hook {
+                        hook(self.prime, x, &value, seconds);
                     }
-                    Err(SolverError::Certification(message))
-                        if message.starts_with("replay refused") =>
-                    {
-                        Err(ProbeFailure("replay refused"))
-                    }
-                    Err(error) => {
-                        self.error
-                            .lock()
-                            .expect("error")
-                            .get_or_insert(format!("prime {}, {x}: {error}", self.prime));
-                        Err(ProbeFailure("error"))
-                    }
+                    Ok(value.expressed.coefficients.concat())
+                }
+                Err(SolverError::Certification(message))
+                    if message.starts_with("replay refused") =>
+                {
+                    Err(ProbeFailure("replay refused"))
+                }
+                Err(error) => {
+                    keep(&error);
+                    Err(ProbeFailure("error"))
                 }
             })
             .collect()

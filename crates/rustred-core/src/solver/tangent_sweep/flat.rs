@@ -52,8 +52,8 @@ impl SweepShape {
         let mut below = vec![vec![0u32; MAX_POWER + 2]; MAX_SLOTS + 1];
         // below[k][t] = below[k][t - 1] + (monomials of k variables of degree t - 1)
         for (variables, row) in below.iter_mut().enumerate().skip(1) {
-            for t in 1..MAX_POWER + 2 {
-                row[t] = binomial(t - 1 + variables, variables);
+            for (t, entry) in row.iter_mut().enumerate().skip(1) {
+                *entry = binomial(t - 1 + variables, variables);
             }
         }
         Ok(Self {

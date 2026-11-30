@@ -40,6 +40,9 @@ pub struct SweepCacheStatistics {
 /// Prime, sector and degree.
 type FieldKey = (u64, u64, usize);
 
+/// The largest powers of a sweep and the margins of its boxes.
+type Bounds = (Vec<i16>, Vec<i16>);
+
 /// What the rows and the pushes of a sector depend on.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct TableKey {
@@ -49,7 +52,7 @@ pub(super) struct TableKey {
     pub(super) cut: Vec<usize>,
     /// Whether terms in vanishing sectors are left out.
     pub(super) filtered: bool,
-    pub(super) bounds: (Vec<i16>, Vec<i16>),
+    pub(super) bounds: Bounds,
 }
 
 /// The rows of a sector (without the dimension) and the targets of its pushes.
@@ -75,7 +78,7 @@ pub struct SweepCache {
     fields: Mutex<HashMap<FieldKey, Arc<TangentFields>>>,
     structures: Mutex<HashMap<String, Arc<SectorStructure>>>,
     tables: Mutex<HashMap<TableKey, Arc<SectorTables>>>,
-    shapes: Mutex<HashMap<(Vec<i16>, Vec<i16>), Arc<SweepShape>>>,
+    shapes: Mutex<HashMap<Bounds, Arc<SweepShape>>>,
     from_memory: AtomicUsize,
     from_files: AtomicUsize,
     generated: AtomicUsize,
@@ -164,6 +167,42 @@ impl SweepCache {
         self.router.is_zero_bits(mask)
     }
 
+    /// The file of the fields of a sector.
+    fn field_file(&self, prime: u64, mask: u64, degree: usize) -> Option<PathBuf> {
+        self.options.fields.as_ref().map(|dir| {
+            dir.join(format!(
+                "fields-{TANGENT_FIELDS_VERSION}-{prime}-{degree}-{mask:x}.fields"
+            ))
+        })
+    }
+
+    /// Make sure that the fields of a sector are kept, or stored.
+    pub(super) fn prepare(
+        &self,
+        family: &IntegralFamily,
+        point: &SweepPoint,
+        lines: &[usize],
+        degrees: std::ops::RangeInclusive<usize>,
+    ) -> Result<(), SolverError> {
+        let mask = lines.iter().fold(0u64, |mask, &line| mask | 1 << line);
+        for degree in degrees {
+            let stored = match self.field_file(point.prime(), mask, degree) {
+                Some(path) if !self.options.keep_fields => {
+                    read_if_present(&path)?.and_then(|bytes| TangentFields::stored_count(&bytes))
+                }
+                _ => None,
+            };
+            let count = match stored {
+                Some(count) => count,
+                None => self.fields(family, point, lines, degree)?.action_rank(),
+            };
+            if count > 0 {
+                break;
+            }
+        }
+        Ok(())
+    }
+
     /// The fields of a sector at a degree: from memory, a file, or generated
     /// (and stored). A sector without a field of this degree gives a set
     /// without actions.
@@ -180,12 +219,7 @@ impl SweepCache {
             self.from_memory.fetch_add(1, Ordering::Relaxed);
             return Ok(fields.clone());
         }
-        let path = self.options.fields.as_ref().map(|dir| {
-            dir.join(format!(
-                "fields-{TANGENT_FIELDS_VERSION}-{}-{degree}-{mask:x}.fields",
-                point.prime()
-            ))
-        });
+        let path = self.field_file(point.prime(), mask, degree);
         let stored = match &path {
             Some(path) => read_if_present(path)?,
             None => None,

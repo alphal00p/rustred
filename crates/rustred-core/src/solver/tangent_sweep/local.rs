@@ -211,6 +211,10 @@ struct Late {
     pivot: usize,
 }
 
+/// A row that enters a front: its field, its entries, and what was subtracted
+/// from it (number of an older row, factor).
+type FreshRow = (u32, Vec<Fe>, Vec<(usize, Fe)>);
+
 /// A used relation with its weight in a demand.
 struct Used {
     field: u32,
@@ -1713,7 +1717,7 @@ impl LearnedSector {
             // eliminated from it. (The reduced rows do not depend on the chunks.)
             'fields: for chunk in list.chunks(if record.is_some() { 24 } else { 8 }) {
                 let old = rows.len();
-                let mut fresh: Vec<(u32, Vec<Fe>, Vec<(usize, Fe)>)> = Vec::new();
+                let mut fresh: Vec<FreshRow> = Vec::new();
                 for &field in chunk {
                     let mut row = vec![arith.zero(); padded];
                     let mut any = false;

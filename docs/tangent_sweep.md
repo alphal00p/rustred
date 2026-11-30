@@ -112,6 +112,11 @@ sector, the cut, the box rules, the demands, the null rows and the points of the
 certificate must agree, otherwise the sweep stops with an error that names the
 difference.
 
+`sweep_points` runs several points of one prime side by side, each with its own
+demands: the fields and the rows of a sector are made once for all of them and
+dropped after the sector. For a lattice of thousands of sectors this is the way to
+share them, as keeping them for all sectors takes some hundred gigabytes.
+
 A `SweepCache` is shared by the sweeps of one family:
 
 - the fields of every sector, per prime and degree, in memory and (by option) in
@@ -160,7 +165,8 @@ coefficients in the dimension; the set is an input.
 `value` is one value of the sums on a fixed set: the sweep of the demands, the
 sweep of the relations, the elimination. `SweepFunction` is the black box of the
 coefficients for `reconstruct_univariate`: one `SweepCache` per prime, the
-structures of a learn before (a value never learns), points in parallel. A
+structures of a learn before (a value never learns), the points of a bunch side by
+side. A
 replay that is refused discards its point; any other error is kept
 (`SweepFunction::error`) and the caller must report it.
 `UnivariateOptions::carry_denominators` lifts with a common denominator that is

@@ -29,7 +29,7 @@ use rustred::solver::tangent_sweep::{
     BoxRules, CertificateOptions, LearnOptions, LearnedSector, NullRows, RelationOptions,
     SectorBox, SectorReduction, SectorStructure, SweepCache, SweepCacheOptions, SweepFunction,
     SweepOptions, SweepPoint, SweepResult, TangentFields, TangentOptions, TerminalBasis,
-    WeightedIntegral, certify, relations, sweep, value,
+    WeightedIntegral, certify, relations, sweep, sweep_points, value,
 };
 use symbolica::domains::rational::Rational;
 
@@ -1848,6 +1848,68 @@ fn cached_fields_give_the_same_sweep_and_wrong_files_are_refused() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Several points side by side give what each of them gives alone; a point that
+/// fails does not stop the others.
+#[test]
+fn points_run_side_by_side() {
+    let native = LA.family();
+    let top = top_lines(&LA);
+    let demand = family_demand(&LA, &top, 10, 2, 0xABCD);
+    let points: Vec<SweepPoint> = [d_value(), 12_345, 678_901]
+        .iter()
+        .map(|&d| SweepPoint::new(&native, PRIME, &[("d", d)]).unwrap())
+        .collect();
+    let dir = scratch("points");
+    let options = || SweepOptions {
+        top: top.clone(),
+        workers: 3,
+        rules: BoxRules::measured().with_rank_margin(8, 2),
+        cache: Some(cache(&native, Some(dir.clone()), None)),
+        ..SweepOptions::default()
+    };
+    let alone: Vec<_> = points
+        .iter()
+        .map(|point| sweep(&native, point, std::slice::from_ref(&demand), &options()).unwrap())
+        .collect();
+    let demands = vec![vec![demand.clone()]; 3];
+    let together = sweep_points(&native, &points, &demands, &options()).unwrap();
+    for (a, b) in alone.iter().zip(&together) {
+        let b = b.as_ref().unwrap();
+        assert_eq!(a.terminals, b.terminals);
+        assert!(b.telescoped);
+        assert_eq!(a.sectors.len(), b.sectors.len());
+    }
+    // A demand whose box would exceed the largest degree fails alone.
+    let mut bad = demands.clone();
+    bad[1][0].push((vec![1, 1, 1, 1, 1, 1, 1, 1, -27], 1));
+    let mixed = sweep_points(&native, &points, &bad, &options()).unwrap();
+    assert!(mixed[1].is_err());
+    for index in [0, 2] {
+        assert_eq!(
+            mixed[index].as_ref().unwrap().terminals,
+            alone[index].terminals
+        );
+    }
+    // One prime, one demand per point, no checkpoint of several points.
+    let other = SweepPoint::new(&native, 4_611_686_018_427_387_847, &[("d", 5)]).unwrap();
+    assert!(
+        sweep_points(
+            &native,
+            &[points[0].clone(), other],
+            &demands[..2],
+            &options()
+        )
+        .is_err()
+    );
+    assert!(sweep_points(&native, &points, &demands[..2], &options()).is_err());
+    let checkpoints = SweepOptions {
+        checkpoints: Some(dir.join("checkpoints")),
+        ..options()
+    };
+    assert!(sweep_points(&native, &points, &demands, &checkpoints).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// With a cut, the terminals are those of the uncut sweep in the sectors that
 /// hold the cut lines.
 #[test]
@@ -2083,8 +2145,8 @@ fn values_on_fixed_terminals_reconstruct_exactly() {
         &function,
         &function,
         &UnivariateOptions {
-            bunch: 1,
-            parallel_bunches: 4,
+            bunch: 3,
+            parallel_bunches: 2,
             groups: Some(vec![0; outputs]),
             carry_denominators: true,
             split_denominators: true,

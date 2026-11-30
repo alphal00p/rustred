@@ -3,8 +3,9 @@
 //!
 //! ```text
 //! tangent_sweep_reconstruct MODE --momenta rows.json --demand FILE --basis FILE
-//!     --structures DIR [--fields DIR] [--workers N] [--cut 0,1] [--top 0,..,13]
-//!     [--min-lines N] [--dot-margin LINES:MARGIN,..] [--nulls N] [--null-dots LINE:POWER,..]
+//!     --structures DIR [--fields DIR] [--keep 0|1] [--workers N] [--cut 0,1] [--top 0,..,13]
+//!     [--min-lines N] [--dot-margin LINES:MARGIN,..] [--relation-dot-margin ..]
+//!     [--nulls N] [--null-dots LINE:POWER,..]
 //!     [--again FILE] [--primes FILE] [--seed N] [--log DIR] --out DIR
 //! MODE: learn  --d D --prime P
 //!       value  --d D --prime P            (repeat --d for several values)
@@ -14,6 +15,8 @@
 //!
 //! - `--demand`: lines `<sum> <powers ...> <integer>`, the sums numbered from 0;
 //! - `--basis`, `--again`: a terminal per line (its powers);
+//! - `--keep 0`: fields and rows do not stay in memory between sweeps (they need
+//!   some tens of megabytes per sector);
 //! - `learn` writes the structures of all sectors; `value` prints the
 //!   coefficients at one point; `probe` computes the points `I .. I+N` of a
 //!   prime and appends them to the log; `solve` reads the logs (`--log`, several),
@@ -31,7 +34,7 @@ use rustred::family::IntegralFamily;
 use rustred::input::{Compiler, Limits, LoweringLimits};
 use rustred::solver::tangent_sweep::{
     BoxRules, Demand, NullRows, RelationOptions, SweepCache, SweepCacheOptions, SweepFunction,
-    SweepOptions, SweepPoint, SweepValue, TerminalBasis, value,
+    SweepOptions, SweepPoint, SweepResult, SweepValue, TerminalBasis, value_points,
 };
 
 #[derive(Default)]
@@ -43,6 +46,7 @@ struct Args {
     again: Option<PathBuf>,
     structures: PathBuf,
     fields: Option<PathBuf>,
+    keep: bool,
     out: PathBuf,
     logs: Vec<PathBuf>,
     primes: Option<PathBuf>,
@@ -55,6 +59,7 @@ struct Args {
     top: Option<Vec<usize>>,
     min_lines: usize,
     dot_margin: Vec<(usize, usize)>,
+    relation_dot_margin: Option<Vec<(usize, usize)>>,
     nulls: usize,
     null_dots: Vec<(usize, usize)>,
     seed: u64,
@@ -90,6 +95,7 @@ fn parse() -> Result<Args, String> {
         mode: argv.next().ok_or("a mode is required")?,
         prime: (1 << 61) - 1,
         workers: 8,
+        keep: true,
         min_lines: 1,
         nulls: 32,
         seed: 7,
@@ -107,6 +113,7 @@ fn parse() -> Result<Args, String> {
             "--basis" => args.basis = Some(value.into()),
             "--again" => args.again = Some(value.into()),
             "--structures" => args.structures = value.into(),
+            "--keep" => args.keep = value != "0",
             "--fields" => args.fields = Some(value.into()),
             "--out" => args.out = value.into(),
             "--log" => args.logs.push(value.into()),
@@ -120,6 +127,7 @@ fn parse() -> Result<Args, String> {
             "--top" => args.top = Some(numbers(&value)?),
             "--min-lines" => args.min_lines = int()?,
             "--dot-margin" => args.dot_margin = pairs(&value)?,
+            "--relation-dot-margin" => args.relation_dot_margin = Some(pairs(&value)?),
             "--nulls" => args.nulls = int()?,
             "--null-dots" => args.null_dots = pairs(&value)?,
             "--seed" => args.seed = long()?,
@@ -251,6 +259,15 @@ fn cpu_seconds() -> f64 {
     (tick(11) + tick(12)) / 100.0
 }
 
+/// Powers as text.
+fn line(powers: &[i16]) -> String {
+    powers
+        .iter()
+        .map(|p| p.to_string())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 /// Where the seconds of a value went.
 fn summary(value: &SweepValue) -> String {
     let mut text = String::new();
@@ -298,11 +315,16 @@ struct Job {
 }
 
 impl Job {
+    fn rules(margins: &[(usize, usize)]) -> BoxRules {
+        margins
+            .iter()
+            .fold(BoxRules::measured(), |rules, &(lines, margin)| {
+                rules.with_dot_margin(lines, margin)
+            })
+    }
+
     fn options(&self) -> SweepOptions {
-        let mut rules = BoxRules::measured();
-        for &(lines, margin) in &self.args.dot_margin {
-            rules = rules.with_dot_margin(lines, margin);
-        }
+        let rules = Self::rules(&self.args.dot_margin);
         SweepOptions {
             top: self
                 .args
@@ -329,7 +351,12 @@ impl Job {
                 ..NullRows::default()
             },
             again: self.again.clone(),
-            rules: self.options().rules,
+            rules: Self::rules(
+                self.args
+                    .relation_dot_margin
+                    .as_ref()
+                    .unwrap_or(&self.args.dot_margin),
+            ),
             certificate: None,
         }
     }
@@ -338,7 +365,7 @@ impl Job {
         SweepCacheOptions {
             structures: Some(self.args.structures.clone()),
             fields: self.args.fields.clone(),
-            keep_fields: true,
+            keep_fields: self.args.keep,
         }
     }
 
@@ -347,7 +374,56 @@ impl Job {
         TerminalBasis::new(terminals_of(path, self.slots)?).map_err(|e| e.to_string())
     }
 
-    /// One value, learning what is not known, with or without a basis.
+    /// The values on the basis at all points of `--d`, side by side.
+    fn values(&self, learn: bool, cache: &Arc<SweepCache>) -> Result<(), String> {
+        let started = Instant::now();
+        let points = self
+            .args
+            .d
+            .iter()
+            .map(|&d| SweepPoint::new(&self.family, self.args.prime, &[("d", d)]))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let demands = vec![demands_at(&self.sums, self.args.prime); points.len()];
+        let options = SweepOptions {
+            cache: Some(cache.clone()),
+            learn,
+            ..self.options()
+        };
+        let basis = self.basis()?;
+        let values = value_points(
+            &self.family,
+            &points,
+            &demands,
+            &basis,
+            &options,
+            &self.relations(),
+        )
+        .map_err(|e| e.to_string())?;
+        for (d, value) in self.args.d.iter().zip(values) {
+            let value = value.map_err(|e| e.to_string())?;
+            let name = format!("{}_{d}", self.args.prime);
+            let mut text = String::new();
+            for (sum, coefficients) in value.expressed.coefficients.iter().enumerate() {
+                for (terminal, coefficient) in basis.terminals().iter().zip(coefficients) {
+                    text += &format!("{sum}\t{}\t{coefficient}\n", line(terminal));
+                }
+            }
+            std::fs::write(self.args.out.join(format!("value_{name}.tsv")), text)
+                .map_err(|e| e.to_string())?;
+            self.sectors(&name, &value.sweep, &value.relations)?;
+            println!("value d = {d}: {}", summary(&value));
+        }
+        println!(
+            "{} values: {:.1} s wall, {:.1} s cpu of the process",
+            points.len(),
+            started.elapsed().as_secs_f64(),
+            cpu_seconds()
+        );
+        Ok(())
+    }
+
+    /// Terminals and relations at one point, learning what is not known.
     fn single(&self, d: u64, learn: bool, cache: &Arc<SweepCache>) -> Result<(), String> {
         let started = Instant::now();
         let point = SweepPoint::new(&self.family, self.args.prime, &[("d", d)])
@@ -359,48 +435,14 @@ impl Job {
             ..self.options()
         };
         let relations = self.relations();
-        let line = |powers: &[i16]| {
-            powers
-                .iter()
-                .map(|p| p.to_string())
-                .collect::<Vec<_>>()
-                .join(" ")
-        };
         let name = format!("{}_{d}", self.args.prime);
-        if self.args.basis.is_some() {
-            let basis = self.basis()?;
-            let value = value(&self.family, &point, &demands, &basis, &options, &relations)
-                .map_err(|e| e.to_string())?;
-            let mut text = String::new();
-            for (sum, coefficients) in value.expressed.coefficients.iter().enumerate() {
-                for (terminal, coefficient) in basis.terminals().iter().zip(coefficients) {
-                    text += &format!("{sum}\t{}\t{coefficient}\n", line(terminal));
-                }
-            }
-            std::fs::write(self.args.out.join(format!("value_{name}.tsv")), text)
-                .map_err(|e| e.to_string())?;
-            let report = serde_json::json!({
-                "sweep": value.sweep.sectors,
-                "relations": value.relations.sectors,
-            });
-            std::fs::write(
-                self.args.out.join(format!("sectors_{name}.json")),
-                serde_json::to_vec(&report).map_err(|e| e.to_string())?,
-            )
-            .map_err(|e| e.to_string())?;
-            println!(
-                "value d = {d}: {:.1} s wall; {}",
-                started.elapsed().as_secs_f64(),
-                summary(&value)
-            );
-            return Ok(());
-        }
         let result =
             rustred::solver::tangent_sweep::sweep(&self.family, &point, &demands, &options)
                 .map_err(|e| e.to_string())?;
         let (found, relation_sweep) =
             rustred::solver::tangent_sweep::relations(&self.family, &point, &options, &relations)
                 .map_err(|e| e.to_string())?;
+        self.sectors(&name, &result, &relation_sweep)?;
         for (file, list) in [("terminals", &result.terminals), ("relations", &found)] {
             let mut text = String::new();
             for (index, terms) in list.iter().enumerate() {
@@ -439,6 +481,24 @@ impl Job {
             relation_sweep.processor_seconds,
         );
         Ok(())
+    }
+
+    /// The reports of all sectors, in a file.
+    fn sectors(
+        &self,
+        name: &str,
+        sweep: &SweepResult,
+        relations: &SweepResult,
+    ) -> Result<(), String> {
+        let report = serde_json::json!({
+            "sweep": sweep.sectors,
+            "relations": relations.sectors,
+        });
+        std::fs::write(
+            self.args.out.join(format!("sectors_{name}.json")),
+            serde_json::to_vec(&report).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())
     }
 
     fn function(&self) -> Result<SweepFunction, String> {
@@ -566,8 +626,8 @@ impl Job {
         }
         let terminals = self.basis()?.terminals().len();
         let options = UnivariateOptions {
-            bunch: 1,
-            parallel_bunches: self.args.workers,
+            bunch: self.args.workers,
+            parallel_bunches: 1,
             max_primes: self.args.max_primes,
             verify_points: self.args.verify_points,
             primes,
@@ -659,8 +719,13 @@ fn run() -> Result<(), String> {
             "learn" | "value" => {
                 let cache =
                     Arc::new(SweepCache::new(&job.family, job.cache()).map_err(|e| e.to_string())?);
-                for &d in &job.args.d {
-                    job.single(d, job.args.mode == "learn", &cache)?;
+                let learn = job.args.mode == "learn";
+                if job.args.basis.is_some() {
+                    job.values(learn, &cache)?;
+                } else {
+                    for &d in &job.args.d {
+                        job.single(d, learn, &cache)?;
+                    }
                 }
                 println!(
                     "fields {:?}, cpu {:.1} s",

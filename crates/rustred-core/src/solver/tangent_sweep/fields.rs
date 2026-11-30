@@ -314,6 +314,13 @@ impl TangentFields {
             .map_err(|error| input(format!("stored fields: {error}")))
     }
 
+    /// The number of fields in a file, without checking them.
+    pub(super) fn stored_count(bytes: &[u8]) -> Option<usize> {
+        let (stored, _): (StoredFields, usize) =
+            bincode::serde::decode_from_slice(bytes, bincode::config::standard()).ok()?;
+        (stored.version == TANGENT_FIELDS_VERSION).then_some(stored.components.len())
+    }
+
     /// Read fields that [`Self::to_bytes`] wrote for the same sector, prime and
     /// degree: every field is applied to every line again, so a file of another
     /// family, sector or point is refused.

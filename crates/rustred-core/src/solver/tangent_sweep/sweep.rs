@@ -17,7 +17,7 @@
 //! terminals) eliminate them in [`SweepResult::eliminate`].
 
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,13 +31,12 @@ use crate::family::IntegralFamily;
 
 use super::super::SolverError;
 use super::boxes::{BoxRules, MAX_POWER, SectorBox};
-use super::cache::{SweepCache, SweepCacheOptions, TableKey, write_atomic};
+use super::cache::{SectorTables, SweepCache, SweepCacheOptions, TableKey, write_atomic};
 use super::certificate::{CertificateContext, CertificateOptions};
 use super::fields::TangentFields;
-use super::flat::{SweepShape, add_array};
+use super::flat::{Layout, SweepShape, add_array};
 use super::local::{FlatReduction, LearnOptions, LearnedSector, SectorReduction, WeightedIntegral};
 use super::point::{Fe, SweepPoint};
-use super::rows::IsZero;
 
 /// Version of the sweep's files (checkpoints, structure names).
 pub const SWEEP_VERSION: u32 = 2;
@@ -46,6 +45,9 @@ pub const SWEEP_VERSION: u32 = 2;
 /// master; a free column of a higher degree within the demanded degrees means
 /// that the box is too small.
 const MAX_MASTER_RANK: usize = 2;
+
+/// Degrees of the fields, tried in this order.
+pub(super) const FIELD_DEGREES: std::ops::RangeInclusive<usize> = 2..=3;
 
 /// Enlargements of a box that stays open.
 const MAX_EXTRA_MARGIN: usize = 3;
@@ -410,6 +412,9 @@ struct Checkpoint {
 /// sector's layout.
 type Pending = HashMap<u64, Vec<Vec<Fe>>>;
 
+/// The number of a point and its demand on a sector, per right-hand side.
+type PointDemand = (usize, Vec<Vec<Fe>>);
+
 const SHARDS: usize = 64;
 
 /// Reduce the right-hand sides to terminals.
@@ -419,445 +424,829 @@ pub fn sweep(
     demands: &[Demand],
     options: &SweepOptions,
 ) -> Result<SweepResult, SolverError> {
-    let started = Instant::now();
-    let input = |message: String| SolverError::InvalidInput(message);
-    let slots = family.denominator_count();
-    let everywhere = options.nulls.everywhere && options.nulls.count > 0;
-    if demands.is_empty() && !everywhere {
-        return Err(input("a sweep needs a demand".into()));
+    let mut results = sweep_points(
+        family,
+        std::slice::from_ref(point),
+        &[demands.to_vec()],
+        options,
+    )?;
+    results
+        .pop()
+        .unwrap_or_else(|| Err(internal("no result of a sweep")))
+}
+
+/// Sweeps at several points of one prime side by side, with their own demands:
+/// the fields and the rows of a sector are made once for all points and
+/// dropped after the sector, so the memory does not grow with the number of
+/// sectors. A point that fails (a replay that is refused) does not stop the
+/// others. Checkpoints are of a single point.
+pub fn sweep_points(
+    family: &IntegralFamily,
+    points: &[SweepPoint],
+    demands: &[Vec<Demand>],
+    options: &SweepOptions,
+) -> Result<Vec<Result<SweepResult, SolverError>>, SolverError> {
+    let input = |message: &str| SolverError::InvalidInput(message.into());
+    if points.len() != demands.len() {
+        return Err(input("every point of a sweep needs its demands"));
     }
-    if !options.cut.is_empty() && options.certificate.is_some() {
-        return Err(input(
-            "a sweep with a cut has no certificate: the integrand identity needs every term".into(),
-        ));
+    if points
+        .iter()
+        .any(|point| point.prime() != points[0].prime())
+    {
+        return Err(input("the points of a sweep have different primes"));
     }
-    if let Some(dir) = &options.checkpoints {
-        std::fs::create_dir_all(dir).map_err(|e| input(format!("checkpoint directory: {e}")))?;
+    if points.len() > 1 && options.checkpoints.is_some() {
+        return Err(input("a checkpoint is of a single point"));
     }
-    let mut top_mask = 0u64;
-    for &line in &options.top {
-        if line >= slots || top_mask >> line & 1 == 1 {
-            return Err(input("the top lines are not distinct slots".into()));
-        }
-        top_mask |= 1 << line;
-    }
-    let mut cut_mask = 0u64;
-    for &line in &options.cut {
-        if line >= slots || top_mask >> line & 1 == 0 {
-            return Err(input("a cut line is not a line of the top sector".into()));
-        }
-        cut_mask |= 1 << line;
-    }
-    let cache = match &options.cache {
-        Some(cache) => cache.clone(),
-        None => Arc::new(SweepCache::new(family, SweepCacheOptions::default())?),
-    };
-    // Sectors whose integrals are zero: scaleless, or without a cut line.
-    let vanishes = |mask: u64| -> Result<bool, SolverError> {
-        Ok(mask & cut_mask != cut_mask || cache.is_zero(mask)?)
-    };
-    let rhs = demands.len() + options.nulls.count;
-    let family_key = match &options.checkpoints {
-        Some(_) => family_fingerprint(family, point)?,
-        None => 0,
-    };
-    let prime = point.prime();
-    let request = (
-        point.arith().to_u64(point.dimension()),
-        demands
-            .iter()
-            .map(|demand| {
-                let sum = demand.iter().fold(0u64, |sum, (integral, coefficient)| {
-                    let mut own = *coefficient;
-                    for (slot, &power) in integral.iter().enumerate() {
-                        own = own
-                            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                            .wrapping_add((power as u64).rotate_left(slot as u32));
-                    }
-                    sum.wrapping_add(own)
-                });
-                (demand.len() as u64, sum)
-            })
-            .collect::<Vec<_>>(),
-    );
-    // The largest powers of the sweep.
-    let mut largest = vec![1i16; slots];
-    for (integral, _) in demands.iter().flatten() {
-        if integral.len() != slots {
-            return Err(input(format!(
-                "a demand integral has {} powers, not {slots}",
-                integral.len()
-            )));
-        }
-        for (entry, &power) in largest.iter_mut().zip(integral) {
-            *entry = (*entry).max(power);
-        }
-    }
-    if everywhere {
-        for &(line, power) in &options.nulls.dots {
-            let entry = largest
-                .get_mut(line)
-                .ok_or_else(|| input("a dotted line of the null rows is no slot".into()))?;
-            *entry = (*entry).max(power as i16);
-        }
-    }
-    // The boxes of a sector reach further than its demand, so its relations may
-    // hand down larger powers.
-    let top_lines = top_mask.count_ones() as usize;
-    let mut margins = vec![0i16; top_lines + 1];
-    for lines in (0..top_lines).rev() {
-        margins[lines] = margins[lines + 1] + options.rules.dot_margin(lines + 1) as i16;
-    }
-    let shape = cache.shape(slots, &largest, &margins)?;
-    // Distribute the demand over its sectors.
-    let mut pending: Pending = HashMap::new();
-    let mut dropped = 0u64;
-    let mut terminals: Vec<Terminals> = vec![Terminals::new(); rhs];
-    let mut reports: Vec<SectorReport> = Vec::new();
-    let mut start = top_mask.count_ones() as usize;
-    let base = demands.len();
-    let context = options
-        .certificate
-        .as_ref()
-        .map(|certificate| CertificateContext::new(family, point, certificate))
-        .transpose()?;
-    let checks = context.as_ref().map_or(0, CertificateContext::points);
-    let zero = point.arith().zero();
-    // Per right-hand side (the nulls excluded) and point of the certificate.
-    let mut divergence_sum = vec![vec![zero; checks]; base];
-    let mut dropped_sum = vec![vec![zero; checks]; base];
-    let resumed = match &options.checkpoints {
-        Some(dir) => read_checkpoint(
-            dir,
-            &CheckpointKey {
-                prime,
-                request: &request,
-                family: family_key,
-                top: top_mask,
-                cut: cut_mask,
-                options,
-            },
-        )?,
-        None => None,
-    };
-    if let Some(checkpoint) = resumed {
-        start = checkpoint.next_lines as usize;
-        dropped = checkpoint.dropped;
-        if checks > 0 {
-            for (index, (d, e)) in checkpoint
-                .divergence
-                .iter()
-                .zip(&checkpoint.dropped_sum)
-                .enumerate()
-            {
-                for (slot, value) in d.iter().enumerate().take(checks) {
-                    divergence_sum[index][slot] = point.arith().from_u64(*value);
-                }
-                for (slot, value) in e.iter().enumerate().take(checks) {
-                    dropped_sum[index][slot] = point.arith().from_u64(*value);
-                }
-            }
-        }
-        reports = checkpoint.sectors;
-        for (index, list) in checkpoint.terminals.into_iter().enumerate() {
-            terminals[index] = list.into_iter().collect();
-        }
-        for (mask, index, integral, value) in checkpoint.pending {
-            place(
-                point,
-                &shape,
-                pending.entry(mask).or_insert_with(|| vec![Vec::new(); rhs]),
-                mask,
-                index as usize,
-                &integral,
-                value,
-            )?;
-        }
-    } else {
-        for (index, demand) in demands.iter().enumerate() {
-            for (integral, coefficient) in demand {
-                match sector_mask(integral, top_mask)? {
-                    Some(mask) if vanishes(mask)? => {
-                        dropped += 1;
-                        if let Some(context) = &context {
-                            add_integrand(
-                                point,
-                                context,
-                                &mut dropped_sum[index],
-                                integral,
-                                *coefficient,
-                            )?;
-                        }
-                    }
-                    Some(mask) => place(
-                        point,
-                        &shape,
-                        pending.entry(mask).or_insert_with(|| vec![Vec::new(); rhs]),
-                        mask,
-                        index,
-                        integral,
-                        *coefficient % prime,
-                    )?,
-                    None => return Err(input("a demand integral has no line".into())),
-                }
-            }
-        }
-    }
+    let shared = Shared::new(family, options)?;
+    let mut runs: Vec<Run<'_>> = points
+        .iter()
+        .zip(demands)
+        .map(|(point, demands)| Run::start(&shared, point, demands))
+        .collect::<Result<_, _>>()?;
     let pool = match options.workers {
         0 => None,
         workers => Some(
             rayon::ThreadPoolBuilder::new()
                 .num_threads(workers)
                 .build()
-                .map_err(|error| input(format!("thread pool: {error}")))?,
+                .map_err(|error| input(&format!("thread pool: {error}")))?,
         ),
     };
-    // With null rows everywhere: every sector of the lattice.
-    let lattice = if everywhere {
-        sectors(options, &cache)?
-    } else {
-        Vec::new()
-    };
-    let cpu = AtomicU64::new(0);
-    let dropped_count = AtomicUsize::new(0);
-    for lines in (options.min_lines..=start).rev() {
-        let mut masks: Vec<u64> = pending
+    let top = runs.iter().map(|run| run.start).max().unwrap_or(0);
+    for lines in (options.min_lines..=top).rev() {
+        let mut work: BTreeMap<u64, Vec<PointDemand>> = BTreeMap::new();
+        for (index, run) in runs.iter_mut().enumerate() {
+            for (mask, demand) in run.take_level(&shared, lines) {
+                work.entry(mask).or_default().push((index, demand));
+            }
+        }
+        if work.is_empty() {
+            continue;
+        }
+        let work: Vec<_> = work.into_iter().collect();
+        let level = || {
+            work.par_iter().for_each(|(mask, list)| {
+                let tables = match Tables::new(&shared, &runs, *mask, list) {
+                    Ok(tables) => tables,
+                    Err(error) => {
+                        for (index, _) in list {
+                            runs[*index].fail(match &error {
+                                SolverError::InvalidInput(message) => {
+                                    SolverError::InvalidInput(message.clone())
+                                }
+                                SolverError::Certification(message) => {
+                                    SolverError::Certification(message.clone())
+                                }
+                                error => SolverError::Certification(error.to_string()),
+                            });
+                        }
+                        return;
+                    }
+                };
+                list.par_iter().zip(&tables.plans).enumerate().for_each(
+                    |(position, ((index, demand), plan))| {
+                        let run = &runs[*index];
+                        if run.has_failed() {
+                            return;
+                        }
+                        let result = run.sector(&shared, &tables, plan, demand, position == 0);
+                        if let Err(error) = result {
+                            run.fail(error);
+                        }
+                    },
+                );
+            });
+        };
+        match &pool {
+            Some(pool) => pool.install(level),
+            None => level(),
+        }
+        for run in &mut runs {
+            if !run.has_failed()
+                && let Err(error) = run.end_level(&shared, lines)
+            {
+                run.fail(error);
+            }
+        }
+    }
+    Ok(runs.into_iter().map(|run| run.finish(&shared)).collect())
+}
+
+/// What all points of a sweep share.
+struct Shared<'a> {
+    family: &'a IntegralFamily,
+    options: &'a SweepOptions,
+    slots: usize,
+    cache: Arc<SweepCache>,
+    top: u64,
+    cut: u64,
+    /// With null rows everywhere: every sector.
+    lattice: Vec<u64>,
+}
+
+impl<'a> Shared<'a> {
+    fn new(family: &'a IntegralFamily, options: &'a SweepOptions) -> Result<Self, SolverError> {
+        let input = |message: String| SolverError::InvalidInput(message);
+        let slots = family.denominator_count();
+        if !options.cut.is_empty() && options.certificate.is_some() {
+            return Err(input(
+                "a sweep with a cut has no certificate: the integrand identity needs every term"
+                    .into(),
+            ));
+        }
+        if let Some(dir) = &options.checkpoints {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| input(format!("checkpoint directory: {e}")))?;
+        }
+        let mut top = 0u64;
+        for &line in &options.top {
+            if line >= slots || top >> line & 1 == 1 {
+                return Err(input("the top lines are not distinct slots".into()));
+            }
+            top |= 1 << line;
+        }
+        let mut cut = 0u64;
+        for &line in &options.cut {
+            if line >= slots || top >> line & 1 == 0 {
+                return Err(input("a cut line is not a line of the top sector".into()));
+            }
+            cut |= 1 << line;
+        }
+        let cache = match &options.cache {
+            Some(cache) => cache.clone(),
+            None => Arc::new(SweepCache::new(family, SweepCacheOptions::default())?),
+        };
+        let lattice = if options.nulls.everywhere && options.nulls.count > 0 {
+            sectors(options, &cache)?
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            family,
+            options,
+            slots,
+            cache,
+            top,
+            cut,
+            lattice,
+        })
+    }
+
+    /// Whether the integrals of a sector are zero: scaleless, or without a cut
+    /// line.
+    fn vanishes(&self, mask: u64) -> Result<bool, SolverError> {
+        Ok(mask & self.cut != self.cut || self.cache.is_zero(mask)?)
+    }
+}
+
+/// What one sector needs, shared by the points of a sweep: made before the
+/// points run in parallel, dropped after the sector.
+struct Tables {
+    mask: u64,
+    lines: Vec<usize>,
+    fields: Arc<TangentFields>,
+    /// Per point of the sector.
+    plans: Vec<SectorPlan>,
+    field_seconds: f64,
+    table_seconds: f64,
+}
+
+/// The box of a sector for one demand.
+struct SectorPlan {
+    layout: Arc<Layout>,
+    /// Demanded degree and largest powers (per slot), the null rows included.
+    rank: usize,
+    maxima: Vec<i16>,
+    /// Largest degree of the seeds of null rows.
+    seeds: Option<usize>,
+    dotted: Vec<(usize, usize)>,
+    /// Degree of the box that a fresh run starts from.
+    wanted: usize,
+    tables: Arc<SectorTables>,
+}
+
+impl Tables {
+    fn new(
+        shared: &Shared<'_>,
+        runs: &[Run<'_>],
+        mask: u64,
+        list: &[PointDemand],
+    ) -> Result<Self, SolverError> {
+        let lines: Vec<usize> = (0..shared.slots)
+            .filter(|slot| mask >> slot & 1 == 1)
+            .collect();
+        let started = Instant::now();
+        let point = runs[list[0].0].point;
+        let fields = fields_of(&shared.cache, shared.family, point, &lines)?;
+        let field_seconds = started.elapsed().as_secs_f64();
+        let started = Instant::now();
+        let mut known: HashMap<TableKey, Arc<SectorTables>> = HashMap::new();
+        let plans = list
+            .iter()
+            .map(|(index, demand)| {
+                runs[*index].plan(shared, mask, &lines, &fields, demand, &mut known)
+            })
+            .collect::<Result<_, _>>()?;
+        Ok(Self {
+            mask,
+            lines,
+            fields,
+            plans,
+            field_seconds,
+            table_seconds: started.elapsed().as_secs_f64(),
+        })
+    }
+}
+
+/// What the sectors of one level add up, for one point.
+struct Level {
+    shards: Vec<Mutex<Pending>>,
+    out: Mutex<Vec<(Vec<Terminals>, SectorReport)>>,
+    divergence: Mutex<Vec<Vec<Fe>>>,
+    dropped: Mutex<Vec<Vec<Fe>>>,
+    count: AtomicUsize,
+}
+
+/// The sweep at one point.
+struct Run<'a> {
+    point: &'a SweepPoint,
+    demands: &'a [Demand],
+    /// Right-hand sides, the nulls included.
+    rhs: usize,
+    started: Instant,
+    family_key: u64,
+    request: (u64, Vec<(u64, u64)>),
+    shape: Arc<SweepShape>,
+    context: Option<CertificateContext>,
+    checks: usize,
+    /// Most lines of a sector that is left.
+    start: usize,
+    pending: Pending,
+    dropped: u64,
+    terminals: Vec<Terminals>,
+    reports: Vec<SectorReport>,
+    /// Per right-hand side (the nulls excluded) and point of the certificate.
+    divergence_sum: Vec<Vec<Fe>>,
+    dropped_sum: Vec<Vec<Fe>>,
+    level: Level,
+    cpu: AtomicU64,
+    failed: Mutex<Option<SolverError>>,
+}
+
+impl<'a> Run<'a> {
+    fn start(
+        shared: &Shared<'_>,
+        point: &'a SweepPoint,
+        demands: &'a [Demand],
+    ) -> Result<Self, SolverError> {
+        let started = Instant::now();
+        let options = shared.options;
+        let input = |message: String| SolverError::InvalidInput(message);
+        let slots = shared.slots;
+        let everywhere = !shared.lattice.is_empty();
+        if demands.is_empty() && !everywhere {
+            return Err(input("a sweep needs a demand".into()));
+        }
+        let rhs = demands.len() + options.nulls.count;
+        let family_key = match &options.checkpoints {
+            Some(_) => family_fingerprint(shared.family, point)?,
+            None => 0,
+        };
+        let prime = point.prime();
+        let request = (
+            point.arith().to_u64(point.dimension()),
+            demands
+                .iter()
+                .map(|demand| {
+                    let sum = demand.iter().fold(0u64, |sum, (integral, coefficient)| {
+                        let mut own = *coefficient;
+                        for (slot, &power) in integral.iter().enumerate() {
+                            own = own
+                                .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                                .wrapping_add((power as u64).rotate_left(slot as u32));
+                        }
+                        sum.wrapping_add(own)
+                    });
+                    (demand.len() as u64, sum)
+                })
+                .collect::<Vec<_>>(),
+        );
+        // The largest powers of the sweep.
+        let mut largest = vec![1i16; slots];
+        for (integral, _) in demands.iter().flatten() {
+            if integral.len() != slots {
+                return Err(input(format!(
+                    "a demand integral has {} powers, not {slots}",
+                    integral.len()
+                )));
+            }
+            for (entry, &power) in largest.iter_mut().zip(integral) {
+                *entry = (*entry).max(power);
+            }
+        }
+        if everywhere {
+            for &(line, power) in &options.nulls.dots {
+                let entry = largest
+                    .get_mut(line)
+                    .ok_or_else(|| input("a dotted line of the null rows is no slot".into()))?;
+                *entry = (*entry).max(power as i16);
+            }
+        }
+        // The boxes of a sector reach further than its demand, so its relations
+        // may hand down larger powers.
+        let top_lines = shared.top.count_ones() as usize;
+        let mut margins = vec![0i16; top_lines + 1];
+        for lines in (0..top_lines).rev() {
+            margins[lines] = margins[lines + 1] + options.rules.dot_margin(lines + 1) as i16;
+        }
+        let shape = shared.cache.shape(slots, &largest, &margins)?;
+        let base = demands.len();
+        let context = options
+            .certificate
+            .as_ref()
+            .map(|certificate| CertificateContext::new(shared.family, point, certificate))
+            .transpose()?;
+        let checks = context.as_ref().map_or(0, CertificateContext::points);
+        let zero = point.arith().zero();
+        let resumed = match &options.checkpoints {
+            Some(dir) => read_checkpoint(
+                dir,
+                &CheckpointKey {
+                    prime,
+                    request: &request,
+                    family: family_key,
+                    top: shared.top,
+                    cut: shared.cut,
+                    options,
+                },
+            )?,
+            None => None,
+        };
+        let mut run = Self {
+            point,
+            demands,
+            rhs,
+            started,
+            family_key,
+            request,
+            shape,
+            context,
+            checks,
+            start: top_lines,
+            pending: HashMap::new(),
+            dropped: 0,
+            terminals: vec![Terminals::new(); rhs],
+            reports: Vec::new(),
+            divergence_sum: vec![vec![zero; checks]; base],
+            dropped_sum: vec![vec![zero; checks]; base],
+            level: Level::new(zero, checks, base),
+            cpu: AtomicU64::new(0),
+            failed: Mutex::new(None),
+        };
+        match resumed {
+            Some(checkpoint) => run.resume(checkpoint)?,
+            None => run.distribute(shared)?,
+        }
+        Ok(run)
+    }
+
+    /// The state of a checkpoint.
+    fn resume(&mut self, checkpoint: Checkpoint) -> Result<(), SolverError> {
+        let arith = self.point.arith();
+        self.start = checkpoint.next_lines as usize;
+        self.dropped = checkpoint.dropped;
+        for (own, stored) in [
+            (&mut self.divergence_sum, &checkpoint.divergence),
+            (&mut self.dropped_sum, &checkpoint.dropped_sum),
+        ] {
+            for (row, values) in own.iter_mut().zip(stored) {
+                for (entry, value) in row.iter_mut().zip(values) {
+                    *entry = arith.from_u64(*value);
+                }
+            }
+        }
+        self.reports = checkpoint.sectors;
+        for (index, list) in checkpoint.terminals.into_iter().enumerate() {
+            self.terminals[index] = list.into_iter().collect();
+        }
+        for (mask, index, integral, value) in checkpoint.pending {
+            place(
+                self.point,
+                &self.shape,
+                self.pending
+                    .entry(mask)
+                    .or_insert_with(|| vec![Vec::new(); self.rhs]),
+                mask,
+                index as usize,
+                &integral,
+                value,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Distribute the demand over its sectors.
+    fn distribute(&mut self, shared: &Shared<'_>) -> Result<(), SolverError> {
+        for (index, demand) in self.demands.iter().enumerate() {
+            for (integral, coefficient) in demand {
+                let Some(mask) = sector_mask(integral, shared.top)? else {
+                    return Err(SolverError::InvalidInput(
+                        "a demand integral has no line".into(),
+                    ));
+                };
+                if shared.vanishes(mask)? {
+                    self.dropped += 1;
+                    if let Some(context) = &self.context {
+                        add_integrand(
+                            self.point,
+                            context,
+                            &mut self.dropped_sum[index],
+                            integral,
+                            *coefficient,
+                        )?;
+                    }
+                    continue;
+                }
+                place(
+                    self.point,
+                    &self.shape,
+                    self.pending
+                        .entry(mask)
+                        .or_insert_with(|| vec![Vec::new(); self.rhs]),
+                    mask,
+                    index,
+                    integral,
+                    *coefficient % self.point.prime(),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    fn has_failed(&self) -> bool {
+        self.failed.lock().expect("failure").is_some()
+    }
+
+    /// Keep the first error.
+    fn fail(&self, error: SolverError) {
+        self.failed.lock().expect("failure").get_or_insert(error);
+    }
+
+    /// The sectors of a level with their demands.
+    fn take_level(&mut self, shared: &Shared<'_>, lines: usize) -> Vec<(u64, Vec<Vec<Fe>>)> {
+        if lines > self.start || self.has_failed() {
+            return Vec::new();
+        }
+        let masks: BTreeSet<u64> = self
+            .pending
             .keys()
-            .chain(&lattice)
+            .chain(&shared.lattice)
             .copied()
             .filter(|mask| mask.count_ones() as usize == lines)
             .collect();
-        if masks.is_empty() {
-            continue;
-        }
-        masks.sort_unstable();
-        masks.dedup();
-        let work: Vec<(u64, Vec<Vec<Fe>>)> = masks
-            .iter()
+        masks
+            .into_iter()
             .map(|mask| {
-                let mut demand = pending.remove(mask).unwrap_or_default();
-                demand.resize(rhs, Vec::new());
-                (*mask, demand)
+                let mut demand = self.pending.remove(&mask).unwrap_or_default();
+                demand.resize(self.rhs, Vec::new());
+                (mask, demand)
             })
-            .collect();
-        let shards: Vec<Mutex<Pending>> = (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect();
-        let out: Mutex<Vec<(Vec<Terminals>, SectorReport)>> = Mutex::new(Vec::new());
-        let level_divergence = Mutex::new(vec![vec![zero; checks]; base]);
-        let level_dropped = Mutex::new(vec![vec![zero; checks]; base]);
-        let level = || {
-            work.par_iter()
-                .try_for_each(|(mask, demand)| -> Result<(), SolverError> {
-                    let mut sector = process(
-                        family,
-                        point,
-                        options,
-                        &cache,
-                        &shape,
-                        &vanishes,
-                        context.as_ref(),
-                        *mask,
-                        demand,
-                        base,
-                    )?;
-                    let mut own_divergence = vec![vec![zero; checks]; base];
-                    for (index, totals) in sector.divergence.iter().enumerate().take(base) {
-                        for (slot, value) in totals.iter().enumerate() {
-                            own_divergence[index][slot] = *value;
-                        }
+            .collect()
+    }
+
+    /// The box of a sector and the rows on it.
+    fn plan(
+        &self,
+        shared: &Shared<'_>,
+        mask: u64,
+        lines: &[usize],
+        fields: &TangentFields,
+        demand: &[Vec<Fe>],
+        known: &mut HashMap<TableKey, Arc<SectorTables>>,
+    ) -> Result<SectorPlan, SolverError> {
+        let options = shared.options;
+        let arith = self.point.arith();
+        let degree = fields.degree();
+        // Demanded degree and powers.
+        let mut rank = 0usize;
+        let mut maxima = vec![0i16; shared.slots];
+        let layout = self.shape.layout(mask)?;
+        for array in demand {
+            for degree in 0..layout.degrees(array.len()) {
+                for (state, powers) in layout.states.iter().enumerate() {
+                    let piece = &array[layout.piece(degree, state)];
+                    if piece.iter().all(|&value| arith.is_zero(value)) {
+                        continue;
                     }
-                    let mut own_dropped = vec![vec![zero; checks]; base];
-                    let shard = |child: u64| {
-                        shards[(child as usize).wrapping_mul(0x9E37_79B9) % SHARDS]
-                            .lock()
-                            .expect("push shard")
-                    };
-                    for (index, integral, value) in &sector.extra {
-                        let Some(child) = sector_mask(integral, top_mask)? else {
-                            return Err(internal("a relation has an integral without lines"));
-                        };
-                        if vanishes(child)? {
-                            continue;
-                        }
-                        place(
-                            point,
-                            &shape,
-                            shard(child)
-                                .entry(child)
-                                .or_insert_with(|| vec![Vec::new(); rhs]),
-                            child,
-                            *index,
-                            integral,
-                            *value,
-                        )?;
+                    rank = rank.max(degree);
+                    for (&line, &power) in layout.dotted.iter().zip(powers) {
+                        maxima[line] = maxima[line].max(i16::from(power));
                     }
-                    if let Some(fault) = options.fault {
-                        put_fault(point, fault, &mut sector.reductions);
-                    }
-                    for (index, reduction) in sector.reductions.iter_mut().enumerate() {
-                        for (layout, array) in std::mem::take(&mut reduction.children) {
-                            let child = layout.mask;
-                            if vanishes(child)? {
-                                let mut failed = None;
-                                let mut count = 0;
-                                layout.visit(point.arith(), &array, |powers, value| {
-                                    count += 1;
-                                    if index < base
-                                        && let Some(context) = &context
-                                    {
-                                        let integral: Vec<i16> =
-                                            powers[..slots].iter().map(|&p| i16::from(p)).collect();
-                                        let sums = &mut own_dropped[index];
-                                        let value = point.arith().to_u64(value);
-                                        if let Err(error) =
-                                            add_integrand(point, context, sums, &integral, value)
-                                        {
-                                            failed = Some(error);
-                                        }
-                                    }
-                                });
-                                if let Some(error) = failed {
-                                    return Err(error);
-                                }
-                                dropped_count.fetch_add(count, Ordering::Relaxed);
-                                continue;
-                            }
-                            let mut map = shard(child);
-                            let target = map.entry(child).or_insert_with(|| vec![Vec::new(); rhs]);
-                            if target[index].is_empty() {
-                                target[index] = array;
-                            } else {
-                                add_array(point.arith(), &mut target[index], &array);
-                            }
-                        }
-                    }
-                    cpu.fetch_add((sector.processor * 1e3) as u64, Ordering::Relaxed);
-                    add_sums(point, &level_divergence, &own_divergence);
-                    add_sums(point, &level_dropped, &own_dropped);
-                    let mut own = vec![Terminals::new(); rhs];
-                    for (index, reduction) in sector.reductions.iter_mut().enumerate() {
-                        own[index] = std::mem::take(&mut reduction.masters).into_iter().collect();
-                    }
-                    out.lock().expect("output").push((own, sector.report));
-                    Ok(())
-                })
-        };
-        match &pool {
-            Some(pool) => pool.install(level)?,
-            None => level()?,
+                }
+            }
         }
-        for shard in shards {
+        // Null rows: the largest degree of their seeds. They enlarge the box
+        // only when they are wanted in every sector.
+        let nulls = &options.nulls;
+        let seeds = match (nulls.count, nulls.everywhere) {
+            (0, _) => None,
+            (_, true) => {
+                rank = rank.max(nulls.seed_degree + degree);
+                for &(line, power) in &nulls.dots {
+                    if mask >> line & 1 == 1 {
+                        maxima[line] = maxima[line].max(power as i16);
+                    }
+                }
+                Some(nulls.seed_degree)
+            }
+            (_, false) => rank
+                .checked_sub(degree)
+                .map(|limit| limit.min(nulls.seed_degree)),
+        };
+        let dot_margin = options.rules.dot_margin(lines.len()) as i16;
+        let dotted: Vec<(usize, usize)> = lines
+            .iter()
+            .filter(|&&line| maxima[line] > 1)
+            .map(|&line| (line, (maxima[line] + dot_margin) as usize))
+            .collect();
+        let margin = options.rules.rank_margin(lines.len());
+        let wanted = (rank + margin).max(degree);
+        // Without a certificate, terms in vanishing sectors are not even made.
+        let key = TableKey {
+            prime: self.point.prime(),
+            mask,
+            dotted: dotted.clone(),
+            cut: options.cut.clone(),
+            filtered: self.context.is_none(),
+            bounds: self.shape.bounds(),
+        };
+        let tables = match known.get(&key) {
+            Some(tables) => tables.clone(),
+            None => {
+                let bx = SectorBox::new(shared.slots, lines, &dotted, degree, None)?;
+                let tables = shared.cache.tables(
+                    key.clone(),
+                    self.point,
+                    fields,
+                    &bx,
+                    &self.shape,
+                    &|mask| shared.vanishes(mask),
+                )?;
+                known.insert(key, tables.clone());
+                tables
+            }
+        };
+        Ok(SectorPlan {
+            layout,
+            rank,
+            maxima,
+            seeds,
+            dotted,
+            wanted,
+            tables,
+        })
+    }
+
+    /// Reduce the demand of one sector and hand its pinched terms down.
+    /// `first`: the point whose report gets the shared seconds.
+    fn sector(
+        &self,
+        shared: &Shared<'_>,
+        tables: &Tables,
+        plan: &SectorPlan,
+        demand: &[Vec<Fe>],
+        first: bool,
+    ) -> Result<(), SolverError> {
+        let (point, rhs, base, checks) = (self.point, self.rhs, self.demands.len(), self.checks);
+        let zero = point.arith().zero();
+        let mut sector = process(shared, self, tables, plan, demand)?;
+        if first {
+            sector.report.field_seconds = tables.field_seconds;
+            sector.report.table_seconds = tables.table_seconds;
+            sector.processor += tables.field_seconds + tables.table_seconds;
+        }
+        let mut own_divergence = vec![vec![zero; checks]; base];
+        for (own, totals) in own_divergence.iter_mut().zip(&sector.divergence) {
+            for (entry, value) in own.iter_mut().zip(totals) {
+                *entry = *value;
+            }
+        }
+        let mut own_dropped = vec![vec![zero; checks]; base];
+        let shard = |child: u64| {
+            self.level.shards[(child as usize).wrapping_mul(0x9E37_79B9) % SHARDS]
+                .lock()
+                .expect("push shard")
+        };
+        for (index, integral, value) in &sector.extra {
+            let Some(child) = sector_mask(integral, shared.top)? else {
+                return Err(internal("a relation has an integral without lines"));
+            };
+            if shared.vanishes(child)? {
+                continue;
+            }
+            place(
+                point,
+                &self.shape,
+                shard(child)
+                    .entry(child)
+                    .or_insert_with(|| vec![Vec::new(); rhs]),
+                child,
+                *index,
+                integral,
+                *value,
+            )?;
+        }
+        if let Some(fault) = shared.options.fault {
+            put_fault(point, fault, &mut sector.reductions);
+        }
+        for (index, reduction) in sector.reductions.iter_mut().enumerate() {
+            for (layout, array) in std::mem::take(&mut reduction.children) {
+                let child = layout.mask;
+                if shared.vanishes(child)? {
+                    let mut failed = None;
+                    let mut count = 0;
+                    layout.visit(point.arith(), &array, |powers, value| {
+                        count += 1;
+                        if index < base
+                            && let Some(context) = &self.context
+                        {
+                            let integral: Vec<i16> = powers[..shared.slots]
+                                .iter()
+                                .map(|&p| i16::from(p))
+                                .collect();
+                            let sums = &mut own_dropped[index];
+                            let value = point.arith().to_u64(value);
+                            if let Err(error) =
+                                add_integrand(point, context, sums, &integral, value)
+                            {
+                                failed = Some(error);
+                            }
+                        }
+                    });
+                    if let Some(error) = failed {
+                        return Err(error);
+                    }
+                    self.level.count.fetch_add(count, Ordering::Relaxed);
+                    continue;
+                }
+                let mut map = shard(child);
+                let target = map.entry(child).or_insert_with(|| vec![Vec::new(); rhs]);
+                if target[index].is_empty() {
+                    target[index] = array;
+                } else {
+                    add_array(point.arith(), &mut target[index], &array);
+                }
+            }
+        }
+        self.cpu
+            .fetch_add((sector.processor * 1e3) as u64, Ordering::Relaxed);
+        add_sums(point, &self.level.divergence, &own_divergence);
+        add_sums(point, &self.level.dropped, &own_dropped);
+        let mut own = vec![Terminals::new(); rhs];
+        for (terminals, reduction) in own.iter_mut().zip(&mut sector.reductions) {
+            *terminals = std::mem::take(&mut reduction.masters).into_iter().collect();
+        }
+        self.level
+            .out
+            .lock()
+            .expect("output")
+            .push((own, sector.report));
+        Ok(())
+    }
+
+    /// Add up what the sectors of a level gave.
+    fn end_level(&mut self, shared: &Shared<'_>, lines: usize) -> Result<(), SolverError> {
+        if lines > self.start {
+            return Ok(());
+        }
+        let arith = self.point.arith();
+        let prime = self.point.prime();
+        let empty = Level::new(arith.zero(), self.checks, self.demands.len());
+        let level = std::mem::replace(&mut self.level, empty);
+        for shard in level.shards {
             for (mask, arrays) in shard.into_inner().expect("push shard") {
-                let target = pending.entry(mask).or_insert_with(|| vec![Vec::new(); rhs]);
+                let target = self
+                    .pending
+                    .entry(mask)
+                    .or_insert_with(|| vec![Vec::new(); self.rhs]);
                 for (own, array) in target.iter_mut().zip(arrays) {
                     if own.is_empty() {
                         *own = array;
                     } else {
-                        add_array(point.arith(), own, &array);
+                        add_array(arith, own, &array);
                     }
                 }
             }
         }
-        dropped += dropped_count.swap(0, Ordering::Relaxed) as u64;
-        for (index, (d, e)) in level_divergence
-            .into_inner()
-            .expect("divergence")
-            .into_iter()
-            .zip(level_dropped.into_inner().expect("dropped"))
-            .enumerate()
-        {
-            for slot in 0..checks {
-                divergence_sum[index][slot] =
-                    point.arith().add(divergence_sum[index][slot], d[slot]);
-                dropped_sum[index][slot] = point.arith().add(dropped_sum[index][slot], e[slot]);
-            }
-        }
-        let mut out = out.into_inner().expect("output");
-        out.sort_by(|(_, a), (_, b)| a.lines.cmp(&b.lines));
-        for (own, report) in out {
-            for (index, map) in own.into_iter().enumerate() {
-                for (integral, value) in map {
-                    let entry = terminals[index].entry(integral).or_insert(0);
-                    *entry = (*entry + value) % prime;
+        self.dropped += level.count.load(Ordering::Relaxed) as u64;
+        for (sums, own) in [
+            (&mut self.divergence_sum, level.divergence),
+            (&mut self.dropped_sum, level.dropped),
+        ] {
+            for (row, values) in sums.iter_mut().zip(own.into_inner().expect("sums")) {
+                for (entry, value) in row.iter_mut().zip(values) {
+                    *entry = arith.add(*entry, value);
                 }
             }
-            reports.push(report);
         }
-        for map in &mut terminals {
+        let mut out = level.out.into_inner().expect("output");
+        out.sort_by(|(_, a), (_, b)| a.lines.cmp(&b.lines));
+        for (own, report) in out {
+            for (terminals, map) in self.terminals.iter_mut().zip(own) {
+                for (integral, value) in map {
+                    let entry = terminals.entry(integral).or_insert(0);
+                    *entry = ((u128::from(*entry) + u128::from(value)) % u128::from(prime)) as u64;
+                }
+            }
+            self.reports.push(report);
+        }
+        for map in &mut self.terminals {
             map.retain(|_, value| *value != 0);
         }
         if std::env::var_os("RUSTRED_SWEEP_PROGRESS").is_some() {
-            let count = reports.iter().filter(|r| r.lines.len() == lines).count();
-            let slowest = reports
-                .iter()
-                .filter(|r| r.lines.len() == lines)
-                .map(|r| r.solve_seconds)
-                .fold(0.0, f64::max);
+            let here = || self.reports.iter().filter(|r| r.lines.len() == lines);
+            let slowest = here().map(|r| r.solve_seconds).fold(0.0, f64::max);
             eprintln!(
-                "[sweep] {lines} lines: {count} sectors done, {:.0} s, slowest solve {slowest:.1} s, {} terminals, {dropped} dropped",
-                started.elapsed().as_secs_f64(),
-                terminals.first().map_or(0, BTreeMap::len)
+                "[sweep] {lines} lines: {} sectors done, {:.0} s, slowest solve {slowest:.1} s, {} terminals, {} dropped",
+                here().count(),
+                self.started.elapsed().as_secs_f64(),
+                self.terminals.first().map_or(0, BTreeMap::len),
+                self.dropped
             );
         }
-        if let Some(dir) = &options.checkpoints {
-            let mut list = Vec::new();
-            for (&mask, arrays) in &pending {
-                let layout = shape.layout(mask)?;
-                for (index, array) in arrays.iter().enumerate() {
-                    for (integral, value) in layout.list(&shape, point.arith(), array) {
-                        list.push((mask, index as u32, integral, value));
-                    }
-                }
-            }
-            write_checkpoint(
-                dir,
-                &Checkpoint {
-                    version: SWEEP_VERSION,
-                    prime,
-                    dimension: request.0,
-                    family: family_key,
-                    top: top_mask,
-                    cut: cut_mask,
-                    rules: options.rules.clone(),
-                    nulls: options.nulls.clone(),
-                    certificate: certificate_key(options),
-                    request: request.1.clone(),
-                    next_lines: (lines - 1) as u32,
-                    pending: list,
-                    terminals: terminals
-                        .iter()
-                        .map(|map| map.iter().map(|(k, v)| (k.clone(), *v)).collect())
-                        .collect(),
-                    sectors: reports.clone(),
-                    dropped,
-                    divergence: to_u64(point, &divergence_sum),
-                    dropped_sum: to_u64(point, &dropped_sum),
-                },
-            )?;
+        match &shared.options.checkpoints {
+            Some(dir) => self.checkpoint(shared, dir, lines),
+            None => Ok(()),
         }
     }
-    if let Some(mask) = pending.keys().next() {
-        return Err(internal(&format!(
-            "a sector with fewer than {} lines (bits {mask:#x}) is not swept",
-            options.min_lines
-        )));
+
+    fn checkpoint(&self, shared: &Shared<'_>, dir: &Path, lines: usize) -> Result<(), SolverError> {
+        let options = shared.options;
+        let mut pending = Vec::new();
+        for (&mask, arrays) in &self.pending {
+            let layout = self.shape.layout(mask)?;
+            for (index, array) in arrays.iter().enumerate() {
+                for (integral, value) in layout.list(&self.shape, self.point.arith(), array) {
+                    pending.push((mask, index as u32, integral, value));
+                }
+            }
+        }
+        write_checkpoint(
+            dir,
+            &Checkpoint {
+                version: SWEEP_VERSION,
+                prime: self.point.prime(),
+                dimension: self.request.0,
+                family: self.family_key,
+                top: shared.top,
+                cut: shared.cut,
+                rules: options.rules.clone(),
+                nulls: options.nulls.clone(),
+                certificate: certificate_key(options),
+                request: self.request.1.clone(),
+                next_lines: (lines - 1) as u32,
+                pending,
+                terminals: self
+                    .terminals
+                    .iter()
+                    .map(|map| map.iter().map(|(k, v)| (k.clone(), *v)).collect())
+                    .collect(),
+                sectors: self.reports.clone(),
+                dropped: self.dropped,
+                divergence: to_u64(self.point, &self.divergence_sum),
+                dropped_sum: to_u64(self.point, &self.dropped_sum),
+            },
+        )
     }
-    let telescoped = match &context {
-        None => false,
-        Some(context) => {
-            for (index, demand) in demands.iter().enumerate() {
-                for slot in 0..checks {
-                    let arith = point.arith();
+
+    /// The result, after the telescoped check.
+    fn finish(self, shared: &Shared<'_>) -> Result<SweepResult, SolverError> {
+        if let Some(error) = self.failed.into_inner().expect("failure") {
+            return Err(error);
+        }
+        if let Some(mask) = self.pending.keys().next() {
+            return Err(internal(&format!(
+                "a sector with fewer than {} lines (bits {mask:#x}) is not swept",
+                shared.options.min_lines
+            )));
+        }
+        if let Some(context) = &self.context {
+            let arith = self.point.arith();
+            for (index, demand) in self.demands.iter().enumerate() {
+                for slot in 0..self.checks {
                     let mut left = arith.zero();
                     for (integral, coefficient) in demand {
-                        let value = context.integrand(point, slot, integral)?;
+                        let value = context.integrand(self.point, slot, integral)?;
                         left = arith.add_mul(left, value, arith.from_u64(*coefficient));
                     }
-                    for (integral, coefficient) in &terminals[index] {
-                        let value = context.integrand(point, slot, integral)?;
+                    for (integral, coefficient) in &self.terminals[index] {
+                        let value = context.integrand(self.point, slot, integral)?;
                         left = arith.sub_mul(left, value, arith.from_u64(*coefficient));
                     }
-                    left = arith.sub(left, dropped_sum[index][slot]);
-                    left = arith.sub(left, divergence_sum[index][slot]);
+                    left = arith.sub(left, self.dropped_sum[index][slot]);
+                    left = arith.sub(left, self.divergence_sum[index][slot]);
                     if !arith.is_zero(left) {
                         return Err(SolverError::Certification(format!(
                             "the telescoped sum of right-hand side {index} does not vanish at random point {slot}: a push was lost, doubled or misrouted, or a terminal is wrong"
@@ -865,17 +1254,28 @@ pub fn sweep(
                     }
                 }
             }
-            true
         }
-    };
-    Ok(SweepResult {
-        terminals,
-        sectors: reports,
-        seconds: started.elapsed().as_secs_f64(),
-        processor_seconds: cpu.load(Ordering::Relaxed) as f64 / 1e3,
-        dropped: dropped as usize,
-        telescoped,
-    })
+        Ok(SweepResult {
+            terminals: self.terminals,
+            sectors: self.reports,
+            seconds: self.started.elapsed().as_secs_f64(),
+            processor_seconds: self.cpu.load(Ordering::Relaxed) as f64 / 1e3,
+            dropped: self.dropped as usize,
+            telescoped: self.context.is_some(),
+        })
+    }
+}
+
+impl Level {
+    fn new(zero: Fe, checks: usize, base: usize) -> Self {
+        Self {
+            shards: (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect(),
+            out: Mutex::new(Vec::new()),
+            divergence: Mutex::new(vec![vec![zero; checks]; base]),
+            dropped: Mutex::new(vec![vec![zero; checks]; base]),
+            count: AtomicUsize::new(0),
+        }
+    }
 }
 
 /// The sectors of a sweep that do not vanish (bits of their lines), from the
@@ -905,7 +1305,7 @@ pub(super) fn fields_of(
     point: &SweepPoint,
     lines: &[usize],
 ) -> Result<Arc<TangentFields>, SolverError> {
-    for degree in 2..=3 {
+    for degree in FIELD_DEGREES {
         let fields = cache.fields(family, point, lines, degree)?;
         if fields.action_rank() > 0 {
             return Ok(fields);
@@ -1032,92 +1432,33 @@ struct SectorOutput {
 }
 
 /// Solve and reduce one sector.
-#[allow(clippy::too_many_arguments)]
 fn process(
-    family: &IntegralFamily,
-    point: &SweepPoint,
-    options: &SweepOptions,
-    cache: &SweepCache,
-    shape: &Arc<SweepShape>,
-    vanishes: IsZero<'_>,
-    context: Option<&CertificateContext>,
-    mask: u64,
+    shared: &Shared<'_>,
+    run: &Run<'_>,
+    common: &Tables,
+    plan: &SectorPlan,
     demand: &[Vec<Fe>],
-    base: usize,
 ) -> Result<SectorOutput, SolverError> {
-    let started = Instant::now();
-    let slots = family.denominator_count();
-    let lines: Vec<usize> = (0..slots).filter(|slot| mask >> slot & 1 == 1).collect();
-    let field_started = Instant::now();
-    let fields = fields_of(cache, family, point, &lines)?;
-    let field_seconds = field_started.elapsed().as_secs_f64();
-    let degree = fields.degree();
-    // Demanded degree and powers.
-    let mut rank = 0usize;
-    let mut maxima = vec![0i16; slots];
+    let (options, cache, slots) = (shared.options, &shared.cache, shared.slots);
+    let (point, shape, context) = (run.point, &run.shape, run.context.as_ref());
+    let (mask, lines, fields) = (common.mask, &common.lines, &common.fields);
+    let SectorPlan {
+        layout,
+        maxima,
+        dotted,
+        tables,
+        rank,
+        seeds,
+        wanted,
+    } = plan;
+    let (rank, seeds, wanted) = (*rank, *seeds, *wanted);
     let arith = point.arith();
-    let layout = shape.layout(mask)?;
-    for array in demand {
-        for degree in 0..layout.degrees(array.len()) {
-            for (state, powers) in layout.states.iter().enumerate() {
-                let piece = &array[layout.piece(degree, state)];
-                if piece.iter().all(|&value| arith.is_zero(value)) {
-                    continue;
-                }
-                rank = rank.max(degree);
-                for (&line, &power) in layout.dotted.iter().zip(powers) {
-                    maxima[line] = maxima[line].max(i16::from(power));
-                }
-            }
-        }
-    }
-    // Null rows: the largest degree of their seeds. They enlarge the box only
-    // when they are wanted in every sector.
+    let base = run.demands.len();
     let nulls = &options.nulls;
-    let seeds = match (nulls.count, nulls.everywhere) {
-        (0, _) => None,
-        (_, true) => {
-            rank = rank.max(nulls.seed_degree + degree);
-            for &(line, power) in &nulls.dots {
-                if mask >> line & 1 == 1 {
-                    maxima[line] = maxima[line].max(power as i16);
-                }
-            }
-            Some(nulls.seed_degree)
-        }
-        (_, false) => rank
-            .checked_sub(degree)
-            .map(|limit| limit.min(nulls.seed_degree)),
-    };
-    let dot_margin = options.rules.dot_margin(lines.len()) as i16;
-    let dotted: Vec<(usize, usize)> = lines
-        .iter()
-        .filter(|&&line| maxima[line] > 1)
-        .map(|&line| (line, (maxima[line] + dot_margin) as usize))
-        .collect();
-    let margin = options.rules.rank_margin(lines.len());
-    let wanted = (rank + margin).max(degree);
-    let boxed = |rank: usize| SectorBox::new(slots, &lines, &dotted, rank, None);
-    // Without a certificate, terms in vanishing sectors are not even made.
-    let table_started = Instant::now();
-    let tables = cache.tables(
-        TableKey {
-            prime: point.prime(),
-            mask,
-            dotted: dotted.clone(),
-            cut: options.cut.clone(),
-            filtered: context.is_none(),
-            bounds: shape.bounds(),
-        },
-        point,
-        &fields,
-        &boxed(degree)?,
-        shape,
-        vanishes,
-    )?;
-    let table_seconds = table_started.elapsed().as_secs_f64();
+    let started = Instant::now();
+    let boxed = |rank: usize| SectorBox::new(slots, lines, dotted, rank, None);
     let solve_started = Instant::now();
-    let name = format!("{}{}", options.class, structure_name(mask, &dotted));
+    let name = format!("{}{}", options.class, structure_name(mask, dotted));
     let mut replayed = false;
     let mut enlarged = 0usize;
     let mut sector = None;
@@ -1141,7 +1482,7 @@ fn process(
         let replay = LearnedSector::replay_with(
             &structure,
             &tables.templates,
-            &fields,
+            fields,
             point,
             &boxed(box_rank)?,
             &learn_options(options),
@@ -1166,7 +1507,7 @@ fn process(
             }
             let learned = LearnedSector::learn_with(
                 &tables.templates,
-                &fields,
+                fields,
                 point,
                 &boxed(full)?,
                 &learn_options(options),
@@ -1196,7 +1537,7 @@ fn process(
             let mut sum: BTreeMap<Vec<i16>, Fe> = BTreeMap::new();
             for _ in 0..nulls.rows {
                 let weight = arith.from_u64(random.random_range(1..point.prime()));
-                for (integral, value) in sector.random_relation(&mut random, seed_degree, &maxima) {
+                for (integral, value) in sector.random_relation(&mut random, seed_degree, maxima) {
                     let entry = sum.entry(integral).or_insert_with(|| arith.zero());
                     *entry = arith.add_mul(*entry, arith.from_u64(value), weight);
                 }
@@ -1222,7 +1563,7 @@ fn process(
     let mut certificate_seconds = 0.0;
     let mut certified = 0;
     for array in &own {
-        reductions.push(sector.reduce_flat(&layout, array, &tables.plan, context.is_some())?);
+        reductions.push(sector.reduce_flat(layout, array, &tables.plan, context.is_some())?);
     }
     let mut divergence = vec![Vec::new(); own.len()];
     if let Some(context) = context {
@@ -1253,7 +1594,7 @@ fn process(
             .map(|(_, list, reduction)| (list.as_slice(), reduction))
             .collect();
         certified = pairs.len();
-        for ((index, _, _), values) in lists.iter().zip(context.check(point, &fields, &pairs)?) {
+        for ((index, _, _), values) in lists.iter().zip(context.check(point, fields, &pairs)?) {
             divergence[*index] = values;
         }
         certificate_seconds = check.elapsed().as_secs_f64();
@@ -1265,7 +1606,7 @@ fn process(
         .collect::<HashSet<_>>()
         .len();
     let report = SectorReport {
-        lines,
+        lines: lines.clone(),
         replayed,
         rank: box_rank,
         states: sector.sector().state_count(),
@@ -1282,8 +1623,8 @@ fn process(
         open,
         front: sector.report().front,
         pinched_terms: reductions.iter().map(|r| r.pinched_terms).sum(),
-        field_seconds,
-        table_seconds,
+        field_seconds: 0.0,
+        table_seconds: 0.0,
         solve_seconds,
         block_seconds: sector.seconds().blocks,
         front_seconds: sector.seconds().fronts,

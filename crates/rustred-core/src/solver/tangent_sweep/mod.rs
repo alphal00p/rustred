@@ -49,9 +49,9 @@ pub use structure::{
 };
 pub use sweep::{
     Demand, Elimination, NullRows, SWEEP_VERSION, SectorReport, SweepFault, SweepOptions,
-    SweepResult, Terminals, sweep,
+    SweepResult, Terminals, sweep, sweep_points,
 };
 pub use value::{
     DemandAt, RelationOptions, SweepFunction, SweepFunctionAtPrime, SweepValue, ValueHook,
-    relations, value,
+    relations, value, value_points,
 };
