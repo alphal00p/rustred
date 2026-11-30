@@ -4,7 +4,7 @@
 //! ```text
 //! tangent_sweep_point --momenta rows.json --d D --prime P --out DIR
 //!     --demand A.bin [--demand B.bin ...] [--nulls N] [--workers N]
-//!     [--structures DIR] [--checkpoint DIR] [--certify N] [--seed N]
+//!     [--structures DIR] [--fields DIR] [--checkpoint DIR] [--certify N] [--seed N]
 //!     [--top 0,1,...,13] [--eliminate K]
 //! ```
 //!
@@ -35,7 +35,10 @@ use std::time::Instant;
 
 use rustred::family::IntegralFamily;
 use rustred::input::{Compiler, Limits, LoweringLimits};
-use rustred::solver::tangent_sweep::{CertificateOptions, Demand, SweepOptions, SweepPoint, sweep};
+use rustred::solver::tangent_sweep::{
+    CertificateOptions, Demand, NullRows, SweepCache, SweepCacheOptions, SweepOptions, SweepPoint,
+    sweep,
+};
 
 struct Args {
     momenta: PathBuf,
@@ -46,6 +49,7 @@ struct Args {
     nulls: usize,
     workers: usize,
     structures: Option<PathBuf>,
+    fields: Option<PathBuf>,
     checkpoint: Option<PathBuf>,
     certify: usize,
     seed: u64,
@@ -63,6 +67,7 @@ fn parse() -> Result<Args, String> {
         nulls: 0,
         workers: 8,
         structures: None,
+        fields: None,
         checkpoint: None,
         certify: 1,
         seed: 7,
@@ -81,6 +86,7 @@ fn parse() -> Result<Args, String> {
             "--nulls" => args.nulls = value()?.parse().map_err(|_| "bad --nulls")?,
             "--workers" => args.workers = value()?.parse().map_err(|_| "bad --workers")?,
             "--structures" => args.structures = Some(value()?.into()),
+            "--fields" => args.fields = Some(value()?.into()),
             "--checkpoint" => args.checkpoint = Some(value()?.into()),
             "--certify" => args.certify = value()?.parse().map_err(|_| "bad --certify")?,
             "--seed" => args.seed = value()?.parse().map_err(|_| "bad --seed")?,
@@ -228,14 +234,27 @@ fn run() -> Result<(), String> {
             .clone()
             .unwrap_or_else(|| (0..slots.min(14)).collect()),
         workers: args.workers,
-        structures: args.structures.clone(),
+        cache: Some(Arc::new(
+            SweepCache::new(
+                &family,
+                SweepCacheOptions {
+                    structures: args.structures.clone(),
+                    fields: args.fields.clone(),
+                    keep_fields: false,
+                },
+            )
+            .map_err(|e| e.to_string())?,
+        )),
         checkpoints: args.checkpoint.clone(),
         certificate: (args.certify > 0).then(|| CertificateOptions {
             points: args.certify,
             ..CertificateOptions::default()
         }),
         seed: args.seed,
-        nulls: args.nulls,
+        nulls: NullRows {
+            count: args.nulls,
+            ..NullRows::default()
+        },
         ..SweepOptions::default()
     };
     let started = Instant::now();

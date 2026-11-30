@@ -5,7 +5,8 @@ that never raise a denominator power. It is meant for the hardest propagator
 integrals, whose ordinary Laporta systems are dominated by integrals with more
 dots than the seeds. The module sits beside `solver::sector_box`. **There is no
 CLI command yet**: the `rustred` program does not know this solver, only the
-library and the example `tangent_sweep_point` use it. It has the field generator, the solve of a single sector, the replay of its
+library and the examples `tangent_sweep_point` and `tangent_sweep_reconstruct`
+use it. It has the field generator, the solve of a single sector, the replay of its
 structure, the certificate of a reduction and the sweep over the sectors of a
 top sector.
 
@@ -95,32 +96,79 @@ cut.
 `sweep` reduces demands (several right-hand sides) down through the sectors of a
 top sector at one value of the dimension and one prime. The demand of a sector is
 the demand of the sectors above it plus the pinched terms of their reductions;
-scaleless sectors are dropped. The box of a sector is the demand's degree plus
-the margin of `BoxRules`, and the dotted lines of the demand. A box that stays
-open at the demanded degrees is enlarged and learned again, up to three times;
-one that is still open then is used, and `SectorReport::open` says so.
-Structures are read from and written to a directory. A stored structure is
-replayed only when its box has the degree that a fresh run would start from
-(demand plus margin) and is not open at the demanded degrees, or is as large as
-a fresh run would make it; otherwise the sector is learned again and the file
-replaced. A checkpoint is written after every line count. It is of exactly one
-sweep: the prime, the dimension, the family (its derivative table at the
-point), the top sector, the box rules, the demands, the number of null
-right-hand sides and the points of the certificate must agree, otherwise the
-sweep stops with an error that names the difference. The local masters of all sectors are the terminals of the sweep; they are
-not independent. The relations among them come from `nulls`: further right-hand
-sides that are zero, random relations of every sector; `SweepResult::eliminate`
-eliminates the dependent terminals with them (its `count` is the number of
-right-hand sides that are not zero; a smaller one takes demands for relations).
-The example `tangent_sweep_point` runs one value. Its exit code is 0 when the
-sweep and all its checks passed and 1 otherwise: a refused input, a file of
-another sweep, or a check that failed; the reason is on the standard error.
+scaleless sectors are dropped, with `cut` also the sectors without a cut line.
+The box of a sector is the demand's degree plus the margin of `BoxRules`, and the
+dotted lines of the demand. A box that stays open at the demanded degrees is
+enlarged and learned again, up to three times; one that is still open then is
+used, and `SectorReport::open` says so. The local masters of all sectors are the
+terminals of the sweep. The example `tangent_sweep_point` runs one value. Its
+exit code is 0 when the sweep and all its checks passed and 1 otherwise: a
+refused input, a file of another sweep, or a check that failed; the reason is on
+the standard error.
+
+A checkpoint is written after every line count. It is of exactly one sweep: the
+prime, the dimension, the family (its derivative table at the point), the top
+sector, the cut, the box rules, the demands, the null rows and the points of the
+certificate must agree, otherwise the sweep stops with an error that names the
+difference.
+
+A `SweepCache` is shared by the sweeps of one family:
+
+- the fields of every sector, per prime and degree, in memory and (by option) in
+  files; a file is bound to its prime and sector and every field in it is applied
+  to every line of the sector again;
+- the structures, in memory and in files. A structure is replayed only when its
+  box has the degree that a fresh run would start from (demand plus margin) and is
+  not open at the demanded degrees, or is as large as a fresh run would make it;
+  otherwise the sector is learned again and the file replaced;
+- the rows of every sector without the dimension, and the targets of its pushes.
+
+The demands that the sectors hand down are flat arrays: the relations never raise
+a denominator power, so the powers of the lines are bounded by the demand's and
+the integrals of a sector are a box. The relations that a reduction uses are
+grouped by seed: first the coefficients of every effect (powers and degrees
+changed) are added up over the fields, then every effect is placed once. Without
+a certificate the terms in vanishing sectors are dropped from the rows.
 
 When the certificate is on, the sweep also makes a *telescoped* check: the sum of
 the divergences of all sectors must equal the demands minus the terminals minus
 the dropped integrals, at the certificate's points. It sees a push that is lost,
 doubled or wrong, which the certificate of a single sector cannot
-(`SweepResult::telescoped`; a mismatch is an error).
+(`SweepResult::telescoped`; a mismatch is an error). A sweep with a cut has no
+certificate.
+
+## Relations among the terminals
+
+The terminals are not independent. `NullRows` are further right-hand sides that
+are zero: random relations of every sector, summed with random weights, of a low
+seed degree whatever the degree of the demands. They are put into the sectors
+with a demand, never beyond its degree, or (`everywhere`) into all sectors of the
+lattice. `relations` runs a sweep of its own for them, of a low degree. A terminal
+at the edge of its box is one of a larger box (a dotted line whose margin was
+missing): `RelationOptions::again` lists terminals that are reduced again with
+the rules of the relation sweep; a terminal minus its reduction is a relation.
+
+`SweepResult::eliminate` finds an independent set (the hardest terminals are
+eliminated; its `count` is the number of right-hand sides that are not zero, a
+smaller one takes demands for relations); `TerminalBasis::express` writes sums on a fixed one: a terminal
+outside the set that no relation eliminates, and a relation among the terminals
+of the set, are errors. Which terminals are kept decides the degrees of the
+coefficients in the dimension; the set is an input.
+
+## Values and exact coefficients
+
+`value` is one value of the sums on a fixed set: the sweep of the demands, the
+sweep of the relations, the elimination. `SweepFunction` is the black box of the
+coefficients for `reconstruct_univariate`: one `SweepCache` per prime, the
+structures of a learn before (a value never learns), points in parallel. A
+replay that is refused discards its point; any other error is kept
+(`SweepFunction::error`) and the caller must report it.
+`UnivariateOptions::carry_denominators` lifts with a common denominator that is
+carried through the coefficients of a function, and `groups` names the functions
+whose common denominator is divided out once it is known. The example
+`tangent_sweep_reconstruct` learns, computes values, computes probes of one prime
+(for several processes: `probe_points` gives the points of a reconstruction in
+advance) and solves.
 
 ## Checks
 

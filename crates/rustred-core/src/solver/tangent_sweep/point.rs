@@ -19,14 +19,45 @@ pub(crate) type Fe = FiniteFieldElement<u64>;
 pub(crate) struct Arith {
     field: Zp64,
     kernel: Kernel,
+    prime: u64,
+    /// `- 1 / prime` modulo `2^64`.
+    neg_inverse: u64,
+}
+
+/// A sum of products that has not been reduced ([`Arith::defer`]): a number
+/// below `2^64` times the prime.
+pub(crate) type Deferred = u128;
+
+/// The Montgomery residue of an element.
+#[inline(always)]
+fn raw(value: Fe) -> u64 {
+    const {
+        assert!(std::mem::size_of::<Fe>() == 8 && std::mem::align_of::<Fe>() == 8);
+    }
+    // SAFETY: the element is one 64-bit word (its Montgomery residue); the
+    // vector kernel of the engine reads it the same way.
+    unsafe { std::mem::transmute::<Fe, u64>(value) }
+}
+
+/// The element of a Montgomery residue below the prime.
+#[inline(always)]
+fn from_raw(value: u64) -> Fe {
+    // SAFETY: as in `raw`.
+    unsafe { std::mem::transmute::<u64, Fe>(value) }
 }
 
 impl Arith {
     fn new(prime: u64) -> Self {
         let field = Zp64::new(prime);
+        // The inverse of an odd number modulo 2^64, by Newton's iteration.
+        let inverse = (0..6).fold(prime, |inverse, _| {
+            inverse.wrapping_mul(2u64.wrapping_sub(prime.wrapping_mul(inverse)))
+        });
         Self {
             kernel: Kernel::new(&field),
             field,
+            prime,
+            neg_inverse: inverse.wrapping_neg(),
         }
     }
 
@@ -77,6 +108,35 @@ impl Arith {
         self.sub(a, self.mul(b, c))
     }
 
+    /// `sum += a b`, reduced later ([`Self::settle`]). The prime is below
+    /// `2^63`, so a sum below `2^64` times the prime plus a product fits.
+    #[inline(always)]
+    pub(crate) fn defer(&self, sum: &mut Deferred, a: Fe, b: Fe) {
+        let total = *sum + u128::from(raw(a)) * u128::from(raw(b));
+        let high = (total >> 64) as u64;
+        let reduced = high.wrapping_sub(self.prime);
+        let high = if high >= self.prime { reduced } else { high };
+        *sum = (u128::from(high) << 64) | u128::from(total as u64);
+    }
+
+    /// An element as a deferred sum.
+    #[inline(always)]
+    pub(crate) fn deferred(&self, value: Fe) -> Deferred {
+        u128::from(raw(value)) * u128::from(raw(self.one()))
+    }
+
+    /// The element of a deferred sum.
+    #[inline(always)]
+    pub(crate) fn settle(&self, sum: Deferred) -> Fe {
+        let factor = (sum as u64).wrapping_mul(self.neg_inverse);
+        let value = ((sum + u128::from(factor) * u128::from(self.prime)) >> 64) as u64;
+        from_raw(if value >= self.prime {
+            value - self.prime
+        } else {
+            value
+        })
+    }
+
     /// The inverse of a nonzero element.
     pub(crate) fn inv(&self, a: Fe) -> Option<Fe> {
         Ring::try_inv(&self.field, &a)
@@ -116,6 +176,12 @@ impl Arith {
     pub(crate) fn to_u64(&self, value: Fe) -> u64 {
         self.field.from_element(&value)
     }
+}
+
+/// Arithmetic for unit tests.
+#[cfg(test)]
+pub(crate) fn tests_arith() -> Arith {
+    Arith::new((1 << 61) - 1)
 }
 
 /// A prime and the values of all family parameters modulo that prime.
@@ -209,5 +275,59 @@ impl SweepPoint {
             )
         })?;
         Ok(self.arith.mul(at(&coefficient.numerator), inverse))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deferred_sums_are_the_sums_of_the_products() {
+        // The largest primes below 2^61, 2^62 and 2^63, and small ones.
+        for prime in [
+            3u64,
+            65_537,
+            (1 << 61) - 1,
+            4_611_686_018_427_387_847,
+            9_223_372_036_854_775_783,
+        ] {
+            let arith = Arith::new(prime);
+            let mut state = 0x1234_5678_9ABC_DEF1u64;
+            let mut next = || {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            };
+            for length in [0usize, 1, 2, 3, 17, 1000] {
+                let start = arith.from_u64(next());
+                let mut sum = arith.deferred(start);
+                let mut plain = start;
+                // The largest residues too.
+                let top = arith.from_u64(prime - 1);
+                for index in 0..length {
+                    let (a, b) = if index % 3 == 0 {
+                        (top, top)
+                    } else {
+                        (arith.from_u64(next()), arith.from_u64(next()))
+                    };
+                    arith.defer(&mut sum, a, b);
+                    plain = arith.add_mul(plain, a, b);
+                }
+                assert!(sum >> 64 < u128::from(prime));
+                assert_eq!(arith.to_u64(arith.settle(sum)), arith.to_u64(plain));
+                assert_eq!(raw(arith.settle(sum)), raw(plain));
+            }
+            // The largest stored residues.
+            let largest = from_raw(prime - 1);
+            let mut sum = 0;
+            let mut plain = arith.zero();
+            for _ in 0..100 {
+                arith.defer(&mut sum, largest, largest);
+                plain = arith.add_mul(plain, largest, largest);
+            }
+            assert_eq!(raw(arith.settle(sum)), raw(plain));
+        }
     }
 }

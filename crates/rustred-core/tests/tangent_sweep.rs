@@ -26,9 +26,10 @@ use rustred::solver::sector_box::{
     BoxLaportaSession, BoxOptions, ExplicitSample, IdentityRouter, Seeding,
 };
 use rustred::solver::tangent_sweep::{
-    BoxRules, CertificateOptions, LearnOptions, LearnedSector, SectorBox, SectorReduction,
-    SectorStructure, SweepOptions, SweepPoint, SweepResult, TangentFields, TangentOptions,
-    WeightedIntegral, certify, sweep,
+    BoxRules, CertificateOptions, LearnOptions, LearnedSector, NullRows, RelationOptions,
+    SectorBox, SectorReduction, SectorStructure, SweepCache, SweepCacheOptions, SweepFunction,
+    SweepOptions, SweepPoint, SweepResult, TangentFields, TangentOptions, TerminalBasis,
+    WeightedIntegral, certify, relations, sweep, value,
 };
 use symbolica::domains::rational::Rational;
 
@@ -1263,6 +1264,32 @@ fn family_demand(
     demand
 }
 
+fn cache(
+    family: &IntegralFamily,
+    structures: Option<std::path::PathBuf>,
+    fields: Option<std::path::PathBuf>,
+) -> Arc<SweepCache> {
+    Arc::new(
+        SweepCache::new(
+            family,
+            SweepCacheOptions {
+                structures,
+                fields,
+                keep_fields: true,
+            },
+        )
+        .unwrap(),
+    )
+}
+
+/// A directory of one test.
+fn scratch(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("tangent-sweep-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
 /// Every swept sector of a family: the demand and the terminals reduce to the
 /// same combination of the engine's masters.
 fn check_sweep<const N: usize>(
@@ -1282,7 +1309,7 @@ fn check_sweep<const N: usize>(
     let options = SweepOptions {
         top: top.clone(),
         workers: 4,
-        structures: directory.map(|d| d.join("structs")),
+        cache: directory.map(|d| cache(&native, Some(d.join("structs")), None)),
         checkpoints: directory.map(|d| d.join("checkpoints")),
         replay_relations: 400,
         ..SweepOptions::default()
@@ -1375,6 +1402,10 @@ fn a_checkpoint_of_another_sweep_is_refused() {
             &options,
         )
     };
+    let null_rows = |count| NullRows {
+        count,
+        ..NullRows::default()
+    };
     let first = run(&NO, options()).unwrap();
     let refused = |result: Result<SweepResult, SolverError>, what: &str| {
         let error = result.expect_err(what).to_string();
@@ -1431,11 +1462,22 @@ fn a_checkpoint_of_another_sweep_is_refused() {
         run(
             &NO,
             SweepOptions {
-                nulls: 1,
+                nulls: null_rows(1),
                 ..options()
             },
         ),
         "null right-hand sides",
+    );
+    refused(
+        run(
+            &NO,
+            SweepOptions {
+                cut: vec![0],
+                certificate: None,
+                ..options()
+            },
+        ),
+        "another cut",
     );
     let native = NO.family();
     let other = vec![demand[0].clone()];
@@ -1446,7 +1488,7 @@ fn a_checkpoint_of_another_sweep_is_refused() {
     // A sweep with null right-hand sides resumes as well.
     std::fs::remove_dir_all(&dir).unwrap();
     let nulls = || SweepOptions {
-        nulls: 2,
+        nulls: null_rows(2),
         ..options()
     };
     let with_nulls = run(&NO, nulls()).unwrap();
@@ -1473,7 +1515,7 @@ fn a_replay_keeps_the_margin_of_a_fresh_run() {
             &SweepOptions {
                 top: top.clone(),
                 workers: 2,
-                structures: stored.then(|| dir.clone()),
+                cache: stored.then(|| cache(&native, Some(dir.clone()), None)),
                 // A margin everywhere, so that a box reaches beyond its demand.
                 rules: (4..=8).fold(BoxRules::measured(), |rules, lines| {
                     rules.with_rank_margin(lines, 2)
@@ -1718,4 +1760,353 @@ fn box_rules_size_the_box() {
     let rules = BoxRules::measured();
     assert_eq!(rules.rank_margin(11), 1);
     assert_eq!(rules.rank_margin(10), 0);
+}
+
+// ------------------------------------- caches, cuts, relations, fixed terminals
+
+fn top_lines(family: &PFamily) -> Vec<usize> {
+    (0..family.lines.len())
+        .filter(|&l| family.root[l])
+        .collect()
+}
+
+/// Fields from memory, from files and generated ones give the same sweep; a
+/// file of another sector, another prime, or with a changed coefficient is
+/// refused.
+#[test]
+fn cached_fields_give_the_same_sweep_and_wrong_files_are_refused() {
+    let native = LA.family();
+    let point = point(&native);
+    let top = top_lines(&LA);
+    let demand = family_demand(&LA, &top, 10, 2, 0xABCD);
+    let dir = scratch("fields");
+    let run = |cache: Arc<SweepCache>| {
+        sweep(
+            &native,
+            &point,
+            std::slice::from_ref(&demand),
+            &SweepOptions {
+                top: top.clone(),
+                workers: 2,
+                cache: Some(cache),
+                ..SweepOptions::default()
+            },
+        )
+        .unwrap()
+        .terminals
+    };
+    let plain = run(cache(&native, None, None));
+    let first = cache(&native, None, Some(dir.clone()));
+    assert_eq!(run(first.clone()), plain);
+    let generated = first.statistics();
+    assert!(generated.fields_generated > 0 && generated.fields_from_files == 0);
+    assert_eq!(run(first.clone()), plain);
+    assert_eq!(
+        first.statistics().fields_generated,
+        generated.fields_generated
+    );
+    assert!(first.statistics().fields_from_memory >= generated.fields_generated);
+    let second = cache(&native, None, Some(dir.clone()));
+    assert_eq!(run(second.clone()), plain);
+    assert_eq!(second.statistics().fields_generated, 0);
+    assert_eq!(
+        second.statistics().fields_from_files,
+        generated.fields_generated
+    );
+    // One set of fields, read back, and what must be refused.
+    let lines = top.clone();
+    let fields = TangentFields::generate(
+        &native,
+        &point,
+        &lines,
+        &TangentOptions {
+            degree: 2,
+            workers: 2,
+        },
+    )
+    .unwrap();
+    let bytes = fields.to_bytes(&point).unwrap();
+    let back = TangentFields::from_bytes(&bytes, &native, &point, &lines, 2).unwrap();
+    assert_eq!(back.to_bytes(&point).unwrap(), bytes);
+    assert_eq!(back.action_rank(), fields.action_rank());
+    assert!(TangentFields::from_bytes(&bytes, &native, &point, &lines[1..], 2).is_err());
+    assert!(TangentFields::from_bytes(&bytes, &native, &point, &lines, 3).is_err());
+    let other = SweepPoint::new(&native, 4_611_686_018_427_387_847, &[("d", 5)]).unwrap();
+    assert!(TangentFields::from_bytes(&bytes, &native, &other, &lines, 2).is_err());
+    let mut refused = 0;
+    for position in (bytes.len() / 4..bytes.len()).step_by(bytes.len() / 23 + 1) {
+        let mut bad = bytes.clone();
+        bad[position] ^= 1;
+        // A changed byte is refused, or (a length, a name of no meaning) read
+        // as the same fields.
+        match TangentFields::from_bytes(&bad, &native, &point, &lines, 2) {
+            Err(_) => refused += 1,
+            Ok(read) => assert_eq!(read.to_bytes(&point).unwrap(), bytes),
+        }
+    }
+    assert!(refused > 15, "{refused} tampered files refused");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// With a cut, the terminals are those of the uncut sweep in the sectors that
+/// hold the cut lines.
+#[test]
+fn a_cut_sweep_is_the_uncut_one_above_the_cut() {
+    let native = LA.family();
+    let point = point(&native);
+    let top = top_lines(&LA);
+    let demand = family_demand(&LA, &top, 14, 2, 0xABCD);
+    let run = |cut: Vec<usize>, certificate| {
+        sweep(
+            &native,
+            &point,
+            std::slice::from_ref(&demand),
+            &SweepOptions {
+                top: top.clone(),
+                workers: 2,
+                cut,
+                certificate,
+                ..SweepOptions::default()
+            },
+        )
+    };
+    let whole = run(Vec::new(), None).unwrap();
+    let mut nonzero = 0;
+    for cut in [vec![top[1]], vec![top[0], top[3]], vec![top[2], top[4]]] {
+        let here = run(cut.clone(), None).unwrap();
+        let above: BTreeMap<Vec<i16>, u64> = whole.terminals[0]
+            .iter()
+            .filter(|(powers, _)| cut.iter().all(|&line| powers[line] > 0))
+            .map(|(powers, value)| (powers.clone(), *value))
+            .collect();
+        assert_eq!(here.terminals[0], above, "cut {cut:?}");
+        assert!(here.sectors.len() < whole.sectors.len());
+        nonzero += usize::from(!above.is_empty());
+    }
+    assert!(nonzero > 0);
+    assert!(run(vec![top[1]], Some(CertificateOptions::default())).is_err());
+}
+
+/// Null rows: every relation that they give vanishes on the engine's masters,
+/// with rows in every sector and with rows limited to the demand's degree;
+/// they change neither the boxes nor the terminals of the demand.
+#[test]
+fn null_rows_are_relations_and_do_not_enlarge_the_boxes_of_a_demand() {
+    let native = LA.family();
+    let point = point(&native);
+    let top = top_lines(&LA);
+    // A demand in one subsector: most sectors have none.
+    let demand: Vec<WeightedIntegral> = vec![
+        (vec![0, 1, 1, 2, 1, 1, 1, 1, -2], 3),
+        (vec![0, 1, 1, 1, 1, 1, 1, 1, -1], 5),
+    ];
+    let run = |nulls: NullRows| {
+        sweep(
+            &native,
+            &point,
+            std::slice::from_ref(&demand),
+            &SweepOptions {
+                top: top.clone(),
+                workers: 2,
+                nulls,
+                ..SweepOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let plain = run(NullRows::default());
+    let limited = run(NullRows {
+        count: 6,
+        ..NullRows::default()
+    });
+    assert_eq!(limited.terminals[0], plain.terminals[0]);
+    // The same boxes; further sectors only where the rows' pinched terms lead.
+    for a in &plain.sectors {
+        let b = limited
+            .sectors
+            .iter()
+            .find(|b| b.lines == a.lines)
+            .expect("the same sector");
+        assert_eq!((a.rank, a.columns), (b.rank, b.columns), "{:?}", a.lines);
+    }
+    let everywhere = run(NullRows {
+        count: 6,
+        everywhere: true,
+        dots: vec![(top[0], 2)],
+        ..NullRows::default()
+    });
+    assert!(everywhere.sectors.len() > plain.sectors.len());
+    let nulls: Vec<&BTreeMap<Vec<i16>, u64>> = limited.terminals[1..]
+        .iter()
+        .chain(&everywhere.terminals[1..])
+        .collect();
+    let mut all: Vec<[i16; 9]> = nulls
+        .iter()
+        .flat_map(|null| null.keys())
+        .map(|powers| powers.as_slice().try_into().unwrap())
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    let (masters, values) = closed_engine(native.clone(), &all);
+    for null in nulls {
+        let list: Vec<WeightedIntegral> = null.iter().map(|(k, v)| (k.clone(), *v)).collect();
+        assert!(
+            on_masters(&list, &values, masters.len())
+                .iter()
+                .all(|&v| v == 0),
+            "a null row is not zero"
+        );
+    }
+}
+
+/// A value on fixed independent terminals, and its exact reconstruction in the
+/// dimension, against the engine at a point of another prime.
+#[test]
+fn values_on_fixed_terminals_reconstruct_exactly() {
+    use rustred::algebra::reconstruct::{UnivariateOptions, reconstruct_univariate};
+    use symbolica::domains::finite_field::{FiniteFieldCore, Zp64};
+    let native = LA.family();
+    let here = point(&native);
+    let top = top_lines(&LA);
+    // Small integer coefficients: the same rational demand at every prime.
+    let demand: Vec<WeightedIntegral> = family_demand(&LA, &top, 6, 2, 0xABCD)
+        .into_iter()
+        .map(|(powers, value)| (powers, value % 7 + 1))
+        .collect();
+    let dir = scratch("value");
+    let options = SweepOptions {
+        top: top.clone(),
+        workers: 2,
+        certificate: None,
+        cache: Some(cache(&native, Some(dir.clone()), None)),
+        replay_relations: 200,
+        ..SweepOptions::default()
+    };
+    // Boxes without a margin leave integrals at their edges as terminals; the
+    // relations come from a sweep of larger boxes, which reduces them.
+    let mut tight = BoxRules::measured();
+    let mut wide = BoxRules::measured();
+    for lines in 4..=9 {
+        tight = tight.with_rank_margin(lines, 0);
+        wide = wide.with_rank_margin(lines, 2);
+    }
+    let options = SweepOptions {
+        rules: tight,
+        ..options
+    };
+    let mut result = sweep(&native, &here, std::slice::from_ref(&demand), &options).unwrap();
+    let relation_options = RelationOptions {
+        nulls: NullRows {
+            count: 4,
+            dots: vec![(top[0], 2)],
+            ..NullRows::default()
+        },
+        again: result.terminals[0].keys().cloned().collect(),
+        rules: wide,
+        ..RelationOptions::default()
+    };
+    let (found, _) = relations(&native, &here, &options, &relation_options).unwrap();
+    result.terminals.extend(found);
+    let eliminated = result.eliminate(PRIME, 1).unwrap();
+    println!(
+        "{} terminals, {} relations",
+        result.terminals[0].len(),
+        eliminated.relations
+    );
+    let basis = TerminalBasis::new(eliminated.independent.clone()).unwrap();
+    let there = value(
+        &native,
+        &here,
+        std::slice::from_ref(&demand),
+        &basis,
+        &options,
+        &relation_options,
+    )
+    .unwrap();
+    assert!(there.expressed.relations >= eliminated.relations);
+    let coefficients = &there.expressed.coefficients[0];
+    // The same element on the engine's masters.
+    let list: Vec<WeightedIntegral> = basis
+        .terminals()
+        .iter()
+        .cloned()
+        .zip(coefficients.iter().copied())
+        .filter(|(_, value)| *value != 0)
+        .collect();
+    let mut all: Vec<[i16; 9]> = list
+        .iter()
+        .chain(&demand)
+        .map(|(powers, _)| powers.as_slice().try_into().unwrap())
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    let (masters, values) = closed_engine(native.clone(), &all);
+    assert_eq!(
+        on_masters(&demand, &values, masters.len()),
+        on_masters(&list, &values, masters.len())
+    );
+    // A basis without one of the terminals is refused.
+    let short = TerminalBasis::new(basis.terminals()[1..].to_vec()).unwrap();
+    assert!(
+        value(
+            &native,
+            &here,
+            std::slice::from_ref(&demand),
+            &short,
+            &options,
+            &relation_options
+        )
+        .is_err()
+    );
+    // Reconstruction at other primes, then the value at this one.
+    let asked = demand.clone();
+    let function = SweepFunction::new(
+        native.clone(),
+        "d",
+        Arc::new(move |_: &SweepPoint| Ok(vec![asked.clone()])),
+        1,
+        basis,
+        SweepOptions {
+            workers: 0,
+            cache: None,
+            ..options.clone()
+        },
+        relation_options,
+        SweepCacheOptions {
+            structures: Some(dir.clone()),
+            ..SweepCacheOptions::default()
+        },
+    )
+    .unwrap();
+    let outputs = coefficients.len();
+    let exact = reconstruct_univariate(
+        &function,
+        &function,
+        &UnivariateOptions {
+            bunch: 1,
+            parallel_bunches: 4,
+            groups: Some(vec![0; outputs]),
+            carry_denominators: true,
+            split_denominators: true,
+            ..UnivariateOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(function.error(), None);
+    assert!(exact.report.primes.iter().all(|p| p.prime != PRIME));
+    let field = Zp64::new(PRIME);
+    let at = field.to_element(d_value());
+    for (function, &expected) in exact.functions.iter().zip(coefficients) {
+        let value = function.evaluate(&field, &at).expect("no pole");
+        assert_eq!(field.from_element(&value), expected);
+    }
+    println!(
+        "{outputs} coefficients, degrees {} / {}, {} primes, known denominators {}",
+        exact.report.max_numerator_degree,
+        exact.report.max_denominator_degree,
+        exact.report.primes.len(),
+        exact.report.known_denominators
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }

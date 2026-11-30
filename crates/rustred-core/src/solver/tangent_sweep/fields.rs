@@ -14,6 +14,7 @@
 use rayon::prelude::*;
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
+use serde::{Deserialize, Serialize};
 
 use crate::family::IntegralFamily;
 
@@ -73,6 +74,22 @@ pub struct TangentFields {
     /// `column = monomial * components + component`, for checks that must not
     /// use [`Self::actions`].
     pub(crate) components: Vec<Vec<(u32, Fe)>>,
+}
+
+/// The stored form of [`TangentFields`]: the components of the kept fields and
+/// the counts. The actions are derived again when it is read.
+#[derive(Serialize, Deserialize)]
+struct StoredFields {
+    version: u32,
+    prime: u64,
+    lines: Vec<u32>,
+    degree: u32,
+    denominators: u32,
+    unknowns: u64,
+    constraints: u64,
+    nullity: u64,
+    /// `(column, canonical residue)` per field.
+    components: Vec<Vec<(u32, u64)>>,
 }
 
 /// The quotient of the fields of a sector by products `x_j W` with fields `W`
@@ -267,6 +284,103 @@ impl TangentFields {
             prime,
             actions,
             components,
+        })
+    }
+
+    /// The fields as bytes, to be read again at the same prime.
+    pub fn to_bytes(&self, point: &SweepPoint) -> Result<Vec<u8>, SolverError> {
+        let arith = point.arith();
+        let stored = StoredFields {
+            version: TANGENT_FIELDS_VERSION,
+            prime: self.prime,
+            lines: self.lines.iter().map(|&line| line as u32).collect(),
+            degree: self.degree as u32,
+            denominators: self.denominators as u32,
+            unknowns: self.unknowns as u64,
+            constraints: self.constraints as u64,
+            nullity: self.nullity as u64,
+            components: self
+                .components
+                .iter()
+                .map(|vector| {
+                    vector
+                        .iter()
+                        .map(|&(column, value)| (column, arith.to_u64(value)))
+                        .collect()
+                })
+                .collect(),
+        };
+        bincode::serde::encode_to_vec(&stored, bincode::config::standard())
+            .map_err(|error| input(format!("stored fields: {error}")))
+    }
+
+    /// Read fields that [`Self::to_bytes`] wrote for the same sector, prime and
+    /// degree: every field is applied to every line again, so a file of another
+    /// family, sector or point is refused.
+    pub fn from_bytes(
+        bytes: &[u8],
+        family: &IntegralFamily,
+        point: &SweepPoint,
+        lines: &[usize],
+        degree: usize,
+    ) -> Result<Self, SolverError> {
+        let (stored, used): (StoredFields, usize) =
+            bincode::serde::decode_from_slice(bytes, bincode::config::standard())
+                .map_err(|error| input(format!("stored fields: {error}")))?;
+        let geometry = Geometry::new(family, point)?;
+        check_lines(lines, geometry.denominators())?;
+        if stored.version != TANGENT_FIELDS_VERSION
+            || used != bytes.len()
+            || stored.prime != point.prime()
+            || stored.degree as usize != degree
+            || stored.denominators as usize != geometry.denominators()
+            || !stored
+                .lines
+                .iter()
+                .map(|&line| line as usize)
+                .eq(lines.iter().copied())
+        {
+            return Err(input(
+                "stored fields of another sector, degree or prime".into(),
+            ));
+        }
+        let arith = point.arith();
+        let tables = Tables::new(geometry.coordinates(), degree)?;
+        let limit = tables.middle.len() * geometry.components();
+        let vectors: Vec<Vec<(u32, Fe)>> = stored
+            .components
+            .iter()
+            .map(|vector| {
+                vector
+                    .iter()
+                    .map(|&(column, value)| (column, arith.from_u64(value)))
+                    .collect()
+            })
+            .collect();
+        let bad = vectors.par_iter().any(|vector: &Vec<(u32, Fe)>| {
+            vector.iter().any(|&(column, _)| column as usize >= limit)
+                || vector.windows(2).any(|w| w[0].0 >= w[1].0)
+                || !is_tangent(&geometry, &tables, arith, lines, vector)
+        });
+        if bad {
+            return Err(SolverError::Certification(
+                "stored fields are not tangent to the lines of the sector".into(),
+            ));
+        }
+        let actions = vectors
+            .par_iter()
+            .map(|vector| action(&geometry, &tables, arith, vector))
+            .collect();
+        Ok(Self {
+            lines: lines.to_vec(),
+            degree,
+            denominators: geometry.denominators(),
+            unknowns: stored.unknowns as usize,
+            constraints: stored.constraints as usize,
+            nullity: stored.nullity as usize,
+            prime: stored.prime,
+            actions,
+            components: vectors,
         })
     }
 

@@ -12,11 +12,18 @@
 //! - [`BoxRules`] and [`SectorBox`]: the box of a sector and the margins that
 //!   size it, as data;
 //! - [`LearnedSector`]: the sector-local solve and the reduction of a demand
-//!   on it.
+//!   on it;
+//! - [`sweep`]: all sectors of a top sector, one value and one prime;
+//! - [`TerminalBasis`]: a fixed set of independent terminals;
+//! - [`SweepFunction`]: the coefficients on it as functions, for the
+//!   reconstruction from many values.
 
+mod basis;
 mod boxes;
+mod cache;
 mod certificate;
 mod fields;
+mod flat;
 mod geometry;
 mod local;
 mod monomials;
@@ -24,13 +31,16 @@ mod point;
 mod rows;
 mod structure;
 mod sweep;
+mod value;
 
+pub use basis::{Expressed, TerminalBasis};
 pub use boxes::{BOX_RULES_VERSION, BoxRules, SectorBox};
+pub use cache::{SweepCache, SweepCacheOptions, SweepCacheStatistics};
 pub use certificate::{CertificateContext, CertificateOptions, certify, certify_all};
 pub use fields::{ProductQuotient, TANGENT_FIELDS_VERSION, TangentFields, TangentOptions};
 pub use local::{
-    LearnOptions, LearnReport, LearnedSector, Multiplier, SECTOR_SOLVE_VERSION, SectorReduction,
-    WeightedIntegral,
+    LearnOptions, LearnReport, LearnSeconds, LearnedSector, Multiplier, SECTOR_SOLVE_VERSION,
+    SectorReduction, WeightedIntegral,
 };
 pub use point::SweepPoint;
 pub use structure::{
@@ -38,6 +48,10 @@ pub use structure::{
     SectorStructure,
 };
 pub use sweep::{
-    Demand, Elimination, SWEEP_VERSION, SectorReport, SweepFault, SweepOptions, SweepResult,
-    Terminals, sweep,
+    Demand, Elimination, NullRows, SWEEP_VERSION, SectorReport, SweepFault, SweepOptions,
+    SweepResult, Terminals, sweep,
+};
+pub use value::{
+    DemandAt, RelationOptions, SweepFunction, SweepFunctionAtPrime, SweepValue, ValueHook,
+    relations, value,
 };

@@ -13,6 +13,7 @@
 //! [`Templates::at`] instantiates them.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use super::super::SolverError;
 use super::boxes::{MAX_DOTTED, MAX_SLOTS, SectorBox};
@@ -56,72 +57,76 @@ struct SplitTerms {
     terms: Vec<(u32, Split)>,
 }
 
-/// Key of a pinching term: its delta, the exponents of the dotted lines and
-/// whether an undotted line is pinched.
-type PinchKey = (u128, [u8; MAX_DOTTED], bool);
-
-/// A term that pinches a line.
+/// What a pinching term does to a seed: its coefficient is kept elsewhere, as
+/// many fields have terms with the same effect.
 #[derive(Clone, Copy)]
-pub(crate) struct PinchTerm {
+pub(crate) struct Pinch {
     /// Powers subtracted from the packed seed (line factors and numerator
     /// factors, minus one for a lowered numerator), modulo `2^128`.
     pub(crate) delta: u128,
-    pub(crate) coefficient: Fe,
     /// Exponents of the dotted lines.
     pub(crate) dots: [u8; MAX_DOTTED],
-    /// Whether an undotted line is pinched.
-    pub(crate) other: bool,
+    /// Undotted lines that are pinched (bits).
+    pub(crate) pinched: u64,
+    /// Per slot: exponent subtracted from the power of a line, or added to the
+    /// exponent of a numerator.
+    pub(crate) shift: [i8; MAX_SLOTS],
 }
+
+/// `(pinch, coefficient)` terms of the pinching part of a relation.
+pub(crate) type PinchTerms = Vec<(u32, Fe)>;
+
+/// Whether the integrals of a sector are zero, so that terms in it are dropped
+/// already from the templates.
+pub(crate) type IsZero<'a> = &'a dyn Fn(u64) -> Result<bool, SolverError>;
 
 /// The d-independent templates of all fields on one box.
 pub(crate) struct Templates {
     pub(crate) degree: usize,
-    pub(crate) shifts: Vec<Shift>,
+    pub(crate) shifts: Arc<Vec<Shift>>,
+    pub(crate) pinches: Arc<Vec<Pinch>>,
     fields: Vec<FieldTemplate>,
-    cut_dotted: [bool; MAX_DOTTED],
+    pub(crate) cut_dotted: [bool; MAX_DOTTED],
 }
 
 struct FieldTemplate {
     /// Terms without a factor of a power: `[split]`.
     constant: SplitTerms,
+    /// Pinching terms without a factor of a power.
+    pinch_constant: Vec<(u32, Split)>,
+    fixed: Arc<FixedRow>,
+}
+
+/// The terms of a field that do not depend on the dimension.
+pub(crate) struct FixedRow {
     /// Per dotted line: times the power of the line.
-    powers: Vec<Terms>,
+    pub(crate) powers: Vec<Terms>,
     /// Per numerator `k`: times `n_k`.
-    numerators: Vec<Terms>,
-    /// Pinching terms.
-    pinch_constant: Vec<(PinchTerm, Fe)>,
-    pinch_powers: Vec<Vec<PinchTerm>>,
-    pinch_numerators: Vec<Vec<PinchTerm>>,
+    pub(crate) numerators: Vec<Terms>,
+    /// Of these, the terms of the top degree without a pinched line.
+    pub(crate) leading_powers: Vec<Terms>,
+    pub(crate) leading_numerators: Vec<Terms>,
+    pub(crate) pinch_powers: Vec<PinchTerms>,
+    pub(crate) pinch_numerators: Vec<PinchTerms>,
 }
 
 /// Relations of one field at a value of the dimension.
 pub(crate) struct RowField {
     /// Terms without a factor of a power.
     pub(crate) constant: Terms,
-    /// Per dotted line: times the power of the line.
-    pub(crate) powers: Vec<Terms>,
-    /// Per numerator `k`: times `n_k`.
-    pub(crate) numerators: Vec<Terms>,
-    /// Terms of the top degree without a pinched line: `(shift, coefficient)`.
-    pub(crate) leading: RowPart,
+    /// Of these, the terms of the top degree without a pinched line.
+    pub(crate) leading_constant: Terms,
+    /// Number of leading terms.
     pub(crate) lead: usize,
-    pub(crate) pinch_constant: Vec<PinchTerm>,
-    pub(crate) pinch_powers: Vec<Vec<PinchTerm>>,
-    pub(crate) pinch_numerators: Vec<Vec<PinchTerm>>,
-}
-
-/// The leading part of the relations of a field: only the terms of the top
-/// numerator degree that keep all dots.
-pub(crate) struct RowPart {
-    pub(crate) constant: Terms,
-    pub(crate) powers: Vec<Terms>,
-    pub(crate) numerators: Vec<Terms>,
+    pub(crate) pinch_constant: PinchTerms,
+    pub(crate) fixed: Arc<FixedRow>,
 }
 
 /// Templates at a value of the dimension.
 pub(crate) struct Rows {
     pub(crate) degree: usize,
-    pub(crate) shifts: Vec<Shift>,
+    pub(crate) shifts: Arc<Vec<Shift>>,
+    pub(crate) pinches: Arc<Vec<Pinch>>,
     pub(crate) fields: Vec<RowField>,
     /// Fields in order of increasing number of leading terms.
     pub(crate) by_lead: Vec<u32>,
@@ -131,7 +136,8 @@ pub(crate) struct Rows {
 
 impl Templates {
     /// The relations of `fields` on the box `bx`. `cut` lists the lines whose
-    /// pinching terms are dropped.
+    /// pinching terms are dropped; with `zero`, so are the terms in sectors
+    /// that vanish.
     ///
     /// The fields must be tangent to the lines of the box
     /// ([`TangentFields::generate`] with its lines): the generator checks it,
@@ -141,6 +147,7 @@ impl Templates {
         fields: &TangentFields,
         bx: &SectorBox,
         cut: &[usize],
+        zero: Option<IsZero<'_>>,
     ) -> Result<Self, SolverError> {
         let input = |message: &str| SolverError::InvalidInput(message.into());
         if fields.lines() != bx.lines() || fields.denominators() != bx.slots() {
@@ -168,21 +175,36 @@ impl Templates {
         let is_line = |slot: usize| bx.lines().contains(&slot);
         let mut shifts: Vec<Shift> = Vec::new();
         let mut shift_index: HashMap<Shift, u32> = HashMap::new();
+        let mut pinches: Vec<Pinch> = Vec::new();
+        // `None` for a term that vanishes in every dot state.
+        let mut pinch_index: HashMap<u128, Option<u32>> = HashMap::new();
+        let sector = bx.lines().iter().fold(0u64, |mask, &line| mask | 1 << line);
+        // Whether a pinch leads to a sector that does not vanish, from any state.
+        let alive = |pinch: &Pinch| -> Result<bool, SolverError> {
+            let Some(zero) = zero else { return Ok(true) };
+            for state in 0..bx.state_count() {
+                let mut mask = sector & !pinch.pinched;
+                for (position, (&dots, &power)) in
+                    pinch.dots.iter().zip(bx.state(state)).enumerate()
+                {
+                    if position < bx.dotted().len() && dots >= power {
+                        mask &= !(1 << bx.dotted()[position]);
+                    }
+                }
+                if mask != sector && !zero(mask)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        };
         let mut out = Vec::with_capacity(fields.actions.len());
         for action in &fields.actions {
-            let mut template = FieldTemplate {
-                constant: SplitTerms::default(),
-                powers: vec![Vec::new(); bx.dotted().len()],
-                numerators: vec![Vec::new(); bx.numerators().len()],
-                pinch_constant: Vec::new(),
-                pinch_powers: vec![Vec::new(); bx.dotted().len()],
-                pinch_numerators: vec![Vec::new(); bx.numerators().len()],
-            };
+            let mut numerators: Vec<Terms> = vec![Vec::new(); bx.numerators().len()];
+            let mut pinch_numerators: Vec<PinchTerms> = vec![Vec::new(); bx.numerators().len()];
             let mut constant: HashMap<u32, Split> = HashMap::new();
             let mut powers: Vec<HashMap<u32, Fe>> = vec![HashMap::new(); bx.dotted().len()];
-            let mut pinch_constant: HashMap<PinchKey, Split> = HashMap::new();
-            let mut pinch_powers: Vec<HashMap<PinchKey, Fe>> =
-                vec![HashMap::new(); bx.dotted().len()];
+            let mut pinch_constant: HashMap<u32, Split> = HashMap::new();
+            let mut pinch_powers: Vec<HashMap<u32, Fe>> = vec![HashMap::new(); bx.dotted().len()];
             let mut visit = |polynomial: &Polynomial,
                              monomials: &Monomials,
                              kind: Kind|
@@ -220,10 +242,12 @@ impl Templates {
                         }
                     }
                     let mut other = false;
+                    let mut pinched = 0u64;
                     let mut cut_pinched = false;
                     for &line in bx.lines() {
                         if dot_of[line] == usize::MAX && exponents[line] > 0 {
                             other = true;
+                            pinched |= 1 << line;
                             cut_pinched |= is_cut[line];
                         }
                     }
@@ -272,24 +296,43 @@ impl Templates {
                                 }
                             },
                             Kind::Numerator(slot) => {
-                                template.numerators[number_of[slot]].push((id, value));
+                                numerators[number_of[slot]].push((id, value));
                             }
                         }
                     }
                     if (other || dots_pinch) && !cut_pinched && !dead {
                         // Lowered seeds subtract a factor fewer of the numerator.
                         let mut delta = 0u128;
+                        let mut shift = [0i8; MAX_SLOTS];
                         for (slot, &exponent) in exponents.iter().enumerate().take(slots) {
                             delta += u128::from(exponent) << (6 * slot);
+                            shift[slot] = exponent as i8;
                         }
                         if let Kind::Numerator(slot) = kind {
                             delta = delta.wrapping_sub(1u128 << (6 * slot));
+                            shift[slot] -= 1;
                         }
+                        let known = match pinch_index.get(&delta) {
+                            Some(known) => *known,
+                            None => {
+                                let pinch = Pinch {
+                                    delta,
+                                    dots,
+                                    pinched,
+                                    shift,
+                                };
+                                let index = alive(&pinch)?.then(|| {
+                                    pinches.push(pinch);
+                                    (pinches.len() - 1) as u32
+                                });
+                                pinch_index.insert(delta, index);
+                                index
+                            }
+                        };
+                        let Some(id) = known else { continue };
                         match kind {
                             Kind::Dimension | Kind::Divergence => {
-                                let split = pinch_constant
-                                    .entry((delta, dots, other))
-                                    .or_insert(Split::zero(arith));
+                                let split = pinch_constant.entry(id).or_insert(Split::zero(arith));
                                 if matches!(kind, Kind::Dimension) {
                                     split.dimension = arith.add(split.dimension, value);
                                 } else {
@@ -298,25 +341,18 @@ impl Templates {
                             }
                             Kind::Line(line) => match dot_of[line] {
                                 usize::MAX => {
-                                    let split = pinch_constant
-                                        .entry((delta, dots, other))
-                                        .or_insert(Split::zero(arith));
+                                    let split =
+                                        pinch_constant.entry(id).or_insert(Split::zero(arith));
                                     split.constant = arith.add(split.constant, value);
                                 }
                                 position => {
-                                    let sum = pinch_powers[position]
-                                        .entry((delta, dots, other))
-                                        .or_insert(arith.zero());
+                                    let sum =
+                                        pinch_powers[position].entry(id).or_insert(arith.zero());
                                     *sum = arith.add(*sum, value);
                                 }
                             },
                             Kind::Numerator(slot) => {
-                                template.pinch_numerators[number_of[slot]].push(PinchTerm {
-                                    delta,
-                                    coefficient: value,
-                                    dots,
-                                    other,
-                                });
+                                pinch_numerators[number_of[slot]].push((id, value));
                             }
                         }
                     }
@@ -333,48 +369,37 @@ impl Templates {
                 };
                 visit(polynomial, &upper, kind)?;
             }
-            template.constant.terms = sorted(constant, |split| {
-                !arith.is_zero(split.constant) || !arith.is_zero(split.dimension)
-            });
-            for (position, map) in powers.into_iter().enumerate() {
-                template.powers[position] = sorted(map, |value| !arith.is_zero(*value));
-            }
-            template.pinch_constant = pinch_constant
+            let nonzero =
+                |split: &Split| !arith.is_zero(split.constant) || !arith.is_zero(split.dimension);
+            let leading = |terms: &Terms| -> Terms {
+                terms
+                    .iter()
+                    .copied()
+                    .filter(|&(shift, _)| is_leading(&shifts[shift as usize], degree))
+                    .collect()
+            };
+            let powers: Vec<Terms> = powers
                 .into_iter()
-                .filter(|(_, split)| {
-                    !arith.is_zero(split.constant) || !arith.is_zero(split.dimension)
-                })
-                .map(|((delta, dots, other), split)| {
-                    (
-                        PinchTerm {
-                            delta,
-                            coefficient: split.constant,
-                            dots,
-                            other,
-                        },
-                        split.dimension,
-                    )
-                })
+                .map(|map| sorted(map, |value| !arith.is_zero(*value)))
                 .collect();
-            // HashMap order must not decide anything.
-            template
-                .pinch_constant
-                .sort_by_key(|(term, _)| (term.delta, term.dots, term.other));
-            for (position, map) in pinch_powers.into_iter().enumerate() {
-                let mut terms: Vec<PinchTerm> = map
-                    .into_iter()
-                    .filter(|(_, value)| !arith.is_zero(*value))
-                    .map(|((delta, dots, other), coefficient)| PinchTerm {
-                        delta,
-                        coefficient,
-                        dots,
-                        other,
-                    })
-                    .collect();
-                terms.sort_by_key(|term| (term.delta, term.dots, term.other));
-                template.pinch_powers[position] = terms;
-            }
-            out.push(template);
+            out.push(FieldTemplate {
+                // HashMap order must not decide anything.
+                constant: SplitTerms {
+                    terms: sorted(constant, nonzero),
+                },
+                pinch_constant: sorted(pinch_constant, nonzero),
+                fixed: Arc::new(FixedRow {
+                    leading_powers: powers.iter().map(leading).collect(),
+                    leading_numerators: numerators.iter().map(leading).collect(),
+                    powers,
+                    numerators,
+                    pinch_powers: pinch_powers
+                        .into_iter()
+                        .map(|map| sorted(map, |value| !arith.is_zero(*value)))
+                        .collect(),
+                    pinch_numerators,
+                }),
+            });
         }
         let mut cut_dotted = [false; MAX_DOTTED];
         for (position, &line) in bx.dotted().iter().enumerate() {
@@ -382,7 +407,8 @@ impl Templates {
         }
         Ok(Self {
             degree,
-            shifts,
+            shifts: Arc::new(shifts),
+            pinches: Arc::new(pinches),
             fields: out,
             cut_dotted,
         })
@@ -401,42 +427,26 @@ impl Templates {
                     .map(|&(shift, split)| (shift, split.at(arith, d)))
                     .filter(|&(_, value)| !arith.is_zero(value))
                     .collect();
-                let lead_of = |terms: &Terms| -> Terms {
-                    terms
-                        .iter()
-                        .copied()
-                        .filter(|&(shift, _)| {
-                            let shift = &self.shifts[shift as usize];
-                            shift.degree == self.degree as i32 && shift.keeps_dots
-                        })
-                        .collect()
-                };
-                let leading = RowPart {
-                    constant: lead_of(&constant),
-                    powers: template.powers.iter().map(lead_of).collect(),
-                    numerators: template.numerators.iter().map(lead_of).collect(),
-                };
-                let lead = leading.constant.len()
-                    + leading.powers.iter().map(Vec::len).sum::<usize>()
-                    + leading.numerators.iter().map(Vec::len).sum::<usize>();
-                let pinch_constant = template
-                    .pinch_constant
+                let leading_constant: Terms = constant
                     .iter()
-                    .map(|&(term, dimension)| PinchTerm {
-                        coefficient: arith.add_mul(term.coefficient, dimension, d),
-                        ..term
-                    })
-                    .filter(|term| !arith.is_zero(term.coefficient))
+                    .copied()
+                    .filter(|&(shift, _)| is_leading(&self.shifts[shift as usize], self.degree))
                     .collect();
+                let fixed = &template.fixed;
+                let lead = leading_constant.len()
+                    + fixed.leading_powers.iter().map(Vec::len).sum::<usize>()
+                    + fixed.leading_numerators.iter().map(Vec::len).sum::<usize>();
                 RowField {
                     constant,
-                    powers: template.powers.clone(),
-                    numerators: template.numerators.clone(),
-                    leading,
+                    leading_constant,
                     lead,
-                    pinch_constant,
-                    pinch_powers: template.pinch_powers.clone(),
-                    pinch_numerators: template.pinch_numerators.clone(),
+                    pinch_constant: template
+                        .pinch_constant
+                        .iter()
+                        .map(|&(pinch, split)| (pinch, split.at(arith, d)))
+                        .filter(|&(_, value)| !arith.is_zero(value))
+                        .collect(),
+                    fixed: fixed.clone(),
                 }
             })
             .collect();
@@ -445,6 +455,7 @@ impl Templates {
         Rows {
             degree: self.degree,
             shifts: self.shifts.clone(),
+            pinches: self.pinches.clone(),
             fields,
             by_lead,
             cut_dotted: self.cut_dotted,
@@ -469,6 +480,11 @@ enum Kind {
     Line(usize),
     /// Derivative of a numerator.
     Numerator(usize),
+}
+
+/// Whether a shift is of the top degree and keeps all dots.
+fn is_leading(shift: &Shift, degree: usize) -> bool {
+    shift.degree == degree as i32 && shift.keeps_dots
 }
 
 fn sorted<V: Copy>(map: HashMap<u32, V>, keep: impl Fn(&V) -> bool) -> Vec<(u32, V)> {
