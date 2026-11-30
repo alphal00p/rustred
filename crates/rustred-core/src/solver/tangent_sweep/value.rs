@@ -192,8 +192,8 @@ pub fn value_points(
 /// The demands at a point (their coefficients may depend on the dimension).
 pub type DemandAt = Arc<dyn Fn(&SweepPoint) -> Result<Vec<Demand>, SolverError> + Send + Sync>;
 
-/// The coefficients of sums on fixed independent terminals, as functions of one
-/// parameter of the family: a black box for
+/// The coefficients of sums on fixed independent terminals, as functions of the
+/// dimension, the only parameter of the family: a black box for
 /// [`reconstruct_univariate`](crate::algebra::reconstruct::reconstruct_univariate).
 ///
 /// The points of one bunch are swept side by side, so the fields and the rows of
@@ -232,6 +232,14 @@ impl SweepFunction {
         relations: RelationOptions,
         cache: SweepCacheOptions,
     ) -> Result<Self, SolverError> {
+        // The points of a bunch share their fields: the parameter must enter
+        // through the dimension alone.
+        let at = |x: u64| SweepPoint::new(&family, (1 << 61) - 1, &[(variable, x)]);
+        if at(1_000_003)?.kinematics() != at(2_000_003)?.kinematics() {
+            return Err(SolverError::InvalidInput(format!(
+                "the denominators or invariants of the family depend on {variable}: only functions of the dimension are supported"
+            )));
+        }
         if cache.structures.is_none() {
             return Err(SolverError::InvalidInput(
                 "a reconstruction needs the structures of its sectors".into(),

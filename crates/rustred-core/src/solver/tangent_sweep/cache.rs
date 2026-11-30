@@ -37,7 +37,7 @@ pub struct SweepCacheStatistics {
     pub fields_generated: usize,
 }
 
-/// Prime, sector and degree.
+/// The point's kinematics (prime included), sector and degree.
 type FieldKey = (u64, u64, usize);
 
 /// The largest powers of a sweep and the margins of its boxes.
@@ -46,7 +46,8 @@ type Bounds = (Vec<i16>, Vec<i16>);
 /// What the rows and the pushes of a sector depend on.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct TableKey {
-    pub(super) prime: u64,
+    /// The point's kinematics (prime included).
+    pub(super) kinematics: u64,
     pub(super) mask: u64,
     pub(super) dotted: Vec<(usize, usize)>,
     pub(super) cut: Vec<usize>,
@@ -64,8 +65,9 @@ pub(super) struct SectorTables {
 /// The sectors, fields and structures that sweeps of one family share.
 ///
 /// - The fields of a sector do not depend on the dimension: one entry serves
-///   every value of it at one prime. Fields that are read from a file are
-///   applied to every line of the sector again.
+///   every value of it at one prime and one set of values of the family's other
+///   parameters. Fields that are read from a file are applied to every line of
+///   the sector again.
 /// - The structure of a sector depends on neither (up to unlucky points, which
 ///   a replay refuses).
 ///
@@ -214,7 +216,7 @@ impl SweepCache {
         degree: usize,
     ) -> Result<Arc<TangentFields>, SolverError> {
         let mask = lines.iter().fold(0u64, |mask, &line| mask | 1 << line);
-        let key: FieldKey = (point.prime(), mask, degree);
+        let key: FieldKey = (point.kinematics(), mask, degree);
         if let Some(fields) = self.fields.lock().expect("field cache").get(&key) {
             self.from_memory.fetch_add(1, Ordering::Relaxed);
             return Ok(fields.clone());

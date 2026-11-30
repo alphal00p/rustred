@@ -213,6 +213,8 @@ pub struct SweepPoint {
     arith: Arith,
     values: Vec<Fe>,
     dimension: Fe,
+    /// A number of everything that the fields depend on.
+    kinematics: u64,
 }
 
 impl SweepPoint {
@@ -262,9 +264,41 @@ impl SweepPoint {
             arith,
             values,
             dimension: zero,
+            kinematics: 0,
         };
         point.dimension = point.evaluate(family.dimension())?;
+        point.kinematics = point.fingerprint(family)?;
         Ok(point)
+    }
+
+    /// A number of the family's denominators and invariants at the point: the
+    /// fields and the rows of a sector depend on the point through them and
+    /// the prime alone, the rows on the dimension as well.
+    pub(crate) fn kinematics(&self) -> u64 {
+        self.kinematics
+    }
+
+    fn fingerprint(&self, family: &IntegralFamily) -> Result<u64, SolverError> {
+        let mut key = 0xCBF2_9CE4_8422_2325u64;
+        let mut mix = |value: u64| {
+            key = (key ^ value).wrapping_mul(0x0000_0100_0000_01B3);
+            key ^= key >> 29;
+        };
+        mix(self.prime);
+        mix(family.loop_count() as u64);
+        mix(family.external_count() as u64);
+        let coefficients = family
+            .denominators()
+            .iter()
+            .flat_map(|denominator| {
+                std::iter::once(denominator.constant()).chain(denominator.coefficients())
+            })
+            .chain(family.external_gram().iter().flatten())
+            .chain(family.power_shifts());
+        for coefficient in coefficients {
+            mix(self.arith.to_u64(self.evaluate(coefficient)?));
+        }
+        Ok(key)
     }
 
     pub fn prime(&self) -> u64 {

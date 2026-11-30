@@ -1910,6 +1910,93 @@ fn points_run_side_by_side() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Fields depend on the kinematic parameters of a family: points that differ in
+/// one are refused side by side, a cache keeps the fields of each, and functions
+/// of one are refused. (The points once shared the fields of the first one, with
+/// wrong terminals and no error when the certificate was off.)
+#[test]
+fn fields_belong_to_the_kinematic_point() {
+    let source = |parameters: &str, dimension: &str| {
+        LA.source(1).replace("gram(q,q,1)", "gram(q,q,s)").replace(
+            "dimension(d)",
+            &format!("parameters({parameters}),\n  dimension({dimension})"),
+        )
+    };
+    let native = Arc::new(compile(&source("d,s", "d")));
+    let top = top_lines(&LA);
+    let demand: Vec<WeightedIntegral> = vec![
+        (vec![1, 1, 1, 2, 1, 1, 1, 1, -2], 3),
+        (vec![1, 2, 1, 1, 1, 1, 1, 1, -1], 5),
+    ];
+    let at = |d: u64, s: u64| SweepPoint::new(&native, PRIME, &[("d", d), ("s", s)]).unwrap();
+    let options = |cache| SweepOptions {
+        top: top.clone(),
+        workers: 2,
+        cache: Some(cache),
+        certificate: None,
+        ..SweepOptions::default()
+    };
+    let one = std::slice::from_ref(&demand);
+    let kept = cache(&native, None, None);
+    let mut different = 0;
+    let mut last = None;
+    for s in [1, 7, 9_999_999_999] {
+        let fresh = sweep(
+            &native,
+            &at(d_value(), s),
+            one,
+            &options(cache(&native, None, None)),
+        )
+        .unwrap()
+        .terminals;
+        let shared = sweep(&native, &at(d_value(), s), one, &options(kept.clone()))
+            .unwrap()
+            .terminals;
+        assert_eq!(fresh, shared, "s = {s}");
+        different += usize::from(last.is_some() && last != Some(fresh.clone()));
+        last = Some(fresh);
+    }
+    assert!(different > 0, "the terminals do not depend on s");
+    // Side by side: the dimension may differ, s may not.
+    let demands = vec![vec![demand.clone()]; 2];
+    let together = |points: [SweepPoint; 2]| {
+        sweep_points(
+            &native,
+            &points,
+            &demands,
+            &options(cache(&native, None, None)),
+        )
+    };
+    assert!(together([at(5, 7), at(6, 7)]).is_ok());
+    assert!(together([at(5, 7), at(5, 8)]).is_err());
+    // Functions of s, and of a family with two parameters.
+    let function = |family: Arc<IntegralFamily>, variable: &str| {
+        let asked = demand.clone();
+        SweepFunction::new(
+            family,
+            variable,
+            Arc::new(move |_: &SweepPoint| Ok(vec![asked.clone()])),
+            1,
+            TerminalBasis::new(Vec::new()).unwrap(),
+            SweepOptions {
+                top: top.clone(),
+                certificate: None,
+                ..SweepOptions::default()
+            },
+            RelationOptions::default(),
+            SweepCacheOptions {
+                structures: Some(scratch("kinematic")),
+                ..SweepCacheOptions::default()
+            },
+        )
+    };
+    let only_s = Arc::new(compile(&source("s", "37/10")));
+    assert!(function(only_s, "s").is_err());
+    assert!(function(native, "d").is_err());
+    assert!(function(LA.family(), "d").is_ok());
+    let _ = std::fs::remove_dir_all(scratch("kinematic"));
+}
+
 /// With a cut, the terminals are those of the uncut sweep in the sectors that
 /// hold the cut lines.
 #[test]

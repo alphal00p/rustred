@@ -39,7 +39,7 @@ use super::local::{FlatReduction, LearnOptions, LearnedSector, SectorReduction, 
 use super::point::{Fe, SweepPoint};
 
 /// Version of the sweep's files (checkpoints, structure names).
-pub const SWEEP_VERSION: u32 = 2;
+pub const SWEEP_VERSION: u32 = 3;
 
 /// Largest degree of the numerator of a free column that counts as a local
 /// master; a free column of a higher degree within the demanded degrees means
@@ -435,7 +435,8 @@ pub fn sweep(
         .unwrap_or_else(|| Err(internal("no result of a sweep")))
 }
 
-/// Sweeps at several points of one prime side by side, with their own demands:
+/// Sweeps at several points of one prime side by side, with their own demands;
+/// the points may differ in the dimension only:
 /// the fields and the rows of a sector are made once for all points and
 /// dropped after the sector, so the memory does not grow with the number of
 /// sectors. A point that fails (a replay that is refused) does not stop the
@@ -455,6 +456,15 @@ pub fn sweep_points(
         .any(|point| point.prime() != points[0].prime())
     {
         return Err(input("the points of a sweep have different primes"));
+    }
+    // The fields and the rows are made once for all points.
+    if points
+        .iter()
+        .any(|point| point.kinematics() != points[0].kinematics())
+    {
+        return Err(input(
+            "the points of a sweep differ in a parameter other than the dimension",
+        ));
     }
     if points.len() > 1 && options.checkpoints.is_some() {
         return Err(input("a checkpoint is of a single point"));
@@ -975,7 +985,7 @@ impl<'a> Run<'a> {
         let wanted = (rank + margin).max(degree);
         // Without a certificate, terms in vanishing sectors are not even made.
         let key = TableKey {
-            prime: self.point.prime(),
+            kinematics: self.point.kinematics(),
             mask,
             dotted: dotted.clone(),
             cut: options.cut.clone(),
