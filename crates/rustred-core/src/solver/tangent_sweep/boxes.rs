@@ -2,6 +2,8 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
+
 use super::super::SolverError;
 
 /// Version of [`BoxRules`].
@@ -36,7 +38,7 @@ pub(crate) fn unpack(key: u128) -> Powers {
 /// dotted line by `dot_margin`. The margins are data, not code: they come from
 /// the closure runs, where a leftover at the edge of the box showed that a
 /// margin was missing.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BoxRules {
     pub version: u32,
     rank_margin: BTreeMap<usize, usize>,

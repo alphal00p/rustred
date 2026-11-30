@@ -16,10 +16,17 @@
 //! - `--nulls N`: N further right-hand sides that are zero: random relations
 //!   of every sector; they give the relations among the terminals;
 //! - `--eliminate K`: after the sweep, eliminate the dependent terminals of the
-//!   first K right-hand sides with the relations of the later ones; with
-//!   `K >= 2` right-hand sides 0 and 1 are compared.
+//!   first K right-hand sides with the relations that the later ones give, which
+//!   must be zero: K is at least the number of demands (fewer is refused, the
+//!   other demands would be taken for relations) and at most the number of
+//!   right-hand sides; with `K >= 2` right-hand sides 0 and 1 are compared.
 //!
 //! Output: `terminals_rhs<k>.tsv` (powers, coefficient), `report.json`.
+//!
+//! Exit codes: 0 when the sweep and all its checks passed; 1 for every refused
+//! input, unreadable file, checkpoint or structure of another sweep, and for
+//! every check that failed (the reason is one line on the standard error). Any
+//! other code is a defect.
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -97,7 +104,14 @@ fn parse() -> Result<Args, String> {
 
 /// The family of the momentum rows, all masses zero, `q.q = 1`.
 fn family(rows: &[Vec<i64>]) -> Result<Arc<IntegralFamily>, String> {
-    let loops = rows.first().map_or(0, Vec::len) - 1;
+    let columns = rows.first().map_or(0, Vec::len);
+    if columns < 2 || rows.iter().any(|row| row.len() != columns) {
+        return Err(
+            "the momenta must be a list of rows of the same length (one entry per loop momentum and one for q)"
+                .into(),
+        );
+    }
+    let loops = columns - 1;
     let names: Vec<String> = (1..=loops).map(|l| format!("k{l}")).collect();
     let mut props = String::new();
     for (slot, row) in rows.iter().enumerate() {
@@ -190,6 +204,23 @@ fn run() -> Result<(), String> {
         .iter()
         .map(|path| read_demand(path, slots, args.prime))
         .collect::<Result<_, _>>()?;
+    if args.eliminate > 0 {
+        let rhs = demands.len() + args.nulls;
+        if args.eliminate < demands.len() {
+            return Err(format!(
+                "--eliminate {} with {} demands: the demands from number {} on would be taken for relations",
+                args.eliminate,
+                demands.len(),
+                args.eliminate
+            ));
+        }
+        if args.eliminate > rhs {
+            return Err(format!(
+                "--eliminate {} with {rhs} right-hand sides",
+                args.eliminate
+            ));
+        }
+    }
     std::fs::create_dir_all(&args.out).map_err(|e| e.to_string())?;
     let options = SweepOptions {
         top: args
@@ -228,7 +259,9 @@ fn run() -> Result<(), String> {
         "terminals": result.terminals.iter().map(BTreeMap::len).collect::<Vec<_>>(),
     });
     if args.eliminate >= 1 {
-        let eliminated = result.eliminate(args.prime, args.eliminate);
+        let eliminated = result
+            .eliminate(args.prime, args.eliminate)
+            .map_err(|e| e.to_string())?;
         let text = |terminals: &BTreeMap<Vec<i16>, u64>| {
             let mut text = String::new();
             for (powers, value) in terminals {

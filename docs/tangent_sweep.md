@@ -3,8 +3,9 @@
 `rustred::solver::tangent_sweep` reduces integrals of one sector with relations
 that never raise a denominator power. It is meant for the hardest propagator
 integrals, whose ordinary Laporta systems are dominated by integrals with more
-dots than the seeds. The module sits beside `solver::sector_box`; it has no CLI
-command yet. It has the field generator, the solve of a single sector, the replay of its
+dots than the seeds. The module sits beside `solver::sector_box`. **There is no
+CLI command yet**: the `rustred` program does not know this solver, only the
+library and the example `tangent_sweep_point` use it. It has the field generator, the solve of a single sector, the replay of its
 structure, the certificate of a reduction and the sweep over the sectors of a
 top sector.
 
@@ -95,14 +96,25 @@ cut.
 top sector at one value of the dimension and one prime. The demand of a sector is
 the demand of the sectors above it plus the pinched terms of their reductions;
 scaleless sectors are dropped. The box of a sector is the demand's degree plus
-the margin of `BoxRules` (a box that stays open at the demanded degrees is
-enlarged and learned again), and the dotted lines of the demand. Structures are
-read from and written to a directory, a checkpoint is written after every line
-count. The local masters of all sectors are the terminals of the sweep; they are
+the margin of `BoxRules`, and the dotted lines of the demand. A box that stays
+open at the demanded degrees is enlarged and learned again, up to three times;
+one that is still open then is used, and `SectorReport::open` says so.
+Structures are read from and written to a directory. A stored structure is
+replayed only when its box has the degree that a fresh run would start from
+(demand plus margin) and is not open at the demanded degrees, or is as large as
+a fresh run would make it; otherwise the sector is learned again and the file
+replaced. A checkpoint is written after every line count. It is of exactly one
+sweep: the prime, the dimension, the family (its derivative table at the
+point), the top sector, the box rules, the demands, the number of null
+right-hand sides and the points of the certificate must agree, otherwise the
+sweep stops with an error that names the difference. The local masters of all sectors are the terminals of the sweep; they are
 not independent. The relations among them come from `nulls`: further right-hand
 sides that are zero, random relations of every sector; `SweepResult::eliminate`
-eliminates the dependent terminals with them. The example
-`tangent_sweep_point` runs one value.
+eliminates the dependent terminals with them (its `count` is the number of
+right-hand sides that are not zero; a smaller one takes demands for relations).
+The example `tangent_sweep_point` runs one value. Its exit code is 0 when the
+sweep and all its checks passed and 1 otherwise: a refused input, a file of
+another sweep, or a check that failed; the reason is on the standard error.
 
 When the certificate is on, the sweep also makes a *telescoped* check: the sum of
 the divergences of all sectors must equal the demands minus the terminals minus
@@ -143,6 +155,8 @@ terminal convention, not here.
   without any numerator is solved only as far as its own levels, where nothing
   is reduced (every integral of its box stays free).
 - A box has at most four dotted lines; powers and degrees are at most 28.
+- The sweep uses fields of degree two, or three where there is none of degree
+  two; a sector without a field of these degrees is an error.
 - One prime per point; a family with a vanishing denominator of a coefficient at
   the point is refused.
 - The free columns are the hardest columns of the fixed column order

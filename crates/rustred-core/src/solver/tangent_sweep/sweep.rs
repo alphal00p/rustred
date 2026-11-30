@@ -38,7 +38,7 @@ use super::point::{Fe, SweepPoint};
 use super::structure::SectorStructure;
 
 /// Version of the sweep's files (checkpoints, structure names).
-pub const SWEEP_VERSION: u32 = 1;
+pub const SWEEP_VERSION: u32 = 2;
 
 /// Largest degree of the numerator of a free column that counts as a local
 /// master; a free column of a higher degree within the demanded degrees means
@@ -126,6 +126,9 @@ pub struct SectorReport {
     pub certified: usize,
     /// Enlargements of the box beyond the rules.
     pub enlarged: usize,
+    /// Whether a free integral of a degree that counts as too high for a local
+    /// master is left within the demanded degrees, after all enlargements.
+    pub open: bool,
     pub field_seconds: f64,
     pub solve_seconds: f64,
     pub reduce_seconds: f64,
@@ -143,8 +146,8 @@ pub struct SweepResult {
     pub sectors: Vec<SectorReport>,
     /// Wall seconds.
     pub seconds: f64,
-    /// Processor seconds of all sectors (sum over sectors of their own
-    /// seconds).
+    /// Sum over the sectors of their wall seconds (their processor seconds, up
+    /// to waiting and the parallel parts within a sector).
     pub processor_seconds: f64,
     /// Integrals dropped in scaleless sectors.
     pub dropped: usize,
@@ -173,8 +176,16 @@ impl SweepResult {
     /// all terminals) give: the hardest terminals are eliminated first, so the
     /// independent ones are the easiest of a family of dependent integrals.
     ///
-    /// The prime must be the prime of the sweep.
-    pub fn eliminate(&self, prime: u64, count: usize) -> Elimination {
+    /// The prime must be the prime of the sweep. The right-hand sides from
+    /// number `count` on must be zero: one that is not is taken for a relation
+    /// all the same. `count` beyond their number is an error.
+    pub fn eliminate(&self, prime: u64, count: usize) -> Result<Elimination, SolverError> {
+        if count > self.terminals.len() {
+            return Err(SolverError::InvalidInput(format!(
+                "{count} right-hand sides to be written on independent terminals, the sweep has {}",
+                self.terminals.len()
+            )));
+        }
         // Terminals by hardness: more positive powers, then more dots, then
         // the powers themselves.
         let mut all: Vec<&Vec<i16>> = self
@@ -261,7 +272,7 @@ impl SweepResult {
             );
         }
         let eliminated: HashSet<usize> = rows.iter().map(|(pivot, _)| *pivot).collect();
-        Elimination {
+        Ok(Elimination {
             terminals,
             independent: all
                 .iter()
@@ -270,12 +281,35 @@ impl SweepResult {
                 .map(|(_, terminal)| (*terminal).clone())
                 .collect(),
             relations: rows.len(),
-        }
+        })
     }
 }
 
 /// One right-hand side: the demand of a set of integrals.
 pub type Demand = Vec<WeightedIntegral>;
+
+/// A number of the family at the point: the derivative table of its
+/// denominators (two families with the same one have the same relations).
+fn family_fingerprint(family: &IntegralFamily, point: &SweepPoint) -> Result<u64, SolverError> {
+    let geometry = super::geometry::Geometry::new(family, point)?;
+    let mut key = 0xCBF2_9CE4_8422_2325u64;
+    let mut mix = |value: u64| {
+        key = (key ^ value).wrapping_mul(0x0000_0100_0000_01B3);
+        key ^= key >> 29;
+    };
+    mix(geometry.denominators() as u64);
+    mix(geometry.components() as u64);
+    for denominator in 0..geometry.denominators() {
+        for component in 0..geometry.components() {
+            for &(coordinate, value) in geometry.derivative(denominator, component) {
+                mix(u64::from(coordinate));
+                mix(point.arith().to_u64(value));
+            }
+            mix(u64::MAX);
+        }
+    }
+    Ok(key)
+}
 
 /// State between levels, on disk.
 #[derive(Serialize, Deserialize)]
@@ -286,6 +320,15 @@ struct Checkpoint {
     /// and a checksum of its coefficients: a checkpoint is of exactly one
     /// request.
     dimension: u64,
+    /// The family at this point, the top sector and the box rules: the
+    /// integrand of the certificate does not depend on them, so no other check
+    /// sees a checkpoint of another family.
+    family: u64,
+    top: u64,
+    rules: BoxRules,
+    /// Points and seed of the certificate (no points: off); the sums below are
+    /// at these points.
+    certificate: (u64, u64),
     request: Vec<(u64, u64)>,
     next_lines: u32,
     /// Values of the telescoped check: divergences, dropped integrals (per
@@ -333,6 +376,7 @@ pub fn sweep(
         top_mask |= 1 << line;
     }
     let router = IdentityRouter::new(family)?;
+    let family_key = family_fingerprint(family, point)?;
     let rhs = demands.len() + options.nulls;
     let prime = point.prime();
     let request = (
@@ -371,7 +415,18 @@ pub fn sweep(
     let mut divergence_sum = vec![vec![zero; checks]; base];
     let mut dropped_sum = vec![vec![zero; checks]; base];
     let resumed = match &options.checkpoints {
-        Some(dir) => read_checkpoint(dir, prime, &request)?,
+        Some(dir) => read_checkpoint(
+            dir,
+            &CheckpointKey {
+                prime,
+                request: &request,
+                family: family_key,
+                top: top_mask,
+                rules: &options.rules,
+                certificate: certificate_key(options),
+                rhs,
+            },
+        )?,
         None => None,
     };
     if let Some(checkpoint) = resumed {
@@ -617,6 +672,10 @@ pub fn sweep(
                     version: SWEEP_VERSION,
                     prime,
                     dimension: request.0,
+                    family: family_key,
+                    top: top_mask,
+                    rules: options.rules.clone(),
+                    certificate: certificate_key(options),
                     request: request.1.clone(),
                     next_lines: (lines - 1) as u32,
                     pending: pending
@@ -848,10 +907,22 @@ fn process(
     let mut enlarged = 0usize;
     let mut sector = None;
     let mut box_rank = 0;
-    // A known structure is used when its box holds the demand.
+    let mut open = false;
+    let is_open = |sector: &LearnedSector| {
+        sector
+            .report()
+            .free_by_level
+            .keys()
+            .any(|&(degree, _)| degree > MAX_MASTER_RANK && degree <= rank)
+    };
+    // A known structure is used when its box holds the demand with the margin
+    // of the rules, as the box of a fresh run would. A box that is open at the
+    // demanded degrees is used only when a fresh run would keep it as well:
+    // after all enlargements.
+    let wanted = (rank + margin).max(fields.degree());
     if let Some(path) = &structure_file
         && let Some(structure) = read_structure(path)?
-        && structure.rank as usize >= rank
+        && structure.rank as usize >= wanted
         && structure.dotted.len() == dotted.len()
     {
         let stored: Vec<(usize, usize)> = structure
@@ -871,27 +942,25 @@ fn process(
                 &learn_options(options, 0),
                 options.replay_relations,
             )?;
-            replayed = true;
-            box_rank = rank;
-            sector = Some(replay);
+            open = is_open(&replay);
+            if !open || rank >= wanted + MAX_EXTRA_MARGIN {
+                replayed = true;
+                box_rank = rank;
+                sector = Some(replay);
+            }
         }
     }
     if sector.is_none() {
         let mut extra = 0;
-        let degree = fields.degree();
         loop {
-            let full = (rank + margin + extra).max(degree);
+            let full = wanted + extra;
             if full > MAX_POWER {
                 return Err(internal("a box beyond the largest degree"));
             }
             let bx = SectorBox::new(slots, &lines, &dotted, full, None)?;
             let learned =
                 LearnedSector::learn(&fields, point, &bx, &[], &learn_options(options, 0))?;
-            let open = learned
-                .report()
-                .free_by_level
-                .keys()
-                .any(|&(degree, _)| degree > MAX_MASTER_RANK && degree <= rank);
+            open = is_open(&learned);
             if open && extra < MAX_EXTRA_MARGIN {
                 extra += 1;
                 enlarged += 1;
@@ -973,6 +1042,7 @@ fn process(
         pushed: reductions.iter().map(|r| r.pushes.len()).sum(),
         certified,
         enlarged,
+        open,
         field_seconds,
         solve_seconds,
         reduce_seconds,
@@ -1034,31 +1104,80 @@ fn write_checkpoint(dir: &Path, checkpoint: &Checkpoint) -> Result<(), SolverErr
     write_atomic(&checkpoint_path(dir), &bytes)
 }
 
-/// The checkpoint of a previous run of the same prime and number of
-/// right-hand sides.
-fn read_checkpoint(
-    dir: &Path,
+/// What a checkpoint must agree with.
+struct CheckpointKey<'a> {
     prime: u64,
-    request: &(u64, Vec<(u64, u64)>),
-) -> Result<Option<Checkpoint>, SolverError> {
+    request: &'a (u64, Vec<(u64, u64)>),
+    family: u64,
+    top: u64,
+    rules: &'a BoxRules,
+    certificate: (u64, u64),
+    rhs: usize,
+}
+
+/// Points and seed of the certificate.
+fn certificate_key(options: &SweepOptions) -> (u64, u64) {
+    options.certificate.as_ref().map_or((0, 0), |certificate| {
+        (certificate.points as u64, certificate.seed)
+    })
+}
+
+/// The checkpoint of a previous run of the same sweep; one of another sweep is
+/// an error that names the difference.
+fn read_checkpoint(dir: &Path, key: &CheckpointKey<'_>) -> Result<Option<Checkpoint>, SolverError> {
     let bytes = match std::fs::read(checkpoint_path(dir)) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(SolverError::InvalidInput(format!("checkpoint: {error}"))),
     };
+    // The version first: the rest of the file depends on it.
+    let version = bincode::serde::decode_from_slice::<u32, _>(&bytes, bincode::config::standard())
+        .map(|(version, _)| version)
+        .map_err(|error| SolverError::InvalidInput(format!("checkpoint: {error}")))?;
+    if version != SWEEP_VERSION {
+        return Err(SolverError::InvalidInput(format!(
+            "the checkpoint is of version {version}, expected {SWEEP_VERSION}"
+        )));
+    }
     let (checkpoint, used): (Checkpoint, usize) =
         bincode::serde::decode_from_slice(&bytes, bincode::config::standard())
             .map_err(|error| SolverError::InvalidInput(format!("checkpoint: {error}")))?;
-    if checkpoint.version != SWEEP_VERSION
-        || used != bytes.len()
-        || checkpoint.prime != prime
-        || checkpoint.dimension != request.0
-        || checkpoint.request != request.1
-        || checkpoint.terminals.len() != request.1.len()
-    {
+    let other = |what: &str| {
+        Err(SolverError::InvalidInput(format!(
+            "the checkpoint is of another sweep ({what}): use another directory"
+        )))
+    };
+    if used != bytes.len() {
         return Err(SolverError::InvalidInput(
-            "the checkpoint is of another sweep".into(),
+            "checkpoint: bytes after its end".into(),
         ));
+    }
+    if checkpoint.prime != key.prime || checkpoint.dimension != key.request.0 {
+        return other("another prime or dimension");
+    }
+    if checkpoint.family != key.family {
+        return other("another family");
+    }
+    if checkpoint.top != key.top {
+        return other("another top sector");
+    }
+    if checkpoint.rules != *key.rules {
+        return other("other box rules");
+    }
+    if checkpoint.request != key.request.1 {
+        return other("another demand");
+    }
+    if checkpoint.terminals.len() != key.rhs {
+        return other("another number of null right-hand sides");
+    }
+    if checkpoint.certificate != key.certificate {
+        return Err(SolverError::InvalidInput(format!(
+            "the checkpoint was written with {} certificate points (seed {}), this sweep has {} (seed {}): the sums of the telescoped check are at those points; resume with the same certificate or start again in another directory",
+            checkpoint.certificate.0,
+            checkpoint.certificate.1,
+            key.certificate.0,
+            key.certificate.1
+        )));
     }
     Ok(Some(checkpoint))
 }

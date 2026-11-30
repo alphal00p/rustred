@@ -1346,6 +1346,176 @@ fn a_sweep_resumes_and_replays_its_structures() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A checkpoint is of exactly one sweep: family, top sector, box rules, demand,
+/// certificate and null right-hand sides. Two families with the same slots and
+/// the same demand once shared a checkpoint directory, and the second got the
+/// terminals of the first with every check green.
+#[test]
+fn a_checkpoint_of_another_sweep_is_refused() {
+    let dir = std::env::temp_dir().join(format!("tangent-sweep-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let top: Vec<usize> = (0..8).collect();
+    // Unit demands that are integrals of every one of the families.
+    let demand: Vec<WeightedIntegral> = vec![
+        (vec![1, 1, 1, 1, 1, 1, 1, 1, -1], 1),
+        (vec![2, 1, 1, 1, 1, 1, 1, 1, 0], 1),
+    ];
+    let options = || SweepOptions {
+        top: top.clone(),
+        workers: 2,
+        checkpoints: Some(dir.clone()),
+        ..SweepOptions::default()
+    };
+    let run = |family: &PFamily, options: SweepOptions| {
+        let native = family.family();
+        sweep(
+            &native,
+            &point(&native),
+            std::slice::from_ref(&demand),
+            &options,
+        )
+    };
+    let first = run(&NO, options()).unwrap();
+    let refused = |result: Result<SweepResult, SolverError>, what: &str| {
+        let error = result.expect_err(what).to_string();
+        assert!(error.contains(what), "{error}");
+    };
+    // The same sweep resumes.
+    assert_eq!(run(&NO, options()).unwrap().terminals, first.terminals);
+    // Another family with the same demand: refused, and different when fresh.
+    refused(run(&BE, options()), "another family");
+    let fresh = run(
+        &BE,
+        SweepOptions {
+            checkpoints: None,
+            ..options()
+        },
+    )
+    .unwrap();
+    assert_ne!(fresh.terminals, first.terminals);
+    // Another top sector, other rules, another demand, another certificate.
+    refused(
+        run(
+            &NO,
+            SweepOptions {
+                top: (0..9).collect(),
+                ..options()
+            },
+        ),
+        "another top sector",
+    );
+    refused(
+        run(
+            &NO,
+            SweepOptions {
+                rules: BoxRules::measured().with_rank_margin(8, 3),
+                ..options()
+            },
+        ),
+        "other box rules",
+    );
+    refused(
+        run(
+            &NO,
+            SweepOptions {
+                certificate: Some(CertificateOptions {
+                    points: 3,
+                    ..CertificateOptions::default()
+                }),
+                ..options()
+            },
+        ),
+        "2 certificate points",
+    );
+    refused(
+        run(
+            &NO,
+            SweepOptions {
+                nulls: 1,
+                ..options()
+            },
+        ),
+        "null right-hand sides",
+    );
+    let native = NO.family();
+    let other = vec![demand[0].clone()];
+    refused(
+        sweep(&native, &point(&native), &[other], &options()),
+        "another demand",
+    );
+    // A sweep with null right-hand sides resumes as well.
+    std::fs::remove_dir_all(&dir).unwrap();
+    let nulls = || SweepOptions {
+        nulls: 2,
+        ..options()
+    };
+    let with_nulls = run(&NO, nulls()).unwrap();
+    assert_eq!(with_nulls.terminals[0], first.terminals[0]);
+    assert_eq!(run(&NO, nulls()).unwrap().terminals, with_nulls.terminals);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A stored structure is used only when its box holds the demand with the
+/// margin of the rules; otherwise the sector is learned as in a fresh run.
+#[test]
+fn a_replay_keeps_the_margin_of_a_fresh_run() {
+    let dir = std::env::temp_dir().join(format!("tangent-sweep-margin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let native = LA.family();
+    let point = point(&native);
+    let top: Vec<usize> = (0..8).collect();
+    let run = |rank: i16, stored: bool| {
+        let demand: Vec<WeightedIntegral> = vec![(vec![1, 1, 1, 1, 1, 1, 1, 1, -rank], 1)];
+        sweep(
+            &native,
+            &point,
+            &[demand],
+            &SweepOptions {
+                top: top.clone(),
+                workers: 2,
+                structures: stored.then(|| dir.clone()),
+                // A margin everywhere, so that a box reaches beyond its demand.
+                rules: (4..=8).fold(BoxRules::measured(), |rules, lines| {
+                    rules.with_rank_margin(lines, 2)
+                }),
+                ..SweepOptions::default()
+            },
+        )
+        .unwrap()
+    };
+    let boxes = |result: &SweepResult| -> BTreeMap<Vec<usize>, usize> {
+        result
+            .sectors
+            .iter()
+            .map(|sector| (sector.lines.clone(), sector.rank))
+            .collect()
+    };
+    let low = run(2, true);
+    let fresh = run(3, false);
+    assert!(boxes(&low)[&top] < boxes(&fresh)[&top]);
+    // The boxes of the first run hold the demand of the second one, but not
+    // with the margin: learned again, as in a fresh run.
+    let second = run(3, true);
+    let sector = |result: &SweepResult, lines: &Vec<usize>| {
+        result
+            .sectors
+            .iter()
+            .find(|sector| sector.lines == *lines)
+            .expect("the sector")
+            .clone()
+    };
+    assert!(!sector(&second, &top).replayed);
+    for (lines, rank) in boxes(&fresh) {
+        assert!(boxes(&second)[&lines] >= rank, "{lines:?}");
+    }
+    assert_eq!(second.terminals, fresh.terminals);
+    // Now the stored boxes are large enough, also for the first demand.
+    let third = run(3, true);
+    assert!(third.sectors.iter().all(|sector| sector.replayed));
+    assert_eq!(third.terminals, fresh.terminals);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// The relations among the terminals eliminate them, and the eliminated result
 /// still is the same element.
 #[test]
@@ -1382,7 +1552,9 @@ fn dependent_terminals_are_eliminated_by_null_right_hand_sides() {
         ..SweepOptions::default()
     };
     let result = sweep(&native, &point, &demands, &options).unwrap();
-    let eliminated = result.eliminate(PRIME, 1);
+    let eliminated = result.eliminate(PRIME, 1).unwrap();
+    assert!(result.eliminate(PRIME, result.terminals.len()).is_ok());
+    assert!(result.eliminate(PRIME, result.terminals.len() + 1).is_err());
     assert_eq!(eliminated.terminals.len(), 1);
     // The eliminated terminals give the same element on the engine's masters.
     let before: Vec<WeightedIntegral> = result.terminals[0]
