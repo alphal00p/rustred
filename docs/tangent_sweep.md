@@ -185,7 +185,7 @@ values with the certificate, reconstructs and verifies at a fresh prime.
 terminal is eliminated (lines, numerator degree, dots, powers). The relation sweep
 reduces again the terminals of the sectors with the most lines, and those of
 sectors in which it finds terminals that the main sweep does not have; null rows
-are doubled until enough surplus relations vanish. `compute_points` and
+are doubled until enough of them bring no new relation. `compute_points` and
 `finish_exact` do the same in pieces: the files of points carry the digest of the
 plan, and a file of another plan, a damaged line, or two files that contradict each
 other at a point, are errors. With `workers = 1` everything runs on the calling
@@ -234,10 +234,18 @@ terminal convention, not here.
 
 - Families with a power shift are refused; the local solve takes at most 21
   denominators, the field generator at most 23.
-- The leading part of a relation is defined by the numerator degree: a sector
-  without any numerator is solved only as far as its own levels, where nothing
-  is reduced (every integral of its box stays free).
-- A box has at most four dotted lines; powers and degrees are at most 28.
+- The box of a sector has at most four dotted lines; these are the lines with a
+  dot in the demand of the sector and in what the sectors above hand down, so a
+  sweep may have more dotted lines than that. `value`, `SweepFunction` and
+  `reduce_exact` take sums with any number of dotted lines, as long as one
+  integral has at most four: they sweep such a sum in groups of integrals with
+  the same few dotted lines (two, or as many as one integral has) and add the
+  terminals; the relations are found per group. `sweep` and `sweep_points` refuse
+  a sector with more. Powers and degrees are at most 28.
+- The points of one `sweep_points` call may differ in the dimension only: a point
+  of other denominators or invariants is refused, and `SweepFunction`,
+  `reduce_exact` and the library entry take functions of the dimension only.
+  A `SweepCache` may hold points of any kinematics, each with fields of its own.
 - The sweep uses fields of degree two, or three where there is none of degree
   two; a sector without a field of these degrees is an error.
 - One prime per point; a family with a vanishing denominator of a coefficient at

@@ -2,13 +2,15 @@
 //! the tables where those cover the keys, and the round trip of a package
 //! through `rustred tangent-sweep`.
 use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rustred::algebra::{Coefficient, ExactAlgebraLimits};
 use rustred::family::IntegralKey;
 use rustred::propagator::PresentationId;
 use rustred::propagator::error::PError;
 use rustred::propagator::library::{PLibrary, PReduction, PReductionRequest, PUncoveredPolicy};
-use rustred::propagator::presentation::{PresentationKind, Slot};
+use rustred::propagator::presentation::{Presentation, PresentationKind, Slot};
 use rustred::propagator::sweep::{PSweepFailureKind, PSweepOptions, PSweepRequest, SPEC_FILE};
 use rustred::reduction::{OrderedSchedulerOptions, OrderedWeightArithmetic, ReductionLimits};
 use rustred_app::{TangentSweepMode, tangent_sweep};
@@ -87,22 +89,24 @@ fn sums(presentation: PresentationId) -> Vec<Sum> {
     ]
 }
 
-fn by_tables(presentation: PresentationId, sum: &Sum) -> PReduction {
-    library()
-        .reduce(PReductionRequest {
-            inputs: sum
-                .iter()
-                .map(|(key, weight)| (presentation, key.clone(), weight.clone()))
-                .collect(),
-            arithmetic: OrderedWeightArithmetic::Exact,
-            scheduler: OrderedSchedulerOptions::default(),
-            step_cache: None,
-            uncovered: PUncoveredPolicy::Reject,
-            onto_masters: true,
-            limits: ReductionLimits::default(),
-            inspector: None,
-        })
-        .unwrap()
+fn by_tables(
+    library: &PLibrary,
+    presentation: PresentationId,
+    sum: &Sum,
+) -> Result<PReduction, PError> {
+    library.reduce(PReductionRequest {
+        inputs: sum
+            .iter()
+            .map(|(key, weight)| (presentation, key.clone(), weight.clone()))
+            .collect(),
+        arithmetic: OrderedWeightArithmetic::Exact,
+        scheduler: OrderedSchedulerOptions::default(),
+        step_cache: None,
+        uncovered: PUncoveredPolicy::Reject,
+        onto_masters: true,
+        limits: ReductionLimits::default(),
+        inspector: None,
+    })
 }
 
 fn scratch(name: &str) -> PathBuf {
@@ -140,7 +144,7 @@ fn sweeps_equal_the_tables_on_the_three_loop_tops() {
             let swept = library().sweep_reduce(&request).unwrap();
             assert_eq!(swept.len(), rhs.len());
             for (sum, swept) in rhs.iter().zip(&swept) {
-                let tables = by_tables(presentation, sum);
+                let tables = by_tables(library(), presentation, sum).unwrap();
                 assert_eq!(swept.terms, tables.terms, "{name}");
                 assert_eq!(swept.dimension, tables.dimension);
                 assert!(!swept.terms.is_empty());
@@ -148,6 +152,128 @@ fn sweeps_equal_the_tables_on_the_three_loop_tops() {
             println!("{name}, {workers} workers: {} terms", swept[0].terms.len());
         }
     }
+}
+
+/// Whether the sweep takes a presentation, and whether it then reduces what it
+/// took: keys of a sector of at most `most` lines (a dot, a numerator), equal to
+/// the tables. `None` for a presentation that the sweep refuses, else the number
+/// of terms.
+fn check_presentation(library: &PLibrary, p: &Presentation, most: usize) -> Option<usize> {
+    let context = library.coefficient_context();
+    let key = |lines: &[usize], dotted: Option<usize>, numerator: Option<usize>| {
+        let mut powers = vec![0i64; p.slots.len()];
+        for &line in lines {
+            powers[line] = 1;
+        }
+        if let Some(line) = dotted {
+            powers[line] = 2;
+        }
+        if let Some(slot) = numerator {
+            powers[slot] = -1;
+        }
+        IntegralKey::try_new(powers).unwrap()
+    };
+    let tables = |sum: &Sum| by_tables(library, p.id, sum);
+    let mut own: Vec<usize> = (0..p.slots.len())
+        .filter(|&slot| matches!(p.slots[slot], Slot::Line(_)))
+        .collect();
+    let supported = library.sweep_supports(p.id).is_ok();
+    // Take lines out as long as the sector does not vanish.
+    let mut position = own.len();
+    while supported && own.len() > most && position > 0 {
+        position -= 1;
+        let mut fewer = own.clone();
+        fewer.remove(position);
+        let corner = vec![(key(&fewer, None, None), context.integer(1))];
+        if tables(&corner).map_or(true, |reduced| !reduced.terms.is_empty()) {
+            own = fewer;
+        }
+    }
+    let free = (0..p.slots.len()).rfind(|slot| !own.contains(slot));
+    let mut keys = vec![key(&own, None, None), key(&own, own.first().copied(), None)];
+    keys.extend(free.map(|slot| key(&own, own.last().copied(), Some(slot))));
+    let sum: Sum = keys
+        .into_iter()
+        .zip(1..)
+        .map(|(key, weight)| (key, context.integer(weight)))
+        .collect();
+    let swept = library.sweep_reduce(&PSweepRequest {
+        presentation: p.id,
+        rhs: std::slice::from_ref(&sum),
+        options: PSweepOptions {
+            workers: 1,
+            ..PSweepOptions::default()
+        },
+    });
+    if !supported {
+        assert_eq!(failure(swept), PSweepFailureKind::Unsupported, "{p:?}");
+        return None;
+    }
+    let swept = match swept {
+        Ok(mut swept) => swept.pop().unwrap(),
+        Err(error) => panic!("{:?} ({:?}): {error}", p.id, p.kind),
+    };
+    let expected = tables(&sum).unwrap_or_else(|error| panic!("{:?}: {error}", p.id));
+    assert_eq!(swept.terms, expected.terms, "{:?} {:?}", p.id, p.kind);
+    Some(swept.terms.len())
+}
+
+/// [`check_presentation`] of all presentations, in parallel.
+fn check_presentations(library: &PLibrary, loops: u8, most: usize) -> (usize, usize) {
+    let list: Vec<&Presentation> = library
+        .presentations()
+        .iter()
+        .map(|p| &**p)
+        .filter(|p| p.loops >= loops)
+        .collect();
+    let next = AtomicUsize::new(0);
+    let counts = Mutex::new((0, 0));
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                while let Some(p) = list.get(next.fetch_add(1, Ordering::Relaxed)) {
+                    let found = check_presentation(library, p, most);
+                    let mut counts = counts.lock().unwrap();
+                    match found {
+                        Some(_) => counts.0 += 1,
+                        None => counts.1 += 1,
+                    }
+                    println!("{:?}, {} loops, {:?}: {found:?}", p.id, p.loops, p.kind);
+                }
+            });
+        }
+    });
+    counts.into_inner().unwrap()
+}
+
+#[test]
+fn supported_presentations_are_reduced() {
+    let (taken, refused) = check_presentations(library(), 0, usize::MAX);
+    println!("{taken} presentations taken, {refused} refused");
+    assert!(taken > 5 && refused > 0);
+}
+
+/// The presentations of a shipped package with four and more loops, in sectors
+/// of a few lines.
+#[test]
+#[ignore = "long; RUSTRED_P_LIBRARY names a package"]
+fn shipped_presentations_are_reduced() {
+    let directory = std::env::var_os("RUSTRED_P_LIBRARY").expect("RUSTRED_P_LIBRARY");
+    let number = |name: &str, default: usize| {
+        std::env::var(name).map_or(default, |value| value.parse().unwrap())
+    };
+    let library = rustred_app::propagator::load_p_library(
+        rustred_app::propagator::PLibrarySource::Directory(directory.into()),
+        &rustred_app::propagator::PLibraryOptions {
+            verify_descent: false,
+        },
+    )
+    .unwrap();
+    let loops = number("RUSTRED_P_SWEEP_LOOPS", 4);
+    let most = number("RUSTRED_P_SWEEP_LINES", loops + 2);
+    let (taken, refused) = check_presentations(&library, loops as u8, most);
+    println!("{taken} presentations taken, {refused} refused");
+    assert!(taken > 0);
 }
 
 #[test]
