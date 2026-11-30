@@ -3,6 +3,7 @@ pub(super) mod bounds;
 mod denominator;
 mod grouped;
 pub(super) mod polynomial;
+mod together;
 
 use std::collections::{BTreeMap, BTreeSet};
 use symbolica::atom::{Atom, AtomCore, AtomView, Symbol};
@@ -291,7 +292,9 @@ pub(super) fn lower_weighted_in_request(
         let weight = if canonical_coefficients {
             weight
         } else {
-            native("weighted rational collection", || weight.together())?
+            native("weighted rational collection", || {
+                together::together(&weight)
+            })?
         };
         census_atom(
             weight.as_view(),
