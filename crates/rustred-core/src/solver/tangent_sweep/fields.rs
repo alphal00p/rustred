@@ -192,6 +192,21 @@ impl TangentFields {
         pool.install(|| Self::build(&geometry, &tables, arith, point.prime(), lines))
     }
 
+    /// As [`Self::generate`], in the thread pool of the caller. (Building a
+    /// pool inside a worker of another one would make that worker run the jobs
+    /// of its own pool while it waits, nested on its stack.)
+    pub(super) fn generate_here(
+        family: &IntegralFamily,
+        point: &SweepPoint,
+        lines: &[usize],
+        degree: usize,
+    ) -> Result<Self, SolverError> {
+        let geometry = Geometry::new(family, point)?;
+        check_lines(lines, geometry.denominators())?;
+        let tables = Tables::new(geometry.coordinates(), degree)?;
+        Self::build(&geometry, &tables, point.arith(), point.prime(), lines)
+    }
+
     fn build(
         geometry: &Geometry,
         tables: &Tables,
@@ -221,7 +236,7 @@ impl TangentFields {
         let signatures = kernel
             .vectors
             .par_iter()
-            .map(|vector| evaluations.signature(geometry, tables, arith, vector))
+            .map(|vector| evaluations.signature(arith, vector))
             .collect::<Vec<_>>();
         let mut order: Vec<usize> = (0..nullity).collect();
         order.sort_by_key(|&q| (kernel.vectors[q].len(), q));
@@ -632,6 +647,9 @@ struct Evaluation {
     lower: Vec<Vec<Fe>>,
     middle: Vec<Vec<Fe>>,
     upper: Vec<Vec<Fe>>,
+    /// `(D, E, V(x_c))` at every point of the unit field of one component
+    /// column (`monomial * components + component`).
+    images: Vec<Vec<Fe>>,
 }
 
 /// The value of a monomial.
@@ -678,34 +696,10 @@ impl Evaluation {
             table(&tables.middle),
             table(&tables.upper),
         );
-        Self {
-            points,
-            lower,
-            middle,
-            upper,
-        }
-    }
-
-    /// Length of a signature: `(D, E, V(x_0), ...)` at every point.
-    fn width(&self, geometry: &Geometry) -> usize {
-        (geometry.denominators() + 2) * self.points.len()
-    }
-
-    /// `(D, E, V(x_c))` of a kernel vector, at every point.
-    fn signature(
-        &self,
-        geometry: &Geometry,
-        tables: &Tables,
-        arith: &Arith,
-        vector: &[(u32, Fe)],
-    ) -> Vec<Fe> {
         let components = geometry.components();
         let denominators = geometry.denominators();
-        let mut out = vec![arith.zero(); self.width(geometry)];
-        let per_point = denominators + 2;
         // The derivative forms at every point.
-        let forms: Vec<Vec<Fe>> = self
-            .points
+        let forms: Vec<Vec<Fe>> = points
             .iter()
             .map(|point| {
                 let mut values = Vec::with_capacity(denominators * components);
@@ -722,36 +716,62 @@ impl Evaluation {
                 values
             })
             .collect();
-        for &(column, value) in vector {
-            let (t, component) = (column as usize / components, column as usize % components);
-            let exponents = &tables.middle.list()[t];
-            for (index, _) in self.points.iter().enumerate() {
-                let slot = &mut out[index * per_point..(index + 1) * per_point];
-                let monomial = self.middle[index][t];
-                if geometry.is_diagonal(component) {
-                    slot[0] = arith.add_mul(slot[0], value, monomial);
-                }
-                for (variable, &exponent) in exponents.iter().enumerate().take(denominators) {
-                    if exponent == 0 {
-                        continue;
+        let width = (denominators + 2) * count;
+        let images = (0..tables.middle.len() * components)
+            .into_par_iter()
+            .map(|column| {
+                let (t, component) = (column / components, column % components);
+                let exponents = &tables.middle.list()[t];
+                let mut out = vec![arith.zero(); width];
+                for (index, form) in forms.iter().enumerate() {
+                    let slot = &mut out[index * (denominators + 2)..][..denominators + 2];
+                    let monomial = middle[index][t];
+                    if geometry.is_diagonal(component) {
+                        slot[0] = monomial;
                     }
-                    let lowered = tables.divided[t * tables.coordinates + variable] as usize;
-                    let factor = arith.mul(
-                        arith.mul(value, arith.from_u64(u64::from(exponent))),
-                        self.lower[index][lowered],
-                    );
-                    let form = forms[index][variable * components + component];
-                    slot[1] = arith.add_mul(slot[1], factor, form);
+                    let mut divergence = arith.zero();
+                    for (variable, &exponent) in exponents.iter().enumerate().take(denominators) {
+                        if exponent == 0 {
+                            continue;
+                        }
+                        let lowered = tables.divided[t * tables.coordinates + variable] as usize;
+                        let factor =
+                            arith.mul(arith.from_u64(u64::from(exponent)), lower[index][lowered]);
+                        divergence = arith.add_mul(
+                            divergence,
+                            factor,
+                            form[variable * components + component],
+                        );
+                    }
+                    slot[1] = divergence;
+                    for denominator in 0..denominators {
+                        slot[2 + denominator] =
+                            arith.mul(monomial, form[denominator * components + component]);
+                    }
                 }
-                let weight = arith.mul(value, monomial);
-                for denominator in 0..denominators {
-                    slot[2 + denominator] = arith.add_mul(
-                        slot[2 + denominator],
-                        weight,
-                        forms[index][denominator * components + component],
-                    );
-                }
-            }
+                out
+            })
+            .collect();
+        Self {
+            points,
+            lower,
+            middle,
+            upper,
+            images,
+        }
+    }
+
+    /// Length of a signature: `(D, E, V(x_0), ...)` at every point.
+    fn width(&self, geometry: &Geometry) -> usize {
+        (geometry.denominators() + 2) * self.points.len()
+    }
+
+    /// `(D, E, V(x_c))` of a kernel vector, at every point: a combination of the
+    /// images of its columns.
+    fn signature(&self, arith: &Arith, vector: &[(u32, Fe)]) -> Vec<Fe> {
+        let mut out = vec![arith.zero(); self.images.first().map_or(0, Vec::len)];
+        for &(column, value) in vector {
+            arith.axpy(&mut out, &self.images[column as usize], value);
         }
         out
     }

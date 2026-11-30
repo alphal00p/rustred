@@ -31,8 +31,8 @@ use crate::family::IntegralFamily;
 use super::super::SolverError;
 use super::super::sector_box::IdentityRouter;
 use super::boxes::{BoxRules, MAX_POWER, SectorBox};
-use super::certificate::{CertificateOptions, certify};
-use super::fields::{TangentFields, TangentOptions};
+use super::certificate::{CertificateOptions, certify_all};
+use super::fields::TangentFields;
 use super::local::{LearnOptions, LearnedSector, SectorReduction, WeightedIntegral};
 use super::point::SweepPoint;
 use super::structure::SectorStructure;
@@ -483,6 +483,19 @@ pub fn sweep(
         for map in &mut terminals {
             map.retain(|_, value| *value != 0);
         }
+        if std::env::var_os("RUSTRED_SWEEP_PROGRESS").is_some() {
+            let count = reports.iter().filter(|r| r.lines.len() == lines).count();
+            let slowest = reports
+                .iter()
+                .filter(|r| r.lines.len() == lines)
+                .map(|r| r.solve_seconds)
+                .fold(0.0, f64::max);
+            eprintln!(
+                "[sweep] {lines} lines: {count} sectors done, {:.0} s, slowest solve {slowest:.1} s, {} terminals, {dropped} dropped",
+                started.elapsed().as_secs_f64(),
+                terminals[0].len()
+            );
+        }
         if let Some(dir) = &options.checkpoints {
             write_checkpoint(
                 dir,
@@ -627,12 +640,7 @@ fn process(
     let field_started = Instant::now();
     let mut fields = None;
     for degree in 2..=3 {
-        let candidate = TangentFields::generate(
-            family,
-            point,
-            &lines,
-            &TangentOptions { degree, workers: 1 },
-        )?;
+        let candidate = TangentFields::generate_here(family, point, &lines, degree)?;
         if candidate.action_rank() > 0 {
             fields = Some(candidate);
             break;
@@ -735,17 +743,22 @@ fn process(
     let mut certified = 0;
     let want = options.certificate.is_some();
     for list in &own {
-        let mut reduction = sector.reduce_with(list, want)?;
-        if let Some(certificate) = &options.certificate
-            && !list.is_empty()
-        {
-            let check = Instant::now();
-            certify(family, point, &fields, list, &reduction, certificate)?;
-            certificate_seconds += check.elapsed().as_secs_f64();
-            certified += 1;
-        }
+        reductions.push(sector.reduce_with(list, want)?);
+    }
+    if let Some(certificate) = &options.certificate {
+        let check = Instant::now();
+        let pairs: Vec<(&[WeightedIntegral], &SectorReduction)> = own
+            .iter()
+            .zip(&reductions)
+            .filter(|(list, _)| !list.is_empty())
+            .map(|(list, reduction)| (list.as_slice(), reduction))
+            .collect();
+        certified = pairs.len();
+        certify_all(family, point, &fields, &pairs, certificate)?;
+        certificate_seconds = check.elapsed().as_secs_f64();
+    }
+    for reduction in &mut reductions {
         reduction.multipliers = Vec::new();
-        reductions.push(reduction);
     }
     let reduce_seconds = reduce_started.elapsed().as_secs_f64();
     let masters = reductions

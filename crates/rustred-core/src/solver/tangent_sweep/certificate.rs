@@ -77,6 +77,18 @@ pub fn certify(
     reduction: &SectorReduction,
     options: &CertificateOptions,
 ) -> Result<(), SolverError> {
+    certify_all(family, point, fields, &[(demand, reduction)], options)
+}
+
+/// As [`certify`], for several demands of one sector; the values of the fields
+/// at the points are shared.
+pub fn certify_all(
+    family: &IntegralFamily,
+    point: &SweepPoint,
+    fields: &TangentFields,
+    pairs: &[(&[WeightedIntegral], &SectorReduction)],
+    options: &CertificateOptions,
+) -> Result<(), SolverError> {
     if options.points == 0 {
         return Err(SolverError::InvalidInput(
             "a certificate needs at least one point".into(),
@@ -205,51 +217,53 @@ pub fn certify(
                 derivatives,
             }
         };
-        let mut total = arith.zero();
-        for multiplier in &reduction.multipliers {
-            let field = multiplier.field as usize;
-            if field >= field_values.len() || multiplier.seed.len() != slots {
-                return Err(SolverError::InvalidInput(
-                    "a multiplier names another field or another family".into(),
-                ));
-            }
-            if field_values[field].is_none() {
-                field_values[field] = Some(evaluate(field));
-            }
-            let Some(values) = field_values[field].as_ref() else {
-                continue;
-            };
-            let mut sum = arith.add_mul(values.divergence, values.diagonal, point.dimension());
-            for (c, &derivative) in values.derivatives.iter().enumerate() {
-                // -(power) V(x_c) / x_c.
-                let power = -multiplier.seed[c];
-                if power == 0 {
-                    continue;
+        for (pair, (demand, reduction)) in pairs.iter().enumerate() {
+            let mut total = arith.zero();
+            for multiplier in &reduction.multipliers {
+                let field = multiplier.field as usize;
+                if field >= field_values.len() || multiplier.seed.len() != slots {
+                    return Err(SolverError::InvalidInput(
+                        "a multiplier names another field or another family".into(),
+                    ));
                 }
-                let factor = arith.from_signed(power);
-                sum = arith.add_mul(sum, arith.mul(factor, inverse[c]), derivative);
+                if field_values[field].is_none() {
+                    field_values[field] = Some(evaluate(field));
+                }
+                let Some(values) = field_values[field].as_ref() else {
+                    continue;
+                };
+                let mut sum = arith.add_mul(values.divergence, values.diagonal, point.dimension());
+                for (c, &derivative) in values.derivatives.iter().enumerate() {
+                    // -(power) V(x_c) / x_c.
+                    let power = -multiplier.seed[c];
+                    if power == 0 {
+                        continue;
+                    }
+                    let factor = arith.from_signed(power);
+                    sum = arith.add_mul(sum, arith.mul(factor, inverse[c]), derivative);
+                }
+                let weight = arith.from_u64(multiplier.weight);
+                let value = arith.mul(arith.mul(sum, integrand(&multiplier.seed)?), weight);
+                total = arith.add(total, value);
             }
-            let weight = arith.from_u64(multiplier.weight);
-            let value = arith.mul(arith.mul(sum, integrand(&multiplier.seed)?), weight);
-            total = arith.add(total, value);
-        }
-        // demand - masters - pushes.
-        let sum_of = |terms: &[WeightedIntegral]| -> Result<Fe, SolverError> {
-            let mut sum = arith.zero();
-            for (powers, coefficient) in terms {
-                sum = arith.add_mul(sum, integrand(powers)?, arith.from_u64(*coefficient));
+            // demand - masters - pushes.
+            let sum_of = |terms: &[WeightedIntegral]| -> Result<Fe, SolverError> {
+                let mut sum = arith.zero();
+                for (powers, coefficient) in terms {
+                    sum = arith.add_mul(sum, integrand(powers)?, arith.from_u64(*coefficient));
+                }
+                Ok(sum)
+            };
+            let left = arith.sub(
+                sum_of(demand)?,
+                arith.add(sum_of(&reduction.masters)?, sum_of(&reduction.pushes)?),
+            );
+            if !arith.is_zero(arith.sub(left, total)) {
+                return Err(SolverError::Certification(format!(
+                    "the integrand identity of reduction {pair} fails at random point {round} of {}",
+                    options.points
+                )));
             }
-            Ok(sum)
-        };
-        let left = arith.sub(
-            sum_of(demand)?,
-            arith.add(sum_of(&reduction.masters)?, sum_of(&reduction.pushes)?),
-        );
-        if !arith.is_zero(arith.sub(left, total)) {
-            return Err(SolverError::Certification(format!(
-                "the integrand identity of a reduction fails at random point {round} of {}",
-                options.points
-            )));
         }
     }
     Ok(())
