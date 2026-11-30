@@ -507,7 +507,7 @@ impl Job {
         Ok(SweepFunction::new(
             self.family.clone(),
             "d",
-            Arc::new(move |point: &SweepPoint| Ok(demands_at(&sums, point.prime()))),
+            Arc::new(move |point: &SweepPoint| Ok(Some(demands_at(&sums, point.prime())))),
             count,
             self.basis()?,
             self.options(),

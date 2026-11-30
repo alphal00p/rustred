@@ -114,6 +114,7 @@ pub use facade::{RouterChoice, solve_box_laporta};
 pub use ff::{FaultInjection, FfOptions, FfReport};
 pub use harness::{HARNESS_SOLUTION_SCHEMA, HarnessFamily, HarnessRecord};
 pub use order::{ColumnOrder, SlotPriority};
+pub(crate) use output::coefficient_of;
 pub use output::{BoxProvenance, BoxRules, BoxSolution, ExactSolution};
 pub use probe::LaneFailure;
 pub use router::{IdentityRouter, Route, SectorRouter};

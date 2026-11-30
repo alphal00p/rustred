@@ -47,6 +47,83 @@ impl TerminalBasis {
         &self.kept
     }
 
+    /// An independent set for sums of terminals: in every relation the most
+    /// complex terminal is eliminated (lines, numerator degree, dots, powers).
+    /// Coefficients on the simple terminals have the lower degrees in the
+    /// dimension. Terminals that only the relations contain are eliminated
+    /// first. The set holds the terminals of the sums that no relation
+    /// eliminates, the most complex ones first.
+    pub fn choose(
+        prime: u64,
+        sums: &[Terminals],
+        relations: &[Terminals],
+    ) -> Result<Self, SolverError> {
+        let wanted: BTreeSet<&Vec<i16>> = sums.iter().flat_map(|sum| sum.keys()).collect();
+        let complexity = |terminal: &[i16]| {
+            let lines = terminal.iter().filter(|&&power| power > 0).count();
+            let degree: i32 = terminal.iter().map(|&p| i32::from(-p.min(0))).sum();
+            let dots: i32 = terminal.iter().map(|&p| i32::from(p.max(1) - 1)).sum();
+            (lines, degree, dots)
+        };
+        let mut columns: Vec<&Vec<i16>> = sums
+            .iter()
+            .chain(relations)
+            .flat_map(|sum| sum.keys())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        columns.sort_by(|a, b| {
+            (wanted.contains(*a), std::cmp::Reverse(complexity(a)))
+                .cmp(&(wanted.contains(*b), std::cmp::Reverse(complexity(b))))
+                .then_with(|| b.cmp(a))
+        });
+        let column: HashMap<&Vec<i16>, usize> = columns
+            .iter()
+            .enumerate()
+            .map(|(index, terminal)| (*terminal, index))
+            .collect();
+        let mut rows: Vec<Vec<u64>> = relations
+            .iter()
+            .map(|relation| {
+                let mut row = vec![0u64; columns.len()];
+                for (terminal, &value) in relation {
+                    row[column[terminal]] = value % prime;
+                }
+                row
+            })
+            .collect();
+        let field = Residues(prime);
+        let mut eliminated = vec![false; columns.len()];
+        let mut done = 0;
+        for (index, eliminated) in eliminated.iter_mut().enumerate() {
+            let Some(found) = (done..rows.len()).find(|&row| rows[row][index] != 0) else {
+                continue;
+            };
+            rows.swap(done, found);
+            let scale = inverse(rows[done][index], prime);
+            let pivot: Vec<u64> = rows[done]
+                .iter()
+                .map(|&value| field.mul(value, scale))
+                .collect();
+            for row in &mut rows[done + 1..] {
+                let factor = row[index];
+                if factor != 0 {
+                    field.eliminate(row, &pivot, factor);
+                }
+            }
+            done += 1;
+            *eliminated = true;
+        }
+        Self::new(
+            columns
+                .iter()
+                .zip(eliminated)
+                .filter(|(terminal, eliminated)| !eliminated && wanted.contains(*terminal))
+                .map(|(terminal, _)| (*terminal).clone())
+                .collect(),
+        )
+    }
+
     /// Write sums of terminals on the basis, with the relations (sums that are
     /// zero).
     ///
@@ -59,11 +136,7 @@ impl TerminalBasis {
         sums: &[Terminals],
         relations: &[Terminals],
     ) -> Result<Expressed, SolverError> {
-        let modulus = u128::from(prime);
-        let mul = |a: u64, b: u64| (u128::from(a) * u128::from(b) % modulus) as u64;
-        let sub = |a: u64, b: u64| {
-            if a >= b { a - b } else { a + (prime - b) }
-        };
+        let field = Residues(prime);
         // The columns: the other terminals first, then the basis.
         let other: BTreeSet<&Vec<i16>> = sums
             .iter()
@@ -94,11 +167,7 @@ impl TerminalBasis {
             for (pivot, other) in pivots {
                 let factor = row[*pivot];
                 if factor != 0 {
-                    for (entry, &value) in row.iter_mut().zip(other) {
-                        if value != 0 {
-                            *entry = sub(*entry, mul(factor, value));
-                        }
-                    }
+                    field.eliminate(row, other, factor);
                 }
             }
         };
@@ -118,17 +187,13 @@ impl TerminalBasis {
             };
             let scale = inverse(row[pivot], prime);
             for entry in &mut row {
-                *entry = mul(*entry, scale);
+                *entry = field.mul(*entry, scale);
             }
             // Keep the rows reduced against each other.
             for (_, other) in &mut pivots {
                 let factor = other[pivot];
                 if factor != 0 {
-                    for (entry, &value) in other.iter_mut().zip(&row) {
-                        if value != 0 {
-                            *entry = sub(*entry, mul(factor, value));
-                        }
-                    }
+                    field.eliminate(other, &row, factor);
                 }
             }
             pivots.push((pivot, row));
@@ -150,6 +215,29 @@ impl TerminalBasis {
             relations: pivots.len(),
             checks,
         })
+    }
+}
+
+/// Residues modulo a prime.
+struct Residues(u64);
+
+impl Residues {
+    fn mul(&self, a: u64, b: u64) -> u64 {
+        (u128::from(a) * u128::from(b) % u128::from(self.0)) as u64
+    }
+
+    /// `row -= factor * other`.
+    fn eliminate(&self, row: &mut [u64], other: &[u64], factor: u64) {
+        for (entry, &value) in row.iter_mut().zip(other) {
+            if value != 0 {
+                let product = self.mul(factor, value);
+                *entry = if *entry >= product {
+                    *entry - product
+                } else {
+                    *entry + (self.0 - product)
+                };
+            }
+        }
     }
 }
 
@@ -187,6 +275,45 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn the_most_complex_terminals_are_eliminated() {
+        // Terminals of one, two and two lines, the last one with a numerator.
+        let (a, b, c, d) = (
+            vec![1i16, 0, 0],
+            vec![1, 1, 0],
+            vec![1, 1, -1],
+            vec![2, 1, 0],
+        );
+        let sum = |terms: &[(&Vec<i16>, u64)]| -> Terminals {
+            terms
+                .iter()
+                .map(|&(terminal, value)| (terminal.clone(), value))
+                .collect()
+        };
+        let sums = [sum(&[(&a, 1), (&b, 2), (&c, 3)])];
+        // d only in the relations: eliminated first, then c (the numerator).
+        let relations = [
+            sum(&[(&d, 1), (&b, 5)]),
+            sum(&[(&d, 1), (&c, 7), (&b, 1), (&a, 1)]),
+        ];
+        let basis = TerminalBasis::choose(PRIME, &sums, &relations).unwrap();
+        assert_eq!(basis.terminals(), [b.clone(), a.clone()]);
+        let out = basis.express(PRIME, &sums, &relations).unwrap();
+        // 7 c = 4 b - a, so 3 c = (12 b - 3 a) / 7.
+        let seventh = inverse(7, PRIME);
+        let product = |x: u64, y: u64| (u128::from(x) * u128::from(y) % u128::from(PRIME)) as u64;
+        assert_eq!(
+            out.coefficients[0],
+            [
+                (2 + product(12, seventh)) % PRIME,
+                (1 + PRIME - product(3, seventh)) % PRIME
+            ]
+        );
+        // Without a relation, every terminal of the sums.
+        let all = TerminalBasis::choose(PRIME, &sums, &[]).unwrap();
+        assert_eq!(all.terminals(), [c, b, a]);
     }
 
     #[test]

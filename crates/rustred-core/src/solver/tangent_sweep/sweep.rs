@@ -37,6 +37,7 @@ use super::fields::TangentFields;
 use super::flat::{Layout, SweepShape, add_array};
 use super::local::{FlatReduction, LearnOptions, LearnedSector, SectorReduction, WeightedIntegral};
 use super::point::{Fe, SweepPoint};
+use super::threads::with_threads;
 
 /// Version of the sweep's files (checkpoints, structure names).
 pub const SWEEP_VERSION: u32 = 3;
@@ -64,7 +65,8 @@ pub struct SweepOptions {
     /// Cut lines: integrals without one of them are dropped. A sweep with a
     /// cut has no certificate (the integrand identity needs every term).
     pub cut: Vec<usize>,
-    /// Threads: sectors of one level in parallel; 0 uses the caller's pool.
+    /// Threads: sectors of one level in parallel; 0 uses the caller's pool, 1
+    /// runs on the calling thread.
     pub workers: usize,
     /// Zero sectors, fields and structures shared with other sweeps of the
     /// family; `None` keeps none.
@@ -475,72 +477,63 @@ pub fn sweep_points(
         .zip(demands)
         .map(|(point, demands)| Run::start(&shared, point, demands))
         .collect::<Result<_, _>>()?;
-    let pool = match options.workers {
-        0 => None,
-        workers => Some(
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(workers)
-                .build()
-                .map_err(|error| input(&format!("thread pool: {error}")))?,
-        ),
-    };
-    let top = runs.iter().map(|run| run.start).max().unwrap_or(0);
-    for lines in (options.min_lines..=top).rev() {
-        let mut work: BTreeMap<u64, Vec<PointDemand>> = BTreeMap::new();
-        for (index, run) in runs.iter_mut().enumerate() {
-            for (mask, demand) in run.take_level(&shared, lines) {
-                work.entry(mask).or_default().push((index, demand));
+    with_threads(options.workers, || {
+        let top = runs.iter().map(|run| run.start).max().unwrap_or(0);
+        for lines in (options.min_lines..=top).rev() {
+            let mut work: BTreeMap<u64, Vec<PointDemand>> = BTreeMap::new();
+            for (index, run) in runs.iter_mut().enumerate() {
+                for (mask, demand) in run.take_level(&shared, lines) {
+                    work.entry(mask).or_default().push((index, demand));
+                }
             }
-        }
-        if work.is_empty() {
-            continue;
-        }
-        let work: Vec<_> = work.into_iter().collect();
-        let level = || {
-            work.par_iter().for_each(|(mask, list)| {
-                let tables = match Tables::new(&shared, &runs, *mask, list) {
-                    Ok(tables) => tables,
-                    Err(error) => {
-                        for (index, _) in list {
-                            runs[*index].fail(match &error {
-                                SolverError::InvalidInput(message) => {
-                                    SolverError::InvalidInput(message.clone())
-                                }
-                                SolverError::Certification(message) => {
-                                    SolverError::Certification(message.clone())
-                                }
-                                error => SolverError::Certification(error.to_string()),
-                            });
-                        }
-                        return;
-                    }
-                };
-                list.par_iter().zip(&tables.plans).enumerate().for_each(
-                    |(position, ((index, demand), plan))| {
-                        let run = &runs[*index];
-                        if run.has_failed() {
+            if work.is_empty() {
+                continue;
+            }
+            let work: Vec<_> = work.into_iter().collect();
+            let level = || {
+                work.par_iter().for_each(|(mask, list)| {
+                    let tables = match Tables::new(&shared, &runs, *mask, list) {
+                        Ok(tables) => tables,
+                        Err(error) => {
+                            for (index, _) in list {
+                                runs[*index].fail(match &error {
+                                    SolverError::InvalidInput(message) => {
+                                        SolverError::InvalidInput(message.clone())
+                                    }
+                                    SolverError::Certification(message) => {
+                                        SolverError::Certification(message.clone())
+                                    }
+                                    error => SolverError::Certification(error.to_string()),
+                                });
+                            }
                             return;
                         }
-                        let result = run.sector(&shared, &tables, plan, demand, position == 0);
-                        if let Err(error) = result {
-                            run.fail(error);
-                        }
-                    },
-                );
-            });
-        };
-        match &pool {
-            Some(pool) => pool.install(level),
-            None => level(),
-        }
-        for run in &mut runs {
-            if !run.has_failed()
-                && let Err(error) = run.end_level(&shared, lines)
-            {
-                run.fail(error);
+                    };
+                    list.par_iter().zip(&tables.plans).enumerate().for_each(
+                        |(position, ((index, demand), plan))| {
+                            let run = &runs[*index];
+                            if run.has_failed() {
+                                return;
+                            }
+                            let result = run.sector(&shared, &tables, plan, demand, position == 0);
+                            if let Err(error) = result {
+                                run.fail(error);
+                            }
+                        },
+                    );
+                });
+            };
+            level();
+            for run in &mut runs {
+                if !run.has_failed()
+                    && let Err(error) = run.end_level(&shared, lines)
+                {
+                    run.fail(error);
+                }
             }
         }
-    }
+        Ok(())
+    })?;
     Ok(runs.into_iter().map(|run| run.finish(&shared)).collect())
 }
 

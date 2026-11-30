@@ -1,0 +1,1195 @@
+//! Exact reductions: from weighted integrals with coefficients rational in the
+//! dimension to independent terminals with exact coefficients.
+//!
+//! [`reduce_exact`] does it in one call. For batch systems the same work comes
+//! in pieces, which are files: [`plan_exact`] learns the sectors and chooses the
+//! terminals, [`compute_points`] computes the values at a range of points of one
+//! prime, [`finish_exact`] merges the point files and reconstructs, or names
+//! the points that are missing. Every file carries the digest of the plan.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+
+use rand::{Rng, SeedableRng};
+use serde::{Deserialize, Serialize};
+
+use crate::algebra::reconstruct::{
+    BlackBox, PrimeBlackBox, ProbeFailure, ProbeLog, ProbeResult, RationalFunction,
+    ReconstructionError, UnivariateOptions, probe_points, reconstruct_univariate,
+};
+use crate::algebra::{Coefficient, ExactAlgebraLimits};
+use crate::family::{IntegralFamily, IntegralKey};
+
+use super::super::SolverError;
+use super::super::sector_box::coefficient_of;
+use super::basis::{Expressed, TerminalBasis};
+use super::boxes::{BoxRules, MAX_POWER, SectorBox};
+use super::cache::{SweepCache, SweepCacheOptions, write_atomic};
+use super::certificate::CertificateOptions;
+use super::point::SweepPoint;
+use super::points::{PointStore, ProbeRecord, read_points};
+use super::sweep::{Demand, NullRows, SweepOptions, sectors, sweep};
+use super::threads::with_threads;
+use super::value::{RelationOptions, SweepFunction, relations, value};
+
+/// Version of the plans.
+pub const EXACT_PLAN_VERSION: u32 = 1;
+
+/// One right-hand side: integrals with coefficients in the family's context.
+pub type ExactSum = Vec<(IntegralKey, Coefficient)>;
+
+/// The terminals of an exact reduction.
+#[derive(Clone, Debug)]
+pub enum TerminalChoice {
+    /// An independent set that the driver finds: in every relation among the
+    /// terminals the most complex one is eliminated ([`TerminalBasis::choose`]).
+    Automatic,
+    /// These terminals, in this order; a result that needs another one is an
+    /// error.
+    Fixed(Vec<IntegralKey>),
+}
+
+/// What to reduce.
+#[derive(Clone)]
+pub struct ExactRequest {
+    pub family: Arc<IntegralFamily>,
+    /// Lines of the top sector.
+    pub top: Vec<usize>,
+    /// Cut lines: integrals without one of them are dropped.
+    pub cut: Vec<usize>,
+    /// Right-hand sides, reduced in one sweep.
+    pub sums: Vec<ExactSum>,
+    pub terminals: TerminalChoice,
+    /// Boxes of the sweep of the sums.
+    pub rules: BoxRules,
+    /// Boxes of the sweep of low degree that finds the relations among the
+    /// terminals.
+    pub relation_rules: BoxRules,
+}
+
+impl ExactRequest {
+    /// No cut, automatic terminals, the measured box rules; the relation sweep
+    /// has a margin of one dot in the top sector and in those with one line
+    /// less, where integrals at the edge of the box stay otherwise.
+    pub fn new(family: Arc<IntegralFamily>, top: Vec<usize>, sums: Vec<ExactSum>) -> Self {
+        let lines = top.len();
+        let mut relation_rules = BoxRules::measured().with_dot_margin(lines, 1);
+        if lines > 1 {
+            relation_rules = relation_rules.with_dot_margin(lines - 1, 1);
+        }
+        Self {
+            family,
+            top,
+            cut: Vec::new(),
+            sums,
+            terminals: TerminalChoice::Automatic,
+            rules: BoxRules::measured(),
+            relation_rules,
+        }
+    }
+
+    /// Digest (blake3, hexadecimal) of the family, the top sector, the cut and
+    /// the sums (terms merged and sorted). The box rules, the choice of the
+    /// terminals and the options do not enter.
+    pub fn digest(&self) -> Result<String, SolverError> {
+        let mut hasher = blake3::Hasher::new();
+        let mut put = |text: &str| {
+            hasher.update(&(text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        };
+        put("rustred.tangent-sweep-demand.v1");
+        put(self.family.fingerprint());
+        put(&format!("{:?} {:?}", sorted(&self.top), sorted(&self.cut)));
+        for sum in self.merged()? {
+            put("sum");
+            for (powers, coefficient) in sum {
+                put(&format!("{powers:?}"));
+                put(&coefficient.numerator.to_string());
+                put(&coefficient.denominator.to_string());
+            }
+        }
+        Ok(hasher.finalize().to_hex().to_string())
+    }
+
+    /// The sums with the terms of one integral merged.
+    fn merged(&self) -> Result<Vec<BTreeMap<Vec<i16>, Coefficient>>, SolverError> {
+        let context = self.family.coefficient_context();
+        let slots = self.family.denominator_count();
+        self.sums
+            .iter()
+            .map(|sum| {
+                let mut merged: BTreeMap<Vec<i16>, Coefficient> = BTreeMap::new();
+                for (key, coefficient) in sum {
+                    let powers = powers_of(key, slots)?;
+                    if !context.contains(coefficient) {
+                        return Err(SolverError::InvalidInput(
+                            "a coefficient is not in the family's context".into(),
+                        ));
+                    }
+                    let entry = merged.entry(powers).or_insert_with(|| context.zero());
+                    *entry = context
+                        .try_add(entry, coefficient, ExactAlgebraLimits::default())
+                        .map_err(|error| SolverError::InvalidInput(error.to_string()))?;
+                }
+                merged.retain(|_, coefficient| !coefficient.is_zero());
+                Ok(merged)
+            })
+            .collect()
+    }
+
+    /// The only parameter of the family.
+    fn variable(&self) -> Result<String, SolverError> {
+        let context = self.family.coefficient_context();
+        match context.parameter_names() {
+            [name] if context.parameter(name).as_ref() == Some(self.family.dimension()) => {
+                Ok(name.clone())
+            }
+            names => Err(SolverError::InvalidInput(format!(
+                "an exact reduction needs a family with the dimension as its only parameter, not {names:?}"
+            ))),
+        }
+    }
+
+    /// The largest powers above one, per line.
+    fn dots(&self) -> Result<Vec<(usize, usize)>, SolverError> {
+        let mut largest = vec![1i16; self.family.denominator_count()];
+        for powers in self.merged()?.iter().flat_map(|sum| sum.keys()) {
+            for (entry, &power) in largest.iter_mut().zip(powers) {
+                *entry = (*entry).max(power);
+            }
+        }
+        Ok(largest
+            .into_iter()
+            .enumerate()
+            .filter(|&(_, power)| power > 1)
+            .map(|(line, power)| (line, power as usize))
+            .collect())
+    }
+}
+
+/// How to run an exact reduction.
+#[derive(Clone)]
+pub struct ExactOptions {
+    /// Threads; 0 uses the caller's pool, 1 runs on the calling thread.
+    pub workers: usize,
+    /// Points that run side by side.
+    pub batch: usize,
+    /// Certificate of every value; must be `None` with a cut.
+    pub certificate: Option<CertificateOptions>,
+    /// Plan, structures, fields and points; resumed when they are of this
+    /// request. Without it everything is made in a temporary directory.
+    pub directory: Option<PathBuf>,
+    pub max_primes: usize,
+    pub seed: u64,
+}
+
+impl Default for ExactOptions {
+    fn default() -> Self {
+        Self {
+            workers: 0,
+            batch: 8,
+            certificate: Some(CertificateOptions::default()),
+            directory: None,
+            max_primes: 16,
+            seed: 7,
+        }
+    }
+}
+
+/// What an exact reduction did.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ExactReport {
+    /// Values computed or read, over all primes.
+    pub values: usize,
+    /// Values computed by this call.
+    pub computed: usize,
+    pub primes: Vec<u64>,
+    pub verification_primes: Vec<u64>,
+    pub max_numerator_degree: usize,
+    pub max_denominator_degree: usize,
+    /// Relations among the terminals that each value eliminates.
+    pub relations: usize,
+    /// Terminals of a value before the elimination.
+    pub raw_terminals: usize,
+    /// Values computed by this call whose sweeps were certified.
+    pub certified: usize,
+    /// Sector seconds of the values computed by this call.
+    pub core_seconds: f64,
+    pub wall_seconds: f64,
+}
+
+/// An exact reduction.
+#[derive(Clone, Debug)]
+pub struct ExactReduction {
+    pub digest: String,
+    /// Independent terminals.
+    pub terminals: Vec<IntegralKey>,
+    /// `[sum][terminal]`, in the family's context.
+    pub coefficients: Vec<Vec<Coefficient>>,
+    pub report: ExactReport,
+}
+
+/// What the pieces of an exact reduction share.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct ExactPlan {
+    version: u32,
+    digest: String,
+    request: String,
+    top: Vec<usize>,
+    cut: Vec<usize>,
+    sums: usize,
+    rules: BoxRules,
+    relation_rules: BoxRules,
+    terminals: Vec<Vec<i16>>,
+    /// Terminals that the relation sweep reduces again.
+    again: Vec<Vec<i16>>,
+    nulls: NullRows,
+    raw_terminals: usize,
+    relations: usize,
+    primes: Vec<u64>,
+    seed: u64,
+    /// Seconds of the plan's own sweeps, learning included.
+    seconds: f64,
+    /// The terminals as keys.
+    #[serde(skip)]
+    keys: Vec<IntegralKey>,
+}
+
+impl ExactPlan {
+    /// The plan of a directory, if there is one.
+    pub fn read(directory: &Path) -> Result<Option<Self>, SolverError> {
+        let path = directory.join(PLAN_FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(input(format!("{}: {error}", path.display()))),
+        };
+        let mut plan: Self = serde_json::from_slice(&bytes)
+            .map_err(|error| input(format!("{}: {error}", path.display())))?;
+        if plan.version != EXACT_PLAN_VERSION || plan.digest != plan.own_digest()? {
+            return Err(input(format!(
+                "{}: a plan of another version, or a changed one",
+                path.display()
+            )));
+        }
+        plan.keys = plan
+            .terminals
+            .iter()
+            .map(|powers| key_of(powers))
+            .collect::<Result<_, _>>()?;
+        Ok(Some(plan))
+    }
+
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
+    /// The digest of the request it was made for.
+    pub fn request_digest(&self) -> &str {
+        &self.request
+    }
+
+    /// The independent terminals.
+    pub fn terminals(&self) -> &[IntegralKey] {
+        &self.keys
+    }
+
+    /// The primes of the reconstruction, in order.
+    pub fn primes(&self) -> &[u64] {
+        &self.primes
+    }
+
+    fn own_digest(&self) -> Result<String, SolverError> {
+        let bare = Self {
+            digest: String::new(),
+            seconds: 0.0,
+            ..self.clone()
+        };
+        let text = serde_json::to_vec(&bare).map_err(|error| input(error.to_string()))?;
+        Ok(blake3::hash(&text).to_hex().to_string())
+    }
+
+    fn outputs(&self) -> usize {
+        self.sums * self.terminals.len()
+    }
+
+    /// Refuse a plan of another request.
+    fn check(&self, request: &ExactRequest) -> Result<(), SolverError> {
+        if self.request != request.digest()?
+            || self.rules != request.rules
+            || self.relation_rules != request.relation_rules
+        {
+            return Err(input(
+                "the plan is of another request, or of other box rules".into(),
+            ));
+        }
+        if let TerminalChoice::Fixed(terminals) = &request.terminals {
+            let slots = request.family.denominator_count();
+            let own: Vec<Vec<i16>> = terminals
+                .iter()
+                .map(|key| powers_of(key, slots))
+                .collect::<Result<_, _>>()?;
+            if own != self.terminals {
+                return Err(input("the plan is of other terminals".into()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Points `first .. first + count` of the plan's prime number `prime_index`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PointRange {
+    pub prime_index: usize,
+    pub first: usize,
+    pub count: usize,
+}
+
+/// What [`compute_points`] did.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct PointReport {
+    pub prime: u64,
+    /// Points of the range that were computed, and that the file had already.
+    pub computed: usize,
+    pub known: usize,
+    /// Points that are poles or that a replay refused.
+    pub failed: usize,
+    pub core_seconds: f64,
+    pub wall_seconds: f64,
+}
+
+/// The result of [`finish_exact`].
+pub enum ExactOutcome {
+    Done(Box<ExactReduction>),
+    /// Points that are needed next.
+    Missing(Vec<PointRange>),
+}
+
+/// A rough estimate (a factor of two).
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+pub struct ExactEstimate {
+    pub sectors: usize,
+    pub core_hours_per_value: f64,
+    pub learn_core_hours: f64,
+    /// Values over all primes.
+    pub values: usize,
+    pub core_hours: f64,
+}
+
+const PLAN_FILE: &str = "plan.json";
+
+fn input(message: String) -> SolverError {
+    SolverError::InvalidInput(message)
+}
+
+fn sorted(lines: &[usize]) -> Vec<usize> {
+    let mut lines = lines.to_vec();
+    lines.sort_unstable();
+    lines
+}
+
+fn powers_of(key: &IntegralKey, slots: usize) -> Result<Vec<i16>, SolverError> {
+    if key.powers().len() != slots {
+        return Err(input(format!(
+            "an integral has {} powers, the family {slots} denominators",
+            key.powers().len()
+        )));
+    }
+    key.powers()
+        .iter()
+        .map(|&power| {
+            i16::try_from(power)
+                .ok()
+                .filter(|power| power.unsigned_abs() as usize <= MAX_POWER)
+                .ok_or_else(|| input(format!("the power {power} is out of range")))
+        })
+        .collect()
+}
+
+fn key_of(powers: &[i16]) -> Result<IntegralKey, SolverError> {
+    IntegralKey::try_new(powers.iter().map(|&power| i64::from(power)))
+        .map_err(|error| input(error.to_string()))
+}
+
+/// The directory of a run: the caller's, or a temporary one.
+struct Directory {
+    path: PathBuf,
+    temporary: bool,
+}
+
+impl Directory {
+    fn new(options: &ExactOptions) -> Result<Self, SolverError> {
+        static COUNT: AtomicU64 = AtomicU64::new(0);
+        let (path, temporary) = match &options.directory {
+            Some(path) => (path.clone(), false),
+            None => (
+                std::env::temp_dir().join(format!(
+                    "rustred-tangent-sweep-{}-{}",
+                    std::process::id(),
+                    COUNT.fetch_add(1, Ordering::Relaxed)
+                )),
+                true,
+            ),
+        };
+        std::fs::create_dir_all(&path)
+            .map_err(|error| input(format!("{}: {error}", path.display())))?;
+        Ok(Self { path, temporary })
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        if self.temporary {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+}
+
+fn cache_options(directory: &Path) -> SweepCacheOptions {
+    SweepCacheOptions {
+        structures: Some(directory.join("structures")),
+        fields: Some(directory.join("fields")),
+        keep_fields: false,
+    }
+}
+
+fn sweep_options(request: &ExactRequest, options: &ExactOptions, learn: bool) -> SweepOptions {
+    SweepOptions {
+        top: sorted(&request.top),
+        min_lines: 1,
+        rules: request.rules.clone(),
+        cut: sorted(&request.cut),
+        workers: 0,
+        learn,
+        certificate: options.certificate,
+        replay_relations: 1_000,
+        seed: options.seed,
+        ..SweepOptions::default()
+    }
+}
+
+fn relation_options(
+    request: &ExactRequest,
+    options: &ExactOptions,
+    nulls: &NullRows,
+    again: &[Vec<i16>],
+) -> RelationOptions {
+    RelationOptions {
+        nulls: nulls.clone(),
+        again: again.to_vec(),
+        rules: request.relation_rules.clone(),
+        certificate: options.certificate,
+    }
+}
+
+/// The sums at a point; `None` at a pole of a coefficient.
+fn demands_at(
+    sums: &[BTreeMap<Vec<i16>, Coefficient>],
+    point: &SweepPoint,
+) -> Result<Option<Vec<Demand>>, SolverError> {
+    let mut demands = Vec::with_capacity(sums.len());
+    for sum in sums {
+        let mut demand = Demand::with_capacity(sum.len());
+        for (powers, coefficient) in sum {
+            // The only error is a vanishing denominator.
+            let Ok(value) = point.evaluate(coefficient) else {
+                return Ok(None);
+            };
+            demand.push((powers.clone(), point.arith().to_u64(value)));
+        }
+        demands.push(demand);
+    }
+    Ok(Some(demands))
+}
+
+/// Learn the sectors and choose the terminals.
+///
+/// The main sweep at one point gives the terminals; the relation sweep gives
+/// the relations among them: null rows in every sector, and the terminals of the
+/// sectors with the most lines reduced again in larger boxes. Terminals that
+/// only the relation sweep has are eliminated with the help of those of their
+/// sectors. The choice is checked at a second point of another prime.
+pub fn plan_exact(
+    request: &ExactRequest,
+    options: &ExactOptions,
+) -> Result<ExactPlan, SolverError> {
+    let directory = Directory::new(options)?;
+    with_threads(options.workers, || {
+        plan_in(request, options, &directory.path)
+    })
+}
+
+fn plan_in(
+    request: &ExactRequest,
+    options: &ExactOptions,
+    directory: &Path,
+) -> Result<ExactPlan, SolverError> {
+    if let Some(plan) = ExactPlan::read(directory)? {
+        plan.check(request)?;
+        return Ok(plan);
+    }
+    let started = Instant::now();
+    let variable = request.variable()?;
+    let sums = request.merged()?;
+    if sums.is_empty() || sums.iter().any(BTreeMap::is_empty) {
+        return Err(input("a sum without a term".into()));
+    }
+    let primes = plan_primes(options.max_primes);
+    let mut random = rand::rngs::StdRng::seed_from_u64(options.seed ^ 0x7061_6c6e);
+    let mut draw = |prime: u64| -> Result<(SweepPoint, Vec<Demand>), SolverError> {
+        for _ in 0..16 {
+            let x = random.random_range(1 << 20..prime);
+            let point = SweepPoint::new(&request.family, prime, &[(&variable, x)])?;
+            if let Some(demands) = demands_at(&sums, &point)? {
+                return Ok((point, demands));
+            }
+        }
+        Err(input(
+            "the coefficients have a pole at every point tried".into(),
+        ))
+    };
+    let (point, demands) = draw(primes[0])?;
+    let cache = Arc::new(SweepCache::new(&request.family, cache_options(directory))?);
+    let learn = SweepOptions {
+        cache: Some(cache.clone()),
+        ..sweep_options(request, options, true)
+    };
+    let main = sweep(&request.family, &point, &demands, &learn)?;
+    let raw: BTreeSet<&Vec<i16>> = main.terminals.iter().flat_map(|sum| sum.keys()).collect();
+    let lines = |terminal: &[i16]| terminal.iter().filter(|&&power| power > 0).count();
+    let most = raw
+        .iter()
+        .map(|terminal| lines(terminal))
+        .max()
+        .unwrap_or(0);
+    let mut again: BTreeSet<Vec<i16>> = raw
+        .iter()
+        .filter(|terminal| lines(terminal) + 1 >= most)
+        .map(|terminal| (*terminal).clone())
+        .collect();
+    let mut nulls = NullRows {
+        count: 16,
+        everywhere: true,
+        dots: request.dots()?,
+        ..NullRows::default()
+    };
+    let wanted = match &request.terminals {
+        TerminalChoice::Automatic => None,
+        TerminalChoice::Fixed(terminals) => Some(
+            terminals
+                .iter()
+                .map(|key| powers_of(key, request.family.denominator_count()))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
+    };
+    // Sums of integrals that all vanish: nothing to choose.
+    let empty = raw.is_empty() && wanted.is_none();
+    let (basis, expressed) = loop {
+        if empty {
+            let basis = TerminalBasis::new(Vec::new())?;
+            break (
+                (basis, Vec::new()),
+                Expressed {
+                    coefficients: Vec::new(),
+                    relations: 0,
+                    checks: 0,
+                },
+            );
+        }
+        let list: Vec<Vec<i16>> = again.iter().cloned().collect();
+        let (found, _) = relations(
+            &request.family,
+            &point,
+            &learn,
+            &relation_options(request, options, &nulls, &list),
+        )?;
+        let basis = match &wanted {
+            None => TerminalBasis::choose(point.prime(), &main.terminals, &found)?,
+            Some(terminals) => TerminalBasis::new(terminals.clone())?,
+        };
+        // Terminals that only the relations have: the terminals of their
+        // sectors are reduced again as well.
+        let outside: BTreeSet<Vec<bool>> = found
+            .iter()
+            .flat_map(|sum| sum.keys())
+            .filter(|terminal| !raw.contains(terminal))
+            .map(|terminal| support(terminal))
+            .collect();
+        let more: Vec<Vec<i16>> = raw
+            .iter()
+            .filter(|terminal| outside.contains(&support(terminal)) && !again.contains(**terminal))
+            .map(|terminal| (*terminal).clone())
+            .collect();
+        let expressed = basis.express(point.prime(), &main.terminals, &found);
+        match expressed {
+            // Enough surplus relations: the rank has been reached.
+            Ok(expressed) if more.is_empty() && expressed.checks >= NULL_SURPLUS => {
+                // Only the terminals with a reduction of their own are needed.
+                let useful: Vec<Vec<i16>> = list
+                    .iter()
+                    .zip(&found)
+                    .filter(|(_, relation)| !relation.is_empty())
+                    .map(|(terminal, _)| terminal.clone())
+                    .collect();
+                break ((basis, useful), expressed);
+            }
+            Ok(_) | Err(_) if !more.is_empty() || nulls.count < MAX_NULLS => {
+                if more.is_empty() {
+                    nulls.count *= 2;
+                } else {
+                    again.extend(more);
+                }
+            }
+            // No more null rows: a small family has no relations at all.
+            Ok(expressed) => break ((basis, list), expressed),
+            Err(error) => return Err(error),
+        }
+    };
+    let (basis, again) = basis;
+    let mut plan = ExactPlan {
+        version: EXACT_PLAN_VERSION,
+        digest: String::new(),
+        request: request.digest()?,
+        top: sorted(&request.top),
+        cut: sorted(&request.cut),
+        sums: sums.len(),
+        rules: request.rules.clone(),
+        relation_rules: request.relation_rules.clone(),
+        terminals: basis.terminals().to_vec(),
+        again,
+        nulls,
+        raw_terminals: raw.len(),
+        relations: expressed.relations,
+        primes,
+        seed: options.seed,
+        seconds: 0.0,
+        keys: basis
+            .terminals()
+            .iter()
+            .map(|powers| key_of(powers))
+            .collect::<Result<_, _>>()?,
+    };
+    // A second point of another prime, replayed: the same terminals suffice.
+    if empty {
+        plan.digest = plan.own_digest()?;
+        return Ok(plan);
+    }
+    let (second, demands) = draw(plan.primes[1])?;
+    let check = value(
+        &request.family,
+        &second,
+        &demands,
+        &basis,
+        &learn,
+        &relation_options(request, options, &plan.nulls, &plan.again),
+    )?;
+    if check.expressed.relations > plan.relations {
+        return Err(SolverError::Certification(format!(
+            "{} relations among the terminals at a second point, {} at the first one",
+            check.expressed.relations, plan.relations
+        )));
+    }
+    plan.seconds = started.elapsed().as_secs_f64();
+    plan.digest = plan.own_digest()?;
+    let text = serde_json::to_vec_pretty(&plan).map_err(|error| input(error.to_string()))?;
+    write_atomic(&directory.join(PLAN_FILE), &text)?;
+    Ok(plan)
+}
+
+/// Relations that must vanish after the elimination before the null rows are
+/// taken to have found all of them, and the largest number of null rows.
+const NULL_SURPLUS: usize = 6;
+const MAX_NULLS: usize = 128;
+
+fn support(terminal: &[i16]) -> Vec<bool> {
+    terminal.iter().map(|&power| power > 0).collect()
+}
+
+/// Primes below `2^61`, descending: the sums of the products of the sweeps need
+/// the fewest reductions there.
+fn plan_primes(max_primes: usize) -> Vec<u64> {
+    let mut primes = Vec::new();
+    let mut candidate = (1u64 << 61) - 1;
+    while primes.len() < max_primes + 8 {
+        if symbolica::domains::integer::Integer::from(candidate).is_prime(0) {
+            primes.push(candidate);
+        }
+        candidate -= 2;
+    }
+    primes
+}
+
+/// The black box of a plan.
+fn function(
+    request: &ExactRequest,
+    plan: &ExactPlan,
+    options: &ExactOptions,
+    directory: &Path,
+    tally: &Arc<Tally>,
+) -> Result<SweepFunction, SolverError> {
+    let sums = request.merged()?;
+    let tally = tally.clone();
+    let certified = options.certificate.is_some();
+    Ok(SweepFunction::new(
+        request.family.clone(),
+        &request.variable()?,
+        Arc::new(move |point: &SweepPoint| demands_at(&sums, point)),
+        plan.sums,
+        TerminalBasis::new(plan.terminals.clone())?,
+        sweep_options(request, options, false),
+        relation_options(request, options, &plan.nulls, &plan.again),
+        cache_options(directory),
+    )?
+    .with_hook(Arc::new(move |_, _, value, _| {
+        tally.add(
+            value.sweep.processor_seconds + value.relations.processor_seconds,
+            certified && value.sweep.telescoped,
+        );
+    })))
+}
+
+/// Values and seconds of this call.
+#[derive(Default)]
+struct Tally {
+    values: AtomicU64,
+    certified: AtomicU64,
+    milliseconds: AtomicU64,
+}
+
+impl Tally {
+    fn add(&self, seconds: f64, certified: bool) {
+        self.values.fetch_add(1, Ordering::Relaxed);
+        self.certified
+            .fetch_add(u64::from(certified), Ordering::Relaxed);
+        self.milliseconds
+            .fetch_add((seconds * 1e3) as u64, Ordering::Relaxed);
+    }
+
+    fn seconds(&self) -> f64 {
+        self.milliseconds.load(Ordering::Relaxed) as f64 / 1e3
+    }
+}
+
+/// Plan, values, reconstruction and verification in one call.
+pub fn reduce_exact(
+    request: &ExactRequest,
+    options: &ExactOptions,
+) -> Result<ExactReduction, SolverError> {
+    let directory = Directory::new(options)?;
+    with_threads(options.workers, || {
+        let started = Instant::now();
+        let plan = plan_in(request, options, &directory.path)?;
+        let tally = Arc::new(Tally::default());
+        if plan.terminals.is_empty() {
+            return Ok(ExactReduction {
+                digest: plan.request.clone(),
+                terminals: Vec::new(),
+                coefficients: vec![Vec::new(); plan.sums],
+                report: ExactReport::default(),
+            });
+        }
+        let function = function(request, &plan, options, &directory.path, &tally)?;
+        let points = directory.path.join("points");
+        std::fs::create_dir_all(&points)
+            .map_err(|error| input(format!("{}: {error}", points.display())))?;
+        let mut store = PointStore::new(
+            plan.digest(),
+            plan.outputs(),
+            Some(points.join("exact.points")),
+        );
+        for file in point_files(&points)? {
+            store.merge(read_points(&file, plan.digest(), plan.outputs())?)?;
+        }
+        let known = store.len();
+        let found = reconstruct_univariate(
+            &function,
+            &function,
+            &univariate(&plan, options),
+            Some(&mut store),
+        );
+        if let Some(error) = function.error() {
+            return Err(SolverError::Certification(format!(
+                "a value failed: {error}"
+            )));
+        }
+        let found = found.map_err(reconstruction_error)?;
+        reduction(request, &plan, found, &tally, known, started)
+    })
+}
+
+/// Options of the reconstruction: one group of functions per sum.
+fn univariate(plan: &ExactPlan, options: &ExactOptions) -> UnivariateOptions {
+    let terminals = plan.terminals.len().max(1);
+    UnivariateOptions {
+        bunch: options.batch.max(1),
+        parallel_bunches: 1,
+        max_primes: options.max_primes,
+        verify_points: 1,
+        primes: Some(plan.primes.clone()),
+        groups: Some(
+            (0..plan.outputs())
+                .map(|output| output / terminals)
+                .collect(),
+        ),
+        carry_denominators: true,
+        split_denominators: true,
+        ..UnivariateOptions::default()
+    }
+}
+
+fn reconstruction_error(error: ReconstructionError) -> SolverError {
+    match error {
+        ReconstructionError::InvalidOptions(message) => input(message),
+        error => SolverError::Certification(error.to_string()),
+    }
+}
+
+fn reduction(
+    request: &ExactRequest,
+    plan: &ExactPlan,
+    found: crate::algebra::reconstruct::Reconstruction,
+    tally: &Tally,
+    known: usize,
+    started: Instant,
+) -> Result<ExactReduction, SolverError> {
+    let context = request.family.coefficient_context();
+    let coefficients: Vec<Vec<Coefficient>> = found
+        .functions
+        .chunks(plan.terminals.len().max(1))
+        .map(|row| {
+            row.iter()
+                .map(|function: &RationalFunction| coefficient_of(function, context, 0))
+                .collect()
+        })
+        .collect();
+    let report = &found.report;
+    let computed = tally.values.load(Ordering::Relaxed) as usize;
+    Ok(ExactReduction {
+        digest: plan.request.clone(),
+        terminals: plan.keys.clone(),
+        coefficients,
+        report: ExactReport {
+            values: known + computed,
+            computed,
+            primes: report.primes.iter().map(|prime| prime.prime).collect(),
+            verification_primes: report.verifications.iter().map(|v| v.prime).collect(),
+            max_numerator_degree: report.max_numerator_degree,
+            max_denominator_degree: report.max_denominator_degree,
+            relations: plan.relations,
+            raw_terminals: plan.raw_terminals,
+            certified: tally.certified.load(Ordering::Relaxed) as usize,
+            core_seconds: tally.seconds(),
+            wall_seconds: started.elapsed().as_secs_f64(),
+        },
+    })
+}
+
+/// The point files of a directory.
+fn point_files(directory: &Path) -> Result<Vec<PathBuf>, SolverError> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(directory)
+        .map_err(|error| input(format!("{}: {error}", directory.display())))?
+        .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "points")
+        })
+        .collect();
+    files.sort();
+    Ok(files)
+}
+
+/// Compute the values at a range of points and append them to `file`. A range
+/// that was interrupted goes on where it stopped.
+pub fn compute_points(
+    request: &ExactRequest,
+    plan: &ExactPlan,
+    options: &ExactOptions,
+    range: PointRange,
+    file: &Path,
+) -> Result<PointReport, SolverError> {
+    plan.check(request)?;
+    let prime = *plan
+        .primes
+        .get(range.prime_index)
+        .ok_or_else(|| input(format!("the plan has {} primes", plan.primes.len())))?;
+    let directory = options
+        .directory
+        .clone()
+        .ok_or_else(|| input("the points of a plan need its directory".into()))?;
+    with_threads(options.workers, || {
+        let started = Instant::now();
+        let tally = Arc::new(Tally::default());
+        let function = function(request, plan, options, &directory, &tally)?;
+        let mut store = PointStore::new(plan.digest(), plan.outputs(), Some(file.to_path_buf()));
+        if file.exists() {
+            store.merge(read_points(file, plan.digest(), plan.outputs())?)?;
+        }
+        let points = points_of(plan, range);
+        let missing: Vec<u64> = points
+            .iter()
+            .copied()
+            .filter(|&x| !store.has(prime, x))
+            .collect();
+        let mut report = PointReport {
+            prime,
+            known: points.len() - missing.len(),
+            ..PointReport::default()
+        };
+        if missing.is_empty() {
+            return Ok(report);
+        }
+        let at = function.at_prime(prime);
+        let at = match (at, function.error()) {
+            (_, Some(error)) => return Err(SolverError::Certification(error)),
+            (None, None) => return Err(input(format!("the prime {prime} cannot be used"))),
+            (Some(at), None) => at,
+        };
+        for chunk in missing.chunks(options.batch.max(1)) {
+            let results = at.probe(chunk);
+            if let Some(error) = function.error() {
+                return Err(SolverError::Certification(format!(
+                    "a value failed: {error}"
+                )));
+            }
+            let records: Vec<ProbeRecord> = chunk
+                .iter()
+                .copied()
+                .zip(results.into_iter().map(Result::ok))
+                .collect();
+            report.computed += records.len();
+            report.failed += records
+                .iter()
+                .filter(|(_, values)| values.is_none())
+                .count();
+            store
+                .record(prime, &records)
+                .map_err(|error| input(format!("{}: {error}", file.display())))?;
+        }
+        report.core_seconds = tally.seconds();
+        report.wall_seconds = started.elapsed().as_secs_f64();
+        Ok(report)
+    })
+}
+
+/// The points of a range, in the order in which the reconstruction asks.
+fn points_of(plan: &ExactPlan, range: PointRange) -> Vec<u64> {
+    let all = probe_points(
+        UnivariateOptions::default().seed,
+        plan.primes[range.prime_index],
+        range.first + range.count,
+    );
+    all.get(range.first..).unwrap_or_default().to_vec()
+}
+
+/// A black box that has no values of its own: it counts the points that are
+/// asked for and that no file has.
+struct Absent {
+    outputs: usize,
+    /// Points asked for, per prime, in the first call that asks.
+    asked: Mutex<HashMap<u64, usize>>,
+}
+
+struct AbsentAtPrime<'a>(&'a Absent, u64);
+
+impl<'a> BlackBox for &'a Absent {
+    type Prime = AbsentAtPrime<'a>;
+
+    fn outputs(&self) -> usize {
+        self.outputs
+    }
+
+    fn at_prime(&self, prime: u64) -> Option<AbsentAtPrime<'a>> {
+        Some(AbsentAtPrime(self, prime))
+    }
+}
+
+impl PrimeBlackBox for AbsentAtPrime<'_> {
+    fn probe(&self, xs: &[u64]) -> Vec<ProbeResult> {
+        self.0
+            .asked
+            .lock()
+            .expect("asked")
+            .entry(self.1)
+            .or_insert(xs.len());
+        vec![Err(ProbeFailure("missing")); xs.len()]
+    }
+}
+
+/// Merge point files (in any order; a point that several files have must have
+/// the same values) with the directory's own ones and reconstruct. The value
+/// of the verification at a fresh prime is computed here.
+pub fn finish_exact(
+    request: &ExactRequest,
+    plan: &ExactPlan,
+    options: &ExactOptions,
+    files: &[PathBuf],
+) -> Result<ExactOutcome, SolverError> {
+    plan.check(request)?;
+    let directory = options
+        .directory
+        .clone()
+        .ok_or_else(|| input("the points of a plan need its directory".into()))?;
+    with_threads(options.workers, || {
+        let started = Instant::now();
+        let mut store = PointStore::new(plan.digest(), plan.outputs(), None);
+        let own = directory.join("points");
+        let mut all: Vec<PathBuf> = files.to_vec();
+        if own.is_dir() {
+            all.extend(point_files(&own)?);
+        }
+        for file in &all {
+            store.merge(read_points(file, plan.digest(), plan.outputs())?)?;
+        }
+        let known = store.len();
+        let have: Vec<usize> = plan
+            .primes
+            .iter()
+            .map(|&prime| store.at_prime(prime))
+            .collect();
+        let tally = Arc::new(Tally::default());
+        let verifier = function(request, plan, options, &directory, &tally)?;
+        let absent = Absent {
+            outputs: plan.outputs(),
+            asked: Mutex::new(HashMap::new()),
+        };
+        // All points of one round in one call: what is missing is then counted.
+        let univariate = UnivariateOptions {
+            bunch: MAX_POINTS,
+            max_points_per_prime: MAX_POINTS,
+            ..univariate(plan, options)
+        };
+        let found = reconstruct_univariate(&&absent, &verifier, &univariate, Some(&mut store));
+        if let Some(error) = verifier.error() {
+            return Err(SolverError::Certification(format!(
+                "a value failed: {error}"
+            )));
+        }
+        match found {
+            Ok(found) => reduction(request, plan, found, &tally, known, started)
+                .map(|reduction| ExactOutcome::Done(Box::new(reduction))),
+            Err(error) => {
+                let asked = absent.asked.lock().expect("asked");
+                let missing = missing_ranges(plan, &have, &asked, options.max_primes);
+                if missing.is_empty() {
+                    return Err(reconstruction_error(error));
+                }
+                Ok(ExactOutcome::Missing(missing))
+            }
+        }
+    })
+}
+
+/// Most points of one prime.
+const MAX_POINTS: usize = 4096;
+
+/// What is missing. A prime whose degrees are unknown asks for all points of its
+/// budget at once, one whose degrees are known for the number it needs. So the
+/// first prime is complete when the second one asks for a known number (or for
+/// nothing). Then the next primes ask for the same number.
+fn missing_ranges(
+    plan: &ExactPlan,
+    have: &[usize],
+    asked: &HashMap<u64, usize>,
+    max_primes: usize,
+) -> Vec<PointRange> {
+    let primes = max_primes.min(plan.primes.len());
+    let asked = |index: usize| asked.get(&plan.primes[index]).copied().unwrap_or(0);
+    let unknown = |index: usize| asked(index) + have[index] >= MAX_POINTS;
+    if have[0] == 0 || primes < 2 || unknown(1) {
+        return vec![PointRange {
+            prime_index: 0,
+            first: have[0],
+            count: (have[0] / 4).max(32),
+        }];
+    }
+    let Some(first) = (1..primes).find(|&index| asked(index) > 0) else {
+        return Vec::new();
+    };
+    let need = have[first] + asked(first);
+    (first..primes.min(first + 4))
+        .filter(|&index| have[index] < need)
+        .map(|index| PointRange {
+            prime_index: index,
+            first: have[index],
+            count: need - have[index],
+        })
+        .collect()
+}
+
+/// A rough estimate, from the boxes of the sectors alone.
+///
+/// The seconds per integral of a box are those of the five-loop propagator
+/// sweeps; the numbers of points and primes grow with the degree and the dots
+/// of the demand as they did there.
+pub fn estimate_exact(request: &ExactRequest) -> Result<ExactEstimate, SolverError> {
+    let cache = SweepCache::new(&request.family, SweepCacheOptions::default())?;
+    let options = sweep_options(request, &ExactOptions::default(), false);
+    let slots = request.family.denominator_count();
+    let merged = request.merged()?;
+    let mut rank = 0usize;
+    let mut dots = 0usize;
+    for powers in merged.iter().flat_map(|sum| sum.keys()) {
+        let degree: i32 = powers.iter().map(|&p| i32::from(-p.min(0))).sum();
+        let here: i32 = powers.iter().map(|&p| i32::from(p.max(1) - 1)).sum();
+        rank = rank.max(degree as usize);
+        dots = dots.max(here as usize);
+    }
+    let dotted = request.dots()?;
+    let top = request.top.len();
+    // The degree that arrives in the sectors with a number of lines: a pinched
+    // line lowers it as soon as the boxes above have no margin.
+    let mut arrives = vec![rank; top + 1];
+    for lines in (0..top).rev() {
+        let margin = request.rules.rank_margin(lines + 1);
+        arrives[lines] = arrives[lines + 1].min((arrives[lines + 1] + margin).saturating_sub(1));
+    }
+    let mut estimate = ExactEstimate::default();
+    let mut seconds = 0.0;
+    for mask in sectors(&options, &cache)? {
+        let lines: Vec<usize> = (0..slots).filter(|slot| mask >> slot & 1 == 1).collect();
+        let own: Vec<(usize, usize)> = dotted
+            .iter()
+            .copied()
+            .filter(|(line, _)| lines.contains(line))
+            .collect();
+        let degree = (arrives[lines.len()] + request.rules.rank_margin(lines.len())).min(MAX_POWER);
+        let bx = SectorBox::new(slots, &lines, &own, degree, None)?;
+        let columns = bx.state_count() as f64 * monomials(slots - lines.len(), degree);
+        // Microseconds per integral, at 14 .. 6 lines.
+        let cost = match lines.len() {
+            13.. => 130.0,
+            12 => 70.0,
+            11 => 45.0,
+            _ => 22.0,
+        };
+        // The smallest sectors cost some ten milliseconds all the same.
+        seconds += columns * cost * 1e-6 + 0.012;
+        estimate.sectors += 1;
+    }
+    let size = (rank + dots).max(1);
+    let first = 23 * size + 8;
+    let later = 13 * size + 8;
+    let primes = 2 + size.div_ceil(2);
+    estimate.values = first + later * primes;
+    estimate.core_hours_per_value = seconds * request.sums.len().max(1) as f64 / 3600.0;
+    if request.sums.len() > 1 {
+        // The replay is shared: a further sum costs about a quarter.
+        estimate.core_hours_per_value =
+            seconds * (1.0 + 0.25 * (request.sums.len() - 1) as f64) / 3600.0;
+    }
+    // The fields are made once per prime: 3 s per sector of a family with
+    // twenty slots.
+    let fields = 3.0 * (slots as f64 / 20.0).powi(6) * estimate.sectors as f64;
+    estimate.learn_core_hours = (6.0 * seconds + fields * (primes + 2) as f64) / 3600.0;
+    estimate.core_hours =
+        estimate.learn_core_hours + estimate.core_hours_per_value * estimate.values as f64;
+    Ok(estimate)
+}
+
+/// Monomials of at most a degree.
+fn monomials(variables: usize, degree: usize) -> f64 {
+    (1..=variables).fold(1.0, |value, k| value * (degree + k) as f64 / k as f64)
+}

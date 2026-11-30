@@ -35,6 +35,7 @@ use super::fields::TangentFields;
 use super::flat::{Layout, SweepShape};
 use super::point::{Arith, Deferred, Fe, SweepPoint};
 use super::rows::{RowField, Rows, Templates, Terms};
+use super::threads::with_threads;
 use push::Children;
 pub(super) use push::PushPlan;
 
@@ -646,14 +647,7 @@ impl LearnedSector {
         &mut self,
         work: impl FnOnce(&mut Self) -> Result<(), SolverError> + Send,
     ) -> Result<(), SolverError> {
-        if self.options.workers == 0 {
-            return work(self);
-        }
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(self.options.workers)
-            .build()
-            .map_err(|error| SolverError::InvalidInput(format!("thread pool: {error}")))?;
-        pool.install(|| work(self))
+        with_threads(self.options.workers, || work(self))
     }
 
     /// The structure of a learned sector, to replay it at other points.

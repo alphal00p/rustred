@@ -22,6 +22,7 @@ use super::super::SolverError;
 use super::geometry::Geometry;
 use super::monomials::{Exponents, Monomials};
 use super::point::{Arith, Fe, SweepPoint};
+use super::threads::with_threads;
 
 /// Version of the meaning and the order of a generated field set.
 pub const TANGENT_FIELDS_VERSION: u32 = 1;
@@ -202,11 +203,9 @@ impl TangentFields {
             return Err(input("the number of workers must be positive".into()));
         }
         let tables = Tables::new(geometry.coordinates(), options.degree)?;
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(options.workers)
-            .build()
-            .map_err(|error| input(format!("thread pool: {error}")))?;
-        pool.install(|| Self::build(&geometry, &tables, arith, point.prime(), lines))
+        with_threads(options.workers, || {
+            Self::build(&geometry, &tables, arith, point.prime(), lines)
+        })
     }
 
     /// As [`Self::generate`], in the thread pool of the caller. (Building a

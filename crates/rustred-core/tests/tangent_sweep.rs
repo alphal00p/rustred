@@ -1754,6 +1754,190 @@ fn the_telescoped_check_sees_routing_errors() {
     }
 }
 
+/// The value of a coefficient at the point of the engine comparisons.
+fn at_point(coefficient: &rustred::algebra::Coefficient) -> u64 {
+    use symbolica::domains::finite_field::{FiniteFieldCore, ToFiniteField, Zp64};
+    let field = Zp64::new(PRIME);
+    let value = |polynomial: &rustred::algebra::CoefficientPolynomial| {
+        let mut sum = 0u64;
+        for term in polynomial {
+            let mut product = field.from_element(&term.coefficient.to_finite_field(&field));
+            for &exponent in term.exponents {
+                product = mul(product, power(d_value(), u64::from(exponent)));
+            }
+            sum = ((u128::from(sum) + u128::from(product)) % u128::from(PRIME)) as u64;
+        }
+        sum
+    };
+    mul(
+        value(&coefficient.numerator),
+        power(value(&coefficient.denominator), PRIME - 2),
+    )
+}
+
+/// Exact coefficients: in one call, resumed, and in pieces with point files;
+/// against the engine at a point of a prime that the reconstruction need not
+/// have used.
+#[test]
+fn exact_reductions_in_one_call_and_in_pieces() {
+    use rustred::algebra::ExactAlgebraLimits;
+    use rustred::family::IntegralKey;
+    use rustred::solver::tangent_sweep::{
+        ExactOptions, ExactOutcome, ExactRequest, ExactSum, TerminalChoice, compute_points,
+        estimate_exact, finish_exact, plan_exact, reduce_exact,
+    };
+    let native = LA.family();
+    let context = native.coefficient_context();
+    let limits = ExactAlgebraLimits::default();
+    let d = context.parameter("d").unwrap();
+    let linear = |a: i64, b: i64| {
+        let product = context.try_mul(&context.integer(a), &d, limits).unwrap();
+        context
+            .try_add(&product, &context.integer(b), limits)
+            .unwrap()
+    };
+    let top = top_lines(&LA);
+    let sum = |seed: u64| -> ExactSum {
+        family_demand(&LA, &top, 5, 2, seed)
+            .into_iter()
+            .enumerate()
+            .map(|(index, (powers, _))| {
+                let index = index as i64;
+                let weight = context
+                    .try_div(&linear(index + 1, -3), &linear(2, 2 * index - 7), limits)
+                    .unwrap();
+                let key = IntegralKey::try_new(powers.iter().map(|&p| i64::from(p))).unwrap();
+                (key, weight)
+            })
+            .collect()
+    };
+    let request = ExactRequest::new(native.clone(), top.clone(), vec![sum(0xABCD), sum(0x77)]);
+    let dir = scratch("exact");
+    let options = ExactOptions {
+        workers: 4,
+        batch: 4,
+        directory: Some(dir.join("whole")),
+        ..ExactOptions::default()
+    };
+    let whole = reduce_exact(&request, &options).unwrap();
+    assert_eq!(whole.digest, request.digest().unwrap());
+    assert!(whole.report.certified > 0 && whole.report.certified == whole.report.computed);
+    println!("{:?}", whole.report);
+    // Both sides on the engine's masters.
+    let powers =
+        |key: &IntegralKey| -> [i16; 9] { std::array::from_fn(|slot| key.powers()[slot] as i16) };
+    let mut all: Vec<[i16; 9]> = request
+        .sums
+        .iter()
+        .flatten()
+        .map(|(key, _)| powers(key))
+        .chain(whole.terminals.iter().map(powers))
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    let (masters, values) = closed_engine(native.clone(), &all);
+    for (sum, coefficients) in request.sums.iter().zip(&whole.coefficients) {
+        let list = |terms: Vec<([i16; 9], u64)>| -> Vec<u64> {
+            let terms: Vec<WeightedIntegral> = terms
+                .into_iter()
+                .map(|(powers, value)| (powers.to_vec(), value))
+                .collect();
+            on_masters(&terms, &values, masters.len())
+        };
+        let left = list(
+            sum.iter()
+                .map(|(key, weight)| (powers(key), at_point(weight)))
+                .collect(),
+        );
+        let right = list(
+            whole
+                .terminals
+                .iter()
+                .zip(coefficients)
+                .map(|(key, coefficient)| (powers(key), at_point(coefficient)))
+                .collect(),
+        );
+        assert_eq!(left, right);
+        assert!(left.iter().any(|&value| value != 0));
+    }
+    // Resumed: only the verification is computed again.
+    let again = reduce_exact(&request, &options).unwrap();
+    assert_eq!(again.coefficients, whole.coefficients);
+    assert!(again.report.computed <= 1, "{:?}", again.report);
+    // The digest: of the sums, not of the order of their terms.
+    let mut turned = request.clone();
+    turned.sums[0].reverse();
+    assert_eq!(turned.digest().unwrap(), whole.digest);
+    turned.sums[0].pop();
+    assert_ne!(turned.digest().unwrap(), whole.digest);
+    assert!(reduce_exact(&turned, &options).is_err(), "another request");
+    // Fixed terminals.
+    let fixed = |terminals: Vec<IntegralKey>| ExactRequest {
+        terminals: TerminalChoice::Fixed(terminals),
+        ..request.clone()
+    };
+    let own = ExactOptions {
+        directory: None,
+        ..options.clone()
+    };
+    let mut order = whole.terminals.clone();
+    order.reverse();
+    let reversed = reduce_exact(&fixed(order.clone()), &own).unwrap();
+    assert_eq!(reversed.terminals, order);
+    for (a, b) in reversed.coefficients.iter().zip(&whole.coefficients) {
+        assert!(a.iter().rev().eq(b));
+    }
+    assert!(reduce_exact(&fixed(order[1..].to_vec()), &own).is_err());
+    // In pieces: files of points until nothing is missing.
+    let pieces = ExactOptions {
+        directory: Some(dir.join("pieces")),
+        ..options.clone()
+    };
+    let plan = plan_exact(&request, &pieces).unwrap();
+    assert_eq!(plan, plan_exact(&request, &pieces).unwrap());
+    assert_eq!(plan.terminals(), whole.terminals);
+    let mut files = Vec::new();
+    let mut rounds = 0;
+    let done = loop {
+        rounds += 1;
+        assert!(rounds < 12, "the pieces do not end");
+        match finish_exact(&request, &plan, &pieces, &files).unwrap() {
+            ExactOutcome::Done(done) => break done,
+            ExactOutcome::Missing(ranges) => {
+                assert!(!ranges.is_empty());
+                for range in ranges {
+                    let file = dir.join(format!("part{}.points", files.len()));
+                    let first = compute_points(&request, &plan, &pieces, range, &file).unwrap();
+                    assert_eq!(first.computed, range.count);
+                    // The same range once more: nothing to do.
+                    let second = compute_points(&request, &plan, &pieces, range, &file).unwrap();
+                    assert_eq!((second.computed, second.known), (0, range.count));
+                    files.push(file);
+                }
+            }
+        }
+    };
+    println!("{rounds} rounds, {} files", files.len());
+    assert_eq!(done.coefficients, whole.coefficients);
+    // A file of another plan.
+    let other = plan_exact(
+        &turned,
+        &ExactOptions {
+            directory: Some(dir.join("other")),
+            ..options.clone()
+        },
+    )
+    .unwrap();
+    let there = ExactOptions {
+        directory: Some(dir.join("other")),
+        ..options
+    };
+    assert!(finish_exact(&turned, &other, &there, &files).is_err());
+    let estimate = estimate_exact(&request).unwrap();
+    assert!(estimate.core_hours > 0.0 && estimate.sectors > 10 && estimate.values > 50);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Unused here: keeps the box rules visible in one place.
 #[test]
 fn box_rules_size_the_box() {
@@ -1975,7 +2159,7 @@ fn fields_belong_to_the_kinematic_point() {
         SweepFunction::new(
             family,
             variable,
-            Arc::new(move |_: &SweepPoint| Ok(vec![asked.clone()])),
+            Arc::new(move |_: &SweepPoint| Ok(Some(vec![asked.clone()]))),
             1,
             TerminalBasis::new(Vec::new()).unwrap(),
             SweepOptions {
@@ -1991,9 +2175,21 @@ fn fields_belong_to_the_kinematic_point() {
         )
     };
     let only_s = Arc::new(compile(&source("s", "37/10")));
-    assert!(function(only_s, "s").is_err());
-    assert!(function(native, "d").is_err());
+    assert!(function(only_s.clone(), "s").is_err());
+    assert!(function(native.clone(), "d").is_err());
     assert!(function(LA.family(), "d").is_ok());
+    // Nor does the exact driver take them.
+    use rustred::family::IntegralKey;
+    use rustred::solver::tangent_sweep::{ExactOptions, ExactRequest, reduce_exact};
+    for family in [only_s, native] {
+        let one = family.coefficient_context().one();
+        let key = IntegralKey::try_new([1i64, 1, 1, 1, 1, 1, 1, 1, -1]).unwrap();
+        let request = ExactRequest::new(family, top.clone(), vec![vec![(key, one)]]);
+        assert!(matches!(
+            reduce_exact(&request, &ExactOptions::default()),
+            Err(SolverError::InvalidInput(_))
+        ));
+    }
     let _ = std::fs::remove_dir_all(scratch("kinematic"));
 }
 
@@ -2212,7 +2408,7 @@ fn values_on_fixed_terminals_reconstruct_exactly() {
     let function = SweepFunction::new(
         native.clone(),
         "d",
-        Arc::new(move |_: &SweepPoint| Ok(vec![asked.clone()])),
+        Arc::new(move |_: &SweepPoint| Ok(Some(vec![asked.clone()]))),
         1,
         basis,
         SweepOptions {

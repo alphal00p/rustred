@@ -16,28 +16,37 @@
 //! - [`sweep`]: all sectors of a top sector, one value and one prime;
 //! - [`TerminalBasis`]: a fixed set of independent terminals;
 //! - [`SweepFunction`]: the coefficients on it as functions, for the
-//!   reconstruction from many values.
+//!   reconstruction from many values;
+//! - [`reduce_exact`]: exact coefficients, in one call or in pieces.
 
 mod axpy;
 mod basis;
 mod boxes;
 mod cache;
 mod certificate;
+mod exact;
 mod fields;
 mod flat;
 mod geometry;
 mod local;
 mod monomials;
 mod point;
+mod points;
 mod rows;
 mod structure;
 mod sweep;
+mod threads;
 mod value;
 
 pub use basis::{Expressed, TerminalBasis};
 pub use boxes::{BOX_RULES_VERSION, BoxRules, SectorBox};
 pub use cache::{SweepCache, SweepCacheOptions, SweepCacheStatistics};
 pub use certificate::{CertificateContext, CertificateOptions, certify, certify_all};
+pub use exact::{
+    EXACT_PLAN_VERSION, ExactEstimate, ExactOptions, ExactOutcome, ExactPlan, ExactReduction,
+    ExactReport, ExactRequest, ExactSum, PointRange, PointReport, TerminalChoice, compute_points,
+    estimate_exact, finish_exact, plan_exact, reduce_exact,
+};
 pub use fields::{ProductQuotient, TANGENT_FIELDS_VERSION, TangentFields, TangentOptions};
 pub use local::{
     LearnOptions, LearnReport, LearnSeconds, LearnedSector, Multiplier, SECTOR_SOLVE_VERSION,

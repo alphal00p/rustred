@@ -189,8 +189,10 @@ pub fn value_points(
         .collect())
 }
 
-/// The demands at a point (their coefficients may depend on the dimension).
-pub type DemandAt = Arc<dyn Fn(&SweepPoint) -> Result<Vec<Demand>, SolverError> + Send + Sync>;
+/// The demands at a point (their coefficients may depend on the dimension);
+/// `None` at a pole of a coefficient.
+pub type DemandAt =
+    Arc<dyn Fn(&SweepPoint) -> Result<Option<Vec<Demand>>, SolverError> + Send + Sync>;
 
 /// The coefficients of sums on fixed independent terminals, as functions of the
 /// dimension, the only parameter of the family: a black box for
@@ -316,34 +318,44 @@ impl SweepFunctionAtPrime {
         self.cache.statistics()
     }
 
-    /// The coefficients at several values of the parameter.
-    pub fn values(&self, xs: &[u64]) -> Result<Vec<Result<SweepValue, SolverError>>, SolverError> {
-        let points = xs
-            .iter()
-            .map(|&x| SweepPoint::new(&self.family, self.prime, &[(&self.variable, x)]))
-            .collect::<Result<Vec<_>, _>>()?;
-        let demands = points
-            .iter()
-            .map(|point| {
-                let demands = (self.demands)(point)?;
-                if demands.len() == self.sums {
-                    return Ok(demands);
+    /// The coefficients at several values of the parameter, `None` at a pole of
+    /// the demand.
+    pub fn values(
+        &self,
+        xs: &[u64],
+    ) -> Result<Vec<Option<Result<SweepValue, SolverError>>>, SolverError> {
+        let mut points = Vec::with_capacity(xs.len());
+        let mut demands = Vec::with_capacity(xs.len());
+        let mut good = Vec::with_capacity(xs.len());
+        for &x in xs {
+            let point = SweepPoint::new(&self.family, self.prime, &[(&self.variable, x)])?;
+            let demand = (self.demands)(&point)?;
+            good.push(demand.is_some());
+            if let Some(demand) = demand {
+                if demand.len() != self.sums {
+                    return Err(SolverError::InvalidInput(format!(
+                        "{} demands, expected {}",
+                        demand.len(),
+                        self.sums
+                    )));
                 }
-                Err(SolverError::InvalidInput(format!(
-                    "{} demands, expected {}",
-                    demands.len(),
-                    self.sums
-                )))
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        value_points(
+                points.push(point);
+                demands.push(demand);
+            }
+        }
+        let mut values = value_points(
             &self.family,
             &points,
             &demands,
             &self.basis,
             &self.options,
             &self.relations,
-        )
+        )?
+        .into_iter();
+        Ok(good
+            .into_iter()
+            .map(|good| if good { values.next() } else { None })
+            .collect())
     }
 }
 
@@ -406,18 +418,19 @@ impl PrimeBlackBox for SweepFunctionAtPrime {
         xs.iter()
             .zip(values)
             .map(|(&x, value)| match value {
-                Ok(value) => {
+                None => Err(ProbeFailure("pole")),
+                Some(Ok(value)) => {
                     if let Some(hook) = &self.hook {
                         hook(self.prime, x, &value, seconds);
                     }
                     Ok(value.expressed.coefficients.concat())
                 }
-                Err(SolverError::Certification(message))
+                Some(Err(SolverError::Certification(message)))
                     if message.starts_with("replay refused") =>
                 {
                     Err(ProbeFailure("replay refused"))
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     keep(&error);
                     Err(ProbeFailure("error"))
                 }
