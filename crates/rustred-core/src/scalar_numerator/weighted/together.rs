@@ -13,7 +13,9 @@
 //!
 //! Here the complete variable map is built first, in the converter's own order
 //! (first occurrence in a depth-first walk of the received weight, a function
-//! call being one opaque variable), the expanded terms are collected per
+//! call being one opaque variable; over Q(i) also the imaginary unit, which
+//! the converter adds where it first inverts a denominator that splits over
+//! the Gaussian rationals, such as d^2+1), the expanded terms are collected per
 //! denominator, and the grouped expression is converted with that map: each
 //! collected numerator is a polynomial and converts in one bulk step. Given its
 //! variable order and coefficient field, a factorized rational polynomial is
@@ -47,12 +49,16 @@ pub(super) fn together(weight: &Atom) -> Atom {
 }
 
 fn grouped(weight: &Atom) -> Option<Atom> {
-    let mut seen = HashSet::new();
-    let mut variables = Vec::new();
-    collect_variables(weight.as_view(), &mut seen, &mut variables)?;
-    let variables = Arc::new(variables);
     // The field is chosen on the received weight, as `together` chooses it.
     let complex = weight.as_view().has_complex_coefficients();
+    let mut walk = VariableWalk {
+        seen: HashSet::new(),
+        variables: Vec::new(),
+        imaginary: complex.then(|| AlgebraicExtension::complex(Q).poly().get_vars_ref()[0].clone()),
+        inverted: HashSet::new(),
+    };
+    walk.visit(weight.as_view())?;
+    let variables = Arc::new(walk.variables);
     let expanded = weight.expand();
     let terms = match expanded.as_view() {
         AtomView::Add(sum) => sum.iter().collect::<Vec<_>>(),
@@ -125,60 +131,96 @@ fn grouped(weight: &Atom) -> Option<Atom> {
 
 /// The variables of the factorized converter, in its order: first occurrence
 /// in a depth-first, left-to-right walk; a symbol or a function call is one
-/// variable, an integer power contributes its base. `None` outside the
-/// admitted grammar.
-fn collect_variables<'a>(
-    view: AtomView<'a>,
-    seen: &mut HashSet<AtomView<'a>>,
-    variables: &mut Vec<PolyVariable>,
-) -> Option<()> {
-    match view {
-        AtomView::Num(number) => matches!(
-            number.get_coeff_view(),
-            CoefficientView::Natural(..) | CoefficientView::Large(..)
-        )
-        .then_some(()),
-        AtomView::Var(variable) => {
-            let symbol = variable.get_symbol();
-            if symbol.is_builtin() {
-                return None;
+/// variable, an integer power contributes its base. Over Q(i) the converter
+/// factors the base of every negative power when it inverts it; the first
+/// base whose factors involve the imaginary unit (a base that splits over the
+/// Gaussian rationals) adds the unit as a variable right after the variables
+/// met so far. `None` outside the admitted grammar.
+struct VariableWalk<'a> {
+    seen: HashSet<AtomView<'a>>,
+    variables: Vec<PolyVariable>,
+    /// The imaginary unit's variable, for a weight with complex coefficients.
+    imaginary: Option<PolyVariable>,
+    /// Negative-power bases already inverted (over Q(i) only).
+    inverted: HashSet<AtomView<'a>>,
+}
+
+impl<'a> VariableWalk<'a> {
+    fn visit(&mut self, view: AtomView<'a>) -> Option<()> {
+        match view {
+            AtomView::Num(number) => matches!(
+                number.get_coeff_view(),
+                CoefficientView::Natural(..) | CoefficientView::Large(..)
+            )
+            .then_some(()),
+            AtomView::Var(variable) => {
+                let symbol = variable.get_symbol();
+                if symbol.is_builtin() {
+                    return None;
+                }
+                if self.seen.insert(view) {
+                    self.variables.push(PolyVariable::Symbol(symbol));
+                }
+                Some(())
             }
-            if seen.insert(view) {
-                variables.push(PolyVariable::Symbol(symbol));
+            AtomView::Fun(function) => {
+                let symbol = function.get_symbol();
+                if symbol.is_builtin() {
+                    return None;
+                }
+                if self.seen.insert(view) {
+                    self.variables
+                        .push(PolyVariable::Function(symbol, view.to_owned()));
+                }
+                Some(())
             }
-            Some(())
+            AtomView::Pow(power) => {
+                let (base, exponent) = power.get_base_exp();
+                let exponent = Rational::try_from(exponent).ok()?;
+                if !exponent.is_integer() || exponent.is_zero() {
+                    return None;
+                }
+                exponent.numerator().to_i64()?;
+                self.visit(base)?;
+                if exponent.is_negative() {
+                    self.invert(base)?;
+                }
+                Some(())
+            }
+            AtomView::Mul(product) => {
+                for factor in product.iter() {
+                    self.visit(factor)?;
+                }
+                Some(())
+            }
+            AtomView::Add(sum) => {
+                for term in sum.iter() {
+                    self.visit(term)?;
+                }
+                Some(())
+            }
         }
-        AtomView::Fun(function) => {
-            let symbol = function.get_symbol();
-            if symbol.is_builtin() {
-                return None;
-            }
-            if seen.insert(view) {
-                variables.push(PolyVariable::Function(symbol, view.to_owned()));
-            }
-            Some(())
+    }
+
+    /// Over Q(i): whether inverting `base` makes the converter add the
+    /// imaginary unit, decided by the converter itself on `1/base` alone.
+    fn invert(&mut self, base: AtomView<'a>) -> Option<()> {
+        let Some(imaginary) = &self.imaginary else {
+            return Some(());
+        };
+        if self.variables.contains(imaginary) || !self.inverted.insert(base) {
+            return Some(());
         }
-        AtomView::Pow(power) => {
-            let (base, exponent) = power.get_base_exp();
-            let exponent = Rational::try_from(exponent).ok()?;
-            if !exponent.is_integer() || exponent.is_zero() {
-                return None;
-            }
-            exponent.numerator().to_i64()?;
-            collect_variables(base, seen, variables)
+        let field = AlgebraicExtension::complex(Q);
+        let inverse = base
+            .to_owned()
+            .pow(Atom::num(-1))
+            .try_to_factorized_rational_polynomial::<_, _, u32>(&field, &field, None)
+            .ok()?;
+        if inverse.get_variables().contains(imaginary) {
+            self.variables.push(imaginary.clone());
         }
-        AtomView::Mul(product) => {
-            for factor in product.iter() {
-                collect_variables(factor, seen, variables)?;
-            }
-            Some(())
-        }
-        AtomView::Add(sum) => {
-            for term in sum.iter() {
-                collect_variables(term, seen, variables)?;
-            }
-            Some(())
-        }
+        Some(())
     }
 }
 
@@ -240,6 +282,31 @@ mod tests {
                 assert_eq!(together(&weight), expected);
             }
         }
+    }
+
+    /// A denominator that splits over Q(i) (d^2+1 = (d-i)(d+i)) makes the
+    /// converter add the imaginary unit as a variable; the walk adds it at the
+    /// same place.
+    #[test]
+    fn gaussian_splitting_denominator_is_symbolica_together() {
+        let terms = (0..40)
+            .map(|k| {
+                format!(
+                    "a*b*f({k})*(d^2+1)^-1*(-3𝑖/4) + 2*a*f({})*(d^2+1)^-1 + g({k})*(d-2)^-1",
+                    k + 100
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("+");
+        let weight = parse!(&format!("h(1)*(d+3)^-1 + {terms}"));
+        assert!(weight.as_view().get_byte_size() >= MIN_BYTES);
+        let field = AlgebraicExtension::complex(Q);
+        let imaginary = field.poly().get_vars_ref()[0].clone();
+        let symbolica = weight
+            .try_to_factorized_rational_polynomial::<_, _, u32>(&field, &field, None)
+            .unwrap();
+        assert!(symbolica.get_variables().contains(&imaginary));
+        assert_eq!(grouped(&weight).expect("admitted"), weight.together());
     }
 
     #[test]
