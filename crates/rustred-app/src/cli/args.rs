@@ -169,6 +169,7 @@ pub(crate) enum Command {
     LiteRedReduce(Vec<OsString>),
     SectorBoxReduce(Vec<OsString>),
     TangentSweep(Vec<OsString>),
+    TangentSweepData(Vec<OsString>),
     CandidateInspect(CandidateInspectArgs),
     CertifyCandidates(CertifyCandidatesArgs),
     CampaignPlan(CampaignPlanArgs),
@@ -308,6 +309,7 @@ pub(crate) fn parse_args(
         "litered-reduce" => Ok(Command::LiteRedReduce(arguments.collect())),
         "sector-box-reduce" => Ok(Command::SectorBoxReduce(arguments.collect())),
         "tangent-sweep" => Ok(Command::TangentSweep(arguments.collect())),
+        "tangent-sweep-data" => Ok(Command::TangentSweepData(arguments.collect())),
         "candidate-inspect" => candidate_inspect::parse(arguments),
         "preparation-monitor" => Ok(Command::PreparationMonitor(arguments.collect())),
         "certify-candidates" => candidates::parse_certification(arguments),
@@ -413,6 +415,7 @@ USAGE:
     rustred tangent-sweep --spec SPEC_JSON [--mode exact|plan|points|finish|estimate]
         [--prime-index I --first N --count M --points-file FILE] [--points FILE]...
         [--workers N] [--output FILE] [--force]
+    rustred tangent-sweep-data seal|masters|add-result|index|verify [OPTIONS]
     rustred candidate-inspect --input BUNDLE [--options OPTIONS_JSON] [--output FILE]
     rustred preparation-monitor --snapshot PATH [--once | --json]
     rustred certify-candidates [OPTIONS]

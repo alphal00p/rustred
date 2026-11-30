@@ -16,6 +16,7 @@ mod perf;
 mod portfolio;
 mod presentation_keys;
 mod sweep;
+mod sweep_data;
 mod twosided;
 mod validate4;
 

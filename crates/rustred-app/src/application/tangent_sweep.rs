@@ -272,6 +272,7 @@ fn prepare(path: &Path) -> Result<Prepared, AppError> {
         directory: Some(directory.join(&spec.work)),
         max_primes: spec.max_primes,
         seed: spec.seed,
+        ..ExactOptions::default()
     };
     Ok(Prepared {
         request,

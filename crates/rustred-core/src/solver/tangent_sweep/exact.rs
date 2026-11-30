@@ -200,6 +200,14 @@ pub struct ExactOptions {
     /// Plan, structures, fields and points; resumed when they are of this
     /// request. Without it everything is made in a temporary directory.
     pub directory: Option<PathBuf>,
+    /// The structures in another directory than `directory/structures`: a
+    /// lasting one of the family, shared by its requests (the replay refuses a
+    /// structure of another box).
+    pub structures: Option<PathBuf>,
+    /// The fields in another directory than `directory/fields` (they depend on
+    /// the prime and are large: a caller that keeps the directory may put them
+    /// where it removes them).
+    pub fields: Option<PathBuf>,
     pub max_primes: usize,
     pub seed: u64,
 }
@@ -211,6 +219,8 @@ impl Default for ExactOptions {
             batch: 8,
             certificate: Some(CertificateOptions::default()),
             directory: None,
+            structures: None,
+            fields: None,
             max_primes: 16,
             seed: 7,
         }
@@ -511,10 +521,20 @@ impl Drop for Directory {
     }
 }
 
-fn cache_options(directory: &Path) -> SweepCacheOptions {
+fn cache_options(directory: &Path, options: &ExactOptions) -> SweepCacheOptions {
     SweepCacheOptions {
-        structures: Some(directory.join("structures")),
-        fields: Some(directory.join("fields")),
+        structures: Some(
+            options
+                .structures
+                .clone()
+                .unwrap_or_else(|| directory.join("structures")),
+        ),
+        fields: Some(
+            options
+                .fields
+                .clone()
+                .unwrap_or_else(|| directory.join("fields")),
+        ),
         keep_fields: false,
     }
 }
@@ -619,7 +639,10 @@ fn plan_in(
         ))
     };
     let (point, demands) = draw(primes[0])?;
-    let cache = Arc::new(SweepCache::new(&request.family, cache_options(directory))?);
+    let cache = Arc::new(SweepCache::new(
+        &request.family,
+        cache_options(directory, options),
+    )?);
     let learn = SweepOptions {
         cache: Some(cache.clone()),
         ..sweep_options(request, options, true)
@@ -943,7 +966,7 @@ fn closing_line(
         &request.family,
         SweepCacheOptions {
             structures: None,
-            ..cache_options(directory)
+            ..cache_options(directory, options)
         },
     )?);
     let taken: BTreeSet<usize> = learn.box_dots.iter().map(|&(line, _)| line).collect();
@@ -1178,7 +1201,7 @@ fn function(
             &plan.sets(),
             plan.raised_nulls,
         ),
-        cache_options(directory),
+        cache_options(directory, options),
     )?
     .with_hook(Arc::new(move |prime, x, value, _| {
         tally.add(

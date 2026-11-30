@@ -13,6 +13,7 @@ mod owner_match;
 mod p;
 mod sector_box;
 mod tangent_sweep;
+mod tangent_sweep_data;
 #[cfg(test)]
 pub(crate) use owner_match::walk_request_from_argv;
 mod artifact_inspect;
@@ -110,6 +111,7 @@ fn run(arguments: impl IntoIterator<Item = OsString>) -> Result<(), CliError> {
         Command::LiteRedReduce(arguments) => litered::run(arguments),
         Command::SectorBoxReduce(arguments) => sector_box::run(arguments),
         Command::TangentSweep(arguments) => tangent_sweep::run(arguments),
+        Command::TangentSweepData(arguments) => tangent_sweep_data::run(arguments),
         Command::CandidateInspect(arguments) => candidate_inspect::run(arguments),
         Command::CertifyCandidates(arguments) => candidates::certify(arguments),
         Command::CampaignPlan(arguments) => plan_campaign(arguments),

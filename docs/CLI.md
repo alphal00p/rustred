@@ -482,6 +482,35 @@ the digest of the demand, the digest of the plan, `terminals`, `sums` with
 `[numerator, denominator]` per terminal, `missing`, `statistics`. The report of a
 finished reduction is also written to `result.json` next to the spec.
 
+`tangent-sweep-data` writes and checks a directory of stored sweep data
+(`rustred::propagator::sweep_data`, [tangent_sweep.md](tangent_sweep.md)):
+
+```bash
+rustred tangent-sweep-data seal --input basis.json --output DATA/<family>/basis.json
+rustred tangent-sweep-data masters --library LIBRARY --basis DATA/<family>/basis.json \
+        --output DATA/<family>/masters.json [--rows DIRECTORY] [--workers N]
+rustred tangent-sweep-data add-result --data DATA --result package/result.json
+rustred tangent-sweep-data index --data DATA --library LIBRARY      # or --identity TEXT
+rustred tangent-sweep-data verify --data DATA [--library LIBRARY]
+rustred tangent-sweep-data digest --library LIBRARY --presentation FAMILY --demand demand.json
+```
+
+`seal` reads a basis or rows file, writes every coefficient in lowest terms and
+sets its digest; `masters` takes the terminals of a basis through the library's
+tables by the terminal step of the sweep (`PLibrary::sweep_terminals`, every
+terminal on its own, `--workers` at a time; with `--rows` the rows are kept in
+that directory as they are known, so a stopped run goes on and the rows a sweep
+kept in the same directory are not computed again; the file of the rows names
+the library and presentation); `add-result` files a finished result
+under `<family>/results/<first 16 digits of its digest>.json` when its terminals
+are those of a basis; `index` writes `INDEX.json`; `verify` opens the data and
+checks every file (with `--library`, the rows and families against it);
+`digest` prints the digest that the library gives the sums of a demand as keys
+of a presentation (`PLibrary::sweep_digest`, under which a stored result is
+found). Exit
+codes: 0 done; 4 invalid input; 8 engine failure; 2 usage; 3 and 7 input and
+output I/O.
+
 ## Inspect saved candidate programs
 
 Read trusted native candidate bundles without another generation or coverage

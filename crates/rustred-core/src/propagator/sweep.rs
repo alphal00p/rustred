@@ -32,6 +32,7 @@ use super::basis::parse_coefficient;
 use super::error::PError;
 use super::library::{PBasis, PLibrary, PReduction, PStatistics, PTerm};
 use super::presentation::{Presentation, PresentationKind, Slot, SlotIsp, SlotLine};
+use super::sweep_data::{PSweepCacheLayout, PSweepData, Scratch};
 pub use super::sweep_terminals::PTerminalOptions;
 use super::tag::GammaTag;
 use super::{PTerminalId, PresentationId};
@@ -67,6 +68,14 @@ pub struct PSweepOptions {
     /// content digest ([`PTerminalOptions::trust_identity`]). Otherwise they are
     /// computed again then.
     pub trust_identity: bool,
+    /// Stored data of the sweep ([`PSweepData`]): a result of the request's
+    /// demand is used instead of a sweep, the terminals of a stored basis whose
+    /// box holds the keys are the terminals of the reduction, and stored rows
+    /// take terminals to the masters before the tables do.
+    pub data: Option<Arc<PSweepData>>,
+    /// A lasting directory of learned structures and plans
+    /// ([`PSweepCacheLayout`]); the fields of a call are removed after it.
+    pub cache: Option<PathBuf>,
 }
 
 impl Default for PSweepOptions {
@@ -78,6 +87,8 @@ impl Default for PSweepOptions {
             core_hour_limit: None,
             terminal_memory_gb: None,
             trust_identity: false,
+            data: None,
+            cache: None,
         }
     }
 }
@@ -208,7 +219,8 @@ pub enum SweepSlot {
 }
 
 impl SweepSlots {
-    fn of(presentation: &Presentation) -> Self {
+    /// The slots of a presentation.
+    pub fn of(presentation: &Presentation) -> Self {
         Self {
             name: presentation.family.name().to_owned(),
             loops: presentation.loops,
@@ -779,6 +791,33 @@ impl PLibrary {
         let exact = self.sweep_exact_request(request)?;
         self.sweep_request_owners(request, &exact)?;
         let context = Context(self.sweep_presentation(request.presentation)?);
+        let digest = exact.digest().map_err(|error| context.solver(error))?;
+        let layout = match &request.options.cache {
+            Some(root) => Some(
+                PSweepCacheLayout::new(root, &SweepSlots::of(context.0))
+                    .map_err(|message| context.failure(PSweepFailureKind::Files, message))?,
+            ),
+            None => None,
+        };
+        // The rows of the terminal step: in the directory, else in the cache.
+        let rows = request
+            .options
+            .directory
+            .clone()
+            .or_else(|| layout.as_ref().map(|layout| layout.masters.clone()));
+        // A stored result of this demand needs no sweep, whatever the limit.
+        if let Some(data) = &request.options.data
+            && let Some((terminals, coefficients)) =
+                data.result(self, request.presentation, &digest)?
+        {
+            if coefficients.len() != request.rhs.len() {
+                return Err(context.failure(
+                    PSweepFailureKind::Files,
+                    "a stored result with another number of sums",
+                ));
+            }
+            return self.sweep_masters(request, &terminals, &coefficients, rows.as_deref());
+        }
         if let Some(limit) = request.options.core_hour_limit {
             let estimate = self.sweep_estimate(request)?;
             if estimate.core_hours > limit {
@@ -791,26 +830,64 @@ impl PLibrary {
                 ));
             }
         }
-        let digest = exact.digest().map_err(|error| context.solver(error))?;
-        let options = ExactOptions {
-            workers: request.options.workers,
-            certificate: request
-                .options
-                .certificate
-                .then(CertificateOptions::default),
-            directory: request
-                .options
-                .directory
-                .as_ref()
-                .map(|directory| directory.join(&digest[..16])),
-            ..ExactOptions::default()
+        let fixed = match &request.options.data {
+            Some(data) => data.fixed_terminals(self, request.presentation, &exact)?,
+            None => None,
         };
-        let reduction = reduce_exact(&exact, &options).map_err(|error| context.solver(error))?;
+        let stored_basis = fixed.is_some();
+        let run = |choice: TerminalChoice| {
+            // The driver's own choice after a stored basis has its own directory:
+            // a plan records the terminals it was made with.
+            let automatic = stored_basis && matches!(choice, TerminalChoice::Automatic);
+            let name = if automatic {
+                format!("{}-automatic", &digest[..16])
+            } else {
+                digest[..16].to_owned()
+            };
+            let directory = match (&request.options.directory, &layout) {
+                (Some(directory), _) => Some(directory.join(name)),
+                (None, Some(layout)) => Some(layout.request(&digest, automatic)),
+                (None, None) => None,
+            };
+            let scratch = match (&layout, &directory) {
+                (Some(_), Some(directory)) => Some(Scratch::under(directory)),
+                _ => None,
+            };
+            let options = ExactOptions {
+                workers: request.options.workers,
+                certificate: request
+                    .options
+                    .certificate
+                    .then(CertificateOptions::default),
+                directory,
+                structures: layout.as_ref().map(|layout| layout.structures.clone()),
+                fields: scratch.as_ref().map(|scratch| scratch.0.clone()),
+                ..ExactOptions::default()
+            };
+            let mut exact = exact.clone();
+            exact.terminals = choice;
+            reduce_exact(&exact, &options)
+        };
+        let reduction = match fixed {
+            Some(terminals) => match run(TerminalChoice::Fixed(terminals)) {
+                Ok(reduction) => reduction,
+                // Terminals that the stored basis does not cover: the driver's
+                // own choice (it costs time, never a value).
+                Err(error) if error.to_string().contains("the basis") => {
+                    if let Some(data) = &request.options.data {
+                        data.count_fallback();
+                    }
+                    run(TerminalChoice::Automatic).map_err(|error| context.solver(error))?
+                }
+                Err(error) => return Err(context.solver(error)),
+            },
+            None => run(TerminalChoice::Automatic).map_err(|error| context.solver(error))?,
+        };
         self.sweep_masters(
             request,
             &reduction.terminals,
             &reduction.coefficients,
-            request.options.directory.as_deref(),
+            rows.as_deref(),
         )
     }
 
@@ -828,18 +905,50 @@ impl PLibrary {
         let algebra = self.coefficient_context();
         let limits = ReductionLimits::default();
         let exact = |error| PError::Engine(ReductionError::ExactAlgebra(error));
-        // Without a content digest the rows are kept only when the caller says so.
-        let kept = self.content_digest().is_some() || request.options.trust_identity;
-        let rows = self.sweep_terminals_with(
-            request.presentation,
-            terminals,
-            &PTerminalOptions {
-                workers: request.options.workers,
-                directory: directory.filter(|_| kept),
-                memory_gb: request.options.terminal_memory_gb,
-                trust_identity: request.options.trust_identity,
-            },
-        )?;
+        // Stored rows first, the others through the terminal step.
+        let stored = match &request.options.data {
+            Some(data) => data
+                .masters(self, request.presentation)?
+                .map(|rows| (data, rows)),
+            None => None,
+        };
+        let stored_row = |terminal: &IntegralKey| {
+            stored
+                .as_ref()
+                .and_then(|(data, rows)| Some((*data, rows.get(terminal.powers())?)))
+        };
+        let missing: Vec<IntegralKey> = terminals
+            .iter()
+            .filter(|terminal| stored_row(terminal).is_none())
+            .cloned()
+            .collect();
+        let mut computed = if missing.is_empty() {
+            Vec::new()
+        } else {
+            // Without a content digest the rows are kept only when the caller says so.
+            let kept = self.content_digest().is_some() || request.options.trust_identity;
+            self.sweep_terminals_with(
+                request.presentation,
+                &missing,
+                &PTerminalOptions {
+                    workers: request.options.workers,
+                    directory: directory.filter(|_| kept),
+                    memory_gb: request.options.terminal_memory_gb,
+                    trust_identity: request.options.trust_identity,
+                },
+            )?
+        }
+        .into_iter();
+        let rows: Vec<PReduction> = terminals
+            .iter()
+            .map(|terminal| match stored_row(terminal) {
+                Some((data, row)) => {
+                    data.count_row();
+                    row.clone()
+                }
+                None => computed.next().expect("one row per missing terminal"),
+            })
+            .collect();
         let mut unresolved = Vec::new();
         for (terminal, reduction) in terminals.iter().zip(&rows) {
             for term in &reduction.terms {
@@ -971,13 +1080,25 @@ impl PLibrary {
                 format!("{} is a package of another demand", directory.display()),
             ));
         }
+        // The terminals of a stored basis whose box holds the keys: results of
+        // the package come out on them.
+        let terminals = match &request.options.data {
+            Some(data) => data
+                .fixed_terminals(self, request.presentation, &exact)?
+                .map(|keys| {
+                    SweepTerminalsSpec::Fixed(
+                        keys.iter().map(|key| key.powers().to_vec()).collect(),
+                    )
+                }),
+            None => None,
+        };
         let spec = SweepSpec {
             schema: TANGENT_SWEEP_SPEC_SCHEMA.into(),
             family: SweepFamilySpec::Slots(SweepSlots::of(presentation)),
             demand: DEMAND_FILE.into(),
             top: exact.top.clone(),
             cut: Vec::new(),
-            terminals: SweepTerminalsSpec::Automatic,
+            terminals: terminals.unwrap_or_default(),
             box_rules: None,
             relation_rules: None,
             raised: Vec::new(),

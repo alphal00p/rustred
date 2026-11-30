@@ -51,6 +51,7 @@ pub mod diamond;
 
 // Keys through the tangent-field sweep.
 pub mod sweep;
+pub mod sweep_data;
 mod sweep_terminals;
 
 // Scheme lane (M5 A1 schemes): Forcer's hand schemes as data-driven templates.

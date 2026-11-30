@@ -264,6 +264,46 @@ writes the same request as a package for `rustred tangent-sweep`, which needs no
 library; `sweep_read` reads its result and refuses one of another demand or with the
 sums in another order (by their labels).
 
+## Stored data and the lasting cache
+
+`rustred::propagator::sweep_data` keeps what a finished sweep produced that is
+worth reusing, for a library to ship or a user to keep. A directory of sweep
+data (`rustred.p-sweep-data.v1`, `INDEX.json`) is bound to one library by its
+identity and holds, per family (a presentation's family name):
+
+- a basis (`rustred.tangent-sweep-basis.v1`): independent terminals, the box
+  they are complete for (dotted slots with their largest powers, numerator rank
+  plus pinched lines), and the exact relations that write the other terminals
+  of the box through them, in the library's convention;
+- rows (`rustred.p-terminal-masters.v1`): what the tables give for every
+  terminal alone (onto the masters, a residual named by its id and by its node
+  and key), the rows the terminal step keeps;
+- results (`rustred.tangent-sweep-report.v1`, as the command writes them),
+  keyed by the digest of their demand.
+
+A basis or rows file carries the blake3 digest of its own JSON text with an
+empty `digest`; it is recomputed when the file is read, as are the library
+identity, the family's slots and the references between the files. Versions are
+the schema strings.
+
+With `PSweepOptions::data`, `sweep_reduce` uses a result of the request's
+digest instead of a sweep, reduces a request whose keys lie in the box of a
+basis onto exactly its terminals (`TerminalChoice::Fixed`; when the sum needs a
+terminal the basis does not cover, the sweep is made again with the driver's
+own choice), and takes terminals to the masters by the stored rows before the
+terminal step; `sweep_write` writes those terminals into the spec of a package (whose
+plan then stops with an error naming the basis when the sum needs another
+terminal: `"terminals": "automatic"` in the spec runs it with the driver's
+choice). With
+`PSweepOptions::cache`, the structures of a family are kept in a lasting
+directory shared by its requests (`PSweepCacheLayout`: the versions of the
+solver's files, then the family name and the digest of its slots), as are the
+rows of the terminal step when the request has no directory (`masters/`, one
+file per library); plans and points per request digest; the fields of a call go
+to a directory that is removed after it. `ExactOptions::structures` and `ExactOptions::fields` place
+the two outside the request's directory. The command
+`rustred tangent-sweep-data` ([CLI.md](CLI.md)) writes and checks the files.
+
 ## Checks
 
 - Every field is applied to every line of the sector and refused when it is not
