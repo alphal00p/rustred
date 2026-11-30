@@ -18,7 +18,7 @@ use super::field::Fe;
 
 /// The Montgomery constants of one prime for the vector kernels.
 #[derive(Clone, Copy)]
-pub(crate) struct Kernel {
+pub(super) struct Kernel {
     p: u64,
     /// `−p⁻¹ mod 2⁶⁴`.
     neg_inverse: u64,
@@ -46,7 +46,7 @@ fn enabled() -> bool {
 }
 
 impl Kernel {
-    pub(crate) fn new(field: &Zp64) -> Self {
+    pub(super) fn new(field: &Zp64) -> Self {
         let p = field.get_prime();
         // p⁻¹ mod 2⁶⁴ by Newton iteration (p odd).
         let mut inverse = p;
@@ -64,7 +64,7 @@ impl Kernel {
     /// `destination[j] = source[j] · c[j]` (`c` a row) or `· c` (a constant),
     /// assigned or added.
     #[inline]
-    pub(crate) fn apply(
+    pub(super) fn apply(
         &self,
         field: &Zp64,
         destination: &mut [Fe],
@@ -102,7 +102,7 @@ impl Kernel {
 
 /// The coefficient of one replay operation.
 #[derive(Clone, Copy)]
-pub(crate) enum Coefficient<'a> {
+pub(super) enum Coefficient<'a> {
     Constant(Fe),
     Row(&'a [Fe]),
 }

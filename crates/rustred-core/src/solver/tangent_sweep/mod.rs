@@ -18,6 +18,7 @@
 //! - [`SweepFunction`]: the coefficients on it as functions, for the
 //!   reconstruction from many values.
 
+mod axpy;
 mod basis;
 mod boxes;
 mod cache;

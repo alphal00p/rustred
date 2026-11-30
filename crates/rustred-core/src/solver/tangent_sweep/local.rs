@@ -1188,8 +1188,11 @@ impl LearnedSector {
             }
         }
         // Values of the peeled columns, in order (they use the parameters and the
-        // solved columns of lower levels).
-        self.evaluate_blocks(&level)?;
+        // solved columns of lower levels). A replay needs no values while it
+        // runs: it computes the whole solution at its end, for its checks.
+        if record.is_none() {
+            self.evaluate_blocks(&level)?;
+        }
         self.seconds.blocks += started.elapsed().as_secs_f64();
         let started = Instant::now();
         if solved < size {
@@ -1783,7 +1786,10 @@ impl LearnedSector {
                     front.rows.push((field, seed));
                     let row_id = front.created as u32;
                     front.created += 1;
-                    let mut value = self.relation_value(field, seed, &value_of);
+                    let mut value = match record {
+                        None => self.relation_value(field, seed, &value_of),
+                        Some(_) => arith.zero(),
+                    };
                     for &(index, weight) in &subtracted {
                         front.events.push(Event::Subtract {
                             other: created[index],

@@ -6,7 +6,6 @@ use symbolica::prelude::Integer;
 
 use crate::algebra::Coefficient;
 use crate::family::IntegralFamily;
-use crate::reduction::ordered_reduction::modular::simd::{Coefficient as Factor, Kernel};
 
 use super::super::SolverError;
 
@@ -18,7 +17,7 @@ pub(crate) type Fe = FiniteFieldElement<u64>;
 #[derive(Clone)]
 pub(crate) struct Arith {
     field: Zp64,
-    kernel: Kernel,
+    vector: bool,
     prime: u64,
     /// `- 1 / prime` modulo `2^64`.
     neg_inverse: u64,
@@ -39,6 +38,18 @@ fn raw(value: Fe) -> u64 {
     unsafe { std::mem::transmute::<Fe, u64>(value) }
 }
 
+/// The Montgomery residues of a row.
+fn raw_slice(row: &[Fe]) -> &[u64] {
+    // SAFETY: the element is one 64-bit word (see `raw`).
+    unsafe { std::slice::from_raw_parts(row.as_ptr().cast::<u64>(), row.len()) }
+}
+
+/// The Montgomery residues of a row, which must stay below the prime.
+fn raw_slice_mut(row: &mut [Fe]) -> &mut [u64] {
+    // SAFETY: the element is one 64-bit word (see `raw`).
+    unsafe { std::slice::from_raw_parts_mut(row.as_mut_ptr().cast::<u64>(), row.len()) }
+}
+
 /// The element of a Montgomery residue below the prime.
 #[inline(always)]
 fn from_raw(value: u64) -> Fe {
@@ -54,7 +65,7 @@ impl Arith {
             inverse.wrapping_mul(2u64.wrapping_sub(prime.wrapping_mul(inverse)))
         });
         Self {
-            kernel: Kernel::new(&field),
+            vector: super::axpy::vector(),
             field,
             prime,
             neg_inverse: inverse.wrapping_neg(),
@@ -108,6 +119,12 @@ impl Arith {
         self.sub(a, self.mul(b, c))
     }
 
+    /// The canonical residue of an element.
+    #[inline]
+    fn plain(&self, value: Fe) -> u64 {
+        raw(self.settle(u128::from(raw(value))))
+    }
+
     /// `sum += a b`, reduced later ([`Self::settle`]). The prime is below
     /// `2^63`, so a sum below `2^64` times the prime plus a product fits.
     #[inline(always)]
@@ -145,15 +162,20 @@ impl Arith {
     /// `row[j] += factor * source[j]`.
     #[inline]
     pub(crate) fn axpy(&self, row: &mut [Fe], source: &[Fe], factor: Fe) {
-        self.kernel
-            .apply(&self.field, row, source, Factor::Constant(factor), false);
+        let factor = self.plain(factor);
+        super::axpy::update(
+            self.prime,
+            raw_slice_mut(row),
+            Some(raw_slice(source)),
+            factor,
+            self.vector,
+        );
     }
 
     /// `row[j] *= factor`.
     pub(crate) fn scale(&self, row: &mut [Fe], factor: Fe) {
-        for value in row {
-            *value = self.mul(*value, factor);
-        }
+        let factor = self.plain(factor);
+        super::axpy::update(self.prime, raw_slice_mut(row), None, factor, self.vector);
     }
 
     #[allow(clippy::wrong_self_convention)]
