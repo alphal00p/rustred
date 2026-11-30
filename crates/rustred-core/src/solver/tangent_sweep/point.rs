@@ -96,11 +96,13 @@ impl Arith {
         }
     }
 
+    #[allow(clippy::wrong_self_convention)]
     pub(crate) fn from_u64(&self, value: u64) -> Fe {
         self.field.to_element(value % self.field.get_prime())
     }
 
     /// A small signed integer.
+    #[allow(clippy::wrong_self_convention)]
     pub(crate) fn from_signed(&self, value: i16) -> Fe {
         let magnitude = self.from_u64(u64::from(value.unsigned_abs()));
         if value < 0 {

@@ -56,6 +56,10 @@ struct SplitTerms {
     terms: Vec<(u32, Split)>,
 }
 
+/// Key of a pinching term: its delta, the exponents of the dotted lines and
+/// whether an undotted line is pinched.
+type PinchKey = (u128, [u8; MAX_DOTTED], bool);
+
 /// A term that pinches a line.
 #[derive(Clone, Copy)]
 pub(crate) struct PinchTerm {
@@ -176,8 +180,8 @@ impl Templates {
             };
             let mut constant: HashMap<u32, Split> = HashMap::new();
             let mut powers: Vec<HashMap<u32, Fe>> = vec![HashMap::new(); bx.dotted().len()];
-            let mut pinch_constant: HashMap<(u128, [u8; MAX_DOTTED], bool), Split> = HashMap::new();
-            let mut pinch_powers: Vec<HashMap<(u128, [u8; MAX_DOTTED], bool), Fe>> =
+            let mut pinch_constant: HashMap<PinchKey, Split> = HashMap::new();
+            let mut pinch_powers: Vec<HashMap<PinchKey, Fe>> =
                 vec![HashMap::new(); bx.dotted().len()];
             let mut visit = |polynomial: &Polynomial,
                              monomials: &Monomials,
@@ -275,8 +279,8 @@ impl Templates {
                     if (other || dots_pinch) && !cut_pinched && !dead {
                         // Lowered seeds subtract a factor fewer of the numerator.
                         let mut delta = 0u128;
-                        for slot in 0..slots {
-                            delta += u128::from(exponents[slot]) << (6 * slot);
+                        for (slot, &exponent) in exponents.iter().enumerate().take(slots) {
+                            delta += u128::from(exponent) << (6 * slot);
                         }
                         if let Kind::Numerator(slot) = kind {
                             delta = delta.wrapping_sub(1u128 << (6 * slot));

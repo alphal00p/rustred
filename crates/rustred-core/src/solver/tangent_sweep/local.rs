@@ -329,8 +329,8 @@ impl Columns {
         }
         let mut left = degree as i64;
         let mut rank = 0;
-        for variable in 0..self.numerators - 1 {
-            left -= i64::from(exponents[variable]);
+        for (variable, &exponent) in exponents.iter().enumerate().take(self.numerators - 1) {
+            left -= i64::from(exponent);
             rank += self.counts[self.numerators - 1 - variable][left as usize];
         }
         rank
@@ -684,13 +684,17 @@ impl LearnedSector {
             }
             let mut exponents = *monomial;
             let mut inside = true;
-            for position in 0..self.columns.numerators {
-                let exponent = exponents[position] + shift.numerators[position];
-                if exponent < 0 {
+            for (exponent, &change) in exponents
+                .iter_mut()
+                .zip(&shift.numerators)
+                .take(self.columns.numerators)
+            {
+                let value = *exponent + change;
+                if value < 0 {
                     inside = false;
                     break;
                 }
-                exponents[position] = exponent;
+                *exponent = value;
             }
             if inside {
                 out[index] = self
@@ -2272,8 +2276,8 @@ impl LearnedSector {
                 ));
             }
         }
-        for column in 0..self.columns.count {
-            if self.solved[column] && !arith.is_zero(weights[column]) {
+        for (column, weight) in weights.iter().enumerate() {
+            if self.solved[column] && !arith.is_zero(*weight) {
                 return Err(SolverError::Certification(
                     "a solved column is left in the reduction".into(),
                 ));
@@ -2345,8 +2349,8 @@ impl LearnedSector {
             for term in terms {
                 let mut pinched = term.other;
                 let mut dead = false;
-                for position in 0..MAX_DOTTED {
-                    if term.dots[position] >= state[position] {
+                for (position, (&dots, &power)) in term.dots.iter().zip(state).enumerate() {
+                    if dots >= power {
                         pinched = true;
                         dead |= self.rows.cut_dotted[position];
                     }

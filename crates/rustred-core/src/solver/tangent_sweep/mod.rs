@@ -26,7 +26,7 @@ mod structure;
 mod sweep;
 
 pub use boxes::{BOX_RULES_VERSION, BoxRules, SectorBox};
-pub use certificate::{CertificateOptions, certify, certify_all};
+pub use certificate::{CertificateContext, CertificateOptions, certify, certify_all};
 pub use fields::{ProductQuotient, TANGENT_FIELDS_VERSION, TangentFields, TangentOptions};
 pub use local::{
     LearnOptions, LearnReport, LearnedSector, Multiplier, SECTOR_SOLVE_VERSION, SectorReduction,
@@ -38,5 +38,6 @@ pub use structure::{
     SectorStructure,
 };
 pub use sweep::{
-    Demand, Elimination, SWEEP_VERSION, SectorReport, SweepOptions, SweepResult, Terminals, sweep,
+    Demand, Elimination, SWEEP_VERSION, SectorReport, SweepFault, SweepOptions, SweepResult,
+    Terminals, sweep,
 };

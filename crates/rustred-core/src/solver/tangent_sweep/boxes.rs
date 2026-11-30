@@ -247,10 +247,8 @@ impl SectorBox {
 
     /// Whether the box contains the integral, and where; see [`Place`].
     pub(crate) fn place(&self, powers: &Powers) -> Result<Place, OutsideBox> {
-        for slot in self.slots..MAX_SLOTS {
-            if powers[slot] != 0 {
-                return Err(OutsideBox::Slots);
-            }
+        if powers[self.slots..].iter().any(|&power| power != 0) {
+            return Err(OutsideBox::Slots);
         }
         let mut degree = 0;
         for &slot in &self.numerators {

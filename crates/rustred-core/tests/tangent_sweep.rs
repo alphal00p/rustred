@@ -81,11 +81,11 @@ fn learn(
     LearnedSector::learn(&fields, &point, &bx, &[], &LearnOptions::default()).unwrap()
 }
 
+/// The masters of an engine run and, per integral, its coefficients on them.
+type EngineTable<const N: usize> = (Vec<[i16; N]>, BTreeMap<[i16; N], Vec<u64>>);
+
 /// Reduce every integral with the engine; `values[integral][master]`.
-fn engine<const N: usize>(
-    family: Arc<IntegralFamily>,
-    integrals: &[[i16; N]],
-) -> (Vec<[i16; N]>, BTreeMap<[i16; N], Vec<u64>>) {
+fn engine<const N: usize>(family: Arc<IntegralFamily>, integrals: &[[i16; N]]) -> EngineTable<N> {
     engine_with(
         family,
         integrals,
@@ -102,7 +102,7 @@ fn engine<const N: usize>(
 fn closed_engine<const N: usize>(
     family: Arc<IntegralFamily>,
     integrals: &[[i16; N]],
-) -> (Vec<[i16; N]>, BTreeMap<[i16; N], Vec<u64>>) {
+) -> EngineTable<N> {
     engine_with(family, integrals, Seeding::KiraBox { r: 16, s: 2, d: 2 })
 }
 
@@ -110,7 +110,7 @@ fn engine_with<const N: usize>(
     family: Arc<IntegralFamily>,
     integrals: &[[i16; N]],
     seeding: Seeding,
-) -> (Vec<[i16; N]>, BTreeMap<[i16; N], Vec<u64>>) {
+) -> EngineTable<N> {
     let options = BoxOptions {
         seeding,
         workers: 2,
@@ -1245,13 +1245,13 @@ fn family_demand(
                 powers[line] = 1;
             }
         }
-        if random.next() % 2 == 0 {
+        if random.next().is_multiple_of(2) {
             powers[top[0]] = if powers[top[0]] > 0 { 2 } else { 0 };
         }
-        for slot in 0..slots {
-            if powers[slot] <= 0 {
+        for power in powers.iter_mut().take(slots) {
+            if *power <= 0 {
                 let exponent = random.next() as usize % (rank + 1);
-                powers[slot] = -((exponent % 2) as i16) * (random.next() % 2) as i16;
+                *power = -((exponent % 2) as i16) * (random.next() % 2) as i16;
             }
         }
         // Keep the total rank small.
@@ -1317,6 +1317,7 @@ fn a_whole_family_sweeps_like_the_engine() {
     // it did not report.
     assert!(result.sectors.iter().all(|s| s.certified > 0));
     assert!(result.processor_seconds >= 0.0);
+    assert!(result.telescoped);
     check_sweep::<9>(&NO, 10, 1, None);
     check_sweep::<9>(&BE, 10, 1, None);
 }
@@ -1362,12 +1363,8 @@ fn dependent_terminals_are_eliminated_by_null_right_hand_sides() {
     integrals.sort_unstable();
     integrals.dedup();
     let (masters, values) = engine(native.clone(), &integrals);
-    let mut demands: Vec<Vec<WeightedIntegral>> = vec![
-        family_demand(&LA, &top, 8, 2, 0x55)
-            .into_iter()
-            .map(|(p, v)| (p, v))
-            .collect(),
-    ];
+    let mut demands: Vec<Vec<WeightedIntegral>> =
+        vec![family_demand(&LA, &top, 8, 2, 0x55).into_iter().collect()];
     let reference = demands[0].clone();
     for integral in integrals.iter().take(12) {
         let mut null: Vec<WeightedIntegral> = vec![(integral.to_vec(), 1)];
@@ -1502,6 +1499,43 @@ fn five_loop_sectors_are_certified_without_a_cut() {
             reduction.pushes.len(),
             reduction.masters.len(),
             bytes.len()
+        );
+    }
+}
+
+/// The telescoped check sees a lost, a doubled and a changed push, which no
+/// sector's own certificate sees.
+#[test]
+fn the_telescoped_check_sees_routing_errors() {
+    use rustred::solver::tangent_sweep::SweepFault;
+    let native = LA.family();
+    let point = point(&native);
+    let top: Vec<usize> = (0..LA.lines.len()).filter(|&l| LA.root[l]).collect();
+    let demand = family_demand(&LA, &top, 10, 2, 0xABCD);
+    let run = |fault| {
+        sweep(
+            &native,
+            &point,
+            std::slice::from_ref(&demand),
+            &SweepOptions {
+                top: top.clone(),
+                workers: 2,
+                fault,
+                ..SweepOptions::default()
+            },
+        )
+    };
+    let good = run(None).unwrap();
+    assert!(good.telescoped);
+    for fault in [
+        SweepFault::LostPush,
+        SweepFault::DoubledPush,
+        SweepFault::ChangedPush,
+    ] {
+        let error = run(Some(fault)).expect_err("a routing error is not seen");
+        assert!(
+            error.to_string().contains("telescoped"),
+            "{fault:?}: {error}"
         );
     }
 }

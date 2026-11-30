@@ -31,10 +31,10 @@ use crate::family::IntegralFamily;
 use super::super::SolverError;
 use super::super::sector_box::IdentityRouter;
 use super::boxes::{BoxRules, MAX_POWER, SectorBox};
-use super::certificate::{CertificateOptions, certify_all};
+use super::certificate::{CertificateContext, CertificateOptions};
 use super::fields::TangentFields;
 use super::local::{LearnOptions, LearnedSector, SectorReduction, WeightedIntegral};
-use super::point::SweepPoint;
+use super::point::{Fe, SweepPoint};
 use super::structure::SectorStructure;
 
 /// Version of the sweep's files (checkpoints, structure names).
@@ -73,6 +73,21 @@ pub struct SweepOptions {
     /// relation of it, with all its terms. Their terminals are the relations
     /// among the terminals ([`SweepResult::eliminate`]).
     pub nulls: usize,
+    /// Test hook: a fault that the telescoped check must see.
+    #[doc(hidden)]
+    pub fault: Option<SweepFault>,
+}
+
+/// A fault that a test puts into a sweep; the telescoped check must see it.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepFault {
+    /// One pushed integral is lost.
+    LostPush,
+    /// One pushed integral is added twice.
+    DoubledPush,
+    /// One pushed coefficient is wrong by one.
+    ChangedPush,
 }
 
 impl Default for SweepOptions {
@@ -88,6 +103,7 @@ impl Default for SweepOptions {
             replay_relations: 4_000,
             seed: 7,
             nulls: 0,
+            fault: None,
         }
     }
 }
@@ -132,6 +148,12 @@ pub struct SweepResult {
     pub processor_seconds: f64,
     /// Integrals dropped in scaleless sectors.
     pub dropped: usize,
+    /// Whether the telescoped check was made: the demands minus the terminals
+    /// minus the dropped integrals equal the sum of the divergences of all
+    /// sectors, at the random points of the certificate. It sees a lost, doubled or
+    /// wrongly routed push, which no sector's own certificate sees. `false`
+    /// when the certificate is off.
+    pub telescoped: bool,
 }
 
 /// The result of [`SweepResult::eliminate`].
@@ -266,6 +288,10 @@ struct Checkpoint {
     dimension: u64,
     request: Vec<(u64, u64)>,
     next_lines: u32,
+    /// Values of the telescoped check: divergences, dropped integrals (per
+    /// right-hand side and point).
+    divergence: Vec<Vec<u64>>,
+    dropped_sum: Vec<Vec<u64>>,
     /// `(sector, right-hand side, integral, coefficient)` per pending term.
     pending: Vec<(u64, u32, Vec<i16>, u64)>,
     terminals: Vec<Vec<(Vec<i16>, u64)>>,
@@ -333,6 +359,17 @@ pub fn sweep(
     let mut terminals: Vec<Terminals> = vec![Terminals::new(); rhs];
     let mut reports: Vec<SectorReport> = Vec::new();
     let mut start = top_mask.count_ones() as usize;
+    let base = demands.len();
+    let context = options
+        .certificate
+        .as_ref()
+        .map(|certificate| CertificateContext::new(family, point, certificate))
+        .transpose()?;
+    let checks = context.as_ref().map_or(0, CertificateContext::points);
+    let zero = point.arith().zero();
+    // Per right-hand side (the nulls excluded) and point of the certificate.
+    let mut divergence_sum = vec![vec![zero; checks]; base];
+    let mut dropped_sum = vec![vec![zero; checks]; base];
     let resumed = match &options.checkpoints {
         Some(dir) => read_checkpoint(dir, prime, &request)?,
         None => None,
@@ -340,6 +377,21 @@ pub fn sweep(
     if let Some(checkpoint) = resumed {
         start = checkpoint.next_lines as usize;
         dropped = checkpoint.dropped;
+        if checks > 0 {
+            for (index, (d, e)) in checkpoint
+                .divergence
+                .iter()
+                .zip(&checkpoint.dropped_sum)
+                .enumerate()
+            {
+                for (slot, value) in d.iter().enumerate().take(checks) {
+                    divergence_sum[index][slot] = point.arith().from_u64(*value);
+                }
+                for (slot, value) in e.iter().enumerate().take(checks) {
+                    dropped_sum[index][slot] = point.arith().from_u64(*value);
+                }
+            }
+        }
         reports = checkpoint.sectors;
         for (index, list) in checkpoint.terminals.into_iter().enumerate() {
             terminals[index] = list.into_iter().collect();
@@ -360,7 +412,18 @@ pub fn sweep(
                     )));
                 }
                 match sector_mask(integral, top_mask)? {
-                    Some(mask) if router.is_zero_bits(mask)? => dropped += 1,
+                    Some(mask) if router.is_zero_bits(mask)? => {
+                        dropped += 1;
+                        if let Some(context) = &context {
+                            add_integrand(
+                                point,
+                                context,
+                                &mut dropped_sum[index],
+                                integral,
+                                *coefficient,
+                            )?;
+                        }
+                    }
                     Some(mask) => add(
                         pending
                             .entry(mask)
@@ -402,13 +465,29 @@ pub fn sweep(
                 (*mask, demand)
             })
             .collect();
-        let shards: Vec<Mutex<HashMap<u64, Vec<HashMap<Vec<i16>, u64>>>>> =
-            (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect();
+        let shards: Vec<Mutex<Pending>> = (0..SHARDS).map(|_| Mutex::new(HashMap::new())).collect();
         let out: Mutex<Vec<(Vec<Terminals>, SectorReport)>> = Mutex::new(Vec::new());
+        let level_divergence = Mutex::new(vec![vec![zero; checks]; base]);
+        let level_dropped = Mutex::new(vec![vec![zero; checks]; base]);
         pool.install(|| {
             work.par_iter()
                 .try_for_each(|(mask, demand)| -> Result<(), SolverError> {
-                    let sector = process(family, point, options, *mask, demand, demands.len())?;
+                    let sector = process(
+                        family,
+                        point,
+                        options,
+                        context.as_ref(),
+                        *mask,
+                        demand,
+                        base,
+                    )?;
+                    let mut own_divergence = vec![vec![zero; checks]; base];
+                    for (index, totals) in sector.divergence.iter().enumerate().take(base) {
+                        for (slot, value) in totals.iter().enumerate() {
+                            own_divergence[index][slot] = *value;
+                        }
+                    }
+                    let mut own_dropped = vec![vec![zero; checks]; base];
                     for (index, integral, value) in &sector.extra {
                         let Some(child) = sector_mask(integral, top_mask)? else {
                             return Err(internal("a relation has an integral without lines"));
@@ -427,29 +506,51 @@ pub fn sweep(
                             prime,
                         );
                     }
+                    let mut faults = 0usize;
                     for (index, reduction) in sector.reductions.iter().enumerate() {
                         for (integral, coefficient) in &reduction.pushes {
+                            faults += 1;
                             let Some(child) = sector_mask(integral, top_mask)? else {
                                 return Err(internal("a pushed integral has no line"));
                             };
+                            let fault = options.fault.filter(|_| faults == 7);
+                            if fault == Some(SweepFault::LostPush) {
+                                continue;
+                            }
+                            let coefficient = &match fault {
+                                Some(SweepFault::ChangedPush) => (*coefficient + 1) % prime,
+                                _ => *coefficient,
+                            };
                             if router.is_zero_bits(child)? {
                                 dropped_count.fetch_add(1, Ordering::Relaxed);
+                                if index < base
+                                    && let Some(context) = &context
+                                {
+                                    add_integrand(
+                                        point,
+                                        context,
+                                        &mut own_dropped[index],
+                                        integral,
+                                        *coefficient,
+                                    )?;
+                                }
                                 continue;
                             }
                             let shard =
                                 &shards[(child as usize).wrapping_mul(0x9E37_79B9) % SHARDS];
                             let mut map = shard.lock().expect("push shard");
-                            add(
-                                map.entry(child)
-                                    .or_insert_with(|| vec![HashMap::new(); rhs]),
-                                index,
-                                integral,
-                                *coefficient,
-                                prime,
-                            );
+                            let maps = map
+                                .entry(child)
+                                .or_insert_with(|| vec![HashMap::new(); rhs]);
+                            add(maps, index, integral, *coefficient, prime);
+                            if fault == Some(SweepFault::DoubledPush) {
+                                add(maps, index, integral, *coefficient, prime);
+                            }
                         }
                     }
                     cpu.fetch_add((sector.processor * 1e3) as u64, Ordering::Relaxed);
+                    add_sums(point, &level_divergence, &own_divergence);
+                    add_sums(point, &level_dropped, &own_dropped);
                     let mut own = vec![Terminals::new(); rhs];
                     for (index, reduction) in sector.reductions.iter().enumerate() {
                         own[index] = reduction.masters.iter().cloned().collect();
@@ -471,6 +572,19 @@ pub fn sweep(
             }
         }
         dropped += dropped_count.swap(0, Ordering::Relaxed) as u64;
+        for (index, (d, e)) in level_divergence
+            .into_inner()
+            .expect("divergence")
+            .into_iter()
+            .zip(level_dropped.into_inner().expect("dropped"))
+            .enumerate()
+        {
+            for slot in 0..checks {
+                divergence_sum[index][slot] =
+                    point.arith().add(divergence_sum[index][slot], d[slot]);
+                dropped_sum[index][slot] = point.arith().add(dropped_sum[index][slot], e[slot]);
+            }
+        }
         for (own, report) in out.into_inner().expect("output") {
             for (index, map) in own.into_iter().enumerate() {
                 for (integral, value) in map {
@@ -521,6 +635,8 @@ pub fn sweep(
                         .collect(),
                     sectors: reports.clone(),
                     dropped,
+                    divergence: to_u64(point, &divergence_sum),
+                    dropped_sum: to_u64(point, &dropped_sum),
                 },
             )?;
         }
@@ -531,13 +647,80 @@ pub fn sweep(
             options.min_lines
         )));
     }
+    let telescoped = match &context {
+        None => false,
+        Some(context) => {
+            for (index, demand) in demands.iter().enumerate() {
+                for slot in 0..checks {
+                    let arith = point.arith();
+                    let mut left = arith.zero();
+                    for (integral, coefficient) in demand {
+                        let value = context.integrand(point, slot, integral)?;
+                        left = arith.add_mul(left, value, arith.from_u64(*coefficient));
+                    }
+                    for (integral, coefficient) in &terminals[index] {
+                        let value = context.integrand(point, slot, integral)?;
+                        left = arith.sub_mul(left, value, arith.from_u64(*coefficient));
+                    }
+                    left = arith.sub(left, dropped_sum[index][slot]);
+                    left = arith.sub(left, divergence_sum[index][slot]);
+                    if !arith.is_zero(left) {
+                        return Err(SolverError::Certification(format!(
+                            "the telescoped sum of right-hand side {index} does not vanish at random point {slot}: a push was lost, doubled or misrouted, or a terminal is wrong"
+                        )));
+                    }
+                }
+            }
+            true
+        }
+    };
     Ok(SweepResult {
         terminals,
         sectors: reports,
         seconds: started.elapsed().as_secs_f64(),
         processor_seconds: cpu.load(Ordering::Relaxed) as f64 / 1e3,
         dropped: dropped as usize,
+        telescoped,
     })
+}
+
+/// Add the integrand of an integral (times its coefficient) to the sums at the
+/// random points.
+fn add_integrand(
+    point: &SweepPoint,
+    context: &CertificateContext,
+    sums: &mut [Fe],
+    integral: &[i16],
+    coefficient: u64,
+) -> Result<(), SolverError> {
+    let arith = point.arith();
+    for (slot, sum) in sums.iter_mut().enumerate() {
+        let value = context.integrand(point, slot, integral)?;
+        *sum = arith.add_mul(*sum, value, arith.from_u64(coefficient));
+    }
+    Ok(())
+}
+
+/// Add the sums of one sector to those of its level.
+fn add_sums(point: &SweepPoint, total: &Mutex<Vec<Vec<Fe>>>, own: &[Vec<Fe>]) {
+    let arith = point.arith();
+    let mut total = total.lock().expect("sums");
+    for (left, right) in total.iter_mut().zip(own) {
+        for (a, b) in left.iter_mut().zip(right) {
+            *a = arith.add(*a, *b);
+        }
+    }
+}
+
+/// Canonical residues of sums.
+fn to_u64(point: &SweepPoint, sums: &[Vec<Fe>]) -> Vec<Vec<u64>> {
+    sums.iter()
+        .map(|row| {
+            row.iter()
+                .map(|&value| point.arith().to_u64(value))
+                .collect()
+        })
+        .collect()
 }
 
 fn internal(what: &str) -> SolverError {
@@ -594,6 +777,8 @@ fn sector_mask(integral: &[i16], top: u64) -> Result<Option<u64>, SolverError> {
 /// What one sector produced.
 struct SectorOutput {
     reductions: Vec<SectorReduction>,
+    /// Per right-hand side: the divergences at the random points.
+    divergence: Vec<Vec<Fe>>,
     /// Terms of injected relations in the sectors below: `(right-hand side,
     /// integral, coefficient)`.
     extra: Vec<(usize, Vec<i16>, u64)>,
@@ -606,6 +791,7 @@ fn process(
     family: &IntegralFamily,
     point: &SweepPoint,
     options: &SweepOptions,
+    context: Option<&CertificateContext>,
     mask: u64,
     demand: &[Demand],
     base: usize,
@@ -745,7 +931,8 @@ fn process(
     for list in &own {
         reductions.push(sector.reduce_with(list, want)?);
     }
-    if let Some(certificate) = &options.certificate {
+    let mut divergence = vec![Vec::new(); own.len()];
+    if let Some(context) = context {
         let check = Instant::now();
         let pairs: Vec<(&[WeightedIntegral], &SectorReduction)> = own
             .iter()
@@ -754,7 +941,16 @@ fn process(
             .map(|(list, reduction)| (list.as_slice(), reduction))
             .collect();
         certified = pairs.len();
-        certify_all(family, point, &fields, &pairs, certificate)?;
+        let totals = context.check(point, &fields, &pairs)?;
+        for ((index, list), values) in own
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| !l.is_empty())
+            .zip(totals)
+        {
+            let _ = list;
+            divergence[index] = values;
+        }
         certificate_seconds = check.elapsed().as_secs_f64();
     }
     for reduction in &mut reductions {
@@ -784,6 +980,7 @@ fn process(
     };
     Ok(SectorOutput {
         reductions,
+        divergence,
         extra,
         report,
         processor: started.elapsed().as_secs_f64(),
