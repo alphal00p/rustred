@@ -48,6 +48,9 @@ pub mod triangle;
 // Diamond lane (M3-T5b).
 pub mod diamond;
 
+// Keys through the tangent-field sweep.
+pub mod sweep;
+
 // Scheme lane (M5 A1 schemes): Forcer's hand schemes as data-driven templates.
 pub mod scheme;
 

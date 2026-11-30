@@ -944,6 +944,28 @@ impl PEngine {
         self.owner_sectors.get(&(presentation, support)).copied()
     }
 
+    /// The owner of the sector of `powers` on `presentation`, routes followed;
+    /// `None` for a zero sector.
+    pub(crate) fn sector_owner(
+        &self,
+        library: &PLibrary,
+        presentation: PresentationId,
+        powers: &[i64],
+    ) -> Result<Option<OwnerClassId>, PError> {
+        let shape = self.shape(presentation)?;
+        if powers.len() != shape.arity {
+            return Err(PError::Unsupported(format!(
+                "a key with {} powers on a presentation with {}",
+                powers.len(),
+                shape.arity
+            )));
+        }
+        Ok(match self.sector(library, presentation, shape.support(powers))? {
+            Sector::Zero => None,
+            Sector::Owner(class) | Sector::Routed { class, .. } => Some(class),
+        })
+    }
+
     /// needs-compose: whether a key on the sector of `powers` on `presentation` survives [`TARGET_KEEP`].
     fn target_kept_sector(
         &self,

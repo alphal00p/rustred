@@ -445,7 +445,7 @@ fn parse_rational(text: &str) -> Result<Rational, AppError> {
     )))
 }
 
-fn load_family(path: &Path) -> Result<Arc<IntegralFamily>, AppError> {
+pub(super) fn load_family(path: &Path) -> Result<Arc<IntegralFamily>, AppError> {
     let source = std::fs::read_to_string(path)
         .map_err(|e| AppError::input(format!("cannot read family {}: {e}", path.display())))?;
     super::validate_ingress(&source)?;

@@ -1,0 +1,122 @@
+//! `rustred tangent-sweep --spec SPEC_JSON [--mode MODE] ... [--output FILE]
+//! [--force]`.
+//!
+//! Exit codes: 0 done; 1 a certificate or a verification failed (the report is
+//! still written); 4 invalid request; 8 engine or execution failure; 9 points
+//! are missing (`--mode finish`; the report lists them); 2 usage; 3 and 7 input
+//! and output I/O.
+use std::ffi::OsString;
+use std::path::PathBuf;
+
+use rustred::solver::tangent_sweep::PointRange;
+
+use super::args::StreamPath;
+use super::error::CliError;
+use super::io::{preflight_output_destination, write_output};
+use crate::TangentSweepMode;
+
+pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
+    let (mut spec, mut output, mut force, mut mode) = (None, None, false, None);
+    let (mut prime_index, mut first, mut count) = (None, None, None);
+    let (mut file, mut files) = (None, Vec::new());
+    let mut arguments = arguments.into_iter();
+    while let Some(option) = arguments.next() {
+        let option = option
+            .into_string()
+            .map_err(|_| CliError::Input("non-UTF-8 option".into()))?;
+        let mut value = || {
+            arguments
+                .next()
+                .filter(|value| !value.is_empty())
+                .ok_or_else(|| CliError::Input(format!("option {option} needs a value")))
+        };
+        let number = |value: OsString| {
+            value
+                .to_str()
+                .and_then(|text| text.parse::<usize>().ok())
+                .ok_or_else(|| CliError::Input(format!("option {option} needs a number")))
+        };
+        match option.as_str() {
+            "--spec" if spec.is_none() => spec = Some(PathBuf::from(value()?)),
+            "--output" if output.is_none() => {
+                let path = value()?;
+                output = Some(if path == "-" {
+                    StreamPath::Stdio
+                } else {
+                    StreamPath::File(path.into())
+                });
+            }
+            "--force" if !force => force = true,
+            "--mode" if mode.is_none() => mode = Some(value()?.to_string_lossy().into_owned()),
+            "--prime-index" if prime_index.is_none() => prime_index = Some(number(value()?)?),
+            "--first" if first.is_none() => first = Some(number(value()?)?),
+            "--count" if count.is_none() => count = Some(number(value()?)?),
+            "--points-file" if file.is_none() => file = Some(PathBuf::from(value()?)),
+            "--points" => files.push(PathBuf::from(value()?)),
+            other => {
+                return Err(CliError::Input(format!(
+                    "unexpected tangent-sweep option {other:?}"
+                )));
+            }
+        }
+    }
+    let spec = spec.ok_or_else(|| CliError::Input("tangent-sweep needs --spec".into()))?;
+    let mode = mode.unwrap_or_else(|| "exact".into());
+    let range = (prime_index, first, count);
+    let only = |allowed: &str, given: bool| {
+        if given && mode != allowed {
+            Err(CliError::Input(format!(
+                "an option of --mode {allowed} with --mode {mode}"
+            )))
+        } else {
+            Ok(())
+        }
+    };
+    only("points", range != (None, None, None) || file.is_some())?;
+    only("finish", !files.is_empty())?;
+    let mode = match mode.as_str() {
+        "exact" => TangentSweepMode::Exact,
+        "plan" => TangentSweepMode::Plan,
+        "estimate" => TangentSweepMode::Estimate,
+        "finish" => TangentSweepMode::Finish { files },
+        "points" => match (range, file) {
+            ((Some(prime_index), Some(first), Some(count)), Some(file)) => {
+                TangentSweepMode::Points {
+                    range: PointRange {
+                        prime_index,
+                        first,
+                        count,
+                    },
+                    file,
+                }
+            }
+            _ => {
+                return Err(CliError::Input(
+                    "--mode points needs --prime-index, --first, --count and --points-file".into(),
+                ));
+            }
+        },
+        other => return Err(CliError::Input(format!("unknown mode {other:?}"))),
+    };
+    let output = output.unwrap_or(StreamPath::Stdio);
+    preflight_output_destination(&output, force)?;
+    let outcome = crate::tangent_sweep(&spec, &mode)?;
+    let mut text = serde_json::to_string_pretty(&outcome.report)
+        .map_err(|e| CliError::Input(e.to_string()))?;
+    text.push('\n');
+    write_output(&output, text.as_bytes(), force)?;
+    match outcome.verdict {
+        None => Ok(()),
+        Some(incomplete) => Err(CliError::Verdict {
+            incomplete,
+            message: format!(
+                "tangent-sweep: {}{}",
+                outcome.report.status,
+                outcome
+                    .report
+                    .message
+                    .map_or(String::new(), |message| format!(": {message}"))
+            ),
+        }),
+    }
+}

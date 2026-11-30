@@ -3,10 +3,10 @@
 `rustred::solver::tangent_sweep` reduces integrals of one sector with relations
 that never raise a denominator power. It is meant for the hardest propagator
 integrals, whose ordinary Laporta systems are dominated by integrals with more
-dots than the seeds. The module sits beside `solver::sector_box`. **There is no
-CLI command yet**: the `rustred` program does not know this solver, only the
-library and the examples `tangent_sweep_point` and `tangent_sweep_reconstruct`
-use it. It has the field generator, the solve of a single sector, the replay of its
+dots than the seeds. The module sits beside `solver::sector_box`. The command is
+`rustred tangent-sweep` ([CLI.md](CLI.md)), the entry for keys of a propagator
+library is `rustred::propagator::sweep`; the examples `tangent_sweep_point` and
+`tangent_sweep_reconstruct` use the library directly. It has the field generator, the solve of a single sector, the replay of its
 structure, the certificate of a reduction and the sweep over the sectors of a
 top sector.
 
@@ -175,6 +175,35 @@ whose common denominator is divided out once it is known. The example
 `tangent_sweep_reconstruct` learns, computes values, computes probes of one prime
 (for several processes: `probe_points` gives the points of a reconstruction in
 advance) and solves.
+
+`reduce_exact` is the whole thing in one call: `ExactRequest` holds sums of
+integrals with coefficients in the family's context, the box rules and the choice
+of the terminals. It learns the sectors and chooses the terminals at one point
+(`plan_exact`), checks the choice at a second point of another prime, computes the
+values with the certificate, reconstructs and verifies at a fresh prime.
+`TerminalBasis::choose` is the automatic choice: in every relation the most complex
+terminal is eliminated (lines, numerator degree, dots, powers). The relation sweep
+reduces again the terminals of the sectors with the most lines, and those of
+sectors in which it finds terminals that the main sweep does not have; null rows
+are doubled until enough surplus relations vanish. `compute_points` and
+`finish_exact` do the same in pieces: the files of points carry the digest of the
+plan, and a file of another plan, a damaged line, or two files that contradict each
+other at a point, are errors. With `workers = 1` everything runs on the calling
+thread and no thread is spawned (a caller that is itself a thread of a rayon pool
+runs the work in that pool).
+
+## Keys of a propagator library
+
+`PLibrary::sweep_reduce` takes sums of keys of one presentation and returns, per
+sum, what `PLibrary::reduce` returns with `onto_masters`: the terminals go through
+the tables once. Terminals in the sectors of a node that the library declares not
+closed stay residual; a terminal that the tables refuse for any other reason is
+`PError::Sweep` (unresolved), not a silent residual. `sweep_supports` refuses
+presentations with a power shift, `sweep_refusal` gives the refusal that the
+tables are certain to give for a key without any table work, `sweep_estimate` the
+rough cost, and a request above its `core_hour_limit` is refused. `sweep_write`
+writes the same request as a package for `rustred tangent-sweep`, which needs no
+library; `sweep_read` reads its result and refuses one of another demand.
 
 ## Checks
 

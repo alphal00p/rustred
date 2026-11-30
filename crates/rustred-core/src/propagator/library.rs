@@ -1163,6 +1163,43 @@ impl PLibrary {
         Ok(())
     }
 
+    /// The owner of the sector of `key` (routes followed) when the library
+    /// declares its node not closed.
+    pub(super) fn open_owner(
+        &self,
+        presentation: PresentationId,
+        key: &IntegralKey,
+    ) -> Result<Option<(OwnerClassId, &POpenNode)>, PError> {
+        let class = self
+            .started_engine()?
+            .sector_owner(self, presentation, key.powers())?;
+        Ok(class.and_then(|class| self.open_nodes.get(&class).map(|node| (class, node))))
+    }
+
+    /// The refusal of [`Self::check_boxed_inputs`] for one of the keys.
+    pub(super) fn boxed_refusal(
+        &self,
+        presentation: PresentationId,
+        keys: &[IntegralKey],
+    ) -> Result<Option<PError>, PError> {
+        let inputs: Vec<_> = keys
+            .iter()
+            .map(|key| (presentation, key.clone(), self.context.one()))
+            .collect();
+        match self.check_boxed_inputs(self.started_engine()?, &inputs) {
+            Ok(()) => Ok(None),
+            Err(refusal @ PError::OutsideBox { .. }) => Ok(Some(refusal)),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn started_engine(&self) -> Result<&PEngine, PError> {
+        self.engine
+            .get_or_init(|| PEngine::new(self))
+            .as_ref()
+            .map_err(Clone::clone)
+    }
+
     /// Reduce one weighted sum of inputs of one loop count onto the terminals
     /// (`onto_masters = false`), or onto the masters in Forcer's G-scheme: the
     /// sum times `(eps G(1,1))^-L` with each terminal mapped through the

@@ -217,6 +217,8 @@ pub enum PError {
         resource: &'static str,
         detail: String,
     },
+    /// The tangent-field sweep of a request gave no result.
+    Sweep(Box<super::sweep::PSweepFailure>),
 }
 
 impl fmt::Display for PError {
@@ -317,6 +319,7 @@ impl fmt::Display for PError {
             Self::BudgetExceeded { resource, detail } => {
                 write!(formatter, "{resource} budget exceeded: {detail}")
             }
+            Self::Sweep(failure) => write!(formatter, "{failure}"),
         }
     }
 }

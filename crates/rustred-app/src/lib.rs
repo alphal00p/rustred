@@ -22,6 +22,7 @@ pub use application::{
     TubeSpec, rejected_file_name, sector_box_reduce, solution_file_name,
 };
 pub use application::{EntryPowerBudget, FiniteEntryDomain, entry_domain_plan};
+pub use application::{TangentSweepMode, TangentSweepOutcome, tangent_sweep};
 pub use application::{
     FiniteDemandMode, FiniteDemandPolicy, FiniteDemandRunRequest, FiniteDemandRunResult,
     inspect_finite_demand, inspect_finite_demand_with_policy, publish_finite_demand_with_progress,

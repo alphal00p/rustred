@@ -55,6 +55,7 @@ pub use routed_campaign::finite_demand::lifecycle::{
 mod saved_application;
 mod sector_box;
 mod sector_box_merge;
+mod tangent_sweep;
 pub use routed_campaign::{
     OwnerDomainWalkCensusSource, OwnerDomainWalkInventory, OwnerDomainWalkInventoryOptions,
     owner_domain_walk_inventory,
@@ -103,6 +104,7 @@ pub use saved_application::{
     SavedRoutePreparation, SavedRoutePreparationSource, check_saved_application_route_addon,
     load_saved_application_with_route_addon, write_saved_application_route_addon,
 };
+pub use tangent_sweep::{TangentSweepMode, TangentSweepOutcome, tangent_sweep};
 pub use sector_box::{
     DEFAULT_CERTIFICATE_PRIME, LimitsSpec, SECTOR_BOX_ARITIES, SECTOR_BOX_REDUCE_REPORT_SCHEMA,
     SECTOR_BOX_REDUCE_SPEC_SCHEMA, SectorBoxReduceOutcome, SectorBoxReduceSpec, SeedingSpec,

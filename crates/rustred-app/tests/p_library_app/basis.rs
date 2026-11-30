@@ -76,7 +76,7 @@ fn derivation_three() -> &'static PBasisDerivation {
 }
 
 /// The scope 1-3 library with its basis layer.
-fn mapped_three() -> &'static PLibrary {
+pub(super) fn mapped_three() -> &'static PLibrary {
     static LIBRARY: OnceLock<PLibrary> = OnceLock::new();
     LIBRARY.get_or_init(|| {
         with_basis_layer(

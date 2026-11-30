@@ -15,6 +15,7 @@ mod package;
 mod perf;
 mod portfolio;
 mod presentation_keys;
+mod sweep;
 mod twosided;
 mod validate4;
 

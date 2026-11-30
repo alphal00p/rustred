@@ -404,6 +404,67 @@ costs build time.
 A family in the JSON layout of the campaign driver can be converted with
 `tools/sector_box/eta_family_to_toml.py`.
 
+## Reduce with the tangent-field sweep (uncertified)
+
+`tangent-sweep` reduces sums of integrals of one family with the tangent-field
+sweep (`rustred::solver::tangent_sweep`, see [tangent_sweep.md](tangent_sweep.md)):
+relations that never raise a denominator power, sector by sector. The
+coefficients of the integrals are rational in the dimension, the only parameter
+of the family; the result is exact coefficients on independent terminals. A
+terminal is an integral of low rank that the sweep leaves; a library's tables
+take it to its masters (`rustred::propagator::sweep`).
+
+```bash
+rustred tangent-sweep --spec spec.json --output report.json
+```
+
+Modes (`--mode`):
+- `exact` (the default): learn the sectors, choose the terminals, compute the
+  values at many dimensions and primes, reconstruct, verify at a fresh prime. Work
+  that the work directory holds already is not repeated;
+- for a batch system the same in pieces: `plan` (learn and choose), then
+  `points --prime-index I --first N --count M --points-file FILE` per job (a range
+  of points of one prime, appended to the file; an interrupted range goes on), and
+  `finish --points FILE ...` (merge and reconstruct). `finish` says which points
+  it needs next: first those of prime 0, then those of the next primes;
+- `estimate`: the rough cost (a factor of two), without any sweep.
+
+Exit codes: 0 done; 1 a certificate or a verification failed (the report is
+still written); 4 invalid request; 8 engine or execution failure; 9 points are
+missing (`finish`; `missing` lists the ranges); 2 usage; 3 and 7 input and output
+I/O.
+
+Spec (schema `rustred.tangent-sweep-spec.v1`; unknown fields are refused; paths
+are relative to the spec's directory):
+
+| field | default | meaning |
+|---|---|---|
+| `family` | required | `{"slots": {"name", "loops", "slots": [{"line": [..]}, {"isp": [[..], [..]]}]}}`: momenta over `(k_1, .., k_L, q)`, lines `D = momentum^2`, ISPs `left.right`, `q.q = -1`; or `{"project": "family.toml"}` (`rustred.project.toml.v1`) |
+| `demand` | required | the demand file |
+| `top` | required | lines of the top sector (slots) |
+| `cut` | `[]` | cut lines: integrals without one of them are dropped; needs `certificate_points` 0 |
+| `terminals` | `"automatic"` | an independent set chosen by the driver, or a list of powers |
+| `box_rules`, `relation_rules` | measured | overrides of the margins by number of lines: `{"rank_margin": {"13": 2}, "dot_margin": {"13": 1}}`; the second is for the sweep that finds the relations among the terminals |
+| `work` | required | directory of the plan, structures, fields and points |
+| `workers` | required | threads; 0 for all, 1 spawns none |
+| `batch` | required | points that run side by side |
+| `certificate_points` | required | points of the integrand certificate of every value; 0 switches it off |
+| `max_primes` | required | primes of the reconstruction at most |
+| `seed` | required | random numbers |
+
+Demand (schema `rustred.tangent-sweep-demand.v1`): `label`, `digest` and `sums`,
+each with a `label` and `terms`, a list of `[powers, coefficient]` with the
+coefficient as a rational function of the dimension. The digest is
+`ExactRequest::digest`; it is recomputed, and a demand whose content has another
+digest is refused.
+
+Report (schema `rustred.tangent-sweep-report.v1`, `label =
+"uncertified-tangent-sweep"`): `status` (`ok`, `missing-points`,
+`verification-failed`, `certificate-failed`, `plan-only`, `points`, `estimate`),
+the digest of the demand, the digest of the plan, `terminals`, `sums` with
+`[numerator, denominator]` per terminal, `missing`, `statistics`. The report of a
+finished reduction is also written to `result.json` next to the spec.
+
 ## Inspect saved candidate programs
 
 Read trusted native candidate bundles without another generation or coverage

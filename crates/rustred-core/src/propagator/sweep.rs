@@ -1,0 +1,975 @@
+//! The tangent-field sweep for the keys of a library's presentations: the
+//! entry for keys that the tables do not cover, or cover at a high price.
+//!
+//! A request is several weighted sums of keys of one presentation. The sweep
+//! ([`reduce_exact`]) reduces them in one go to independent terminals with exact
+//! coefficients; the terminals, integrals of low rank, then go through the
+//! library's tables to its masters. Terminals in the sectors of a node that the
+//! library declares not closed stay residual, as under
+//! [`PUncoveredPolicy::Retain`].
+//!
+//! [`PLibrary::sweep_write`] writes the same request as files for the command
+//! `rustred tangent-sweep`, which needs no library; [`PLibrary::sweep_read`]
+//! reads its result and goes through the tables.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::algebra::{Coefficient, CoefficientContext, ExactAlgebraLimits};
+use crate::family::{IntegralFamily, IntegralKey};
+use crate::reduction::{
+    OrderedSchedulerOptions, OrderedWeightArithmetic, ReductionError, ReductionLimits,
+};
+use crate::solver::SolverError;
+use crate::solver::tangent_sweep::{
+    BoxRules, CertificateOptions, ExactOptions, ExactReduction, ExactReport, ExactRequest,
+    ExactSum, PointRange, TerminalChoice, estimate_exact, reduce_exact,
+};
+
+use super::basis::parse_coefficient;
+use super::error::PError;
+use super::library::{
+    PBasis, PLibrary, PReduction, PReductionRequest, PStatistics, PTerm, PUncoveredPolicy,
+};
+use super::presentation::{Presentation, PresentationKind, Slot, SlotIsp, SlotLine};
+use super::tag::GammaTag;
+use super::{PTerminalId, PresentationId};
+
+/// Schemas of the files of the command `rustred tangent-sweep`.
+pub const TANGENT_SWEEP_SPEC_SCHEMA: &str = "rustred.tangent-sweep-spec.v1";
+pub const TANGENT_SWEEP_DEMAND_SCHEMA: &str = "rustred.tangent-sweep-demand.v1";
+pub const TANGENT_SWEEP_REPORT_SCHEMA: &str = "rustred.tangent-sweep-report.v1";
+/// Label of every result.
+pub const TANGENT_SWEEP_LABEL: &str = "uncertified-tangent-sweep";
+/// File names of a package.
+pub const SPEC_FILE: &str = "spec.json";
+pub const DEMAND_FILE: &str = "demand.json";
+pub const RESULT_FILE: &str = "result.json";
+
+/// How to run a sweep.
+#[derive(Clone, Debug)]
+pub struct PSweepOptions {
+    /// Threads; 0 uses the caller's rayon pool, 1 runs on the calling thread.
+    pub workers: usize,
+    /// Certificate of every value.
+    pub certificate: bool,
+    /// Directory of the plans, structures, fields and points: every request has
+    /// a subdirectory named by its digest, and resumes there.
+    pub directory: Option<PathBuf>,
+    /// A request whose estimate is above this is refused
+    /// ([`PSweepFailureKind::Limit`]).
+    pub core_hour_limit: Option<f64>,
+}
+
+impl Default for PSweepOptions {
+    fn default() -> Self {
+        Self {
+            workers: 0,
+            certificate: true,
+            directory: None,
+            core_hour_limit: None,
+        }
+    }
+}
+
+/// Weighted sums of keys of one presentation.
+pub struct PSweepRequest<'a> {
+    pub presentation: PresentationId,
+    /// Right-hand sides: keys of the presentation, coefficients of the
+    /// library's context.
+    pub rhs: &'a [Vec<(IntegralKey, Coefficient)>],
+    pub options: PSweepOptions,
+}
+
+/// A rough estimate (a factor of two).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PSweepEstimate {
+    pub core_hours: f64,
+    pub core_hours_per_value: f64,
+    pub values: usize,
+    pub sectors: usize,
+}
+
+/// A package for the command `rustred tangent-sweep`.
+#[derive(Clone, Debug)]
+pub struct PSweepPackage {
+    pub digest: String,
+    pub directory: PathBuf,
+    pub estimate: PSweepEstimate,
+}
+
+/// Why a sweep gave no result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PSweepFailureKind {
+    /// The presentation or a key is not of the kind that the sweep takes.
+    Unsupported,
+    /// The estimate is above the limit of the request.
+    Limit,
+    /// A package or a result of another demand.
+    Digest,
+    /// Terminals that the tables refuse for another reason than a node that is
+    /// not closed.
+    Unresolved,
+    /// The solver refused the request, or one of its checks failed.
+    Solver,
+    /// A file cannot be read or written.
+    Files,
+}
+
+/// A sweep without a result ([`PError::Sweep`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PSweepFailure {
+    pub kind: PSweepFailureKind,
+    pub presentation: String,
+    pub message: String,
+}
+
+impl fmt::Display for PSweepFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self.kind {
+            PSweepFailureKind::Unsupported => "not supported",
+            PSweepFailureKind::Limit => "above the limit",
+            PSweepFailureKind::Digest => "of another demand",
+            PSweepFailureKind::Unresolved => "terminals not resolved",
+            PSweepFailureKind::Solver => "solver",
+            PSweepFailureKind::Files => "files",
+        };
+        write!(
+            formatter,
+            "tangent sweep of presentation {} ({kind}): {}",
+            self.presentation, self.message
+        )
+    }
+}
+
+/// The failures of one presentation.
+struct Context<'a>(&'a Presentation);
+
+impl Context<'_> {
+    fn failure(&self, kind: PSweepFailureKind, message: impl fmt::Display) -> PError {
+        PError::Sweep(Box::new(PSweepFailure {
+            kind,
+            presentation: self.0.family.name().to_owned(),
+            message: message.to_string(),
+        }))
+    }
+
+    fn solver(&self, error: SolverError) -> PError {
+        self.failure(PSweepFailureKind::Solver, error)
+    }
+
+    fn files(&self, path: &Path, error: impl fmt::Display) -> PError {
+        self.failure(
+            PSweepFailureKind::Files,
+            format!("{}: {error}", path.display()),
+        )
+    }
+}
+
+// ------------------------------------------------------------------- files
+
+/// The family of a spec.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum SweepFamilySpec {
+    /// A presentation: lines `D = momentum^2`, ISPs `left.right`, `q.q = -1`.
+    Slots(SweepSlots),
+    /// A `rustred.project.toml.v1` file.
+    Project(PathBuf),
+}
+
+/// The slots of a presentation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SweepSlots {
+    pub name: String,
+    pub loops: u8,
+    pub slots: Vec<SweepSlot>,
+}
+
+/// One slot, over `(k_1, .., k_L, q)`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "snake_case")]
+pub enum SweepSlot {
+    Line(Vec<i64>),
+    Isp(Vec<i64>, Vec<i64>),
+}
+
+impl SweepSlots {
+    fn of(presentation: &Presentation) -> Self {
+        Self {
+            name: presentation.family.name().to_owned(),
+            loops: presentation.loops,
+            slots: presentation
+                .slots
+                .iter()
+                .map(|slot| match slot {
+                    Slot::Line(line) => SweepSlot::Line(line.momentum.clone()),
+                    Slot::Isp(isp) => SweepSlot::Isp(isp.left.clone(), isp.right.clone()),
+                })
+                .collect(),
+        }
+    }
+
+    /// The family of the slots.
+    pub fn family(&self) -> Result<Arc<IntegralFamily>, PError> {
+        let context = CoefficientContext::try_new(["d"])
+            .map_err(|error| PError::Contract(error.to_string()))?;
+        let slots = self
+            .slots
+            .iter()
+            .map(|slot| match slot {
+                SweepSlot::Line(momentum) => Slot::Line(SlotLine {
+                    momentum: momentum.clone(),
+                    eps_units: 0,
+                }),
+                SweepSlot::Isp(left, right) => Slot::Isp(SlotIsp {
+                    left: left.clone(),
+                    right: right.clone(),
+                }),
+            })
+            .collect();
+        Presentation::from_slots(
+            PresentationId(0),
+            PresentationKind::Caller,
+            &self.name,
+            self.loops,
+            slots,
+            &context,
+            None,
+        )
+        .map(|presentation| presentation.family)
+    }
+}
+
+/// Terminals of a spec.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum SweepTerminalsSpec {
+    #[default]
+    #[serde(with = "automatic")]
+    Automatic,
+    Fixed(Vec<Vec<i64>>),
+}
+
+/// The word `automatic`.
+mod automatic {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str("automatic")
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<(), D::Error> {
+        match String::deserialize(deserializer)?.as_str() {
+            "automatic" => Ok(()),
+            other => Err(serde::de::Error::custom(format!(
+                "terminals are \"automatic\" or a list of powers, not {other:?}"
+            ))),
+        }
+    }
+}
+
+/// Overrides of the box rules, by number of lines.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct SweepRulesSpec {
+    pub rank_margin: BTreeMap<String, usize>,
+    pub dot_margin: BTreeMap<String, usize>,
+}
+
+impl SweepRulesSpec {
+    /// The rules with the overrides.
+    pub fn apply(&self, mut rules: BoxRules) -> Result<BoxRules, String> {
+        let lines = |text: &str| {
+            text.parse::<usize>()
+                .map_err(|_| format!("a number of lines is expected, not {text:?}"))
+        };
+        for (key, &margin) in &self.rank_margin {
+            rules = rules.with_rank_margin(lines(key)?, margin);
+        }
+        for (key, &margin) in &self.dot_margin {
+            rules = rules.with_dot_margin(lines(key)?, margin);
+        }
+        Ok(rules)
+    }
+}
+
+/// The request file of `rustred tangent-sweep`. Paths are relative to its
+/// directory.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SweepSpec {
+    pub schema: String,
+    pub family: SweepFamilySpec,
+    /// A [`SweepDemand`] file.
+    pub demand: PathBuf,
+    /// Lines of the top sector (slots).
+    pub top: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cut: Vec<usize>,
+    #[serde(default)]
+    pub terminals: SweepTerminalsSpec,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub box_rules: Option<SweepRulesSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relation_rules: Option<SweepRulesSpec>,
+    /// Plan, structures, fields and points.
+    pub work: PathBuf,
+    pub workers: usize,
+    pub batch: usize,
+    /// Points of the certificate of every value; 0 switches it off.
+    pub certificate_points: usize,
+    pub max_primes: usize,
+    pub seed: u64,
+}
+
+/// The demand file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SweepDemand {
+    pub schema: String,
+    pub label: String,
+    /// [`ExactRequest::digest`]: recomputed and compared.
+    pub digest: String,
+    pub sums: Vec<SweepDemandSum>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SweepDemandSum {
+    pub label: String,
+    /// `(powers, coefficient)`.
+    pub terms: Vec<(Vec<i64>, String)>,
+}
+
+/// The report and result file.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SweepReportFile {
+    pub schema: String,
+    pub label: String,
+    /// `ok`, `missing-points`, `verification-failed`, `plan-only`, `points` or
+    /// `estimate`.
+    pub status: String,
+    pub digest: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan: Option<String>,
+    pub demand_label: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub terminals: Vec<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sums: Vec<SweepReportSum>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing: Vec<PointRange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "serde_json::Value::is_null")]
+    pub statistics: serde_json::Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SweepReportSum {
+    pub label: String,
+    /// `(numerator, denominator)` per terminal.
+    pub coefficients: Vec<(String, String)>,
+}
+
+impl SweepReportFile {
+    /// A report without a result.
+    pub fn new(status: &str, digest: &str, demand_label: &str) -> Self {
+        Self {
+            schema: TANGENT_SWEEP_REPORT_SCHEMA.into(),
+            label: TANGENT_SWEEP_LABEL.into(),
+            status: status.into(),
+            digest: digest.into(),
+            plan: None,
+            demand_label: demand_label.into(),
+            terminals: Vec::new(),
+            sums: Vec::new(),
+            missing: Vec::new(),
+            message: None,
+            statistics: serde_json::Value::Null,
+        }
+    }
+
+    /// The report of a finished reduction; `labels` names the sums.
+    pub fn done(reduction: &ExactReduction, demand_label: &str, labels: &[String]) -> Self {
+        Self {
+            terminals: reduction
+                .terminals
+                .iter()
+                .map(|key| key.powers().to_vec())
+                .collect(),
+            sums: labels
+                .iter()
+                .zip(&reduction.coefficients)
+                .map(|(label, row)| SweepReportSum {
+                    label: label.clone(),
+                    coefficients: row
+                        .iter()
+                        .map(|c| (c.numerator.to_string(), c.denominator.to_string()))
+                        .collect(),
+                })
+                .collect(),
+            statistics: statistics(&reduction.report),
+            ..Self::new("ok", &reduction.digest, demand_label)
+        }
+    }
+
+    /// The reduction of a finished report, in a coefficient context.
+    pub fn reduction(
+        &self,
+        context: &CoefficientContext,
+    ) -> Result<(Vec<IntegralKey>, Vec<Vec<Coefficient>>), String> {
+        if self.schema != TANGENT_SWEEP_REPORT_SCHEMA || self.status != "ok" {
+            return Err(format!(
+                "status {:?}, schema {:?}",
+                self.status, self.schema
+            ));
+        }
+        let terminals = self
+            .terminals
+            .iter()
+            .map(|powers| {
+                IntegralKey::try_new(powers.iter().copied()).map_err(|error| error.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let limits = file_limits();
+        let coefficients = self
+            .sums
+            .iter()
+            .map(|sum| {
+                if sum.coefficients.len() != terminals.len() {
+                    return Err(format!(
+                        "{} coefficients for {} terminals",
+                        sum.coefficients.len(),
+                        terminals.len()
+                    ));
+                }
+                sum.coefficients
+                    .iter()
+                    .map(|(numerator, denominator)| {
+                        let part = |text: &str| {
+                            parse_coefficient(context, text, limits)
+                                .map_err(|error| error.to_string())
+                        };
+                        context
+                            .try_div(&part(numerator)?, &part(denominator)?, limits)
+                            .map_err(|error| error.to_string())
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((terminals, coefficients))
+    }
+}
+
+/// The numbers of an exact reduction.
+pub fn statistics(report: &ExactReport) -> serde_json::Value {
+    serde_json::to_value(report).unwrap_or(serde_json::Value::Null)
+}
+
+/// Limits for coefficients of files: large numerators are expected.
+fn file_limits() -> ExactAlgebraLimits {
+    ExactAlgebraLimits::default()
+}
+
+impl SweepDemand {
+    /// The demand of a request; `labels` names the sums.
+    pub fn of(request: &ExactRequest, label: &str, labels: &[String]) -> Result<Self, SolverError> {
+        Ok(Self {
+            schema: TANGENT_SWEEP_DEMAND_SCHEMA.into(),
+            label: label.into(),
+            digest: request.digest()?,
+            sums: labels
+                .iter()
+                .zip(&request.sums)
+                .map(|(label, sum)| SweepDemandSum {
+                    label: label.clone(),
+                    terms: sum
+                        .iter()
+                        .map(|(key, coefficient)| (key.powers().to_vec(), fraction(coefficient)))
+                        .collect(),
+                })
+                .collect(),
+        })
+    }
+
+    /// The sums in a coefficient context.
+    pub fn sums(&self, context: &CoefficientContext) -> Result<Vec<ExactSum>, String> {
+        if self.schema != TANGENT_SWEEP_DEMAND_SCHEMA {
+            return Err(format!("schema {:?}", self.schema));
+        }
+        self.sums
+            .iter()
+            .map(|sum| {
+                sum.terms
+                    .iter()
+                    .map(|(powers, text)| {
+                        let key = IntegralKey::try_new(powers.iter().copied())
+                            .map_err(|error| error.to_string())?;
+                        let coefficient = parse_coefficient(context, text, file_limits())
+                            .map_err(|error| error.to_string())?;
+                        Ok((key, coefficient))
+                    })
+                    .collect::<Result<Vec<_>, String>>()
+            })
+            .collect()
+    }
+
+    pub fn labels(&self) -> Vec<String> {
+        self.sums.iter().map(|sum| sum.label.clone()).collect()
+    }
+}
+
+/// A coefficient as one text.
+fn fraction(coefficient: &Coefficient) -> String {
+    format!("({})/({})", coefficient.numerator, coefficient.denominator)
+}
+
+/// Write a file of a package, or find the same one there.
+fn write_json<T: Serialize>(path: &Path, value: &T) -> std::io::Result<()> {
+    let mut text = serde_json::to_vec_pretty(value).map_err(std::io::Error::other)?;
+    text.push(b'\n');
+    let temporary = path.with_extension(format!("tmp{}", std::process::id()));
+    std::fs::write(&temporary, text)?;
+    std::fs::rename(&temporary, path)
+}
+
+fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, String> {
+    match std::fs::read(path) {
+        Ok(bytes) => serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+// ----------------------------------------------------------------- library
+
+impl PLibrary {
+    /// Whether the sweep takes keys of this presentation: no eps lines, and few
+    /// enough slots.
+    pub fn sweep_supports(&self, presentation: PresentationId) -> Result<(), PError> {
+        let presentation = self.sweep_presentation(presentation)?;
+        let context = Context(presentation);
+        let unsupported =
+            |message: String| Err(context.failure(PSweepFailureKind::Unsupported, message));
+        if presentation
+            .slots
+            .iter()
+            .any(|slot| matches!(slot, Slot::Line(line) if line.eps_units > 0))
+        {
+            return unsupported("lines with a power shift".into());
+        }
+        if presentation.slots.len() > MAX_SLOTS {
+            return unsupported(format!("more than {MAX_SLOTS} slots"));
+        }
+        Ok(())
+    }
+
+    fn sweep_presentation(&self, id: PresentationId) -> Result<&Arc<Presentation>, PError> {
+        self.presentations()
+            .get(id.0 as usize)
+            .ok_or_else(|| PError::Unsupported(format!("no presentation {}", id.0)))
+    }
+
+    /// The refusal that the tables are certain to give for one of the keys,
+    /// without any table work: the owner of the key's own sector (routes
+    /// followed) is a node that is not closed, or the key violates the box of a
+    /// boxed node. `None` does not promise that the tables reduce the keys.
+    pub fn sweep_refusal(
+        &self,
+        presentation: PresentationId,
+        keys: &[IntegralKey],
+    ) -> Result<Option<PError>, PError> {
+        self.sweep_presentation(presentation)?;
+        for key in keys {
+            if let Some((class, node)) = self.open_owner(presentation, key)? {
+                return Ok(Some(PError::NodeNotClosed {
+                    class,
+                    node: node.node.clone(),
+                    key: key.clone(),
+                    status: node.status.clone(),
+                    request: None,
+                }));
+            }
+        }
+        self.boxed_refusal(presentation, keys)
+    }
+
+    /// The request of the sweep: the lines of the top sector are those that some
+    /// key has.
+    fn sweep_exact_request(&self, request: &PSweepRequest<'_>) -> Result<ExactRequest, PError> {
+        self.sweep_supports(request.presentation)?;
+        let presentation = self.sweep_presentation(request.presentation)?;
+        let context = Context(presentation);
+        let mut top = BTreeSet::new();
+        for (key, coefficient) in request.rhs.iter().flatten() {
+            if key.powers().len() != presentation.slots.len() {
+                return Err(context.failure(
+                    PSweepFailureKind::Unsupported,
+                    format!("the key {:?} has another arity", key.powers()),
+                ));
+            }
+            if !self.coefficient_context().contains(coefficient) {
+                return Err(PError::ContextMismatch);
+            }
+            for (slot, &power) in key.powers().iter().enumerate() {
+                if power <= 0 {
+                    continue;
+                }
+                if !matches!(presentation.slots[slot], Slot::Line(_)) {
+                    return Err(context.failure(
+                        PSweepFailureKind::Unsupported,
+                        format!("the key {:?} has an ISP at a positive power", key.powers()),
+                    ));
+                }
+                top.insert(slot);
+            }
+        }
+        if request.rhs.is_empty() || top.is_empty() {
+            return Err(context.failure(PSweepFailureKind::Unsupported, "an empty request"));
+        }
+        Ok(ExactRequest::new(
+            presentation.family.clone(),
+            top.into_iter().collect(),
+            request.rhs.to_vec(),
+        ))
+    }
+
+    /// A rough estimate of the cost (a factor of two).
+    pub fn sweep_estimate(&self, request: &PSweepRequest<'_>) -> Result<PSweepEstimate, PError> {
+        let exact = self.sweep_exact_request(request)?;
+        let context = Context(self.sweep_presentation(request.presentation)?);
+        let estimate = estimate_exact(&exact).map_err(|error| context.solver(error))?;
+        Ok(PSweepEstimate {
+            core_hours: estimate.core_hours,
+            core_hours_per_value: estimate.core_hours_per_value,
+            values: estimate.values,
+            sectors: estimate.sectors,
+        })
+    }
+
+    /// The digest of a request: of its family, keys and coefficients, not of its
+    /// options.
+    pub fn sweep_digest(&self, request: &PSweepRequest<'_>) -> Result<String, PError> {
+        let context = Context(self.sweep_presentation(request.presentation)?);
+        self.sweep_exact_request(request)?
+            .digest()
+            .map_err(|error| context.solver(error))
+    }
+
+    /// Reduce the sums: one result per right-hand side, as
+    /// [`PLibrary::reduce`] returns it with `onto_masters` (same normalisation,
+    /// terms sorted by basis and tag).
+    pub fn sweep_reduce(&self, request: &PSweepRequest<'_>) -> Result<Vec<PReduction>, PError> {
+        let exact = self.sweep_exact_request(request)?;
+        let context = Context(self.sweep_presentation(request.presentation)?);
+        if let Some(limit) = request.options.core_hour_limit {
+            let estimate = self.sweep_estimate(request)?;
+            if estimate.core_hours > limit {
+                return Err(context.failure(
+                    PSweepFailureKind::Limit,
+                    format!(
+                        "about {:.3} core-hours, the limit is {limit} core-hours",
+                        estimate.core_hours
+                    ),
+                ));
+            }
+        }
+        let digest = exact.digest().map_err(|error| context.solver(error))?;
+        let options = ExactOptions {
+            workers: request.options.workers,
+            certificate: request
+                .options
+                .certificate
+                .then(CertificateOptions::default),
+            directory: request
+                .options
+                .directory
+                .as_ref()
+                .map(|directory| directory.join(&digest[..16])),
+            ..ExactOptions::default()
+        };
+        let reduction = reduce_exact(&exact, &options).map_err(|error| context.solver(error))?;
+        self.sweep_masters(request, &reduction.terminals, &reduction.coefficients)
+    }
+
+    /// Sums of terminals through the tables onto the masters.
+    fn sweep_masters(
+        &self,
+        request: &PSweepRequest<'_>,
+        terminals: &[IntegralKey],
+        coefficients: &[Vec<Coefficient>],
+    ) -> Result<Vec<PReduction>, PError> {
+        let presentation = self.sweep_presentation(request.presentation)?;
+        let context = Context(presentation);
+        let algebra = self.coefficient_context();
+        let limits = ReductionLimits::default();
+        let exact = |error| PError::Engine(ReductionError::ExactAlgebra(error));
+        // Every terminal once.
+        let mut rows = Vec::with_capacity(terminals.len());
+        let mut unresolved = Vec::new();
+        for terminal in terminals {
+            let reduction = self.reduce(PReductionRequest {
+                inputs: vec![(request.presentation, terminal.clone(), algebra.one())],
+                arithmetic: OrderedWeightArithmetic::Exact,
+                scheduler: OrderedSchedulerOptions {
+                    threads: request.options.workers.max(1),
+                    ..Default::default()
+                },
+                step_cache: None,
+                uncovered: PUncoveredPolicy::Retain,
+                onto_masters: true,
+                limits,
+                inspector: None,
+            })?;
+            for term in &reduction.terms {
+                if let Some(refusal) = self.sweep_unresolved(&term.basis)? {
+                    unresolved.push(format!("{:?}: {refusal}", terminal.powers()));
+                }
+            }
+            rows.push(reduction);
+        }
+        if !unresolved.is_empty() {
+            unresolved.sort();
+            unresolved.dedup();
+            return Err(context.failure(
+                PSweepFailureKind::Unresolved,
+                format!(
+                    "{} terminals, for example {}",
+                    unresolved.len(),
+                    unresolved[..unresolved.len().min(3)].join("; ")
+                ),
+            ));
+        }
+        coefficients
+            .iter()
+            .map(|row| {
+                let mut parts: BTreeMap<(BasisOrder, GammaTag), Vec<Coefficient>> = BTreeMap::new();
+                let mut conditions: Vec<Coefficient> = Vec::new();
+                let mut outside = BTreeSet::new();
+                for (weight, reduction) in row.iter().zip(&rows) {
+                    if weight.is_zero() {
+                        continue;
+                    }
+                    for term in &reduction.terms {
+                        let product = algebra
+                            .try_mul(weight, &term.coefficient, limits.exact_algebra)
+                            .map_err(exact)?;
+                        parts
+                            .entry((BasisOrder::of(&term.basis), term.tag.clone()))
+                            .or_default()
+                            .push(product);
+                    }
+                    for condition in &reduction.nonzero_conditions {
+                        if !conditions.contains(condition) {
+                            conditions.push(condition.clone());
+                        }
+                    }
+                    outside.extend(reduction.outside_certified.iter().cloned());
+                }
+                let mut terms = Vec::with_capacity(parts.len());
+                for ((basis, tag), values) in parts {
+                    let coefficient = self.sweep_sum(values, limits.exact_algebra)?;
+                    if !coefficient.is_zero() {
+                        terms.push(PTerm {
+                            basis: basis.into_basis(),
+                            tag,
+                            coefficient,
+                        });
+                    }
+                }
+                Ok(PReduction {
+                    dimension: i64::from(presentation.loops),
+                    terms,
+                    nonzero_conditions: conditions,
+                    statistics: PStatistics::default(),
+                    outside_certified: outside.into_iter().collect(),
+                    relation_cache: Default::default(),
+                })
+            })
+            .collect()
+    }
+
+    /// The sum of coefficients, in pairs: the partial sums stay small.
+    fn sweep_sum(
+        &self,
+        mut values: Vec<Coefficient>,
+        limits: ExactAlgebraLimits,
+    ) -> Result<Coefficient, PError> {
+        let context = self.coefficient_context();
+        while values.len() > 1 {
+            values = values
+                .chunks(2)
+                .map(|pair| match pair {
+                    [a, b] => context
+                        .try_add(a, b, limits)
+                        .map_err(|error| PError::Engine(ReductionError::ExactAlgebra(error))),
+                    rest => Ok(rest[0].clone()),
+                })
+                .collect::<Result<_, _>>()?;
+        }
+        Ok(values.pop().unwrap_or_else(|| context.zero()))
+    }
+
+    /// The refusal of a retained terminal that is not one of a node that is not
+    /// closed.
+    fn sweep_unresolved(&self, basis: &PBasis) -> Result<Option<PError>, PError> {
+        let PBasis::Residual(id) = basis else {
+            return Ok(None);
+        };
+        Ok(self
+            .residual_terminal(*id)?
+            .and_then(|terminal| terminal.retained)
+            .filter(|refusal| !matches!(refusal, PError::NodeNotClosed { .. })))
+    }
+
+    /// Write the package of a request for `rustred tangent-sweep`: the spec and
+    /// the demand. A package of another demand in the directory is an error.
+    pub fn sweep_write(
+        &self,
+        request: &PSweepRequest<'_>,
+        directory: &Path,
+        label: &str,
+    ) -> Result<PSweepPackage, PError> {
+        let exact = self.sweep_exact_request(request)?;
+        let presentation = self.sweep_presentation(request.presentation)?;
+        let context = Context(presentation);
+        let estimate = self.sweep_estimate(request)?;
+        let labels: Vec<String> = (0..exact.sums.len())
+            .map(|index| format!("{index}"))
+            .collect();
+        let demand =
+            SweepDemand::of(&exact, label, &labels).map_err(|error| context.solver(error))?;
+        std::fs::create_dir_all(directory).map_err(|error| context.files(directory, error))?;
+        let path = directory.join(DEMAND_FILE);
+        let old: Option<SweepDemand> = read_json(&path)
+            .map_err(|message| context.failure(PSweepFailureKind::Files, message))?;
+        if let Some(old) = old
+            && old.digest != demand.digest
+        {
+            return Err(context.failure(
+                PSweepFailureKind::Digest,
+                format!("{} is a package of another demand", directory.display()),
+            ));
+        }
+        let spec = SweepSpec {
+            schema: TANGENT_SWEEP_SPEC_SCHEMA.into(),
+            family: SweepFamilySpec::Slots(SweepSlots::of(presentation)),
+            demand: DEMAND_FILE.into(),
+            top: exact.top.clone(),
+            cut: Vec::new(),
+            terminals: SweepTerminalsSpec::Automatic,
+            box_rules: None,
+            relation_rules: None,
+            work: "work".into(),
+            workers: request.options.workers,
+            batch: ExactOptions::default().batch,
+            certificate_points: if request.options.certificate {
+                CertificateOptions::default().points
+            } else {
+                0
+            },
+            max_primes: ExactOptions::default().max_primes,
+            seed: ExactOptions::default().seed,
+        };
+        write_json(&path, &demand).map_err(|error| context.files(&path, error))?;
+        let path = directory.join(SPEC_FILE);
+        write_json(&path, &spec).map_err(|error| context.files(&path, error))?;
+        Ok(PSweepPackage {
+            digest: demand.digest,
+            directory: directory.to_owned(),
+            estimate,
+        })
+    }
+
+    /// The result of a package: `None` when it is not there yet; a result of
+    /// another demand than the request's is an error.
+    pub fn sweep_read(
+        &self,
+        request: &PSweepRequest<'_>,
+        directory: &Path,
+    ) -> Result<Option<Vec<PReduction>>, PError> {
+        let context = Context(self.sweep_presentation(request.presentation)?);
+        let path = directory.join(RESULT_FILE);
+        let report: Option<SweepReportFile> = read_json(&path)
+            .map_err(|message| context.failure(PSweepFailureKind::Files, message))?;
+        let Some(report) = report else {
+            return Ok(None);
+        };
+        let digest = self.sweep_digest(request)?;
+        if report.digest != digest {
+            return Err(context.failure(
+                PSweepFailureKind::Digest,
+                format!(
+                    "{} is of the demand {}, not {digest}",
+                    path.display(),
+                    report.digest
+                ),
+            ));
+        }
+        let (terminals, coefficients) = report
+            .reduction(self.coefficient_context())
+            .map_err(|message| context.files(&path, message))?;
+        if coefficients.len() != request.rhs.len() {
+            return Err(context.files(&path, "another number of sums"));
+        }
+        self.sweep_masters(request, &terminals, &coefficients)
+            .map(Some)
+    }
+}
+
+/// Slots of a family at most.
+const MAX_SLOTS: usize = 21;
+
+/// [`PBasis`] in the order of the terms of a reduction.
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum BasisOrder {
+    Unit,
+    Master(String),
+    Residual(PTerminalId),
+}
+
+impl BasisOrder {
+    fn of(basis: &PBasis) -> Self {
+        match basis {
+            PBasis::Unit => Self::Unit,
+            PBasis::Master(name) => Self::Master(name.clone()),
+            PBasis::Residual(id) => Self::Residual(*id),
+        }
+    }
+
+    fn into_basis(self) -> PBasis {
+        match self {
+            Self::Unit => PBasis::Unit,
+            Self::Master(name) => PBasis::Master(name),
+            Self::Residual(id) => PBasis::Residual(id),
+        }
+    }
+}
+
+/// The terminals of a spec.
+impl SweepTerminalsSpec {
+    pub fn choice(&self) -> Result<TerminalChoice, String> {
+        match self {
+            Self::Automatic => Ok(TerminalChoice::Automatic),
+            Self::Fixed(list) => list
+                .iter()
+                .map(|powers| {
+                    IntegralKey::try_new(powers.iter().copied()).map_err(|error| error.to_string())
+                })
+                .collect::<Result<_, _>>()
+                .map(TerminalChoice::Fixed),
+        }
+    }
+}
