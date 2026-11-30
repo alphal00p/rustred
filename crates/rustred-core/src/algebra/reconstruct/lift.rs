@@ -44,6 +44,9 @@ pub enum LiftStatus {
 pub enum LiftMethod {
     Wang,
     Mqrr,
+    /// Maximal quotient reconstruction with a common denominator carried from
+    /// coefficient to coefficient ([`Lift::carrying`]).
+    Carried,
 }
 
 /// CRT accumulation and Wang/MQRR race for one function.
@@ -53,11 +56,56 @@ pub struct Lift {
     residues: Vec<Integer>,
     modulus: Option<Integer>,
     primes: Vec<u64>,
-    previous: [Option<RationalFunction>; 2],
+    previous: [Option<RationalFunction>; 3],
     stable: Option<(RationalFunction, LiftMethod)>,
+    carry: bool,
 }
 
 impl Lift {
+    /// A lift that also tries, coefficient by coefficient, the reconstruction
+    /// of the residue times the least common denominator of the coefficients
+    /// before it (the function's denominator first, from its lowest
+    /// coefficient). The coefficients of one function share most of their
+    /// denominators, so the modulus has to hold little more than the largest
+    /// numerator, instead of a numerator and a denominator of every coefficient.
+    pub fn carrying() -> Self {
+        Self {
+            carry: true,
+            ..Self::default()
+        }
+    }
+
+    /// An empty lift of the same kind.
+    pub(super) fn fresh(&self) -> Self {
+        Self {
+            carry: self.carry,
+            ..Self::default()
+        }
+    }
+
+    /// The function with a carried common denominator, if every coefficient
+    /// has a maximal quotient reconstruction.
+    fn carried(&self, split: usize, modulus: &Integer) -> Option<RationalFunction> {
+        let mut common = Integer::one();
+        let mut values = vec![Rational::zero(); self.residues.len()];
+        for index in (split..self.residues.len()).chain(0..split) {
+            let scaled = &(&self.residues[index] * &common) % modulus;
+            let value = mqrr_reconstruction(&scaled, modulus)?;
+            let value = &value / &Rational::from(common.clone());
+            let denominator = value.denominator();
+            if !common.is_one() || !denominator.is_one() {
+                let gcd = common.gcd(&denominator);
+                common = &common * &(&denominator / &gcd);
+            }
+            values[index] = value;
+        }
+        let denominator = values.split_off(split);
+        Some(RationalFunction {
+            numerator: values,
+            denominator,
+        })
+    }
+
     pub fn shape(&self) -> Option<Shape> {
         self.shape
     }
@@ -145,7 +193,7 @@ impl Lift {
                 if old.is_some() {
                     status = LiftStatus::Restarted;
                     self.primes.clear();
-                    self.previous = [None, None];
+                    self.previous = [None, None, None];
                 }
                 self.shape = Some(shape);
                 self.residues = values.collect();
@@ -157,9 +205,10 @@ impl Lift {
         status
     }
 
-    /// Race Wang and MQRR on the accumulated residues: `Stable` when either
-    /// returns the same function as at the previous call (two consecutive
-    /// moduli), `Pending` otherwise.
+    /// Race Wang and MQRR (and the carried denominator, [`Self::carrying`]) on
+    /// the accumulated residues: `Stable` when one of them returns the same
+    /// function as at the previous call (two consecutive moduli), `Pending`
+    /// otherwise.
     ///
     /// `Stable` is a probabilistic acceptance: a wrong guess survives one
     /// more prime with probability of order `1/p` per wrong coefficient. A
@@ -184,18 +233,18 @@ impl Lift {
                 }
             })
         };
-        let guesses = [attempt(wang_reconstruction), attempt(mqrr_reconstruction)];
+        let guesses = [
+            attempt(wang_reconstruction),
+            attempt(mqrr_reconstruction),
+            self.carry.then(|| self.carried(split, &modulus)).flatten(),
+        ];
         let mut stable = None;
         for (index, guess) in guesses.into_iter().enumerate() {
             if let Some(guess) = &guess
                 && stable.is_none()
                 && self.previous[index].as_ref() == Some(guess)
             {
-                let method = if index == 0 {
-                    LiftMethod::Wang
-                } else {
-                    LiftMethod::Mqrr
-                };
+                let method = [LiftMethod::Wang, LiftMethod::Mqrr, LiftMethod::Carried][index];
                 stable = Some((guess.clone(), method));
             }
             self.previous[index] = guess;
@@ -230,6 +279,47 @@ mod tests {
     use crate::algebra::reconstruct::known::fit_known_shape;
     use symbolica::domains::{Field, RingOps};
     use symbolica::prelude::Ring;
+
+    /// Coefficients with large numerators over one large common denominator:
+    /// the carried lift needs the size of the numerators, the other methods
+    /// that of numerator times denominator.
+    #[test]
+    fn a_carried_denominator_needs_fewer_primes() {
+        let primes: Vec<u64> = super::super::driver::reconstruction_primes(16);
+        let big = |seed: u64, digits: usize| {
+            let mut value = Integer::from(seed);
+            for k in 0..digits as u64 {
+                value = &(&value * &Integer::from(10)) + &Integer::from((seed * (k + 3) + 7) % 10);
+            }
+            value
+        };
+        let common = big(7, 50);
+        let numerator: Vec<Rational> = (0..6u64)
+            .map(|k| Rational::from((big(3 + k, 60), common.clone())))
+            .collect();
+        // Denominator coefficients over divisors of the common one, lowest one.
+        let mut denominator = vec![Rational::one()];
+        denominator.extend((0..4u64).map(|k| Rational::from((big(2 + k, 20), common.clone()))));
+        let exact = RationalFunction {
+            numerator,
+            denominator,
+        };
+        let needed = |mut lift: Lift| -> (usize, RationalFunction) {
+            for (index, &prime) in primes.iter().enumerate() {
+                let field = Zp64::new(prime);
+                let (n, d) = exact.image(&field).unwrap();
+                if lift.add(&field, &n, &d) == LiftStatus::Stable {
+                    return (index + 1, lift.result().unwrap().clone());
+                }
+            }
+            panic!("not stable")
+        };
+        let (plain, a) = needed(Lift::default());
+        let (carried, b) = needed(Lift::carrying());
+        assert_eq!(a, exact);
+        assert_eq!(b, exact);
+        assert!(carried + 2 <= plain, "{carried} and {plain} primes");
+    }
 
     #[test]
     fn thiele_then_known_shapes_lift_to_the_exact_function() {

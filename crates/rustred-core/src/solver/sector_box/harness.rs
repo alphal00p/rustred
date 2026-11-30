@@ -557,6 +557,8 @@ fn read_harness<const N: usize>(
             misfits: count(p, "misfits")?,
             unfinished: count(p, "unfinished")?,
             polynomial_fits: count(p, "polynomial_fits")?,
+            // This lane does not split denominators.
+            split_fits: 0,
         });
     }
     let mut verifications = Vec::new();

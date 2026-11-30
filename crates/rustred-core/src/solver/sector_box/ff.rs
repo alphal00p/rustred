@@ -394,6 +394,8 @@ pub(crate) fn reconstruct<const N: usize>(
                 .map(|entry| entry / masters)
                 .collect()
         }),
+        carry_denominators: false,
+        split_denominators: false,
     };
     let key = request.key(session_key, options.seed, options.fault.as_ref());
     let mut log = match &options.checkpoint_dir {

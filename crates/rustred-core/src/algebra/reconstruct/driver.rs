@@ -54,6 +54,7 @@ use symbolica::domains::rational::Rational;
 use symbolica::prelude::Ring;
 
 use super::Zp;
+use super::factors::{self, SmallRoot};
 use super::interpolate::{DEFAULT_CONFIRMATIONS, Interpolator};
 use super::known::{Shape, fit_known_shape};
 use super::lift::{Lift, LiftStatus};
@@ -135,6 +136,15 @@ pub struct UnivariateOptions {
     /// arXiv:2008.06494 §3.8, known denominators divided out of the
     /// probes).
     pub groups: Option<Vec<usize>>,
+    /// Lift with a common denominator carried through the coefficients of
+    /// each function ([`Lift::carrying`]) as a third method of the race: fewer
+    /// primes when the coefficients of a function share their denominators.
+    pub carry_denominators: bool,
+    /// After the first prime, split the linear factors with small rational
+    /// roots off every function's denominator ([`super::factors`]); later
+    /// primes fit the function times these factors, whose denominator has a
+    /// much lower degree, whenever that needs fewer points.
+    pub split_denominators: bool,
 }
 
 impl Default for UnivariateOptions {
@@ -152,6 +162,8 @@ impl Default for UnivariateOptions {
             primes: None,
             forced_points: Vec::new(),
             groups: None,
+            carry_denominators: false,
+            split_denominators: false,
         }
     }
 }
@@ -200,6 +212,8 @@ pub struct PrimeReport {
     pub unfinished: usize,
     /// Known-degree fits done on `f * group denominator` (polynomials).
     pub polynomial_fits: usize,
+    /// Known-degree fits done on `f` times its known linear factors.
+    pub split_fits: usize,
 }
 
 /// Verification statistics of one fresh prime.
@@ -289,7 +303,7 @@ impl fmt::Display for ReconstructionError {
 
 impl std::error::Error for ReconstructionError {}
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 struct FunctionState {
     shape: Option<Shape>,
     lift: Lift,
@@ -298,9 +312,36 @@ struct FunctionState {
     done: bool,
     misfits: u32,
     relearn: bool,
+    /// Linear factors of the denominator, from the image that gave the shape.
+    factors: Vec<SmallRoot>,
 }
 
 impl FunctionState {
+    /// Nothing known; `lift` is empty.
+    fn new(lift: Lift) -> Self {
+        Self {
+            shape: None,
+            lift,
+            images: Vec::new(),
+            done: false,
+            misfits: 0,
+            relearn: false,
+            factors: Vec::new(),
+        }
+    }
+
+    /// The shape of the function times its known linear factors.
+    fn split_shape(&self) -> Option<Shape> {
+        let shape = self.shape.filter(|shape| !shape.zero)?;
+        let known = factors::degree(&self.factors);
+        (known > shape.low).then(|| Shape {
+            numerator: shape.numerator,
+            denominator: shape.denominator - known,
+            low: 0,
+            zero: false,
+        })
+    }
+
     /// The lift of every image but `skip`, accepted (`Stable`) when the
     /// guesses at the last two moduli agree. The CRT runs over all kept
     /// images, but the reconstruction race only twice (before and after the
@@ -315,7 +356,7 @@ impl FunctionState {
             .map(|(_, image)| image)
             .collect();
         let (last, rest) = kept.split_last()?;
-        let mut lift = Lift::default();
+        let mut lift = self.lift.fresh();
         let accumulate =
             |lift: &mut Lift, (prime, numerator, denominator): &(u64, Vec<u64>, Vec<u64>)| {
                 let field = Zp64::new(*prime);
@@ -521,6 +562,26 @@ fn prime_rng(seed: u64, prime: u64, salt: u64) -> StdRng {
     StdRng::seed_from_u64(z ^ (z >> 31))
 }
 
+/// Salt of the points of a prime.
+const PROBE_SALT: u64 = 0x7072_6f62_6573;
+
+/// The first `count` points that [`reconstruct_univariate`] probes at `prime`
+/// with this seed (and no forced points), in order. The probes of these points
+/// can be computed elsewhere and be put into the [`ProbeLog`] of the
+/// reconstruction. Fewer points than `count` only when the prime has no more.
+pub fn probe_points(seed: u64, prime: u64, count: usize) -> Vec<u64> {
+    let mut rng = prime_rng(seed, prime, PROBE_SALT);
+    let mut used = std::collections::HashSet::new();
+    let mut points = Vec::with_capacity(count);
+    while points.len() < count && (used.len() as u64) < prime - 1 {
+        let x = rng.random_range(1..prime);
+        if used.insert(x) {
+            points.push(x);
+        }
+    }
+    points
+}
+
 /// Reconstruct every function of `black_box` as a univariate rational
 /// function over Q; verify with `verifier` (which may be `black_box`).
 pub fn reconstruct_univariate<B: BlackBox, V: BlackBox>(
@@ -557,7 +618,12 @@ pub fn reconstruct_univariate<B: BlackBox, V: BlackBox>(
     // reconstruction prime (also for a caller list with repetitions).
     let mut seen = std::collections::HashSet::new();
     let mut primes = primes.into_iter().filter(move |&prime| seen.insert(prime));
-    let mut states = vec![FunctionState::default(); outputs];
+    let empty = if options.carry_denominators {
+        Lift::carrying()
+    } else {
+        Lift::default()
+    };
+    let mut states = vec![FunctionState::new(empty.clone()); outputs];
     let mut groups: Vec<GroupState> = Vec::new();
     let mut group_of: Vec<Option<usize>> = vec![None; outputs];
     if let Some(ids) = &options.groups {
@@ -566,7 +632,10 @@ pub fn reconstruct_univariate<B: BlackBox, V: BlackBox>(
             let next = index.len();
             let group = *index.entry(id).or_insert(next);
             if group == groups.len() {
-                groups.push(GroupState::default());
+                groups.push(GroupState {
+                    lift: empty.clone(),
+                    ..GroupState::default()
+                });
             }
             groups[group].members.push(function);
             group_of[function] = Some(group);
@@ -721,7 +790,7 @@ pub fn reconstruct_univariate<B: BlackBox, V: BlackBox>(
         }
         for (state, failed) in states.iter_mut().zip(failed) {
             if failed {
-                *state = FunctionState::default();
+                *state = FunctionState::new(empty.clone());
             }
         }
     }
@@ -784,13 +853,27 @@ fn run_prime<P: PrimeBlackBox>(
         .iter()
         .filter_map(|&index| polynomial_degree(index).map(|degree| (index, degree)))
         .collect();
+    // Or the function times its known linear factors, where that needs fewer.
+    let split: HashMap<usize, Shape> = known
+        .iter()
+        .filter_map(|&index| {
+            let shape = states[index].split_shape()?;
+            let other = modes.get(&index).map_or_else(
+                || states[index].shape.expect("known").unknowns(),
+                |degree| degree + 1,
+            );
+            (shape.unknowns() < other).then_some((index, shape))
+        })
+        .collect();
     let need_known = known
         .iter()
         .map(|&i| {
-            modes.get(&i).map_or_else(
-                || states[i].shape.expect("known").unknowns(),
-                |degree| degree + 1,
-            ) + options.check_points.max(1)
+            let unknowns = match (split.get(&i), modes.get(&i)) {
+                (Some(shape), _) => shape.unknowns(),
+                (None, Some(degree)) => degree + 1,
+                (None, None) => states[i].shape.expect("known").unknowns(),
+            };
+            unknowns + options.check_points.max(1)
         })
         .max()
         .unwrap_or(0);
@@ -806,7 +889,7 @@ fn run_prime<P: PrimeBlackBox>(
         black_box,
         outputs: states.len(),
         field: field.clone(),
-        rng: prime_rng(options.seed, prime, 0x7072_6f62_6573),
+        rng: prime_rng(options.seed, prime, PROBE_SALT),
         forced,
         used: Default::default(),
         cache,
@@ -901,6 +984,21 @@ fn run_prime<P: PrimeBlackBox>(
                 .iter()
                 .map(|values| field.to_element(values[index]))
                 .collect();
+            if let Some(reduced) = split.get(&index) {
+                let roots = &states[index].factors;
+                let zs: Vec<Zp> = xs
+                    .iter()
+                    .zip(&ys)
+                    .map(|(x, y)| field.mul(y, &factors::product_at(&field, roots, x)))
+                    .collect();
+                let image = fit_known_shape(&field, reduced, xs, &zs)
+                    .and_then(|(n, rest)| {
+                        let d = factors::times_factors(&field, &rest, roots);
+                        super::poly::normalise(&field, &n, &d)
+                    })
+                    .filter(|(n, d)| Shape::of(&field, n, d) == shape);
+                return (index, image, false);
+            }
             if let Some(&degree) = modes.get(&index) {
                 let group = group_of[index].expect("grouped");
                 let denominator = group_images[group].as_ref().expect("known image");
@@ -920,7 +1018,11 @@ fn run_prime<P: PrimeBlackBox>(
             (index, fit_known_shape(&field, &shape, xs, &ys), false)
         })
         .collect();
-    prime_report.polynomial_fits += modes.len();
+    prime_report.polynomial_fits += modes
+        .keys()
+        .filter(|index| !split.contains_key(index))
+        .count();
+    prime_report.split_fits += split.len();
     images.extend(fitted);
     let mut prime_images: HashMap<usize, Vec<Zp>> = HashMap::new();
     for (index, image, interpolated) in images {
@@ -949,10 +1051,15 @@ fn run_prime<P: PrimeBlackBox>(
                     prime_report.misfits += 1;
                     continue;
                 }
-                state.lift = Lift::default();
+                state.lift = state.lift.fresh();
                 state.images.clear();
             }
             state.shape = Some(shape);
+            state.factors = if options.split_denominators {
+                factors::small_roots(&field, &denominator)
+            } else {
+                Vec::new()
+            };
             state.relearn = false;
             state.misfits = 0;
         } else {
@@ -1045,7 +1152,7 @@ fn run_prime<P: PrimeBlackBox>(
                         .result()
                         .map(|function| function.numerator.clone());
                 }
-                LiftStatus::ShapeMismatch => group.lift = Lift::default(),
+                LiftStatus::ShapeMismatch => group.lift = group.lift.fresh(),
                 // A larger common denominator restarted the accumulation.
                 LiftStatus::Restarted => {}
                 _ => {}
@@ -1218,6 +1325,111 @@ mod tests {
         // Rational fits need 3 + 3 + 1 + 1 points, polynomial ones 3 + 1 + 1.
         let points = |r: &Reconstruction| r.report.primes.last().unwrap().points;
         assert!(points(&b) < points(&a), "{} vs {}", points(&b), points(&a));
+    }
+
+    /// Probes of the announced points, computed elsewhere, are all that the
+    /// first prime uses.
+    #[test]
+    fn probes_can_be_computed_ahead() {
+        struct Memory(HashMap<u64, Vec<(u64, Option<Vec<u64>>)>>);
+        impl ProbeLog for Memory {
+            fn load(&mut self, prime: u64) -> std::io::Result<Vec<(u64, Option<Vec<u64>>)>> {
+                Ok(self.0.get(&prime).cloned().unwrap_or_default())
+            }
+            fn record(&mut self, _: u64, _: &[(u64, Option<Vec<u64>>)]) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let toy = Toy { corrupt: None };
+        let options = UnivariateOptions::default();
+        let prime = reconstruction_primes(1)[0];
+        let points = probe_points(options.seed, prime, 64);
+        let values: Vec<_> = toy
+            .at_prime(prime)
+            .unwrap()
+            .probe(&points)
+            .into_iter()
+            .zip(&points)
+            .map(|(result, &x)| (x, result.ok()))
+            .collect();
+        let mut log = Memory([(prime, values)].into());
+        let result = reconstruct_univariate(&toy, &toy, &options, Some(&mut log)).unwrap();
+        check(&result.functions);
+        let first = &result.report.primes[0];
+        assert!(first.points <= 64);
+        assert_eq!(first.replayed, first.points);
+        assert_eq!(result.report.primes[1].replayed, 0);
+    }
+
+    /// `f_k = N_k / (x^2 (x - 4)^5 (3 x - 14)^3 (x^2 + 1000003 x + 7))` for
+    /// k = 0..4: once the linear factors are known, a prime needs the numerator
+    /// and two more coefficients instead of twelve.
+    #[test]
+    fn known_linear_factors_need_fewer_points() {
+        struct Linear;
+        struct LinearPrime(Zp64);
+        impl BlackBox for Linear {
+            type Prime = LinearPrime;
+            fn outputs(&self) -> usize {
+                4
+            }
+            fn at_prime(&self, prime: u64) -> Option<LinearPrime> {
+                Some(LinearPrime(Zp64::new(prime)))
+            }
+        }
+        impl PrimeBlackBox for LinearPrime {
+            fn probe(&self, xs: &[u64]) -> Vec<ProbeResult> {
+                let field = &self.0;
+                let e = |v: u64| field.to_element(v);
+                xs.iter()
+                    .map(|&x| {
+                        let x = e(x);
+                        let a = field.pow(&x, 2);
+                        let b = field.pow(&field.sub(&x, &e(4)), 5);
+                        let c = field.pow(&field.sub(&field.mul(&e(3), &x), &e(14)), 3);
+                        let r = field.add(&field.mul(&x, &field.add(&x, &e(1_000_003))), &e(7));
+                        let d = field.mul(&field.mul(&a, &b), &field.mul(&c, &r));
+                        let inverse = field.try_inv(&d).ok_or(ProbeFailure("pole"))?;
+                        Ok((0..4u64)
+                            .map(|k| {
+                                let n = field.add(
+                                    &field.mul(&e(999_999_937 + 31 * k), &field.pow(&x, 6)),
+                                    &field.add(&field.mul(&e(1_000_033 * k + 17), &x), &e(k + 1)),
+                                );
+                                field.from_element(&field.mul(&n, &inverse))
+                            })
+                            .collect())
+                    })
+                    .collect()
+            }
+        }
+        let mut primes = Vec::new();
+        let mut candidate = (1u64 << 31) - 1;
+        while primes.len() < 24 {
+            if Integer::from(candidate).is_prime(0) {
+                primes.push(candidate);
+            }
+            candidate -= 2;
+        }
+        let plain = UnivariateOptions {
+            primes: Some(primes),
+            max_primes: 20,
+            ..Default::default()
+        };
+        let split = UnivariateOptions {
+            split_denominators: true,
+            carry_denominators: true,
+            ..plain.clone()
+        };
+        let a = reconstruct_univariate(&Linear, &Linear, &plain, None).unwrap();
+        let b = reconstruct_univariate(&Linear, &Linear, &split, None).unwrap();
+        assert_eq!(a.functions, b.functions);
+        let last = &b.report.primes[1];
+        assert!(last.split_fits > 0);
+        // 6 + 1 numerator coefficients, 2 of the rest, 1 check.
+        assert_eq!(last.points, 10);
+        assert_eq!(a.report.primes[1].points, 6 + 1 + 10 + 1);
+        assert!(b.report.primes.len() <= a.report.primes.len());
     }
 
     #[test]

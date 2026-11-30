@@ -25,6 +25,7 @@
 //!   fraction (denominator's lowest nonzero coefficient one);
 //! - [`interpolate`]: [`Newton`], [`Thiele`], their race [`Interpolator`];
 //! - [`known`]: [`Shape`] and [`fit_known_shape`];
+//! - [`factors`]: linear factors with small rational roots;
 //! - [`rational`]: [`RationalFunction`] over Q, Wang and MQRR;
 //! - [`lift`]: [`Lift`] (CRT + race + acceptance);
 //! - [`driver`]: [`reconstruct_univariate`] over a [`BlackBox`];
@@ -37,6 +38,7 @@
 
 pub mod checkpoint;
 pub mod driver;
+pub mod factors;
 pub mod interpolate;
 pub mod known;
 pub mod lift;
@@ -49,7 +51,7 @@ pub type Zp = symbolica::domains::finite_field::FiniteFieldElement<u64>;
 pub use checkpoint::FileProbeLog;
 pub use driver::{
     BlackBox, PrimeBlackBox, PrimeReport, ProbeFailure, ProbeLog, ProbeResult, Reconstruction,
-    ReconstructionError, ReconstructionReport, UnivariateOptions, VerificationReport,
+    ReconstructionError, ReconstructionReport, UnivariateOptions, VerificationReport, probe_points,
     reconstruct_univariate, reconstruction_primes,
 };
 pub use interpolate::{Interpolator, Newton, Thiele};
