@@ -1029,8 +1029,14 @@ impl LearnedSector {
         let fields = self.rows.fields.len() as u32;
         let mut last: Option<Seed> = None;
         let mut values: Vec<Fe> = Vec::new();
+        // Without numerators there are seeds of degree zero only.
+        let seeded: Vec<&Level> = self
+            .levels
+            .iter()
+            .filter(|level| !self.columns.monomials[level.degree].is_empty())
+            .collect();
         for _ in 0..relations.div_ceil(40) {
-            let level = &self.levels[random.random_range(0..self.levels.len())];
+            let level = seeded[random.random_range(0..seeded.len())];
             let seeds = self.columns.monomials[level.degree].len();
             let seed = Seed {
                 degree: level.degree,
@@ -2424,11 +2430,7 @@ impl LearnedSector {
                 }
             }
         }
-        let mut largest = vec![1i16; self.bx.slots()];
-        for (&line, &power) in self.bx.dotted().iter().zip(self.bx.maxima()) {
-            largest[line] = power as i16;
-        }
-        let shape = SweepShape::new(self.bx.slots(), &largest, &[])?;
+        let shape = SweepShape::new(self.bx.slots());
         let plan = PushPlan::new(
             &self.bx,
             &self.rows.pinches,
@@ -2667,7 +2669,10 @@ impl LearnedSector {
         largest: &[i16],
     ) -> Vec<WeightedIntegral> {
         let field = random.random_range(0..self.rows.fields.len() as u32);
-        let degree = random.random_range(0..=degree.min(self.bx.rank() - self.rows.degree));
+        let degree = match self.columns.numerators {
+            0 => 0,
+            _ => random.random_range(0..=degree.min(self.bx.rank() - self.rows.degree)),
+        };
         let states: Vec<usize> = (0..self.bx.state_count())
             .filter(|&state| {
                 self.bx

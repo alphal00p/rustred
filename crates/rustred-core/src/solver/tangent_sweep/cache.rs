@@ -40,9 +40,6 @@ pub struct SweepCacheStatistics {
 /// The point's kinematics (prime included), sector and degree.
 type FieldKey = (u64, u64, usize);
 
-/// The largest powers of a sweep and the margins of its boxes.
-type Bounds = (Vec<i16>, Vec<i16>);
-
 /// What the rows and the pushes of a sector depend on.
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct TableKey {
@@ -53,7 +50,6 @@ pub(super) struct TableKey {
     pub(super) cut: Vec<usize>,
     /// Whether terms in vanishing sectors are left out.
     pub(super) filtered: bool,
-    pub(super) bounds: Bounds,
 }
 
 /// The rows of a sector (without the dimension) and the targets of its pushes.
@@ -80,7 +76,7 @@ pub struct SweepCache {
     fields: Mutex<HashMap<FieldKey, Arc<TangentFields>>>,
     structures: Mutex<HashMap<String, Arc<SectorStructure>>>,
     tables: Mutex<HashMap<TableKey, Arc<SectorTables>>>,
-    shapes: Mutex<HashMap<Bounds, Arc<SweepShape>>>,
+    shape: Arc<SweepShape>,
     from_memory: AtomicUsize,
     from_files: AtomicUsize,
     generated: AtomicUsize,
@@ -99,7 +95,7 @@ impl SweepCache {
             fields: Mutex::new(HashMap::new()),
             structures: Mutex::new(HashMap::new()),
             tables: Mutex::new(HashMap::new()),
-            shapes: Mutex::new(HashMap::new()),
+            shape: Arc::new(SweepShape::new(family.denominator_count())),
             from_memory: AtomicUsize::new(0),
             from_files: AtomicUsize::new(0),
             generated: AtomicUsize::new(0),
@@ -121,21 +117,9 @@ impl SweepCache {
         self.tables.lock().expect("tables").clear();
     }
 
-    /// The shape of the sweeps with these largest powers and margins.
-    pub(super) fn shape(
-        &self,
-        slots: usize,
-        largest: &[i16],
-        margins: &[i16],
-    ) -> Result<Arc<SweepShape>, SolverError> {
-        let key = (largest.to_vec(), margins.to_vec());
-        let mut shapes = self.shapes.lock().expect("shapes");
-        if let Some(shape) = shapes.get(&key) {
-            return Ok(shape.clone());
-        }
-        let shape = Arc::new(SweepShape::new(slots, largest, margins)?);
-        shapes.insert(key, shape.clone());
-        Ok(shape)
+    /// The layouts of the family's sectors.
+    pub(super) fn shape(&self) -> &Arc<SweepShape> {
+        &self.shape
     }
 
     /// The rows and push targets of a box.
@@ -145,7 +129,6 @@ impl SweepCache {
         point: &SweepPoint,
         fields: &TangentFields,
         bx: &SectorBox,
-        shape: &Arc<SweepShape>,
         zero: IsZero<'_>,
     ) -> Result<Arc<SectorTables>, SolverError> {
         if let Some(tables) = self.tables.lock().expect("tables").get(&key) {
@@ -153,7 +136,13 @@ impl SweepCache {
         }
         let zero = key.filtered.then_some(zero);
         let templates = Templates::new(point.arith(), fields, bx, &key.cut, zero)?;
-        let plan = PushPlan::new(bx, &templates.pinches, templates.cut_dotted, shape, zero)?;
+        let plan = PushPlan::new(
+            bx,
+            &templates.pinches,
+            templates.cut_dotted,
+            &self.shape,
+            zero,
+        )?;
         let tables = Arc::new(SectorTables { templates, plan });
         if self.options.keep_fields {
             self.tables

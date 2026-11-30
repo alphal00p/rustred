@@ -33,7 +33,7 @@ use rustred::solver::tangent_sweep::{
 };
 use symbolica::domains::rational::Rational;
 
-use support::p_integrals::{BE, KITE, LA, NO, PFamily, compile};
+use support::p_integrals::{BE, BUBBLE, KITE, LA, NO, PFamily, compile};
 
 const PRIME: u64 = (1 << 61) - 1;
 /// The dimension of the engine comparisons, as `(numerator, denominator)`.
@@ -1298,14 +1298,23 @@ fn check_sweep<const N: usize>(
     rank: usize,
     directory: Option<&std::path::Path>,
 ) -> SweepResult {
-    let native = family.family();
-    let point = point(&native);
-    let top: Vec<usize> = (0..family.lines.len())
-        .filter(|&l| family.root[l])
-        .collect();
+    let top = top_lines(family);
     let first = family_demand(family, &top, count, rank, 0xABCD);
     let second = family_demand(family, &top, 4, rank, 0x77);
     assert!(!first.is_empty() && !second.is_empty());
+    check_demands::<N>(family, first, second, directory)
+}
+
+/// The demands of one sweep against the engine.
+fn check_demands<const N: usize>(
+    family: &PFamily,
+    first: Vec<WeightedIntegral>,
+    second: Vec<WeightedIntegral>,
+    directory: Option<&std::path::Path>,
+) -> SweepResult {
+    let native = family.family();
+    let point = point(&native);
+    let top = top_lines(family);
     let options = SweepOptions {
         top: top.clone(),
         workers: 4,
@@ -1347,6 +1356,144 @@ fn a_whole_family_sweeps_like_the_engine() {
     assert!(result.telescoped);
     check_sweep::<9>(&NO, 10, 1, None);
     check_sweep::<9>(&BE, 10, 1, None);
+}
+
+/// Families in which every slot is a line of the top sector: the terms of a
+/// relation may lose all lines.
+#[test]
+fn families_without_numerators_sweep_like_the_engine() {
+    let demand = |list: &[&[i16]]| -> Vec<WeightedIntegral> {
+        list.iter()
+            .zip(7u64..)
+            .map(|(powers, weight)| (powers.to_vec(), weight * weight))
+            .collect()
+    };
+    check_demands::<2>(
+        &BUBBLE,
+        demand(&[&[1, 1], &[2, 1], &[3, 2], &[2, 0], &[0, -1]]),
+        demand(&[&[1, 3], &[1, -1]]),
+        None,
+    );
+    let result = check_demands::<5>(
+        &KITE,
+        demand(&[
+            &[1, 1, 1, 1, 1],
+            &[2, 1, 1, 1, 1],
+            &[1, 1, 1, 1, 2],
+            &[1, 1, 1, 1, -2],
+            &[2, -1, 1, 1, 1],
+            &[1, 1, 2, 2, 1],
+        ]),
+        demand(&[&[1, 0, -1, 1, 1], &[-1, -1, 1, 0, 1]]),
+        None,
+    );
+    assert!(result.telescoped);
+    // The kite itself is no master.
+    assert!(
+        result
+            .terminals
+            .iter()
+            .flat_map(|sum| sum.keys())
+            .all(|terminal| terminal.contains(&0))
+    );
+}
+
+/// The dotted lines of the boxes are those of the sectors: five different ones in
+/// one sweep, at most two in a sector.
+#[test]
+fn sectors_have_their_own_dotted_lines() {
+    let demand = vec![
+        (vec![1, 0, 2, 0, 2, 1, 1, 0, -1], 3),
+        (vec![2, 1, 0, 1, 0, 1, 0, 2, 0], 5),
+        (vec![0, 1, 1, 2, 0, 1, 1, 0, 0], 7),
+    ];
+    let other = vec![
+        (vec![1, 0, 1, 0, 2, 2, 1, 0, 0], 11),
+        (vec![1, 1, 1, 1, 1, 1, 1, 1, 0], 13),
+    ];
+    let result = check_demands::<9>(&LA, demand, other, None);
+    assert!(result.telescoped && result.terminals[0].len() > 2);
+}
+
+/// Sums with dots on every line, in groups of dotted lines.
+#[test]
+fn exact_sums_have_any_number_of_dotted_lines() {
+    use rustred::algebra::ExactAlgebraLimits;
+    use rustred::family::IntegralKey;
+    use rustred::solver::tangent_sweep::{ExactOptions, ExactRequest, ExactSum, reduce_exact};
+    let native = KITE.family();
+    let context = native.coefficient_context();
+    let limits = ExactAlgebraLimits::default();
+    let d = context.parameter("d").unwrap();
+    let keys: &[&[i16]] = &[
+        &[1, 1, 1, 1, 1],
+        &[2, 1, 1, 1, 1],
+        &[1, 2, 1, 1, 1],
+        &[1, 1, 2, 1, 1],
+        &[1, 1, 1, 2, 1],
+        &[1, 1, 1, 1, 2],
+        &[2, 1, 1, 2, -1],
+        &[1, 0, 2, 2, 1],
+    ];
+    let sum: ExactSum = keys
+        .iter()
+        .zip(1i64..)
+        .map(|(powers, index)| {
+            let weight = context
+                .try_add(&d, &context.integer(3 * index), limits)
+                .unwrap();
+            let key = IntegralKey::try_new(powers.iter().map(|&p| i64::from(p))).unwrap();
+            (key, weight)
+        })
+        .collect();
+    let request = ExactRequest::new(native.clone(), top_lines(&KITE), vec![sum.clone()]);
+    let result = reduce_exact(
+        &request,
+        &ExactOptions {
+            workers: 4,
+            ..ExactOptions::default()
+        },
+    )
+    .unwrap();
+    let powers =
+        |key: &IntegralKey| -> [i16; 5] { std::array::from_fn(|slot| key.powers()[slot] as i16) };
+    let mut all: Vec<[i16; 5]> = sum
+        .iter()
+        .map(|(key, _)| powers(key))
+        .chain(result.terminals.iter().map(powers))
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    let (masters, values) = closed_engine(native.clone(), &all);
+    let left: Vec<WeightedIntegral> = sum
+        .iter()
+        .map(|(key, weight)| (powers(key).to_vec(), at_point(weight)))
+        .collect();
+    let right: Vec<WeightedIntegral> = result
+        .terminals
+        .iter()
+        .zip(&result.coefficients[0])
+        .map(|(key, coefficient)| (powers(key).to_vec(), at_point(coefficient)))
+        .collect();
+    let left = on_masters(&left, &values, masters.len());
+    assert_eq!(left, on_masters(&right, &values, masters.len()));
+    assert!(left.iter().any(|&value| value != 0));
+    // One sweep does not take so many dotted lines in one sector.
+    let demand: Vec<WeightedIntegral> = keys.iter().map(|key| (key.to_vec(), 1)).collect();
+    let options = SweepOptions {
+        top: top_lines(&KITE),
+        ..SweepOptions::default()
+    };
+    assert!(sweep(&native, &point(&native), &[demand], &options).is_err());
+    // Nor does any a single integral.
+    let request = ExactRequest {
+        sums: vec![vec![(
+            IntegralKey::try_new([2i64; 5]).unwrap(),
+            context.integer(1),
+        )]],
+        ..request
+    };
+    assert!(reduce_exact(&request, &ExactOptions::default()).is_err());
 }
 
 #[test]

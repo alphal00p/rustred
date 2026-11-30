@@ -28,6 +28,7 @@ mod exact;
 mod fields;
 mod flat;
 mod geometry;
+mod groups;
 mod local;
 mod monomials;
 mod point;

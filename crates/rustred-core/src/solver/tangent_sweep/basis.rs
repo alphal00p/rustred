@@ -218,6 +218,42 @@ impl TerminalBasis {
     }
 }
 
+/// Which of the relations are independent of those before them.
+pub(super) fn independent(prime: u64, relations: &[Terminals]) -> Vec<bool> {
+    let field = Residues(prime);
+    let columns: BTreeSet<&Vec<i16>> = relations.iter().flat_map(|sum| sum.keys()).collect();
+    let column: HashMap<&Vec<i16>, usize> = columns
+        .into_iter()
+        .enumerate()
+        .map(|(index, terminal)| (terminal, index))
+        .collect();
+    let mut pivots: Vec<(usize, Vec<u64>)> = Vec::new();
+    relations
+        .iter()
+        .map(|relation| {
+            let mut row = vec![0u64; column.len()];
+            for (terminal, &value) in relation {
+                row[column[terminal]] = value % prime;
+            }
+            for (pivot, other) in &pivots {
+                let factor = row[*pivot];
+                if factor != 0 {
+                    field.eliminate(&mut row, other, factor);
+                }
+            }
+            let Some(pivot) = row.iter().position(|&value| value != 0) else {
+                return false;
+            };
+            let scale = inverse(row[pivot], prime);
+            for entry in &mut row {
+                *entry = field.mul(*entry, scale);
+            }
+            pivots.push((pivot, row));
+            true
+        })
+        .collect()
+}
+
 /// Residues modulo a prime.
 struct Residues(u64);
 

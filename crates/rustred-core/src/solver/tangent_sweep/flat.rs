@@ -1,11 +1,13 @@
 //! Flat arrays of the integrals of one sector, for the demands that the
 //! sectors hand down.
 //!
-//! The relations never raise a denominator power, so the powers of the lines
-//! are bounded by the largest powers of the demand and the margins of the boxes
-//! above ([`SweepShape`]), and the integrals of a sector are a box: by numerator degree, then dot state, then
-//! the numerator monomial. A degree more is an appended piece, so the arrays
-//! grow with the degree that arrives.
+//! The relations never raise a denominator power, so a sector hands down
+//! integrals whose powers are bounded by those of its own box, and the integrals
+//! of a child are a box: by numerator degree, then dot state, then the numerator
+//! monomial ([`Layout`]). A degree more is an appended piece, so the arrays grow
+//! with the degree that arrives. Parents with different dotted lines use
+//! different layouts of a child; the arrays are brought together when the child
+//! is reduced ([`Bundle`]).
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock};
@@ -15,40 +17,20 @@ use super::boxes::{MAX_DOTTED, MAX_POWER, MAX_SLOTS, Powers, SectorBox, pack};
 use super::local::WeightedIntegral;
 use super::point::{Arith, Fe};
 
-/// Largest powers of the slots over all integrals of a sweep, and the layouts
-/// of its sectors.
+/// A sector and its dotted lines with their largest powers.
+type LayoutKey = (u64, Vec<(usize, usize)>);
+
+/// The layouts of the sectors of a family.
 pub(crate) struct SweepShape {
     slots: usize,
-    largest: Vec<i16>,
-    /// By the number of lines of a sector: how much the boxes of the sectors
-    /// above raise the powers.
-    margins: Vec<i16>,
     /// `[k][t]`: monomials of `k` variables of a degree below `t`, which is
     /// the number of monomials of `k + 1` variables of degree `t - 1`.
     below: Vec<Vec<u32>>,
-    layouts: RwLock<HashMap<u64, Arc<Layout>>>,
+    layouts: RwLock<HashMap<LayoutKey, Arc<Layout>>>,
 }
 
 impl SweepShape {
-    /// `largest[slot]`: the largest power, at least one for a line;
-    /// `margins[lines]`: how much larger a power above one may be in a sector
-    /// with this number of lines.
-    pub(crate) fn new(slots: usize, largest: &[i16], margins: &[i16]) -> Result<Self, SolverError> {
-        if largest.len() != slots || slots > MAX_SLOTS {
-            return Err(SolverError::InvalidInput(format!(
-                "{} largest powers for {slots} slots",
-                largest.len()
-            )));
-        }
-        let raise = margins.iter().copied().max().unwrap_or(0);
-        if let Some(power) = largest
-            .iter()
-            .find(|&&power| power > 1 && power + raise > MAX_POWER as i16)
-        {
-            return Err(SolverError::InvalidInput(format!(
-                "the power {power} is out of range"
-            )));
-        }
+    pub(crate) fn new(slots: usize) -> Self {
         let mut below = vec![vec![0u32; MAX_POWER + 2]; MAX_SLOTS + 1];
         // below[k][t] = below[k][t - 1] + (monomials of k variables of degree t - 1)
         for (variables, row) in below.iter_mut().enumerate().skip(1) {
@@ -56,30 +38,35 @@ impl SweepShape {
                 *entry = binomial(t - 1 + variables, variables);
             }
         }
-        Ok(Self {
+        Self {
             slots,
-            largest: largest.to_vec(),
-            margins: margins.to_vec(),
             below,
             layouts: RwLock::new(HashMap::new()),
-        })
+        }
     }
 
-    /// The largest powers and the margins.
-    pub(crate) fn bounds(&self) -> (Vec<i16>, Vec<i16>) {
-        (self.largest.clone(), self.margins.clone())
-    }
-
-    /// The layout of a sector.
-    pub(crate) fn layout(&self, mask: u64) -> Result<Arc<Layout>, SolverError> {
-        if let Some(layout) = self.layouts.read().expect("layouts").get(&mask) {
+    /// The layout of a sector with these largest powers of its lines (`dotted`
+    /// may name further lines and powers of one).
+    pub(crate) fn layout(
+        &self,
+        mask: u64,
+        dotted: &[(usize, usize)],
+    ) -> Result<Arc<Layout>, SolverError> {
+        let mut own: Vec<(usize, usize)> = dotted
+            .iter()
+            .copied()
+            .filter(|&(line, power)| mask >> line & 1 == 1 && power > 1)
+            .collect();
+        own.sort_unstable();
+        let key = (mask, own);
+        if let Some(layout) = self.layouts.read().expect("layouts").get(&key) {
             return Ok(layout.clone());
         }
-        let layout = Arc::new(Layout::new(self, mask)?);
+        let layout = Arc::new(Layout::new(self, mask, &key.1)?);
         self.layouts
             .write()
             .expect("layouts")
-            .insert(mask, layout.clone());
+            .insert(key, layout.clone());
         Ok(layout)
     }
 
@@ -110,6 +97,7 @@ pub(crate) struct Layout {
     pub(crate) numerators: Vec<usize>,
     /// Lines whose power may exceed one, and their largest powers.
     pub(crate) dotted: Vec<usize>,
+    largest: Vec<(usize, usize)>,
     pub(crate) states: Vec<[u8; MAX_DOTTED]>,
     /// Monomials per degree.
     number: Vec<usize>,
@@ -118,20 +106,23 @@ pub(crate) struct Layout {
 }
 
 impl Layout {
-    fn new(shape: &SweepShape, mask: u64) -> Result<Self, SolverError> {
+    fn new(shape: &SweepShape, mask: u64, dotted: &[(usize, usize)]) -> Result<Self, SolverError> {
         let lines: Vec<usize> = (0..shape.slots).filter(|s| mask >> s & 1 == 1).collect();
-        let margin = shape.margins.get(lines.len()).copied().unwrap_or(0);
-        let dotted: Vec<(usize, usize)> = lines
-            .iter()
-            .filter(|&&line| shape.largest[line] > 1)
-            .map(|&line| (line, (shape.largest[line] + margin) as usize))
-            .collect();
-        // The states of the box of the sector, in the box's order.
-        let bx = SectorBox::new(shape.slots, &lines, &dotted, 0, None)?;
-        let states: Vec<[u8; MAX_DOTTED]> = (0..bx.state_count())
-            .map(|state| *bx.state(state))
-            .collect();
-        let numerators = bx.numerators().to_vec();
+        let (own, numerators, states) = if lines.is_empty() {
+            // Polynomials: they vanish, and only a certificate looks at them.
+            (
+                Vec::new(),
+                (0..shape.slots).collect(),
+                vec![[1; MAX_DOTTED]],
+            )
+        } else {
+            // The states of the box of the sector, in the box's order.
+            let bx = SectorBox::new(shape.slots, &lines, dotted, 0, None)?;
+            let states: Vec<[u8; MAX_DOTTED]> = (0..bx.state_count())
+                .map(|state| *bx.state(state))
+                .collect();
+            (bx.dotted().to_vec(), bx.numerators().to_vec(), states)
+        };
         let number: Vec<usize> = (0..=MAX_POWER)
             .map(|degree| shape.monomials(numerators.len(), degree))
             .collect();
@@ -145,7 +136,8 @@ impl Layout {
         Ok(Self {
             mask,
             numerators,
-            dotted: bx.dotted().to_vec(),
+            dotted: own,
+            largest: dotted.to_vec(),
             states,
             number,
             first,
@@ -215,6 +207,67 @@ impl Layout {
             degree,
         );
         Some(self.piece(degree, state).start + rank)
+    }
+
+    /// Raise the largest powers (per slot) and the degree to those of the
+    /// nonzero entries.
+    pub(crate) fn measure(
+        &self,
+        arith: &Arith,
+        data: &[Fe],
+        largest: &mut [i16],
+        rank: &mut usize,
+    ) {
+        for degree in 0..self.degrees(data.len()) {
+            for (state, powers) in self.states.iter().enumerate() {
+                let piece = &data[self.piece(degree, state)];
+                if piece.iter().all(|&value| arith.is_zero(value)) {
+                    continue;
+                }
+                *rank = (*rank).max(degree);
+                for (&line, &power) in self.dotted.iter().zip(powers) {
+                    largest[line] = largest[line].max(i16::from(power));
+                }
+            }
+        }
+    }
+
+    /// Add an array of another layout of the same sector; its nonzero entries
+    /// must have a place in this one.
+    fn add_from(
+        &self,
+        arith: &Arith,
+        target: &mut Vec<Fe>,
+        other: &Layout,
+        data: &[Fe],
+    ) -> Result<(), SolverError> {
+        for degree in 0..other.degrees(data.len()) {
+            for (state, powers) in other.states.iter().enumerate() {
+                let piece = &data[other.piece(degree, state)];
+                if piece.iter().all(|&value| arith.is_zero(value)) {
+                    continue;
+                }
+                let mut own = [1u8; MAX_DOTTED];
+                let mut inside = true;
+                for (&line, &power) in other.dotted.iter().zip(powers) {
+                    match self.dotted.iter().position(|&dotted| dotted == line) {
+                        Some(position) => own[position] = power,
+                        None => inside &= power == 1,
+                    }
+                }
+                let place = self.state(&own).filter(|_| inside).ok_or_else(|| {
+                    SolverError::Certification("internal: a demand without a place".into())
+                })?;
+                let range = self.piece(degree, place);
+                if target.len() < range.end {
+                    target.resize(self.length(degree), arith.zero());
+                }
+                for (entry, &value) in target[range].iter_mut().zip(piece) {
+                    *entry = arith.add(*entry, value);
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Visit the nonzero entries with their integrals.
@@ -299,8 +352,46 @@ fn monomials(
     exponents[position] = 0;
 }
 
+/// Arrays of one sector, in different layouts.
+pub(crate) type Bundle = Vec<(Arc<Layout>, Vec<Fe>)>;
+
+/// Add an array to a bundle.
+pub(crate) fn add_to_bundle(
+    arith: &Arith,
+    bundle: &mut Bundle,
+    layout: &Arc<Layout>,
+    array: Vec<Fe>,
+) {
+    match bundle
+        .iter_mut()
+        .find(|(own, _)| own.largest == layout.largest)
+    {
+        Some((_, own)) if own.is_empty() => *own = array,
+        Some((_, own)) => add_array(arith, own, &array),
+        None => bundle.push((layout.clone(), array)),
+    }
+}
+
+/// The arrays of a bundle in one layout.
+pub(crate) fn unite(
+    arith: &Arith,
+    bundle: &Bundle,
+    layout: &Layout,
+) -> Result<Vec<Fe>, SolverError> {
+    if let [(own, array)] = &bundle[..]
+        && own.largest == layout.largest
+    {
+        return Ok(array.clone());
+    }
+    let mut united = Vec::new();
+    for (own, array) in bundle {
+        layout.add_from(arith, &mut united, own, array)?;
+    }
+    Ok(united)
+}
+
 /// Add an array to another, which grows if needed.
-pub(crate) fn add_array(arith: &Arith, target: &mut Vec<Fe>, source: &[Fe]) {
+fn add_array(arith: &Arith, target: &mut Vec<Fe>, source: &[Fe]) {
     if target.len() < source.len() {
         target.resize(source.len(), arith.zero());
     }
@@ -315,12 +406,11 @@ mod tests {
 
     #[test]
     fn places_are_the_order_of_the_visit() {
-        let mut largest = vec![1i16; 7];
-        largest[1] = 3;
-        largest[4] = 2;
-        let shape = SweepShape::new(7, &largest, &[]).unwrap();
+        let dots = [(1usize, 3usize), (4, 2)];
+        let shape = SweepShape::new(7);
+        let arith = super::super::point::tests_arith();
         for mask in [0b001_0011u64, 0b111_1111, 0b000_0001, 0b101_0110] {
-            let layout = shape.layout(mask).unwrap();
+            let layout = shape.layout(mask, &dots).unwrap();
             let lines = mask.count_ones() as usize;
             let count = 7 - lines;
             for degree in 0..4usize {
@@ -329,12 +419,11 @@ mod tests {
                     layout.degrees(length),
                     if count == 0 { 1 } else { degree + 1 }
                 );
-                let point = super::super::point::tests_arith();
-                let data: Vec<Fe> = (0..length as u64).map(|v| point.from_u64(v + 1)).collect();
+                let data: Vec<Fe> = (0..length as u64).map(|v| arith.from_u64(v + 1)).collect();
                 let mut next = 0u64;
-                layout.visit(&point, &data, |powers, value| {
+                layout.visit(&arith, &data, |powers, value| {
                     next += 1;
-                    assert_eq!(point.to_u64(value), next);
+                    assert_eq!(arith.to_u64(value), next);
                     let list: Vec<i16> = powers[..7].iter().map(|&p| i16::from(p)).collect();
                     assert_eq!(layout.place(&shape, &list), Some(next as usize - 1));
                 });
@@ -342,16 +431,59 @@ mod tests {
             }
         }
         // Powers beyond the largest ones have no place.
-        let layout = shape.layout(0b001_0011).unwrap();
+        let layout = shape.layout(0b001_0011, &dots).unwrap();
         assert!(layout.place(&shape, &[1, 4, 0, 0, 1, 0, 0]).is_none());
         assert!(layout.place(&shape, &[2, 1, 0, 0, 1, 0, 0]).is_none());
         assert!(layout.place(&shape, &[1, 3, -2, 0, 2, 0, -1]).is_some());
-        // A margin in sectors of three lines.
-        let wider = SweepShape::new(7, &largest, &[0, 0, 0, 1]).unwrap();
-        let layout = wider.layout(0b001_0011).unwrap();
-        assert!(layout.place(&wider, &[1, 4, 0, 0, 1, 0, 0]).is_some());
-        assert!(layout.place(&wider, &[2, 1, 0, 0, 1, 0, 0]).is_none());
-        let layout = wider.layout(0b000_0011).unwrap();
-        assert!(layout.place(&wider, &[1, 4, 0, 0, 0, 0, 0]).is_none());
+    }
+
+    #[test]
+    fn arrays_of_different_layouts_unite() {
+        let shape = SweepShape::new(7);
+        let arith = super::super::point::tests_arith();
+        let mask = 0b001_0011;
+        let (a, b) = (
+            shape.layout(mask, &[(1, 3)]).unwrap(),
+            shape.layout(mask, &[(0, 2), (4, 1)]).unwrap(),
+        );
+        assert!(Arc::ptr_eq(&b, &shape.layout(mask, &[(0, 2)]).unwrap()));
+        let data = |layout: &Layout, integrals: &[(&[i16], u64)]| {
+            let mut data = vec![arith.zero(); layout.length(2)];
+            for (powers, value) in integrals {
+                data[layout.place(&shape, powers).unwrap()] = arith.from_u64(*value);
+            }
+            data
+        };
+        let mut bundle = Bundle::new();
+        let first = data(
+            &a,
+            &[(&[1, 3, -1, 0, 1, 0, 0], 5), (&[1, 1, 0, 0, 1, 0, 0], 2)],
+        );
+        add_to_bundle(&arith, &mut bundle, &a, first.clone());
+        add_to_bundle(&arith, &mut bundle, &a, first);
+        let second = data(
+            &b,
+            &[(&[2, 1, 0, -1, 1, 0, 0], 7), (&[1, 1, 0, 0, 1, 0, 0], 9)],
+        );
+        add_to_bundle(&arith, &mut bundle, &b, second);
+        assert_eq!(bundle.len(), 2);
+        let (mut largest, mut rank) = (vec![1i16; 7], 0);
+        for (layout, array) in &bundle {
+            layout.measure(&arith, array, &mut largest, &mut rank);
+        }
+        assert_eq!((&largest[..], rank), (&[2i16, 3, 1, 1, 1, 1, 1][..], 1));
+        let both = shape.layout(mask, &[(0, 2), (1, 3)]).unwrap();
+        let united = unite(&arith, &bundle, &both).unwrap();
+        let list = both.list(&shape, &arith, &united);
+        let expected: Vec<(Vec<i16>, u64)> = vec![
+            (vec![1, 1, 0, 0, 1, 0, 0], 13),
+            (vec![1, 3, -1, 0, 1, 0, 0], 10),
+            (vec![2, 1, 0, -1, 1, 0, 0], 7),
+        ];
+        let mut list = list;
+        list.sort();
+        assert_eq!(list, expected);
+        // A layout without room for them.
+        assert!(unite(&arith, &bundle, &a).is_err());
     }
 }

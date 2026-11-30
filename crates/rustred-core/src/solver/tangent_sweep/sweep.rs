@@ -34,7 +34,7 @@ use super::boxes::{BoxRules, MAX_POWER, SectorBox};
 use super::cache::{SectorTables, SweepCache, SweepCacheOptions, TableKey, write_atomic};
 use super::certificate::{CertificateContext, CertificateOptions};
 use super::fields::TangentFields;
-use super::flat::{Layout, SweepShape, add_array};
+use super::flat::{Bundle, Layout, SweepShape, add_to_bundle, unite};
 use super::local::{FlatReduction, LearnOptions, LearnedSector, SectorReduction, WeightedIntegral};
 use super::point::{Fe, SweepPoint};
 use super::threads::with_threads;
@@ -237,6 +237,15 @@ pub struct Elimination {
 }
 
 impl SweepResult {
+    /// Add the sectors and the cost of another sweep, not its terminals.
+    pub(super) fn join_report(&mut self, other: SweepResult) {
+        self.sectors.extend(other.sectors);
+        self.seconds += other.seconds;
+        self.processor_seconds += other.processor_seconds;
+        self.dropped += other.dropped;
+        self.telescoped &= other.telescoped;
+    }
+
     /// Eliminate the dependent terminals of the first `count` right-hand sides
     /// with the relations that the later ones (`null`s, sums that are zero for
     /// all terminals) give: the hardest terminals are eliminated first, so the
@@ -410,12 +419,11 @@ struct Checkpoint {
     dropped: u64,
 }
 
-/// Pending demand: per sector, per right-hand side, the flat array of the
-/// sector's layout.
-type Pending = HashMap<u64, Vec<Vec<Fe>>>;
+/// Pending demand: per sector, per right-hand side, flat arrays.
+type Pending = HashMap<u64, Vec<Bundle>>;
 
 /// The number of a point and its demand on a sector, per right-hand side.
-type PointDemand = (usize, Vec<Vec<Fe>>);
+type PointDemand = (usize, Vec<Bundle>);
 
 const SHARDS: usize = 64;
 
@@ -510,12 +518,12 @@ pub fn sweep_points(
                         }
                     };
                     list.par_iter().zip(&tables.plans).enumerate().for_each(
-                        |(position, ((index, demand), plan))| {
+                        |(position, ((index, _), plan))| {
                             let run = &runs[*index];
-                            if run.has_failed() {
+                            let Some(plan) = plan.as_ref().filter(|_| !run.has_failed()) else {
                                 return;
-                            }
-                            let result = run.sector(&shared, &tables, plan, demand, position == 0);
+                            };
+                            let result = run.sector(&shared, &tables, plan, position == 0);
                             if let Err(error) = result {
                                 run.fail(error);
                             }
@@ -610,8 +618,8 @@ struct Tables {
     mask: u64,
     lines: Vec<usize>,
     fields: Arc<TangentFields>,
-    /// Per point of the sector.
-    plans: Vec<SectorPlan>,
+    /// Per point of the sector; `None` for a point that failed.
+    plans: Vec<Option<SectorPlan>>,
     field_seconds: f64,
     table_seconds: f64,
 }
@@ -619,6 +627,8 @@ struct Tables {
 /// The box of a sector for one demand.
 struct SectorPlan {
     layout: Arc<Layout>,
+    /// Per right-hand side, in this layout.
+    demand: Vec<Vec<Fe>>,
     /// Demanded degree and largest powers (per slot), the null rows included.
     rank: usize,
     maxima: Vec<i16>,
@@ -649,9 +659,12 @@ impl Tables {
         let plans = list
             .iter()
             .map(|(index, demand)| {
-                runs[*index].plan(shared, mask, &lines, &fields, demand, &mut known)
+                let run = &runs[*index];
+                run.plan(shared, mask, &lines, &fields, demand, &mut known)
+                    .map_err(|error| run.fail(error))
+                    .ok()
             })
-            .collect::<Result<_, _>>()?;
+            .collect();
         Ok(Self {
             mask,
             lines,
@@ -675,6 +688,7 @@ struct Level {
 /// The sweep at one point.
 struct Run<'a> {
     point: &'a SweepPoint,
+    slots: usize,
     demands: &'a [Demand],
     /// Right-hand sides, the nulls included.
     rhs: usize,
@@ -736,35 +750,20 @@ impl<'a> Run<'a> {
                 })
                 .collect::<Vec<_>>(),
         );
-        // The largest powers of the sweep.
-        let mut largest = vec![1i16; slots];
-        for (integral, _) in demands.iter().flatten() {
-            if integral.len() != slots {
-                return Err(input(format!(
-                    "a demand integral has {} powers, not {slots}",
-                    integral.len()
-                )));
-            }
-            for (entry, &power) in largest.iter_mut().zip(integral) {
-                *entry = (*entry).max(power);
-            }
+        if let Some((integral, _)) = demands
+            .iter()
+            .flatten()
+            .find(|(integral, _)| integral.len() != slots)
+        {
+            return Err(input(format!(
+                "a demand integral has {} powers, not {slots}",
+                integral.len()
+            )));
         }
-        if everywhere {
-            for &(line, power) in &options.nulls.dots {
-                let entry = largest
-                    .get_mut(line)
-                    .ok_or_else(|| input("a dotted line of the null rows is no slot".into()))?;
-                *entry = (*entry).max(power as i16);
-            }
+        if everywhere && options.nulls.dots.iter().any(|&(line, _)| line >= slots) {
+            return Err(input("a dotted line of the null rows is no slot".into()));
         }
-        // The boxes of a sector reach further than its demand, so its relations
-        // may hand down larger powers.
-        let top_lines = shared.top.count_ones() as usize;
-        let mut margins = vec![0i16; top_lines + 1];
-        for lines in (0..top_lines).rev() {
-            margins[lines] = margins[lines + 1] + options.rules.dot_margin(lines + 1) as i16;
-        }
-        let shape = shared.cache.shape(slots, &largest, &margins)?;
+        let shape = shared.cache.shape().clone();
         let base = demands.len();
         let context = options
             .certificate
@@ -789,6 +788,7 @@ impl<'a> Run<'a> {
         };
         let mut run = Self {
             point,
+            slots,
             demands,
             rhs,
             started,
@@ -797,7 +797,7 @@ impl<'a> Run<'a> {
             shape,
             context,
             checks,
-            start: top_lines,
+            start: shared.top.count_ones() as usize,
             pending: HashMap::new(),
             dropped: 0,
             terminals: vec![Terminals::new(); rhs],
@@ -834,31 +834,57 @@ impl<'a> Run<'a> {
         for (index, list) in checkpoint.terminals.into_iter().enumerate() {
             self.terminals[index] = list.into_iter().collect();
         }
+        let mut lists: HashMap<u64, Vec<PlacedTerm>> = HashMap::new();
         for (mask, index, integral, value) in checkpoint.pending {
-            place(
-                self.point,
-                &self.shape,
-                self.pending
-                    .entry(mask)
-                    .or_insert_with(|| vec![Vec::new(); self.rhs]),
-                mask,
-                index as usize,
-                &integral,
-                value,
-            )?;
+            lists
+                .entry(mask)
+                .or_default()
+                .push((index as usize, integral, value));
+        }
+        self.place_lists(lists)
+    }
+
+    /// Put integrals into the pending arrays of their sectors.
+    fn place_lists(&mut self, lists: HashMap<u64, Vec<PlacedTerm>>) -> Result<(), SolverError> {
+        for (mask, list) in lists {
+            // One layout per sector: with the largest powers of its integrals.
+            let mut largest = vec![1i16; self.slots];
+            for (_, integral, _) in &list {
+                for (entry, &power) in largest.iter_mut().zip(integral) {
+                    *entry = (*entry).max(power);
+                }
+            }
+            let layout = self.shape.layout(mask, &dotted_lines(&largest))?;
+            let mut arrays = vec![Vec::new(); self.rhs];
+            for (index, integral, value) in &list {
+                place(
+                    self.point,
+                    &self.shape,
+                    &layout,
+                    &mut arrays[*index],
+                    integral,
+                    *value,
+                )?;
+            }
+            let bundles = self
+                .pending
+                .entry(mask)
+                .or_insert_with(|| vec![Bundle::new(); self.rhs]);
+            for (bundle, array) in bundles.iter_mut().zip(arrays) {
+                if !array.is_empty() {
+                    add_to_bundle(self.point.arith(), bundle, &layout, array);
+                }
+            }
         }
         Ok(())
     }
 
     /// Distribute the demand over its sectors.
     fn distribute(&mut self, shared: &Shared<'_>) -> Result<(), SolverError> {
+        let mut lists: HashMap<u64, Vec<PlacedTerm>> = HashMap::new();
         for (index, demand) in self.demands.iter().enumerate() {
             for (integral, coefficient) in demand {
-                let Some(mask) = sector_mask(integral, shared.top)? else {
-                    return Err(SolverError::InvalidInput(
-                        "a demand integral has no line".into(),
-                    ));
-                };
+                let mask = sector_mask(integral, shared.top)?;
                 if shared.vanishes(mask)? {
                     self.dropped += 1;
                     if let Some(context) = &self.context {
@@ -872,20 +898,14 @@ impl<'a> Run<'a> {
                     }
                     continue;
                 }
-                place(
-                    self.point,
-                    &self.shape,
-                    self.pending
-                        .entry(mask)
-                        .or_insert_with(|| vec![Vec::new(); self.rhs]),
-                    mask,
+                lists.entry(mask).or_default().push((
                     index,
-                    integral,
+                    integral.clone(),
                     *coefficient % self.point.prime(),
-                )?;
+                ));
             }
         }
-        Ok(())
+        self.place_lists(lists)
     }
 
     fn has_failed(&self) -> bool {
@@ -898,7 +918,7 @@ impl<'a> Run<'a> {
     }
 
     /// The sectors of a level with their demands.
-    fn take_level(&mut self, shared: &Shared<'_>, lines: usize) -> Vec<(u64, Vec<Vec<Fe>>)> {
+    fn take_level(&mut self, shared: &Shared<'_>, lines: usize) -> Vec<(u64, Vec<Bundle>)> {
         if lines > self.start || self.has_failed() {
             return Vec::new();
         }
@@ -913,7 +933,7 @@ impl<'a> Run<'a> {
             .into_iter()
             .map(|mask| {
                 let mut demand = self.pending.remove(&mask).unwrap_or_default();
-                demand.resize(self.rhs, Vec::new());
+                demand.resize(self.rhs, Bundle::new());
                 (mask, demand)
             })
             .collect()
@@ -926,7 +946,7 @@ impl<'a> Run<'a> {
         mask: u64,
         lines: &[usize],
         fields: &TangentFields,
-        demand: &[Vec<Fe>],
+        bundles: &[Bundle],
         known: &mut HashMap<TableKey, Arc<SectorTables>>,
     ) -> Result<SectorPlan, SolverError> {
         let options = shared.options;
@@ -935,20 +955,8 @@ impl<'a> Run<'a> {
         // Demanded degree and powers.
         let mut rank = 0usize;
         let mut maxima = vec![0i16; shared.slots];
-        let layout = self.shape.layout(mask)?;
-        for array in demand {
-            for degree in 0..layout.degrees(array.len()) {
-                for (state, powers) in layout.states.iter().enumerate() {
-                    let piece = &array[layout.piece(degree, state)];
-                    if piece.iter().all(|&value| arith.is_zero(value)) {
-                        continue;
-                    }
-                    rank = rank.max(degree);
-                    for (&line, &power) in layout.dotted.iter().zip(powers) {
-                        maxima[line] = maxima[line].max(i16::from(power));
-                    }
-                }
-            }
+        for (layout, array) in bundles.iter().flatten() {
+            layout.measure(arith, array, &mut maxima, &mut rank);
         }
         // Null rows: the largest degree of their seeds. They enlarge the box
         // only when they are wanted in every sector.
@@ -968,6 +976,11 @@ impl<'a> Run<'a> {
                 .checked_sub(degree)
                 .map(|limit| limit.min(nulls.seed_degree)),
         };
+        let layout = self.shape.layout(mask, &dotted_lines(&maxima))?;
+        let demand = bundles
+            .iter()
+            .map(|bundle| unite(arith, bundle, &layout))
+            .collect::<Result<_, _>>()?;
         let dot_margin = options.rules.dot_margin(lines.len()) as i16;
         let dotted: Vec<(usize, usize)> = lines
             .iter()
@@ -983,26 +996,24 @@ impl<'a> Run<'a> {
             dotted: dotted.clone(),
             cut: options.cut.clone(),
             filtered: self.context.is_none(),
-            bounds: self.shape.bounds(),
         };
         let tables = match known.get(&key) {
             Some(tables) => tables.clone(),
             None => {
                 let bx = SectorBox::new(shared.slots, lines, &dotted, degree, None)?;
-                let tables = shared.cache.tables(
-                    key.clone(),
-                    self.point,
-                    fields,
-                    &bx,
-                    &self.shape,
-                    &|mask| shared.vanishes(mask),
-                )?;
+                let tables =
+                    shared
+                        .cache
+                        .tables(key.clone(), self.point, fields, &bx, &|mask| {
+                            shared.vanishes(mask)
+                        })?;
                 known.insert(key, tables.clone());
                 tables
             }
         };
         Ok(SectorPlan {
             layout,
+            demand,
             rank,
             maxima,
             seeds,
@@ -1019,12 +1030,11 @@ impl<'a> Run<'a> {
         shared: &Shared<'_>,
         tables: &Tables,
         plan: &SectorPlan,
-        demand: &[Vec<Fe>],
         first: bool,
     ) -> Result<(), SolverError> {
         let (point, rhs, base, checks) = (self.point, self.rhs, self.demands.len(), self.checks);
         let zero = point.arith().zero();
-        let mut sector = process(shared, self, tables, plan, demand)?;
+        let mut sector = process(shared, self, tables, plan)?;
         if first {
             sector.report.field_seconds = tables.field_seconds;
             sector.report.table_seconds = tables.table_seconds;
@@ -1043,23 +1053,16 @@ impl<'a> Run<'a> {
                 .expect("push shard")
         };
         for (index, integral, value) in &sector.extra {
-            let Some(child) = sector_mask(integral, shared.top)? else {
-                return Err(internal("a relation has an integral without lines"));
-            };
+            let child = sector_mask(integral, shared.top)?;
             if shared.vanishes(child)? {
                 continue;
             }
-            place(
-                point,
-                &self.shape,
-                shard(child)
-                    .entry(child)
-                    .or_insert_with(|| vec![Vec::new(); rhs]),
-                child,
-                *index,
-                integral,
-                *value,
-            )?;
+            let layout = self.shape.layout(child, &plan.dotted)?;
+            let mut array = Vec::new();
+            place(point, &self.shape, &layout, &mut array, integral, *value)?;
+            let mut map = shard(child);
+            let bundles = map.entry(child).or_insert_with(|| vec![Bundle::new(); rhs]);
+            add_to_bundle(point.arith(), &mut bundles[*index], &layout, array);
         }
         if let Some(fault) = shared.options.fault {
             put_fault(point, fault, &mut sector.reductions);
@@ -1095,12 +1098,8 @@ impl<'a> Run<'a> {
                     continue;
                 }
                 let mut map = shard(child);
-                let target = map.entry(child).or_insert_with(|| vec![Vec::new(); rhs]);
-                if target[index].is_empty() {
-                    target[index] = array;
-                } else {
-                    add_array(point.arith(), &mut target[index], &array);
-                }
+                let bundles = map.entry(child).or_insert_with(|| vec![Bundle::new(); rhs]);
+                add_to_bundle(point.arith(), &mut bundles[index], &layout, array);
             }
         }
         self.cpu
@@ -1129,16 +1128,14 @@ impl<'a> Run<'a> {
         let empty = Level::new(arith.zero(), self.checks, self.demands.len());
         let level = std::mem::replace(&mut self.level, empty);
         for shard in level.shards {
-            for (mask, arrays) in shard.into_inner().expect("push shard") {
+            for (mask, bundles) in shard.into_inner().expect("push shard") {
                 let target = self
                     .pending
                     .entry(mask)
-                    .or_insert_with(|| vec![Vec::new(); self.rhs]);
-                for (own, array) in target.iter_mut().zip(arrays) {
-                    if own.is_empty() {
-                        *own = array;
-                    } else {
-                        add_array(arith, own, &array);
+                    .or_insert_with(|| vec![Bundle::new(); self.rhs]);
+                for (own, bundle) in target.iter_mut().zip(bundles) {
+                    for (layout, array) in bundle {
+                        add_to_bundle(arith, own, &layout, array);
                     }
                 }
             }
@@ -1188,9 +1185,12 @@ impl<'a> Run<'a> {
     fn checkpoint(&self, shared: &Shared<'_>, dir: &Path, lines: usize) -> Result<(), SolverError> {
         let options = shared.options;
         let mut pending = Vec::new();
-        for (&mask, arrays) in &self.pending {
-            let layout = self.shape.layout(mask)?;
-            for (index, array) in arrays.iter().enumerate() {
+        for (&mask, bundles) in &self.pending {
+            for (index, (layout, array)) in bundles
+                .iter()
+                .enumerate()
+                .flat_map(|(index, bundle)| bundle.iter().map(move |entry| (index, entry)))
+            {
                 for (integral, value) in layout.list(&self.shape, self.point.arith(), array) {
                     pending.push((mask, index as u32, integral, value));
                 }
@@ -1362,22 +1362,32 @@ fn internal(what: &str) -> SolverError {
     SolverError::Certification(format!("internal: {what}"))
 }
 
-/// Add an integral to the pending arrays of its sector.
+/// A right-hand side, an integral and its coefficient.
+type PlacedTerm = (usize, Vec<i16>, u64);
+
+/// The lines with a power above one.
+fn dotted_lines(largest: &[i16]) -> Vec<(usize, usize)> {
+    largest
+        .iter()
+        .enumerate()
+        .filter(|&(_, &power)| power > 1)
+        .map(|(line, &power)| (line, power as usize))
+        .collect()
+}
+
+/// Add an integral to an array of its sector.
 fn place(
     point: &SweepPoint,
     shape: &SweepShape,
-    arrays: &mut [Vec<Fe>],
-    mask: u64,
-    index: usize,
+    layout: &Layout,
+    array: &mut Vec<Fe>,
     integral: &[i16],
     value: u64,
 ) -> Result<(), SolverError> {
     let arith = point.arith();
-    let layout = shape.layout(mask)?;
     let position = layout.place(shape, integral).ok_or_else(|| {
         SolverError::InvalidInput(format!("the integral {integral:?} is out of range"))
     })?;
-    let array = &mut arrays[index];
     if position >= array.len() {
         let degree: i32 = integral.iter().map(|&p| i32::from(-p.min(0))).sum();
         array.resize(layout.length(degree as usize), arith.zero());
@@ -1404,10 +1414,9 @@ fn put_fault(point: &SweepPoint, fault: SweepFault, reductions: &mut [FlatReduct
     }
 }
 
-/// The sector of an integral (bits of the lines with positive power); `None`
-/// for an integral without lines. A positive power outside the top lines is an
-/// error.
-fn sector_mask(integral: &[i16], top: u64) -> Result<Option<u64>, SolverError> {
+/// The sector of an integral (bits of the lines with positive power). A positive
+/// power outside the top lines is an error.
+fn sector_mask(integral: &[i16], top: u64) -> Result<u64, SolverError> {
     let mut mask = 0u64;
     for (slot, &power) in integral.iter().enumerate() {
         if power > 0 {
@@ -1419,7 +1428,7 @@ fn sector_mask(integral: &[i16], top: u64) -> Result<Option<u64>, SolverError> {
             "an integral has a positive power outside the top sector: {integral:?}"
         )));
     }
-    Ok((mask != 0).then_some(mask))
+    Ok(mask)
 }
 
 /// What one sector produced.
@@ -1440,13 +1449,13 @@ fn process(
     run: &Run<'_>,
     common: &Tables,
     plan: &SectorPlan,
-    demand: &[Vec<Fe>],
 ) -> Result<SectorOutput, SolverError> {
     let (options, cache, slots) = (shared.options, &shared.cache, shared.slots);
     let (point, shape, context) = (run.point, &run.shape, run.context.as_ref());
     let (mask, lines, fields) = (common.mask, &common.lines, &common.fields);
     let SectorPlan {
         layout,
+        demand,
         maxima,
         dotted,
         tables,
@@ -1545,19 +1554,19 @@ fn process(
                     *entry = arith.add_mul(*entry, arith.from_u64(value), weight);
                 }
             }
-            let mut here = vec![array.to_mut().clone()];
+            let mut here = array.to_mut().clone();
             for (integral, value) in sum {
                 if arith.is_zero(value) {
                     continue;
                 }
                 let value = arith.to_u64(value);
-                if sector_mask(&integral, u64::MAX)? == Some(mask) {
-                    place(point, shape, &mut here, mask, 0, &integral, value)?;
+                if sector_mask(&integral, u64::MAX)? == mask {
+                    place(point, shape, layout, &mut here, &integral, value)?;
                 } else {
                     extra.push((index, integral, value));
                 }
             }
-            *array = Cow::Owned(here.swap_remove(0));
+            *array = Cow::Owned(here);
         }
     }
     // Reductions, each certified.

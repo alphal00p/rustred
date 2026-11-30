@@ -68,6 +68,12 @@ impl PushPlan {
         zero: Option<IsZero<'_>>,
     ) -> Result<Self, SolverError> {
         let own = bx.lines().iter().fold(0u64, |mask, &line| mask | 1 << line);
+        let dotted: Vec<(usize, usize)> = bx
+            .dotted()
+            .iter()
+            .copied()
+            .zip(bx.maxima().iter().copied())
+            .collect();
         let mut children: Vec<Arc<Layout>> = Vec::new();
         let mut index: HashMap<u64, u32> = HashMap::new();
         let mut steps: Vec<Step> = Vec::new();
@@ -106,7 +112,7 @@ impl PushPlan {
                         let child = if vanishes {
                             NONE
                         } else {
-                            children.push(shape.layout(mask)?);
+                            children.push(shape.layout(mask, &dotted)?);
                             (children.len() - 1) as u32
                         };
                         index.insert(mask, child);

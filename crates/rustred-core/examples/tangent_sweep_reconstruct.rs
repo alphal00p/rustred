@@ -89,8 +89,7 @@ fn pairs(text: &str) -> Result<Pairs, String> {
         .collect()
 }
 
-fn parse() -> Result<Args, String> {
-    let mut argv = std::env::args().skip(1);
+fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     let mut args = Args {
         mode: argv.next().ok_or("a mode is required")?,
         prime: (1 << 61) - 1,
@@ -135,6 +134,18 @@ fn parse() -> Result<Args, String> {
             "--verify-points" => args.verify_points = int()?,
             other => return Err(format!("unknown option {other}")),
         }
+    }
+    if !matches!(args.mode.as_str(), "learn" | "value" | "probe" | "solve") {
+        return Err(format!("unknown mode {}", args.mode));
+    }
+    if args.workers == 0 {
+        return Err("--workers must be positive".into());
+    }
+    if matches!(args.mode.as_str(), "learn" | "value") && args.d.is_empty() {
+        return Err(format!("{} needs --d", args.mode));
+    }
+    if args.mode == "probe" && args.count == 0 {
+        return Err("probe needs --count".into());
     }
     Ok(args)
 }
@@ -351,6 +362,7 @@ impl Job {
                 ..NullRows::default()
             },
             again: self.again.clone(),
+            groups: Vec::new(),
             rules: Self::rules(
                 self.args
                     .relation_dot_margin
@@ -694,7 +706,7 @@ impl Job {
 }
 
 fn run() -> Result<(), String> {
-    let args = parse()?;
+    let args = parse(std::env::args().skip(1))?;
     let rows: Vec<Vec<i64>> =
         serde_json::from_str(&read(&args.momenta)?).map_err(|e| e.to_string())?;
     let slots = rows.len();
@@ -747,5 +759,25 @@ fn main() -> ExitCode {
             eprintln!("error: {error}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse;
+
+    #[test]
+    fn arguments_without_work_are_refused() {
+        let parsed = |text: &str| parse(text.split(' ').map(str::to_owned)).map(|_| ());
+        let refused = |text: &str, reason: &str| {
+            assert!(parsed(text).unwrap_err().contains(reason), "{text}");
+        };
+        assert_eq!(parsed("value --d 7"), Ok(()));
+        assert_eq!(parsed("probe --count 3 --workers 2"), Ok(()));
+        refused("probe --count 3 --workers 0", "--workers");
+        refused("value --prime 7", "--d");
+        refused("learn", "--d");
+        refused("probe --first 3", "--count");
+        refused("values --d 7", "values");
     }
 }

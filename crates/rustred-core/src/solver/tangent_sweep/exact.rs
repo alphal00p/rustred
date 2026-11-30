@@ -29,11 +29,12 @@ use super::basis::{Expressed, TerminalBasis};
 use super::boxes::{BoxRules, MAX_POWER, SectorBox};
 use super::cache::{SweepCache, SweepCacheOptions, write_atomic};
 use super::certificate::CertificateOptions;
+use super::groups::dot_groups;
 use super::point::SweepPoint;
 use super::points::{PointStore, ProbeRecord, read_points};
-use super::sweep::{Demand, NullRows, SweepOptions, sectors, sweep};
+use super::sweep::{Demand, NullRows, SweepOptions, Terminals, sectors};
 use super::threads::with_threads;
-use super::value::{RelationOptions, SweepFunction, relations, value};
+use super::value::{RelationOptions, SweepFunction, group_relations, one, sweep_in_groups, value};
 
 /// Version of the plans.
 pub const EXACT_PLAN_VERSION: u32 = 1;
@@ -153,20 +154,15 @@ impl ExactRequest {
         }
     }
 
-    /// The largest powers above one, per line.
-    fn dots(&self) -> Result<Vec<(usize, usize)>, SolverError> {
-        let mut largest = vec![1i16; self.family.denominator_count()];
-        for powers in self.merged()?.iter().flat_map(|sum| sum.keys()) {
-            for (entry, &power) in largest.iter_mut().zip(powers) {
-                *entry = (*entry).max(power);
-            }
-        }
-        Ok(largest
-            .into_iter()
-            .enumerate()
-            .filter(|&(_, power)| power > 1)
-            .map(|(line, power)| (line, power as usize))
-            .collect())
+    /// The dotted lines of the groups in which the sums are swept.
+    fn groups(&self) -> Result<Vec<Vec<(usize, usize)>>, SolverError> {
+        let merged = self.merged()?;
+        Ok(
+            dot_groups(merged.iter().flat_map(|sum| sum.keys()).map(Vec::as_slice))?
+                .into_iter()
+                .map(|group| group.dots)
+                .collect(),
+        )
     }
 }
 
@@ -476,10 +472,12 @@ fn relation_options(
     options: &ExactOptions,
     nulls: &NullRows,
     again: &[Vec<i16>],
+    groups: &[Vec<(usize, usize)>],
 ) -> RelationOptions {
     RelationOptions {
         nulls: nulls.clone(),
         again: again.to_vec(),
+        groups: groups.to_vec(),
         rules: request.relation_rules.clone(),
         certificate: options.certificate,
     }
@@ -557,7 +555,13 @@ fn plan_in(
         cache: Some(cache.clone()),
         ..sweep_options(request, options, true)
     };
-    let main = sweep(&request.family, &point, &demands, &learn)?;
+    let groups = request.groups()?;
+    let main = one(sweep_in_groups(
+        &request.family,
+        std::slice::from_ref(&point),
+        &[demands],
+        &learn,
+    )?)?;
     let raw: BTreeSet<&Vec<i16>> = main.terminals.iter().flat_map(|sum| sum.keys()).collect();
     let lines = |terminal: &[i16]| terminal.iter().filter(|&&power| power > 0).count();
     let most = raw
@@ -573,7 +577,6 @@ fn plan_in(
     let mut nulls = NullRows {
         count: 16,
         everywhere: true,
-        dots: request.dots()?,
         ..NullRows::default()
     };
     let wanted = match &request.terminals {
@@ -600,12 +603,16 @@ fn plan_in(
             );
         }
         let list: Vec<Vec<i16>> = again.iter().cloned().collect();
-        let (found, _) = relations(
+        let by_group = one(group_relations(
             &request.family,
-            &point,
+            std::slice::from_ref(&point),
             &learn,
-            &relation_options(request, options, &nulls, &list),
-        )?;
+            &relation_options(request, options, &nulls, &list, &groups),
+        )?)?;
+        let found: Vec<Terminals> = by_group
+            .iter()
+            .flat_map(|group| group.relations.iter().cloned())
+            .collect();
         let basis = match &wanted {
             None => TerminalBasis::choose(point.prime(), &main.terminals, &found)?,
             Some(terminals) => TerminalBasis::new(terminals.clone())?,
@@ -623,30 +630,26 @@ fn plan_in(
             .filter(|terminal| outside.contains(&support(terminal)) && !again.contains(**terminal))
             .map(|terminal| (*terminal).clone())
             .collect();
-        let expressed = basis.express(point.prime(), &main.terminals, &found);
-        match expressed {
-            // Enough surplus relations: the rank has been reached.
-            Ok(expressed) if more.is_empty() && expressed.checks >= NULL_SURPLUS => {
-                // Only the terminals with a reduction of their own are needed.
-                let useful: Vec<Vec<i16>> = list
-                    .iter()
-                    .zip(&found)
-                    .filter(|(_, relation)| !relation.is_empty())
-                    .map(|(terminal, _)| terminal.clone())
-                    .collect();
-                break ((basis, useful), expressed);
-            }
-            Ok(_) | Err(_) if !more.is_empty() || nulls.count < MAX_NULLS => {
-                if more.is_empty() {
-                    nulls.count *= 2;
-                } else {
-                    again.extend(more);
-                }
-            }
-            // No more null rows: a small family has no relations at all.
-            Ok(expressed) => break ((basis, list), expressed),
-            Err(error) => return Err(error),
+        if !more.is_empty() {
+            again.extend(more);
+            continue;
         }
+        if by_group
+            .iter()
+            .any(|group| group.surplus(point.prime()) < NULL_SURPLUS)
+        {
+            nulls.count *= 2;
+            continue;
+        }
+        let expressed = basis.express(point.prime(), &main.terminals, &found)?;
+        // Only the terminals with a reduction of their own are needed.
+        let useful: Vec<Vec<i16>> = by_group
+            .iter()
+            .flat_map(|group| group.again.iter().zip(&group.relations))
+            .filter(|(_, relation)| !relation.is_empty())
+            .map(|(terminal, _)| terminal.clone())
+            .collect();
+        break ((basis, useful), expressed);
     };
     let (basis, again) = basis;
     let mut plan = ExactPlan {
@@ -684,7 +687,7 @@ fn plan_in(
         &demands,
         &basis,
         &learn,
-        &relation_options(request, options, &plan.nulls, &plan.again),
+        &relation_options(request, options, &plan.nulls, &plan.again, &groups),
     )?;
     if check.expressed.relations > plan.relations {
         return Err(SolverError::Certification(format!(
@@ -699,10 +702,9 @@ fn plan_in(
     Ok(plan)
 }
 
-/// Relations that must vanish after the elimination before the null rows are
-/// taken to have found all of them, and the largest number of null rows.
+/// Null rows without a new relation before the null rows are taken to have found
+/// all relations of a group.
 const NULL_SURPLUS: usize = 6;
-const MAX_NULLS: usize = 128;
 
 fn support(terminal: &[i16]) -> Vec<bool> {
     terminal.iter().map(|&power| power > 0).collect()
@@ -740,7 +742,13 @@ fn function(
         plan.sums,
         TerminalBasis::new(plan.terminals.clone())?,
         sweep_options(request, options, false),
-        relation_options(request, options, &plan.nulls, &plan.again),
+        relation_options(
+            request,
+            options,
+            &plan.nulls,
+            &plan.again,
+            &request.groups()?,
+        ),
         cache_options(directory),
     )?
     .with_hook(Arc::new(move |_, _, value, _| {
@@ -1137,7 +1145,7 @@ pub fn estimate_exact(request: &ExactRequest) -> Result<ExactEstimate, SolverErr
         rank = rank.max(degree as usize);
         dots = dots.max(here as usize);
     }
-    let dotted = request.dots()?;
+    let groups = request.groups()?;
     let top = request.top.len();
     // The degree that arrives in the sectors with a number of lines: a pinched
     // line lowers it as soon as the boxes above have no margin.
@@ -1150,14 +1158,17 @@ pub fn estimate_exact(request: &ExactRequest) -> Result<ExactEstimate, SolverErr
     let mut seconds = 0.0;
     for mask in sectors(&options, &cache)? {
         let lines: Vec<usize> = (0..slots).filter(|slot| mask >> slot & 1 == 1).collect();
-        let own: Vec<(usize, usize)> = dotted
-            .iter()
-            .copied()
-            .filter(|(line, _)| lines.contains(line))
-            .collect();
         let degree = (arrives[lines.len()] + request.rules.rank_margin(lines.len())).min(MAX_POWER);
-        let bx = SectorBox::new(slots, &lines, &own, degree, None)?;
-        let columns = bx.state_count() as f64 * monomials(slots - lines.len(), degree);
+        let mut columns = 0.0;
+        for dots in &groups {
+            let own: Vec<(usize, usize)> = dots
+                .iter()
+                .copied()
+                .filter(|(line, _)| lines.contains(line))
+                .collect();
+            let bx = SectorBox::new(slots, &lines, &own, degree, None)?;
+            columns += bx.state_count() as f64 * monomials(slots - lines.len(), degree);
+        }
         // Microseconds per integral, at 14 .. 6 lines.
         let cost = match lines.len() {
             13.. => 130.0,
