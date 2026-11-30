@@ -104,6 +104,12 @@ sides that are zero, random relations of every sector; `SweepResult::eliminate`
 eliminates the dependent terminals with them. The example
 `tangent_sweep_point` runs one value.
 
+When the certificate is on, the sweep also makes a *telescoped* check: the sum of
+the divergences of all sectors must equal the demands minus the terminals minus
+the dropped integrals, at the certificate's points. It sees a push that is lost,
+doubled or wrong, which the certificate of a single sector cannot
+(`SweepResult::telescoped`; a mismatch is an error).
+
 ## Checks
 
 - Every field is applied to every line of the sector and refused when it is not
