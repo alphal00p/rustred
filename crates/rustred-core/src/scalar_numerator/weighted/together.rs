@@ -24,10 +24,11 @@
 //! coefficients), so the conversion of an equal expression is the same, and it
 //! is written back exactly as `together` writes it.
 //!
-//! Small weights, anything outside the admitted grammar (exponents that are
-//! not integers, numbers that are not exact rationals or complex rationals,
-//! built-in symbols and functions) and any conversion error keep Symbolica's
-//! own `together`.
+//! Small weights, weights with few polynomial variables (there Symbolica's
+//! conversion is not slower than the expansion and grouping), anything
+//! outside the admitted grammar (exponents that are not integers, numbers that
+//! are not exact rationals or complex rationals, built-in symbols and
+//! functions) and any conversion error keep Symbolica's own `together`.
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
@@ -41,14 +42,25 @@ use symbolica::prelude::{CoefficientView, PolyVariable, Q, Rational, Z};
 /// kept as it is.
 const MIN_BYTES: usize = 4096;
 
+/// Below this many polynomial variables `together` is kept as well. Its cost
+/// grows with the variables (each new one is unified with the accumulated
+/// value), while the grouped conversion pays for the expansion of the weight.
+/// Measured on the weights of a two-loop electroweak boson call (15 to 23
+/// variables: together 14.0 s, grouped 19.4 s over 1,474 weights) and of a
+/// fermion call (64 to 127 variables: 0.30 s vs 0.47 s; 256 and more:
+/// 555 s vs 101 s).
+const MIN_VARIABLES: usize = 128;
+
 pub(super) fn together(weight: &Atom) -> Atom {
     if weight.as_view().get_byte_size() < MIN_BYTES {
         return weight.together();
     }
-    grouped(weight).unwrap_or_else(|| weight.together())
+    grouped(weight, MIN_VARIABLES).unwrap_or_else(|| weight.together())
 }
 
-fn grouped(weight: &Atom) -> Option<Atom> {
+/// `None` (keep `together`) below `min_variables` polynomial variables or
+/// outside the admitted grammar.
+fn grouped(weight: &Atom, min_variables: usize) -> Option<Atom> {
     // The field is chosen on the received weight, as `together` chooses it.
     let complex = weight.as_view().has_complex_coefficients();
     let mut walk = VariableWalk {
@@ -58,6 +70,9 @@ fn grouped(weight: &Atom) -> Option<Atom> {
         inverted: HashSet::new(),
     };
     walk.visit(weight.as_view())?;
+    if walk.variables.len() < min_variables {
+        return None;
+    }
     let variables = Arc::new(walk.variables);
     let expanded = weight.expand();
     let terms = match expanded.as_view() {
@@ -277,7 +292,7 @@ mod tests {
                 let weight = parse!(&text);
                 assert!(weight.as_view().get_byte_size() >= MIN_BYTES, "{round}");
                 let expected = weight.together();
-                let actual = grouped(&weight).expect("admitted");
+                let actual = grouped(&weight, 0).expect("admitted");
                 assert_eq!(actual, expected, "complex {complex} round {round}");
                 assert_eq!(together(&weight), expected);
             }
@@ -306,7 +321,7 @@ mod tests {
             .try_to_factorized_rational_polynomial::<_, _, u32>(&field, &field, None)
             .unwrap();
         assert!(symbolica.get_variables().contains(&imaginary));
-        assert_eq!(grouped(&weight).expect("admitted"), weight.together());
+        assert_eq!(grouped(&weight, 0).expect("admitted"), weight.together());
     }
 
     #[test]
@@ -318,7 +333,7 @@ mod tests {
             .join("+");
         let zero = parse!(&zero);
         assert!(zero.as_view().get_byte_size() >= MIN_BYTES);
-        assert_eq!(grouped(&zero).unwrap(), zero.together());
+        assert_eq!(grouped(&zero, 0).unwrap(), zero.together());
         assert!(zero.together().is_zero());
         // (d^2-4)/(d-2) = d+2, plus a remainder over (d-2)^2
         let polynomial = (0..60)
@@ -326,7 +341,7 @@ mod tests {
             .collect::<Vec<_>>()
             .join("+");
         let polynomial = parse!(&polynomial);
-        assert_eq!(grouped(&polynomial).unwrap(), polynomial.together());
+        assert_eq!(grouped(&polynomial, 0).unwrap(), polynomial.together());
     }
 
     #[test]
@@ -338,7 +353,7 @@ mod tests {
             "1.5*f(x)",
         ] {
             let weight = parse!(text);
-            assert!(grouped(&weight).is_none(), "{text}");
+            assert!(grouped(&weight, 0).is_none(), "{text}");
         }
     }
 }
