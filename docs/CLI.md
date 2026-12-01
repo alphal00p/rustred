@@ -426,7 +426,14 @@ Modes (`--mode`):
   `points --prime-index I --first N --count M --points-file FILE` per job (a range
   of points of one prime, appended to the file; an interrupted range goes on), and
   `finish --points FILE ...` (merge and reconstruct). `finish` says which points
-  it needs next: first those of prime 0, then those of the next primes;
+  it needs next: first those of prime 0, then those of the next prime, one prime
+  at a time. `points` and `finish` use the plan of the work directory as it is: a
+  plan of version 1 made before all relations among the terminals were found
+  (fewer than 32 null rows per sector; its terminals can be dependent) is refused
+  there with "plan again", and `plan` or `exact` makes another one in its place.
+  Plans of version 2 are written; those of version 1 are read. Structures of
+  format 1 and 2 are read; format 2 is written (see
+  [tangent_sweep.md](tangent_sweep.md));
 - `estimate`: the rough cost, without any sweep. It was fitted to requests of three
   to five loops between 12 and 2,300 processor seconds, which it meets within a
   factor of 2.5 in both directions on the host of the measurement.
@@ -488,7 +495,8 @@ finished reduction is also written to `result.json` next to the spec.
 ```bash
 rustred tangent-sweep-data seal --input basis.json --output DATA/<family>/basis.json
 rustred tangent-sweep-data masters --library LIBRARY --basis DATA/<family>/basis.json \
-        --output DATA/<family>/masters.json [--rows DIRECTORY] [--workers N]
+        --output DATA/<family>/masters.json [--rows DIRECTORY] [--workers N] \
+        [--memory-gb N] [--trust-identity yes]
 rustred tangent-sweep-data add-result --data DATA --result package/result.json
 rustred tangent-sweep-data index --data DATA --library LIBRARY      # or --identity TEXT
 rustred tangent-sweep-data verify --data DATA [--library LIBRARY]
@@ -501,7 +509,11 @@ tables by the terminal step of the sweep (`PLibrary::sweep_terminals`, every
 terminal on its own, `--workers` at a time; with `--rows` the rows are kept in
 that directory as they are known, so a stopped run goes on and the rows a sweep
 kept in the same directory are not computed again; the file of the rows names
-the library and presentation); `add-result` files a finished result
+the library and presentation; `--memory-gb` is the memory the terminals that run
+side by side may expect to need together, four fifths of what the host leaves by
+default; a package without a content digest, `p-content.json`, has only its
+identity to tell its tables from others, and `--rows` is refused for it unless
+`--trust-identity yes` says that its identity changes with its tables); `add-result` files a finished result
 under `<family>/results/<first 16 digits of its digest>.json` when its terminals
 are those of a basis, or else, written exactly through the relations of the
 basis with the fewest terminals that has or drops every terminal of the result

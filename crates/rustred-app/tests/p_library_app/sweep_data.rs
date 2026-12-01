@@ -501,7 +501,11 @@ fn a_result_is_written_onto_a_basis_that_drops_its_terminals() {
         assert!(difference.is_zero(), "{}", new.label);
         for (index, coefficient) in new.coefficients.iter().enumerate().skip(1) {
             let difference = context
-                .try_sub(&value(coefficient), &value(&old.coefficients[index]), limits)
+                .try_sub(
+                    &value(coefficient),
+                    &value(&old.coefficients[index]),
+                    limits,
+                )
                 .unwrap();
             assert!(difference.is_zero(), "{} {index}", new.label);
         }
@@ -670,6 +674,45 @@ fn the_cache_keeps_structures_and_plans() {
     assert_eq!(terms(&other), terms(&made.inline));
     let again = library().sweep_reduce(&request).unwrap();
     assert_eq!(terms(&again), terms(&first));
+    // The directories of earlier layouts (of other versions in the name, or of another
+    // format) are read and not written: the structures moved there are replayed, and
+    // nothing is learned again.
+    let name = layout.family.file_name().unwrap().to_owned();
+    let earlier = cache.join("v4.1.1.1").join(&name);
+    std::fs::create_dir_all(earlier.parent().unwrap()).unwrap();
+    std::fs::rename(&layout.family, &earlier).unwrap();
+    // (This library has no content digest, so the terminal step kept no rows: a file
+    // of rows of the earlier layout is planted.)
+    let rows_file = "masters-0123456789abcdef.jsonl";
+    let rows_text = "rows of an earlier layout\n";
+    std::fs::create_dir_all(earlier.join("masters")).unwrap();
+    std::fs::write(earlier.join("masters").join(rows_file), rows_text).unwrap();
+    let other_format = cache.join("f1").join(&name).join("structures");
+    std::fs::create_dir_all(&other_format).unwrap();
+    let moved = PSweepCacheLayout::new(
+        &cache,
+        &SweepSlots::of(library().presentation(made.presentation)),
+    )
+    .unwrap();
+    assert_eq!(moved.older, vec![earlier.join("structures"), other_format]);
+    let read = library().sweep_reduce(&request).unwrap();
+    assert_eq!(terms(&read), terms(&first));
+    let count = |dir: &Path| std::fs::read_dir(dir).map_or(0, |dir| dir.count());
+    assert_eq!(count(&moved.structures), 0);
+    // The rows of the terminal step and the plan and points of the request were
+    // taken over from the earlier layout, not made again; it is left as it was.
+    let copied = std::fs::read_to_string(moved.masters.join(rows_file)).unwrap();
+    assert_eq!(copied, rows_text);
+    assert_eq!(count(&moved.masters), count(&earlier.join("masters")));
+    let earlier_request = earlier.join("requests").join(&digest[..16]);
+    let plan = |dir: &Path| std::fs::read(dir.join("plan.json")).unwrap();
+    assert_eq!(plan(&moved.request(&digest, false)), plan(&earlier_request));
+    let points = |dir: &Path| count(&dir.join("points"));
+    assert!(points(&earlier_request) > 0);
+    assert_eq!(
+        points(&moved.request(&digest, false)),
+        points(&earlier_request)
+    );
 }
 
 #[test]

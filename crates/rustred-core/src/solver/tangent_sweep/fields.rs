@@ -498,6 +498,27 @@ impl TangentFields {
         self
     }
 
+    /// A number of the content of every kept field, in their order: of the degree
+    /// and the places of its nonzero coefficients, which do not depend on the prime
+    /// (but for the accident of a coefficient that the prime divides).
+    pub fn content_ids(&self) -> Vec<u64> {
+        self.components
+            .iter()
+            .map(|vector| {
+                let mut columns: Vec<u32> = vector.iter().map(|&(column, _)| column).collect();
+                columns.sort_unstable();
+                let mut hasher = blake3::Hasher::new();
+                hasher.update(&(self.degree as u32).to_le_bytes());
+                for column in columns {
+                    hasher.update(&column.to_le_bytes());
+                }
+                let mut id = [0u8; 8];
+                id.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+                u64::from_le_bytes(id)
+            })
+            .collect()
+    }
+
     /// Component monomials of the kept fields, in their order.
     pub fn component_sizes(&self) -> Vec<usize> {
         self.actions

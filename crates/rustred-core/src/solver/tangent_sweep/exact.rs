@@ -9,7 +9,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -42,8 +42,13 @@ use super::value::{
     sweep_in_groups, value, with_nulls,
 };
 
-/// Version of the plans.
-pub const EXACT_PLAN_VERSION: u32 = 1;
+/// Version of the plans that are made; those of version 1 are read as well when they
+/// were made with all relations among the terminals ([`COMPLETE_ROWS`]).
+pub const EXACT_PLAN_VERSION: u32 = 2;
+
+/// Plans of version 1 whose null rows have fewer relations per sector can have
+/// dependent terminals.
+const COMPLETE_ROWS: usize = 32;
 
 /// One right-hand side: integrals with coefficients in the family's context.
 pub type ExactSum = Vec<(IntegralKey, Coefficient)>;
@@ -208,6 +213,9 @@ pub struct ExactOptions {
     /// the prime and are large: a caller that keeps the directory may put them
     /// where it removes them).
     pub fields: Option<PathBuf>,
+    /// Further directories from which structures are read
+    /// ([`SweepCacheOptions::more_structures`]).
+    pub more_structures: Vec<PathBuf>,
     pub max_primes: usize,
     pub seed: u64,
 }
@@ -221,6 +229,7 @@ impl Default for ExactOptions {
             directory: None,
             structures: None,
             fields: None,
+            more_structures: Vec::new(),
             max_primes: 16,
             seed: 7,
         }
@@ -246,6 +255,9 @@ pub struct ExactReport {
     /// Values, computed or read, whose sweeps were certified: all of them when it
     /// is [`Self::values`]. The files of points carry the mark.
     pub certified: usize,
+    /// As [`PointReport::larger_boxes`], for the values computed by this call.
+    #[serde(default)]
+    pub larger_boxes: usize,
     /// Sector seconds of the values computed by this call.
     pub core_seconds: f64,
     pub wall_seconds: f64,
@@ -287,6 +299,9 @@ pub struct ExactPlan {
     /// ([`SweepOptions::box_dots`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     box_dots: Vec<(usize, usize)>,
+    /// Points of the certificate of the plan's own sweeps.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    certificate_points: usize,
     terminals: Vec<Vec<i16>>,
     /// Terminals that the relation sweep reduces again.
     again: Vec<Vec<i16>>,
@@ -302,26 +317,82 @@ pub struct ExactPlan {
     keys: Vec<IntegralKey>,
 }
 
+/// The digest of a plan, with the fields that a later version adds: of all but the
+/// digest and the seconds, with the names in order.
+fn digest_of(plan: &serde_json::Value) -> String {
+    fn write(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::Object(map) => {
+                let sorted: BTreeMap<&String, &serde_json::Value> = map.iter().collect();
+                out.push('{');
+                for (name, value) in sorted {
+                    out.push_str(&serde_json::Value::from(name.as_str()).to_string());
+                    out.push(':');
+                    write(value, out);
+                    out.push(',');
+                }
+                out.push('}');
+            }
+            serde_json::Value::Array(list) => {
+                out.push('[');
+                for value in list {
+                    write(value, out);
+                    out.push(',');
+                }
+                out.push(']');
+            }
+            value => out.push_str(&value.to_string()),
+        }
+    }
+    let mut plan = plan.clone();
+    if let Some(map) = plan.as_object_mut() {
+        map.remove("digest");
+        map.remove("seconds");
+    }
+    let mut text = String::new();
+    write(&plan, &mut text);
+    blake3::hash(text.as_bytes()).to_hex().to_string()
+}
+
 fn is_zero(number: &usize) -> bool {
     *number == 0
 }
 
 impl ExactPlan {
-    /// The plan of a directory, if there is one.
+    /// The plan of a directory, if there is one. A plan of version 1 whose terminals
+    /// can be dependent is an error; [`plan_exact`] makes another one in its place.
     pub fn read(directory: &Path) -> Result<Option<Self>, SolverError> {
+        let plan = Self::read_any(directory)?;
+        if plan.as_ref().is_some_and(Self::is_outdated) {
+            return Err(input(format!(
+                "{}: an earlier version made this plan, and its terminals can be dependent: plan again",
+                directory.join(PLAN_FILE).display()
+            )));
+        }
+        Ok(plan)
+    }
+
+    fn is_outdated(&self) -> bool {
+        self.version == 1 && self.nulls.rows < COMPLETE_ROWS
+    }
+
+    fn read_any(directory: &Path) -> Result<Option<Self>, SolverError> {
         let path = directory.join(PLAN_FILE);
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(input(format!("{}: {error}", path.display()))),
         };
-        let mut plan: Self = serde_json::from_slice(&bytes)
-            .map_err(|error| input(format!("{}: {error}", path.display())))?;
-        if plan.version != EXACT_PLAN_VERSION || plan.digest != plan.own_digest()? {
-            return Err(input(format!(
-                "{}: a plan of another version, or a changed one",
-                path.display()
-            )));
+        let bad = |error: &dyn std::fmt::Display| input(format!("{}: {error}", path.display()));
+        let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| bad(&e))?;
+        let mut plan: Self = serde_json::from_value(raw.clone()).map_err(|e| bad(&e))?;
+        let digest = match plan.version {
+            1 => plan.digest_1()?,
+            EXACT_PLAN_VERSION => digest_of(&raw),
+            version => return Err(bad(&format!("a plan of version {version}"))),
+        };
+        if plan.digest != digest {
+            return Err(bad(&"a changed plan"));
         }
         plan.keys = plan
             .terminals
@@ -351,6 +422,13 @@ impl ExactPlan {
     }
 
     fn own_digest(&self) -> Result<String, SolverError> {
+        serde_json::to_value(self)
+            .map(|value| digest_of(&value))
+            .map_err(|error| input(error.to_string()))
+    }
+
+    /// The digest of a plan of version 1: of its serialisation.
+    fn digest_1(&self) -> Result<String, SolverError> {
         let bare = Self {
             digest: String::new(),
             seconds: 0.0,
@@ -418,6 +496,11 @@ pub struct PointReport {
     pub certified: usize,
     /// Points that are poles or that a replay refused.
     pub failed: usize,
+    /// Sectors of a value that replayed a stored box whose learn started from a
+    /// larger rank than the plan's demand needs (values do not learn; a plan learns
+    /// the smaller box).
+    #[serde(default)]
+    pub larger_boxes: usize,
     pub core_seconds: f64,
     pub wall_seconds: f64,
 }
@@ -529,6 +612,7 @@ fn cache_options(directory: &Path, options: &ExactOptions) -> SweepCacheOptions 
                 .clone()
                 .unwrap_or_else(|| directory.join("structures")),
         ),
+        more_structures: options.more_structures.clone(),
         fields: Some(
             options
                 .fields
@@ -614,9 +698,19 @@ fn plan_in(
     options: &ExactOptions,
     directory: &Path,
 ) -> Result<ExactPlan, SolverError> {
-    if let Some(plan) = ExactPlan::read(directory)? {
-        plan.check(request)?;
-        return Ok(plan);
+    if let Some(plan) = ExactPlan::read_any(directory)? {
+        if !plan.is_outdated() {
+            plan.check(request)?;
+            return Ok(plan);
+        }
+        // The values of a plan that is made again are of other terminals: its point
+        // files are set aside, where they are not read.
+        let points = directory.join("points");
+        if points.is_dir() {
+            let aside = directory.join(format!("points-outdated-{}", plan.digest()));
+            std::fs::rename(&points, &aside)
+                .map_err(|error| input(format!("{}: {error}", points.display())))?;
+        }
     }
     let started = Instant::now();
     let variable = request.variable()?;
@@ -840,6 +934,7 @@ fn plan_in(
         main_nulls,
         raised_nulls: set_nulls,
         box_dots: learn.box_dots.clone(),
+        certificate_points: options.certificate.map_or(0, |own| own.points),
         terminals: basis.terminals().to_vec(),
         again: useful,
         nulls,
@@ -1209,6 +1304,9 @@ fn function(
             value.sweep.processor_seconds + value.relations.processor_seconds,
             certified && value.sweep.telescoped,
         );
+        let sectors = value.sweep.sectors.iter().chain(&value.relations.sectors);
+        let larger = sectors.filter(|sector| sector.larger).count();
+        tally.larger.fetch_max(larger, Ordering::Relaxed);
     })))
 }
 
@@ -1220,6 +1318,9 @@ struct Tally {
     milliseconds: AtomicU64,
     /// The points of the certified values.
     points: CertifiedPoints,
+    /// Sectors of a value that replayed a box learned for a larger demand (the
+    /// largest number over the values).
+    larger: AtomicUsize,
 }
 
 impl Tally {
@@ -1359,6 +1460,7 @@ fn reduction(
             relations: plan.relations,
             raw_terminals: plan.raw_terminals,
             certified: known.1 + tally.certified.load(Ordering::Relaxed) as usize,
+            larger_boxes: tally.larger.load(Ordering::Relaxed),
             core_seconds: tally.seconds(),
             wall_seconds: started.elapsed().as_secs_f64(),
         },
@@ -1452,6 +1554,7 @@ pub fn compute_points(
             .map_err(|error| input(format!("{}: {error}", file.display())))?;
     }
     report.certified = store.certified(prime, &points);
+    report.larger_boxes = tally.larger.load(Ordering::Relaxed);
     report.core_seconds = tally.seconds();
     report.wall_seconds = started.elapsed().as_secs_f64();
     Ok(report)

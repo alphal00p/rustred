@@ -16,6 +16,7 @@ use rustred::propagator::sweep::{
     SweepReportFile,
 };
 use rustred::reduction::{OrderedSchedulerOptions, OrderedWeightArithmetic, ReductionLimits};
+use rustred::solver::tangent_sweep::PointRange;
 use rustred_app::{TangentSweepMode, tangent_sweep};
 
 type Sum = Vec<(IntegralKey, Coefficient)>;
@@ -437,6 +438,119 @@ fn packages_go_through_the_command_and_back() {
             .is_some()
     );
     std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// A finished package that an earlier version made (the two-loop kite: spec, demand,
+/// result, plan, structures): its structures are read and stay as they are, and the
+/// result is the same. A plan whose terminals can be dependent is made again, any other
+/// one is read, and then nothing is learned. A format that a release has written must
+/// be read by every later one.
+fn golden_package(name: &str, text: &str, planned_again: bool) {
+    let files: std::collections::BTreeMap<String, String> = serde_json::from_str(text).unwrap();
+    let dir = std::env::temp_dir().join(format!("sweep-golden-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (path, hex) in &files {
+        let bytes: Vec<u8> = (0..hex.len() / 2)
+            .map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap())
+            .collect();
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+    let list = || -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        std::fs::read_dir(dir.join("work/structures"))
+            .unwrap()
+            .map(|entry| {
+                let path = entry.unwrap().path();
+                let bytes = std::fs::read(&path).unwrap();
+                (path, bytes)
+            })
+            .collect()
+    };
+    let (structures, plan) = (list(), std::fs::read(dir.join("work/plan.json")).unwrap());
+    let expected: SweepReportFile =
+        serde_json::from_slice(&std::fs::read(dir.join(RESULT_FILE)).unwrap()).unwrap();
+    if planned_again {
+        // Where a plan is used as it is, in points and finish, one whose terminals can
+        // be dependent is refused (before anything is computed or written).
+        let file = dir.join("points-refused.jsonl");
+        let range = PointRange {
+            prime_index: 0,
+            first: 0,
+            count: 1,
+        };
+        let modes = [
+            TangentSweepMode::Points {
+                range,
+                file: file.clone(),
+            },
+            TangentSweepMode::Finish {
+                files: vec![file.clone()],
+            },
+        ];
+        for mode in &modes {
+            let refused = tangent_sweep(&dir.join(SPEC_FILE), mode).err();
+            let refused = refused.expect("an outdated plan is refused").to_string();
+            assert!(refused.contains("plan again"), "{refused}");
+        }
+        assert!(!file.exists());
+        assert_eq!(std::fs::read(dir.join("work/plan.json")).unwrap(), plan);
+        // Points of the outdated plan in the work directory are set aside when the
+        // plan is made again (they are of other terminals).
+        std::fs::create_dir_all(dir.join("work/points")).unwrap();
+        std::fs::write(
+            dir.join("work/points/exact.points"),
+            "of the outdated plan\n",
+        )
+        .unwrap();
+    }
+    let outcome = tangent_sweep(&dir.join(SPEC_FILE), &TangentSweepMode::Exact).unwrap();
+    let report = outcome.report;
+    assert_eq!(report.status, "ok", "{:?}", report.message);
+    assert_eq!(report.plan != expected.plan, planned_again);
+    if planned_again {
+        let aside = dir.join("work").join(format!(
+            "points-outdated-{}",
+            expected.plan.as_deref().unwrap()
+        ));
+        assert!(aside.join("exact.points").is_file());
+    }
+    assert_eq!(report.terminals, expected.terminals);
+    let sums = |report: &SweepReportFile| {
+        let sums = report.sums.iter();
+        sums.map(|sum| (sum.label.clone(), sum.coefficients.clone()))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(sums(&report), sums(&expected));
+    let now = list();
+    for (path, bytes) in &structures {
+        assert!(now.get(path) == Some(bytes), "{}", path.display());
+    }
+    // The sectors of the demands were read: nothing of their class is new.
+    let of_demands = |path: &&PathBuf| {
+        let name = path.file_name().unwrap().to_str().unwrap();
+        name.starts_with("sector-")
+    };
+    assert_eq!(
+        now.keys().filter(of_demands).count(),
+        structures.keys().filter(of_demands).count()
+    );
+    assert!(planned_again || now.len() == structures.len());
+    assert_eq!(
+        std::fs::read(dir.join("work/plan.json")).unwrap() != plan,
+        planned_again
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn packages_of_format_1_are_read() {
+    golden_package("v1", include_str!("fixtures/sweep_v1.json"), true);
+}
+
+#[test]
+fn packages_of_format_2_are_read() {
+    golden_package("v2", include_str!("fixtures/sweep_v2.json"), false);
 }
 
 /// The step from terminals to masters: equal to a request per key, and kept in

@@ -16,6 +16,7 @@ use super::cache::{SweepCache, SweepCacheOptions, SweepCacheStatistics};
 use super::certificate::CertificateOptions;
 use super::groups::{DotGroup, add_results, dot_groups, split};
 use super::point::SweepPoint;
+use super::structure::REFUSED;
 use super::sweep::{
     Demand, FIELD_DEGREES, NullRows, SweepOptions, SweepResult, Terminals, sectors, sweep_points,
 };
@@ -649,9 +650,7 @@ impl PrimeBlackBox for SweepFunctionAtPrime {
                     }
                     Ok(value.expressed.coefficients.concat())
                 }
-                Some(Err(SolverError::Certification(message)))
-                    if message.starts_with("replay refused") =>
-                {
+                Some(Err(SolverError::Certification(message))) if message.starts_with(REFUSED) => {
                     Err(ProbeFailure("replay refused"))
                 }
                 Some(Err(error)) => {

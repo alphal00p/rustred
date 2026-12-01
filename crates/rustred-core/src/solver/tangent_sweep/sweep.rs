@@ -37,6 +37,9 @@ use super::fields::TangentFields;
 use super::flat::{Bundle, Layout, SweepShape, add_to_bundle, unite};
 use super::local::{FlatReduction, LearnOptions, LearnedSector, SectorReduction, WeightedIntegral};
 use super::point::{Fe, SweepPoint};
+use super::structure::{
+    BoxChoice, SECTION_COST, SECTION_PROVENANCE, SectionTag, SectorStructure, is_refusal,
+};
 use super::threads::with_threads;
 
 /// Version of the sweep's files (checkpoints, structure names).
@@ -207,6 +210,11 @@ pub struct SectorReport {
     pub certified: usize,
     /// Enlargements of the box beyond the rules.
     pub enlarged: usize,
+    /// Whether the replayed box is one whose learn started from a larger rank than
+    /// this demand needs (only in a sweep that does not learn: one that learns
+    /// learns the smaller box).
+    #[serde(default)]
+    pub larger: bool,
     /// Whether a right-hand side has a local master of a degree that counts as
     /// too high, after all enlargements and with the fields of every degree.
     pub open: bool,
@@ -395,7 +403,10 @@ pub type Demand = Vec<WeightedIntegral>;
 
 /// A number of the family at the point: the derivative table of its
 /// denominators (two families with the same one have the same relations).
-fn family_fingerprint(family: &IntegralFamily, point: &SweepPoint) -> Result<u64, SolverError> {
+pub(super) fn family_fingerprint(
+    family: &IntegralFamily,
+    point: &SweepPoint,
+) -> Result<u64, SolverError> {
     let geometry = super::geometry::Geometry::new(family, point)?;
     let mut key = 0xCBF2_9CE4_8422_2325u64;
     let mut mix = |value: u64| {
@@ -635,9 +646,51 @@ impl<'a> Shared<'a> {
         })
     }
 
-    /// The name of the structure of a sector and its dotted lines.
+    /// The name of the structures of a sector and its dotted lines, without the degree.
     fn structure_name(&self, mask: u64, dotted: &[(usize, usize)]) -> String {
         format!("{}{}", self.options.class, structure_name(mask, dotted))
+    }
+
+    /// The structure of the smallest box that holds a demanded degree, of the base
+    /// class or of the own one, with the name it was found under.
+    fn known_structure(
+        &self,
+        mask: u64,
+        dotted: &[(usize, usize)],
+        demanded: usize,
+        lowest: usize,
+        lines: usize,
+    ) -> Result<Option<(String, Arc<SectorStructure>)>, SolverError> {
+        let options = self.options;
+        let wanted = |degree: usize| {
+            let rank = match (options.nulls.count, options.nulls.everywhere) {
+                (0, _) | (_, false) => demanded,
+                (_, true) => demanded.max(options.nulls.seed_degree + degree),
+            };
+            (rank + options.rules.rank_margin(lines)).max(degree)
+        };
+        let classes = options.base_class.iter().chain([&options.class]);
+        for class in classes {
+            let stem = format!("{class}{}", structure_name(mask, dotted));
+            let Some(found) = self.cache.structure(&stem, wanted(lowest))? else {
+                continue;
+            };
+            // Its fields may have another degree, with which a larger box is wanted.
+            let degree = found.field_degree as usize;
+            let found = match found.rank as usize >= wanted(degree) {
+                true => Some(found),
+                false => self.cache.structure(&stem, wanted(degree))?,
+            };
+            // Where there is learning, not a box whose learn started from a larger
+            // rank: the smaller one is learned beside it.
+            let found = found.filter(|found| {
+                !(options.learn && found.started_above(wanted(found.field_degree as usize)))
+            });
+            if let Some(found) = found {
+                return Ok(Some((stem, found)));
+            }
+        }
+        Ok(None)
     }
 
     /// Whether the integrals of a sector are zero: scaleless, or without a cut
@@ -668,8 +721,8 @@ struct SectorPlan {
     /// Largest powers (per slot), the null rows included.
     maxima: Vec<i16>,
     dotted: Vec<(usize, usize)>,
-    /// The structure to look for.
-    known: String,
+    /// A structure whose box holds the demand, with the name it was found under.
+    known: Option<(String, Arc<SectorStructure>)>,
     fit: Fit,
 }
 
@@ -1049,21 +1102,15 @@ impl<'a> Run<'a> {
             .collect();
         let lowest = known.fields.values().next().cloned();
         let lowest = lowest.ok_or_else(|| internal("a sector without fields"))?;
-        let mut known_name = shared.structure_name(mask, &dotted);
-        if let Some(base) = &options.base_class {
-            let name = format!("{base}{}", structure_name(mask, &dotted));
-            if let Some(structure) = shared.cache.structure(&name)? {
-                let wanted = (degree + options.rules.rank_margin(lines.len()))
-                    .max(structure.field_degree as usize);
-                if structure.rank as usize >= wanted {
-                    known_name = name;
-                }
-            }
-        }
-        let learned = shared
-            .cache
-            .structure(&known_name)?
-            .map(|structure| structure.field_degree as usize);
+        let found = shared.known_structure(mask, &dotted, degree, lowest.degree(), lines.len());
+        // A structure that cannot be used is learned again, if there is learning.
+        let found = match found {
+            Err(error) if options.learn && is_refusal(&error) => None,
+            found => found?,
+        };
+        let learned = found
+            .as_ref()
+            .map(|(_, structure)| structure.field_degree as usize);
         let fields = match learned {
             Some(own) if own != lowest.degree() => match known.fields.get(&own) {
                 Some(fields) => fields.clone(),
@@ -1090,7 +1137,7 @@ impl<'a> Run<'a> {
             degree,
             maxima,
             dotted,
-            known: known_name,
+            known: found,
             fit,
         })
     }
@@ -1434,6 +1481,29 @@ pub(super) fn sectors(options: &SweepOptions, cache: &SweepCache) -> Result<Vec<
     Ok(list)
 }
 
+/// The notes of a structure: how it came about, and what it cost.
+fn notes(
+    options: &SweepOptions,
+    learned: &LearnedSector,
+    seconds: f64,
+) -> BTreeMap<SectionTag, Vec<u8>> {
+    let provenance = serde_json::json!({
+        "class": options.class,
+        "box_dots": options.box_dots,
+        "nulls": options.nulls.count,
+        "cut": options.cut,
+    });
+    let cost = serde_json::json!({
+        "columns": learned.report().columns,
+        "seconds": seconds,
+    });
+    [
+        (SECTION_PROVENANCE, provenance.to_string().into_bytes()),
+        (SECTION_COST, cost.to_string().into_bytes()),
+    ]
+    .into()
+}
+
 /// The fields of a sector: of the lowest degree that has any.
 pub(super) fn fields_of(
     cache: &SweepCache,
@@ -1654,28 +1724,45 @@ fn process(
     // A known structure is used when its box holds the demand with the margin
     // of the rules, as the box of a fresh run would. A run that learns uses a
     // box that is open at the demanded degrees only when a fresh run would keep
-    // it as well.
-    if let Some(structure) = cache.structure(known)?
-        && structure.rank as usize >= fit.wanted
-    {
+    // it as well, and no box whose learn started from a larger rank than this one
+    // would: it learns the smaller box beside it (a value pays for the size of its
+    // boxes). A run that does not learn replays the larger box and says so.
+    let usable = |structure: &SectorStructure| {
+        structure.rank as usize >= fit.wanted
+            && !(options.learn && structure.started_above(fit.wanted))
+    };
+    let mut larger = false;
+    if let Some((found_as, structure)) = known.as_ref().filter(|(_, s)| usable(s)) {
+        larger = structure.started_above(fit.wanted);
         box_rank = structure.rank as usize;
         let replay = LearnedSector::replay_with(
-            &structure,
+            structure,
             &fit.tables.templates,
             &fit.fields,
             point,
             &boxed(box_rank)?,
             &learn_options(options),
             options.replay_relations,
-        )?;
-        let last = fit.fields.degree() == *FIELD_DEGREES.end();
-        if !options.learn
-            || open_columns(&replay, fit.rank) == 0
-            || (last && box_rank > fit.wanted)
-            || left_masters(&replay, &fit)? == 0
-        {
-            replayed = true;
-            sector = Some(replay);
+        );
+        match replay {
+            // A structure of other fields or rules: learned again and replaced. It is
+            // forgotten under the name it was found under (the base class's, perhaps),
+            // so that the next lookup finds the new one.
+            Err(error) if options.learn && is_refusal(&error) => {
+                cache.forget_structure(found_as, box_rank);
+            }
+            replay => {
+                let replay = replay?;
+                let last = fit.fields.degree() == *FIELD_DEGREES.end();
+                if !options.learn
+                    || open_columns(&replay, fit.rank) == 0
+                    || (last && box_rank > fit.wanted)
+                    || left_masters(&replay, &fit)? == 0
+                {
+                    replayed = true;
+                    sector = Some(replay);
+                }
+            }
         }
     }
     if sector.is_none() {
@@ -1724,7 +1811,14 @@ fn process(
             }
             box_rank = full;
             enlarged = attempt;
-            cache.keep_structure(&name, learned.structure())?;
+            let mut structure = learned.structure();
+            structure.chosen = BoxChoice {
+                rank_margin: options.rules.rank_margin(lines.len()) as u32,
+                dot_margin: options.rules.dot_margin(lines.len()) as u32,
+                start: fit.wanted as u32,
+            };
+            structure.notes = notes(options, &learned, solve_started.elapsed().as_secs_f64());
+            cache.keep_structure(&name, structure)?;
             sector = Some(learned);
             break;
         }
@@ -1836,6 +1930,7 @@ fn process(
             .sum(),
         certified,
         enlarged,
+        larger: larger && replayed,
         open: reductions[..base]
             .iter()
             .flat_map(|reduction| &reduction.masters)
@@ -1886,7 +1981,7 @@ fn structure_name(mask: u64, dotted: &[(usize, usize)]) -> String {
         .iter()
         .map(|(line, power)| format!("_{line}x{power}"))
         .collect();
-    format!("sector-{mask:x}{tail}.structure")
+    format!("sector-{mask:x}{tail}")
 }
 
 fn checkpoint_path(dir: &Path) -> PathBuf {

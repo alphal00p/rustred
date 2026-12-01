@@ -799,7 +799,13 @@ impl PLibrary {
             ),
             None => None,
         };
-        // The rows of the terminal step: in the directory, else in the cache.
+        // The rows of the terminal step: in the directory, else in the cache (with
+        // those of the family's earlier layouts).
+        if let (None, Some(layout)) = (&request.options.directory, &layout) {
+            layout
+                .adopt_rows()
+                .map_err(|message| context.failure(PSweepFailureKind::Files, message))?;
+        }
         let rows = request
             .options
             .directory
@@ -846,7 +852,12 @@ impl PLibrary {
             };
             let directory = match (&request.options.directory, &layout) {
                 (Some(directory), _) => Some(directory.join(name)),
-                (None, Some(layout)) => Some(layout.request(&digest, automatic)),
+                // With the plan and points of an earlier layout, if it has them.
+                (None, Some(layout)) => Some(
+                    layout
+                        .adopt_request(&digest, automatic)
+                        .map_err(SolverError::InvalidInput)?,
+                ),
                 (None, None) => None,
             };
             let scratch = match (&layout, &directory) {
@@ -861,6 +872,9 @@ impl PLibrary {
                     .then(CertificateOptions::default),
                 directory,
                 structures: layout.as_ref().map(|layout| layout.structures.clone()),
+                more_structures: layout
+                    .as_ref()
+                    .map_or_else(Vec::new, |layout| layout.older.clone()),
                 fields: scratch.as_ref().map(|scratch| scratch.0.clone()),
                 ..ExactOptions::default()
             };

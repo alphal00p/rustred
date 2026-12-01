@@ -1274,6 +1274,7 @@ fn cache(
             family,
             SweepCacheOptions {
                 structures,
+                more_structures: Vec::new(),
                 fields,
                 keep_fields: true,
             },
@@ -1797,6 +1798,116 @@ fn a_replay_keeps_the_margin_of_a_fresh_run() {
     assert!(third.sectors.iter().all(|sector| sector.replayed));
     assert_eq!(third.terminals, fresh.terminals);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Structure files of format 2: the boxes of several ranks of a sector are kept side
+/// by side and the smallest that holds a demand is replayed; a record whose fields
+/// are in another order replays; a record of another family or of other fields is an
+/// error where nothing is learned, and is learned again and replaced where learning
+/// is allowed.
+#[test]
+fn structures_of_several_boxes_side_by_side_and_refused_ones() {
+    let dir = scratch("boxes");
+    let native = LA.family();
+    let point = point(&native);
+    let top: Vec<usize> = (0..8).collect();
+    let run_in = |dir: &std::path::Path, rank: i16, learn: bool| {
+        let demand: Vec<WeightedIntegral> = vec![(vec![1, 1, 1, 1, 1, 1, 1, 1, -rank], 1)];
+        let options = SweepOptions {
+            top: top.clone(),
+            workers: 2,
+            cache: Some(cache(&native, Some(dir.to_path_buf()), None)),
+            learn,
+            ..SweepOptions::default()
+        };
+        sweep(&native, &point, &[demand], &options)
+    };
+    let run = |rank: i16, learn: bool| run_in(&dir, rank, learn);
+    let of_top = |result: &SweepResult| {
+        let sector = result.sectors.iter().find(|sector| sector.lines == top);
+        sector.expect("the top sector").clone()
+    };
+    let low = run(1, true).unwrap();
+    let small = of_top(&low).rank;
+    let high = run(small as i16 + 1, true).unwrap();
+    let large = of_top(&high).rank;
+    assert!(small < large);
+    let file = |rank: usize| dir.join(format!("sector-ff.r{rank}.structure"));
+    assert!(file(small).exists() && file(large).exists());
+    // The record says how its box was chosen.
+    let original = std::fs::read(file(small)).unwrap();
+    let chosen = SectorStructure::from_bytes(&original).unwrap().chosen;
+    assert!(
+        chosen.start > 0 && chosen.start as usize <= small,
+        "{chosen:?}"
+    );
+    // The smaller box is replayed for the smaller demand; nothing is learned.
+    let replayed = |what: &str| {
+        let again = run(1, false).unwrap_or_else(|error| panic!("{what}: {error}"));
+        assert_eq!(of_top(&again).rank, small, "{what}");
+        assert!(!of_top(&again).larger, "{what}");
+        assert!(again.sectors.iter().all(|sector| sector.replayed), "{what}");
+        assert_eq!(again.terminals, low.terminals, "{what}");
+    };
+    replayed("both boxes stored");
+    let edit = |change: &dyn Fn(&mut SectorStructure)| {
+        let mut structure = SectorStructure::from_bytes(&original).unwrap();
+        change(&mut structure);
+        std::fs::write(file(small), structure.to_bytes().unwrap()).unwrap();
+    };
+    // The same record with its fields in the reverse order.
+    edit(&|structure: &mut SectorStructure| {
+        let count = structure.field_ids.len() as u32;
+        assert!(count > 1);
+        let turn = |field: &mut u32| *field = count - 1 - *field;
+        structure.field_ids.reverse();
+        structure.field_sizes.reverse();
+        for level in &mut structure.levels {
+            level
+                .blocks
+                .iter_mut()
+                .for_each(|b| b.fields.iter_mut().for_each(turn));
+            level.front.iter_mut().for_each(|row| turn(&mut row.field));
+            level.late.iter_mut().for_each(|late| turn(&mut late.field));
+        }
+    });
+    replayed("fields in another order");
+    type Change<'a> = (&'a str, &'a dyn Fn(&mut SectorStructure));
+    let refused: [Change<'_>; 2] = [
+        ("another family", &|structure: &mut SectorStructure| {
+            structure.family ^= 1;
+        }),
+        ("other fields", &|structure: &mut SectorStructure| {
+            structure.field_ids.iter_mut().for_each(|id| *id ^= 1);
+        }),
+    ];
+    for (reason, change) in refused {
+        edit(change);
+        let error = run(1, false).expect_err("refused without learning");
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+        let learned = run(1, true).unwrap();
+        assert!(!of_top(&learned).replayed, "{reason}");
+        assert_eq!(learned.terminals, low.terminals, "{reason}");
+        // The record was replaced: it replays again.
+        replayed(reason);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    // Only the larger boxes are stored: a sweep that does not learn replays them and
+    // says so; one that learns learns the smaller boxes beside them.
+    let only_large = scratch("boxes-large");
+    run_in(&only_large, small as i16 + 1, true).unwrap();
+    let replayed_large = run_in(&only_large, 1, false).unwrap();
+    assert_eq!(of_top(&replayed_large).rank, large);
+    assert!(of_top(&replayed_large).larger);
+    assert!(replayed_large.sectors.iter().all(|sector| sector.replayed));
+    let learned = run_in(&only_large, 1, true).unwrap();
+    assert!(!of_top(&learned).replayed);
+    assert_eq!(of_top(&learned).rank, small);
+    let again = run_in(&only_large, 1, false).unwrap();
+    assert!(again.sectors.iter().all(|sector| sector.replayed));
+    assert_eq!((of_top(&again).rank, of_top(&again).larger), (small, false));
+    assert_eq!(again.terminals, low.terminals);
+    std::fs::remove_dir_all(&only_large).unwrap();
 }
 
 /// The relations among the terminals eliminate them, and the eliminated result

@@ -55,8 +55,9 @@ pub use local::{
 };
 pub use point::SweepPoint;
 pub use structure::{
-    BlockRecord, FrontRecord, LateRecord, LevelRecord, ReplayRefusal, SECTOR_STRUCTURE_VERSION,
-    SectorStructure,
+    BlockRecord, BoxChoice, FrontRecord, LateRecord, LevelRecord, ReplayRefusal, SECTION_CERTIFIED,
+    SECTION_COST, SECTION_COUNT, SECTION_ORBIT, SECTION_PROVENANCE, SECTOR_STRUCTURE_VERSION,
+    SectionTag, SectorStructure, StructureRules,
 };
 pub use sweep::{
     Demand, Elimination, NullRows, SWEEP_VERSION, SectorReport, SweepFault, SweepOptions,

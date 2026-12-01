@@ -67,7 +67,7 @@ Coefficients are canonical residues modulo the prime.
 `LearnedSector::structure` gives the learned structure of a sector: which
 relations, in which order, solve which columns, and which columns are free. It
 does not depend on the dimension or on the prime. `SectorStructure::to_bytes`
-and `from_bytes` store it (the version must be the present one).
+and `from_bytes` store it (format 2, below; files of format 1 are read as well).
 `LearnedSector::replay` re-derives every number at another value of the dimension
 or prime: it never pivots on a free column of the learn, and it refuses any
 difference:
@@ -79,6 +79,68 @@ difference:
   or the final free columns differ from the learn's;
 - a late relation has no parameter as its pivot;
 - a random relation of the box, or a late relation, does not hold.
+
+## Structure files (format 2)
+
+A structure file (`SECTOR_STRUCTURE_VERSION` 2) is the bytes `RRSTRUC\x02` and a
+list of sections, each a tag of four letters, a byte that says whether a reader
+must understand it, the length, the content and a checksum of the content:
+
+- `HEAD` (must): the family number (`SweepCache::family`: of the derivative table
+  of the family's denominators at fixed values of its parameters, so of no prime
+  and no dimension), the lines, the dotted lines with their largest powers, the dot
+  states, the rank, the degree of the fields, how the box was chosen (`BoxChoice`:
+  the rank and dot margins of the rules for the sector's number of lines, and the
+  rank its learn started from, the demanded degree plus the margin; the box is
+  larger when it was enlarged), and the numbers of the rules that the positions in
+  the record refer to (`StructureRules`: the order of the monomials of a degree; the
+  order of the seeds of a degree; the order of the columns; the order of the dot
+  states; the meaning of blocks, front rows and late relations in a replay; the
+  places of the coefficients of a field);
+- `FLDS` (must): the number of components of every field the record uses and a
+  number of its content (`TangentFields::content_ids`: of the degree and the places
+  of its nonzero coefficients, not of the prime), so that a replay finds its fields
+  by content, in whatever order the generator makes them;
+- `LEVL` and `FREE` (must): the levels (blocks, front, free columns, late
+  relations) and the free columns at the end;
+- notes that a reader may skip, and keeps when it writes the record again: `PROV`
+  (how the record came about: its class, the dotted lines of the boxes, the null
+  rows, the cut) and `COST` (columns and seconds of the learn); `COUN` (a master
+  count of the sector from elsewhere: a hint, not a certificate), `ORBI` (the sector
+  of the same orbit that it stands for) and `CERT` (what was certified with it) are
+  reserved.
+
+A section that a reader does not know is skipped when it is a note and refused
+when it must be understood; a damaged one is refused. A record of other rule
+numbers, of another family, or whose fields are not among the generator's is a
+refused replay (`ReplayRefusal::Mismatch`): a sweep that learns learns that sector
+again and replaces the record, one that does not learn (the points of a plan)
+stops with an error that names the file and the reason. Nothing else makes a record
+unusable, and a change makes only the records that depend on it unusable. Records of
+format 1 are read as they are: their fields by position, their family unchecked
+(their directory is of one family).
+
+The file of a sector and its dotted lines is
+`<class>sector-<lines as a hexadecimal mask>[_<line>x<power>..].r<rank>.structure`:
+the boxes of several ranks of a sector are kept side by side, a sweep replays the
+smallest that holds its demand with the margin of its rules, and a box that it
+learns is kept beside the others (one of the same rank is replaced). A value pays
+for the size of its boxes, so a sweep that learns does not take a box whose learn
+started from a larger rank than its own demand needs: it learns the smaller box
+beside it. A sweep that does not learn (the values of a plan) replays such a box
+and says so (`SectorReport::larger`; `PointReport::larger_boxes` and
+`ExactReport::larger_boxes` count the sectors of a value). A change of the margins
+of the rules never makes a stored box silently too small: the rank a sweep wants
+is its demand plus its present margin, and the dotted powers of a box are in its
+name. Records of format 1 do not say where their learn started and are used as
+before. Names without the rank (format 1) are read as well; `SweepCacheOptions::more_structures` lists
+further directories that are read and never written (shipped structures, those of
+earlier layouts).
+
+What cannot be made stable this way: another basis of the fields, another order of
+monomials or columns, another meaning of a block or a front row. Each has a rule
+number, so only the sectors it touches are learned again; the content of a record
+is never reinterpreted.
 
 ## Certificate
 
@@ -131,10 +193,12 @@ A `SweepCache` is shared by the sweeps of one family:
 - the fields of every sector, per prime and degree, in memory and (by option) in
   files; a file is bound to its prime and sector and every field in it is applied
   to every line of the sector again;
-- the structures, in memory and in files. A structure is replayed only when its
-  box has the degree that a fresh run would start from (demand plus margin) and is
-  not open at the demanded degrees, or is one that a fresh run would keep;
-  otherwise the sector is learned again and the file replaced;
+- the structures, in memory and in files, several boxes of a sector side by side.
+  The smallest box that holds the degree a fresh run would start from (demand plus
+  margin) is replayed when it is not open at the demanded degrees, or is one that a
+  fresh run would keep; otherwise the sector is learned again and the new box is
+  kept beside the others. Several threads may ask for the structure of one sector
+  at once, and each of them finds it;
 - the rows of every sector without the dimension, and the targets of its pushes.
 
 The demands that the sectors hand down are flat arrays: the relations never raise
@@ -215,7 +279,23 @@ box, and what these leave in the sectors below are relations among the terminals
 terminal that obeys a missing relation does not make a value wrong, but the
 coefficients are then those of one of many representations, whose degree in the
 dimension is huge: a reconstruction that does not settle where others of its kind do
-is a sign of it. `compute_points` and
+is a sign of it. Boxes without a dot can leave a tower of terminals of growing
+numerator degree whatever their degree; relations with a dot on one line reduce it.
+So when the demands leave terminals of a numerator degree above two, the plan dots
+a line in the boxes of the demands (`SweepOptions::box_dots`, power two, two lines
+at most), the one that leaves the fewest in trials on the maximal cuts of the open
+sectors, and sweeps again.
+
+The plan (`ExactPlan`, `plan.json`, `EXACT_PLAN_VERSION` 2) holds the choice of the
+terminals, the relations among them and what a value needs (null rows, raised sets,
+the dotted lines of the boxes, the primes); the structures stay outside it. Its
+digest is of the canonical JSON of all its fields but the digest and the seconds,
+so a field that a later version adds is covered as well. A plan of version 1 is
+read with the digest of its version; one with fewer than 32 null rows per sector
+was made before all relations among the terminals were found, and its terminals
+can be dependent: `plan_exact` makes another one in its place, and
+`ExactPlan::read`, with it `compute_points` and `finish_exact`, refuses it ("plan
+again"). `compute_points` and
 `finish_exact` do the same in pieces: the files of points carry the digest of the
 plan, and a file of another plan, a damaged line, or two files that contradict each
 other at a point, are errors. Every value in such a file carries whether its sweeps
@@ -304,8 +384,16 @@ plan then stops with an error naming the basis when the sum needs another
 terminal: `"terminals": "automatic"` in the spec runs it with the driver's
 choice). With
 `PSweepOptions::cache`, the structures of a family are kept in a lasting
-directory shared by its requests (`PSweepCacheLayout`: the versions of the
-solver's files, then the family name and the digest of its slots), as are the
+directory shared by its requests (`PSweepCacheLayout`: `<root>/f2/<family
+name>-<first 16 digits of the digest of its slots>/`, where `f2` is the format of
+the structure files and no other version is in the name, as a structure, a plan
+and a file of points say themselves what they are of; the directories of the
+family in earlier layouts, `<root>/v<versions>/` and those of another format, are
+read and never written: their structures where they are, their rows of the
+terminal step and the plan and points of a request copied into the present layout
+the first time they are wanted, `PSweepCacheLayout::adopt_rows` and
+`adopt_request`; a plan that the solver no longer takes as it is, is then made
+again, its points set aside), as are the
 rows of the terminal step when the request has no directory (`masters/`, one
 file per library); plans and points per request digest; the fields of a call go
 to a directory that is removed after it. `ExactOptions::structures` and `ExactOptions::fields` place

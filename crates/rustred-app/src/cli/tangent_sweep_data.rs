@@ -6,8 +6,10 @@
 //! seal       --input FILE --output FILE                     a basis or masters file: checked, digest set
 //! masters    --library DIR --basis FILE --output FILE       the terminals of a basis through the library's tables
 //!            [--rows DIR] [--workers N]                     (the sweep's terminal step, `PLibrary::sweep_terminals`:
-//!                                                           with DIR its rows are kept there and a stopped run
-//!                                                           goes on; the rows of a sweep's directory are reused)
+//!            [--memory-gb N] [--trust-identity yes]         with DIR its rows are kept there and a stopped run
+//!                                                           goes on; the rows of a sweep's directory are reused;
+//!                                                           a package without a content digest needs
+//!                                                           --trust-identity for DIR)
 //! add-result --data DIR --result FILE                       a result.json into <family>/results/<digest16>.json
 //!                                                           (on a basis with its terminals, else written through
 //!                                                           the relations of the smallest basis that drops them)
@@ -26,11 +28,11 @@ use std::sync::Arc;
 
 use rustred::propagator::PresentationId;
 use rustred::propagator::library::PLibrary;
-use rustred::propagator::sweep::{SweepReportFile, sum_labels};
+use rustred::propagator::sweep::{PTerminalOptions, SweepReportFile, sum_labels};
 use rustred::propagator::sweep_data::{
     PSweepData, RESULTS_DIRECTORY, SWEEP_BASIS_SCHEMA, SWEEP_DATA_INDEX, SealedFile,
-    SweepBasisFile, SweepDataIndex, SweepMastersFile, TERMINAL_MASTERS_SCHEMA,
-    coefficient_texts, write_json,
+    SweepBasisFile, SweepDataIndex, SweepMastersFile, TERMINAL_MASTERS_SCHEMA, coefficient_texts,
+    write_json,
 };
 
 use super::error::CliError;
@@ -89,7 +91,15 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
         "seal" => seal(&Options::parse(rest, &["--input", "--output"])?)?,
         "masters" => masters(&Options::parse(
             rest,
-            &["--library", "--basis", "--output", "--rows", "--workers"],
+            &[
+                "--library",
+                "--basis",
+                "--output",
+                "--rows",
+                "--workers",
+                "--memory-gb",
+                "--trust-identity",
+            ],
         )?)?,
         "add-result" => add_result(&Options::parse(rest, &["--data", "--result"])?)?,
         "index" => index(&Options::parse(
@@ -222,7 +232,8 @@ fn presentation(library: &PLibrary, family: &str) -> Result<PresentationId, CliE
 }
 
 /// The terminals of a basis through the tables, by the sweep's terminal step;
-/// with `--rows`, rows already in that directory are not reduced again.
+/// with `--rows`, rows already in that directory are not reduced again (a package
+/// without a content digest needs `--trust-identity` for that).
 fn masters(options: &Options) -> Result<String, CliError> {
     let library = library(&options.path("--library")?)?;
     let basis: SweepBasisFile = read(&options.path("--basis")?)?;
@@ -234,10 +245,29 @@ fn masters(options: &Options) -> Result<String, CliError> {
             .map_err(|_| input("--workers needs a number"))?,
         None => 1,
     };
+    let memory_gb = match options.values.get("--memory-gb") {
+        Some(text) => Some(
+            text.parse::<f64>()
+                .map_err(|_| input("--memory-gb needs a number"))?,
+        ),
+        None => None,
+    };
     let id = presentation(&library, &basis.family.name)?;
     let keys = basis.keys().map_err(input)?;
     let reductions = library
-        .sweep_terminals(id, &keys, workers, options.optional("--rows").as_deref())
+        .sweep_terminals_with(
+            id,
+            &keys,
+            &PTerminalOptions {
+                workers,
+                directory: options.optional("--rows").as_deref(),
+                memory_gb,
+                trust_identity: options
+                    .values
+                    .get("--trust-identity")
+                    .is_some_and(|v| v == "yes"),
+            },
+        )
         .map_err(engine)?;
     let masters = SweepMastersFile::of(
         &library,

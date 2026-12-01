@@ -382,6 +382,7 @@ impl Job {
     fn cache(&self) -> SweepCacheOptions {
         SweepCacheOptions {
             structures: Some(self.args.structures.clone()),
+            more_structures: Vec::new(),
             fields: self.args.fields.clone(),
             keep_fields: self.args.keep,
         }

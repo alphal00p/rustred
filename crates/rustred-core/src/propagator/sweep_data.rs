@@ -40,10 +40,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::algebra::{Coefficient, CoefficientContext, ExactAlgebraLimits};
 use crate::family::IntegralKey;
-use crate::solver::tangent_sweep::{
-    EXACT_PLAN_VERSION, ExactRequest, SECTOR_STRUCTURE_VERSION, SWEEP_VERSION,
-    TANGENT_FIELDS_VERSION,
-};
+use crate::solver::tangent_sweep::{ExactRequest, SECTOR_STRUCTURE_VERSION};
 
 use super::basis::parse_coefficient;
 use super::error::PError;
@@ -406,6 +403,7 @@ impl SweepBasisFile {
     }
 
     /// The relations with their coefficients in `context`.
+    #[allow(clippy::type_complexity)]
     pub fn relations_in(
         &self,
         context: &CoefficientContext,
@@ -939,6 +937,7 @@ pub struct PSweepDataStatistics {
 
 /// A directory of sweep data ([`SWEEP_DATA_SCHEMA`]), read-only. Files are
 /// read when first needed and checked when read.
+#[allow(clippy::type_complexity)]
 pub struct PSweepData {
     directory: PathBuf,
     index: SweepDataIndex,
@@ -1114,6 +1113,7 @@ impl PSweepData {
 
     /// The stored result of the demand `digest` of a presentation, on its
     /// terminals, in the library's context; `None` when there is none.
+    #[allow(clippy::type_complexity)]
     pub fn result(
         &self,
         library: &PLibrary,
@@ -1164,6 +1164,7 @@ impl PSweepData {
 
     /// The stored rows of the terminals of a presentation, read and checked
     /// once; `None` without rows or when they are of another library.
+    #[allow(clippy::type_complexity)]
     pub fn masters(
         &self,
         library: &PLibrary,
@@ -1302,23 +1303,32 @@ impl PSweepData {
 
 // ------------------------------------------------------------------- cache
 
-/// Where the lasting local cache of a family is: `<root>/<versions>/<family>-<slots>`
+/// Where the lasting local cache of a family is: `<root>/f2/<family>-<slots>`
 /// with `structures/` (shared by every request of the family), `masters/` (the
 /// rows of the terminal step, one file per library, shared by every request of
-/// the family) and `requests/<digest16>/` (plan and points of one request).
+/// the family) and `requests/<digest16>/` (plan and points of one request). `f2` is
+/// the format of the structure files; a structure, a plan and a file of points say
+/// themselves what they are of, so no other version is in the name.
+///
+/// The directories of the family in earlier layouts (`<root>/v<versions>/..`, and
+/// `<root>/f<n>/..` of another format) are read, never written: their structures in
+/// place, their rows and the plan and points of a request copied over the first
+/// time they are wanted ([`Self::adopt_rows`], [`Self::adopt_request`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PSweepCacheLayout {
     pub family: PathBuf,
     pub structures: PathBuf,
+    /// The structures of the family in the directories of earlier layouts.
+    pub older: Vec<PathBuf>,
+    /// The directories of the family in earlier layouts, the newest first.
+    pub older_families: Vec<PathBuf>,
     pub masters: PathBuf,
     pub requests: PathBuf,
 }
 
-/// The versions of the solver's files, as a directory name.
+/// The format of the structure files, as a directory name.
 pub fn sweep_cache_versions() -> String {
-    format!(
-        "v{SWEEP_VERSION}.{SECTOR_STRUCTURE_VERSION}.{EXACT_PLAN_VERSION}.{TANGENT_FIELDS_VERSION}"
-    )
+    format!("f{SECTOR_STRUCTURE_VERSION}")
 }
 
 impl PSweepCacheLayout {
@@ -1335,10 +1345,33 @@ impl PSweepCacheLayout {
             })
             .collect();
         let digest = slots_digest(slots)?;
-        let family = root
-            .join(sweep_cache_versions())
-            .join(format!("{name}-{}", &digest[..16]));
+        let name = format!("{name}-{}", &digest[..16]);
+        let present = sweep_cache_versions();
+        // Earlier layouts: `v<versions>`, and the directories of other formats.
+        let earlier = |version: &str| {
+            version.starts_with('v') || (version.starts_with('f') && version != present)
+        };
+        let mut older_families: Vec<PathBuf> = std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| Some(entry.ok()?.path()))
+            .filter(|path| {
+                let version = path.file_name().and_then(|name| name.to_str());
+                version.is_some_and(earlier)
+            })
+            .map(|path| path.join(&name))
+            .filter(|path| path.is_dir())
+            .collect();
+        older_families.sort_unstable_by(|a, b| b.cmp(a));
+        let older = older_families
+            .iter()
+            .map(|family| family.join("structures"))
+            .filter(|path| path.is_dir())
+            .collect();
+        let family = root.join(sweep_cache_versions()).join(name);
         Ok(Self {
+            older,
+            older_families,
             structures: family.join("structures"),
             masters: family.join("masters"),
             requests: family.join("requests"),
@@ -1346,7 +1379,67 @@ impl PSweepCacheLayout {
         })
     }
 
-    /// The directory of one request.
+    /// Copy the files of rows of the terminal step that an earlier layout has and
+    /// this one has not (a file is of one library and presentation, whatever the
+    /// format of the structures; of several earlier layouts the newest one counts).
+    /// Returns the number of files copied.
+    pub fn adopt_rows(&self) -> Result<usize, String> {
+        let mut copied = 0;
+        for older in &self.older_families {
+            let Ok(entries) = std::fs::read_dir(older.join("masters")) else {
+                continue;
+            };
+            for path in entries.filter_map(|entry| Some(entry.ok()?.path())) {
+                let Some(name) = path.file_name() else {
+                    continue;
+                };
+                let own = self.masters.join(name);
+                if path.is_file() && !own.exists() {
+                    copy_file(&path, &own)?;
+                    copied += 1;
+                }
+            }
+        }
+        Ok(copied)
+    }
+
+    /// The directory of one request ([`Self::request`]); when it does not exist and
+    /// an earlier layout has it, its plan and its files of points are copied first
+    /// (fields and other files are not). A plan that the solver no longer takes as it
+    /// is, is made again there and its points are set aside, as in any directory.
+    pub fn adopt_request(&self, digest: &str, automatic: bool) -> Result<PathBuf, String> {
+        let own = self.request(digest, automatic);
+        if own.exists() {
+            return Ok(own);
+        }
+        let Some(name) = own.file_name() else {
+            return Ok(own);
+        };
+        let earlier = self
+            .older_families
+            .iter()
+            .map(|older| older.join("requests").join(name))
+            .find(|path| path.join("plan.json").is_file());
+        if let Some(earlier) = earlier {
+            copy_file(&earlier.join("plan.json"), &own.join("plan.json"))?;
+            let points = std::fs::read_dir(earlier.join("points"));
+            for path in points
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| Some(entry.ok()?.path()))
+            {
+                if path.extension().is_some_and(|ext| ext == "points") {
+                    let Some(file) = path.file_name() else {
+                        continue;
+                    };
+                    copy_file(&path, &own.join("points").join(file))?;
+                }
+            }
+        }
+        Ok(own)
+    }
+
+    /// The directory of one request in this layout.
     pub fn request(&self, digest: &str, automatic: bool) -> PathBuf {
         let short = digest.get(..16).unwrap_or(digest);
         self.requests.join(if automatic {
@@ -1355,6 +1448,17 @@ impl PSweepCacheLayout {
             short.to_owned()
         })
     }
+}
+
+/// Copy a file under a temporary name, then rename it (its directory is made).
+fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
+    let fail = |error: std::io::Error| format!("{} -> {}: {error}", from.display(), to.display());
+    if let Some(parent) = to.parent() {
+        std::fs::create_dir_all(parent).map_err(fail)?;
+    }
+    let temporary = to.with_extension(format!("copy{}", std::process::id()));
+    std::fs::copy(from, &temporary).map_err(fail)?;
+    std::fs::rename(&temporary, to).map_err(fail)
 }
 
 /// A directory removed when dropped (the fields of one call).

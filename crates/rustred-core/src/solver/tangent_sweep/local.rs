@@ -43,7 +43,7 @@ pub(super) use push::PushPlan;
 
 use super::structure::{
     BlockRecord, FrontRecord, LateRecord, LevelRecord, ReplayRefusal, SECTOR_STRUCTURE_VERSION,
-    SectorStructure,
+    SectorStructure, StructureRules,
 };
 
 /// Sectors of at most this many lines are peeled by default.
@@ -478,6 +478,7 @@ pub struct LearnedSector {
     seconds: LearnSeconds,
     /// Component counts of the fields.
     field_sizes: Vec<u32>,
+    field_ids: Vec<u64>,
 }
 
 /// A row over the columns in a level: `rowdot` terms of one part.
@@ -549,12 +550,8 @@ impl LearnedSector {
         options: &LearnOptions,
         relations: usize,
     ) -> Result<Self, SolverError> {
-        if structure.version != SECTOR_STRUCTURE_VERSION {
-            return Err(
-                ReplayRefusal::Mismatch.error(format!("structure version {}", structure.version))
-            );
-        }
         let mut learner = Self::prepare(templates, fields, point, bx, options)?;
+        let structure = &structure.for_fields(&learner.field_ids)?;
         learner.check_structure(structure, fields)?;
         learner.in_pool(|learner| learner.run(Some((structure, relations))))?;
         Ok(learner)
@@ -635,6 +632,7 @@ impl LearnedSector {
             options: options.clone(),
             seconds: LearnSeconds::default(),
             field_sizes: fields_sizes(fields),
+            field_ids: fields.content_ids(),
         })
     }
 
@@ -715,6 +713,11 @@ impl LearnedSector {
             free,
             parameters: self.parameters.len() as u32,
             late: self.late.len() as u32,
+            family: 0,
+            rules: StructureRules::PRESENT,
+            chosen: Default::default(),
+            field_ids: self.field_ids.clone(),
+            notes: Default::default(),
         }
     }
 
