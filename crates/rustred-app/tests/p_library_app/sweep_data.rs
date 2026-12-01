@@ -431,6 +431,83 @@ fn the_basis_with_the_fewest_terminals_is_used() {
     assert_eq!(terminals, made.terminals);
 }
 
+/// Without the first basis, `add-result` writes the result through the
+/// relation of the smaller basis: the dropped terminal's coefficient goes,
+/// times the relation's, onto the terminal it names.
+#[test]
+fn a_result_is_written_onto_a_basis_that_drops_its_terminals() {
+    let made = made();
+    let directory = scratch("express-onto");
+    copy_tree(&made.directory, &directory);
+    let own = directory.join(&made.family);
+    let first: SweepBasisFile = read(&own.join("basis.json"));
+    let mut terminals = first.terminals.clone();
+    let dropped = terminals.pop().unwrap();
+    let smaller = SweepBasisFile::new(
+        first.family.clone(),
+        first.top.clone(),
+        first.bounds.clone(),
+        terminals.clone(),
+        vec![SweepRelation {
+            dropped,
+            terms: vec![(0, "2*d".into(), "1".into())],
+        }],
+    )
+    .unwrap();
+    std::fs::remove_file(own.join("basis.json")).unwrap();
+    write_json(&own.join("basis-2.json"), &smaller).unwrap();
+    let results = own.join("results");
+    let original = std::fs::read_dir(&results)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let report: SweepReportFile = read(&original);
+    let copy = directory.join("result.json");
+    std::fs::rename(&original, &copy).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_rustred"))
+        .args(["tangent-sweep-data", "add-result", "--data"])
+        .arg(&directory)
+        .arg("--result")
+        .arg(&copy)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let filed: SweepReportFile = read(&original);
+    assert_eq!(filed.terminals, terminals);
+    assert_eq!(filed.statistics["expressed_onto"], smaller.digest.as_str());
+    let context = library().coefficient_context();
+    let limits = ExactAlgebraLimits::default();
+    let value = |(numerator, denominator): &(String, String)| {
+        let part = |text: &str| {
+            rustred::propagator::basis::parse_coefficient(context, text, limits).unwrap()
+        };
+        context
+            .try_div(&part(numerator), &part(denominator), limits)
+            .unwrap()
+    };
+    let d = context.parameter("d").unwrap();
+    let two_d = context.try_mul(&context.integer(2), &d, limits).unwrap();
+    for (old, new) in report.sums.iter().zip(&filed.sums) {
+        let last = value(old.coefficients.last().unwrap());
+        let moved = context.try_mul(&last, &two_d, limits).unwrap();
+        let expected = context
+            .try_add(&value(&old.coefficients[0]), &moved, limits)
+            .unwrap();
+        let difference = context
+            .try_sub(&value(&new.coefficients[0]), &expected, limits)
+            .unwrap();
+        assert!(difference.is_zero(), "{}", new.label);
+        for (index, coefficient) in new.coefficients.iter().enumerate().skip(1) {
+            let difference = context
+                .try_sub(&value(coefficient), &value(&old.coefficients[index]), limits)
+                .unwrap();
+            assert!(difference.is_zero(), "{} {index}", new.label);
+        }
+    }
+}
+
 #[test]
 fn rows_of_another_library_are_not_used() {
     let made = made();

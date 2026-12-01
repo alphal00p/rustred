@@ -9,6 +9,8 @@
 //!                                                           with DIR its rows are kept there and a stopped run
 //!                                                           goes on; the rows of a sweep's directory are reused)
 //! add-result --data DIR --result FILE                       a result.json into <family>/results/<digest16>.json
+//!                                                           (on a basis with its terminals, else written through
+//!                                                           the relations of the smallest basis that drops them)
 //! index      --data DIR (--library DIR | --identity TEXT)   write INDEX.json
 //! verify     --data DIR [--library DIR]                     open the data and check every file
 //! digest     --library DIR --demand FILE                    the digest the library gives the demand's sums
@@ -280,6 +282,7 @@ fn add_result(options: &Options) -> Result<String, CliError> {
             *coefficient = normal(&coefficient.0, &coefficient.1)?;
         }
     }
+    let mut bases = Vec::new();
     for entry in std::fs::read_dir(&data).map_err(|e| CliError::InputIo(e.to_string()))? {
         let family = entry.map_err(|e| CliError::InputIo(e.to_string()))?.path();
         if !family.is_dir() {
@@ -288,42 +291,96 @@ fn add_result(options: &Options) -> Result<String, CliError> {
         for file in std::fs::read_dir(&family).map_err(|e| CliError::InputIo(e.to_string()))? {
             let file = file.map_err(|e| CliError::InputIo(e.to_string()))?.path();
             let name = file.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if !(name.starts_with("basis") && name.ends_with(".json")) {
-                continue;
-            }
-            let basis: SweepBasisFile = read(&file)?;
-            if basis.terminals == report.terminals {
-                let directory = family.join(RESULTS_DIRECTORY);
-                std::fs::create_dir_all(&directory).map_err(|e| output_error(e.to_string()))?;
-                let target = directory.join(format!(
-                    "{}.json",
-                    &report.digest[..16.min(report.digest.len())]
-                ));
-                if target.exists() {
-                    let old: SweepReportFile = read(&target)?;
-                    if old.digest != report.digest {
-                        return Err(input(format!(
-                            "{} holds the result of another demand",
-                            target.display()
-                        )));
-                    }
-                }
-                write_json(&target, &report).map_err(output_error)?;
-                return Ok(format!(
-                    "result {} ({} sums) on the basis {} of {}",
-                    report.digest,
-                    report.sums.len(),
-                    basis.digest,
-                    basis.family.name
-                ));
+            if name.starts_with("basis") && name.ends_with(".json") {
+                bases.push((family.clone(), read::<SweepBasisFile>(&file)?));
             }
         }
     }
-    Err(input(format!(
-        "{}: no basis of {} has its terminals",
-        path.display(),
-        data.display()
-    )))
+    bases.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.digest.cmp(&b.1.digest)));
+    // A basis with exactly the result's terminals; else the one with the
+    // fewest terminals that writes every terminal of the result through its
+    // own (a later basis whose relations drop some of them).
+    let (family, basis) = match bases
+        .iter()
+        .find(|(_, basis)| basis.terminals == report.terminals)
+    {
+        Some((family, basis)) => (family, basis),
+        None => {
+            let (family, basis) = bases
+                .iter()
+                .filter(|(_, basis)| {
+                    report.terminals.iter().all(|terminal| {
+                        basis.terminals.contains(terminal)
+                            || basis.relations.iter().any(|r| &r.dropped == terminal)
+                    })
+                })
+                .min_by_key(|(_, basis)| basis.terminals.len())
+                .ok_or_else(|| {
+                    input(format!(
+                        "{}: no basis of {} has its terminals or writes them through its own",
+                        path.display(),
+                        data.display()
+                    ))
+                })?;
+            express_onto(&mut report, basis)?;
+            (family, basis)
+        }
+    };
+    let directory = family.join(RESULTS_DIRECTORY);
+    std::fs::create_dir_all(&directory).map_err(|e| output_error(e.to_string()))?;
+    let target = directory.join(format!(
+        "{}.json",
+        &report.digest[..16.min(report.digest.len())]
+    ));
+    if target.exists() {
+        let old: SweepReportFile = read(&target)?;
+        if old.digest != report.digest {
+            return Err(input(format!(
+                "{} holds the result of another demand",
+                target.display()
+            )));
+        }
+    }
+    write_json(&target, &report).map_err(output_error)?;
+    Ok(format!(
+        "result {} ({} sums) on the basis {} of {}",
+        report.digest,
+        report.sums.len(),
+        basis.digest,
+        basis.family.name
+    ))
+}
+
+/// The sums of a result written on the terminals of `basis` through its
+/// relations, exactly; the statistics record the basis.
+fn express_onto(report: &mut SweepReportFile, basis: &SweepBasisFile) -> Result<(), CliError> {
+    let context = rustred::algebra::CoefficientContext::try_new(["d"]).map_err(input)?;
+    let limits = rustred::algebra::ExactAlgebraLimits::default();
+    let value = |(numerator, denominator): &(String, String)| {
+        let part = |text: &str| {
+            rustred::propagator::basis::parse_coefficient(&context, text, limits)
+                .map_err(|error| input(format!("{error}")))
+        };
+        context
+            .try_div(&part(numerator)?, &part(denominator)?, limits)
+            .map_err(input)
+    };
+    let sums = report
+        .sums
+        .iter()
+        .map(|sum| sum.coefficients.iter().map(value).collect())
+        .collect::<Result<Vec<Vec<_>>, CliError>>()?;
+    let expressed = basis
+        .express(&context, &report.terminals, &sums)
+        .map_err(input)?;
+    for (sum, coefficients) in report.sums.iter_mut().zip(expressed) {
+        sum.coefficients = coefficients.iter().map(coefficient_texts).collect();
+    }
+    report.terminals = basis.terminals.clone();
+    if let Some(statistics) = report.statistics.as_object_mut() {
+        statistics.insert("expressed_onto".into(), basis.digest.clone().into());
+    }
+    Ok(())
 }
 
 fn index(options: &Options) -> Result<String, CliError> {

@@ -503,7 +503,9 @@ that directory as they are known, so a stopped run goes on and the rows a sweep
 kept in the same directory are not computed again; the file of the rows names
 the library and presentation); `add-result` files a finished result
 under `<family>/results/<first 16 digits of its digest>.json` when its terminals
-are those of a basis; `index` writes `INDEX.json`; `verify` opens the data and
+are those of a basis, or else, written exactly through the relations of the
+basis with the fewest terminals that has or drops every terminal of the result
+(its statistics then name that basis, `expressed_onto`); `index` writes `INDEX.json`; `verify` opens the data and
 checks every file (with `--library`, the rows and families against it);
 `digest` prints the digest that the library gives the sums of a demand as keys
 of a presentation (`PLibrary::sweep_digest`, under which a stored result is
