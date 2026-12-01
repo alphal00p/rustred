@@ -117,7 +117,9 @@ A checkpoint is written after every line count. It is of exactly one sweep: the
 prime, the dimension, the family (its derivative table at the point), the top
 sector, the cut, the box rules, the demands, the null rows and the points of the
 certificate must agree, otherwise the sweep stops with an error that names the
-difference.
+difference. It is also of one version of the sweep (`SWEEP_VERSION`, 4 since the fields
+of the next degree): a checkpoint of another version, as of the first releases of
+this sweep (3), is refused, and that sweep starts again.
 
 `sweep_points` runs several points of one prime side by side, each with its own
 demands: the fields and the rows of a sector are made once for all of them and
@@ -213,15 +215,35 @@ runs the work in that pool).
 `PLibrary::sweep_reduce` takes sums of keys of one presentation and returns, per
 sum, what `PLibrary::reduce` returns with `onto_masters`: the terminals go through
 the tables once, each as a request of its own (`PLibrary::sweep_terminals`, which is
-public: the step can be run before or after a sweep). The requests run side by
-side on the given number of threads, and with a directory every finished terminal
-is kept there. Terminals in the sectors of a node that the library declares not
-closed stay residual; a terminal that the tables refuse for any other reason is
-`PError::Sweep` (unresolved), not a silent residual. `sweep_supports` refuses
-presentations with a power shift, and those whose terminals need owner programs of
-an arity that the build does not have (`RUSTRED_RUNTIME_ARITIES`); `sweep_reduce`,
-`sweep_write` and `sweep_read` ask the same for the lines of their own keys, before
-any work. `sweep_refusal` gives the refusal that the
+public: the step can be run before or after a sweep). Terminals in the sectors of a
+node that the library declares not closed stay residual; a terminal that the tables
+refuse for any other reason is `PError::Sweep` (unresolved), not a silent residual.
+
+The requests run side by side on the given number of threads, as far as the memory
+that they are expected to need fits: a rough expectation from the lines, dots and
+numerators of the terminal, for five loops 5 to 100 GB, against
+`PTerminalOptions::memory_gb` (`PSweepOptions::terminal_memory_gb`; four fifths of
+what the machine and the control groups of the process leave when it is not given).
+A terminal above the limit runs alone; the limit does not bound what a single
+request takes. With more than one thread the requests, and with them the computer
+algebra, run on several threads: a host that allows it one thread needs `workers` 1
+here (the command `tangent-sweep` has no such step).
+
+With a directory every finished terminal is kept there. The file is named after the
+identity of the library, the content digest of its package and the presentation. A
+package without a content digest (`p-content.json`) has only its identity to tell
+its tables from others, and an identity does not see every change of the tables:
+`sweep_terminals` refuses a directory then, and `sweep_reduce` computes the
+terminals again, unless the caller says that the identity changes with the tables
+(`trust_identity`).
+
+`sweep_supports` refuses presentations with a power shift, and those where not even
+the terminals of the smallest sectors have their owner programs in the build (an
+arity that is not in `RUSTRED_RUNTIME_ARITIES`). Larger sectors may need more owners:
+`sweep_supports_keys` answers for given keys, and is what `sweep_reduce`,
+`sweep_write` and `sweep_read` ask for their own keys before any work, so a caller
+that chooses between the sweep and the tables asks it per key. `sweep_refusal`
+gives the refusal that the
 tables are certain to give for a key without any table work, `sweep_estimate` the
 rough cost, and a request above its `core_hour_limit` is refused. `sweep_write`
 writes the same request as a package for `rustred tangent-sweep`, which needs no

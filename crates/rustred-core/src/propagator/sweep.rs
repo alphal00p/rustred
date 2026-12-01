@@ -32,6 +32,7 @@ use super::basis::parse_coefficient;
 use super::error::PError;
 use super::library::{PBasis, PLibrary, PReduction, PStatistics, PTerm};
 use super::presentation::{Presentation, PresentationKind, Slot, SlotIsp, SlotLine};
+pub use super::sweep_terminals::PTerminalOptions;
 use super::tag::GammaTag;
 use super::{PTerminalId, PresentationId};
 
@@ -59,6 +60,13 @@ pub struct PSweepOptions {
     /// A request whose estimate is above this is refused
     /// ([`PSweepFailureKind::Limit`]).
     pub core_hour_limit: Option<f64>,
+    /// Memory of the step from the terminals to the masters
+    /// ([`PTerminalOptions::memory_gb`]).
+    pub terminal_memory_gb: Option<f64>,
+    /// Keep the terminals' results in the directory although the package has no
+    /// content digest ([`PTerminalOptions::trust_identity`]). Otherwise they are
+    /// computed again then.
+    pub trust_identity: bool,
 }
 
 impl Default for PSweepOptions {
@@ -68,6 +76,8 @@ impl Default for PSweepOptions {
             certificate: true,
             directory: None,
             core_hour_limit: None,
+            terminal_memory_gb: None,
+            trust_identity: false,
         }
     }
 }
@@ -560,14 +570,45 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, Str
 // ----------------------------------------------------------------- library
 
 impl PLibrary {
-    /// Whether the sweep takes all keys of this presentation: no eps lines, few
-    /// enough slots, and the owner programs that take the terminals to the
-    /// masters are compiled into this build (their arities). Keys with fewer
-    /// lines may need fewer owners: [`Self::sweep_reduce`] asks for those of its
-    /// own keys only.
+    /// Whether the sweep takes keys of this presentation: no eps lines, few enough
+    /// slots, and the owner programs that take the terminals of its smallest
+    /// sectors to the masters are compiled into this build (their arities). Keys
+    /// with more lines may need more owners: [`Self::sweep_supports_keys`].
     pub fn sweep_supports(&self, presentation: PresentationId) -> Result<(), PError> {
+        self.sweep_supports_with(presentation, crate::compiled_runtime_arities())
+    }
+
+    pub(super) fn sweep_supports_with(
+        &self,
+        presentation: PresentationId,
+        compiled: &[usize],
+    ) -> Result<(), PError> {
         self.sweep_takes(presentation)?;
-        self.sweep_owners(presentation, None, crate::compiled_runtime_arities())
+        let mut answer = Ok(());
+        for support in self.smallest_sectors(presentation)? {
+            answer = self.sweep_owners(presentation, Some(support), compiled);
+            if answer.is_ok() {
+                break;
+            }
+        }
+        answer
+    }
+
+    /// Whether the sweep takes these keys, in one request: [`Self::sweep_reduce`],
+    /// [`Self::sweep_write`] and [`Self::sweep_read`] refuse a request for the same
+    /// reason before any work.
+    pub fn sweep_supports_keys(
+        &self,
+        presentation: PresentationId,
+        keys: &[IntegralKey],
+    ) -> Result<(), PError> {
+        self.sweep_takes(presentation)?;
+        let lines = keys
+            .iter()
+            .flat_map(|key| key.powers().iter().enumerate())
+            .filter(|(_, power)| **power > 0)
+            .fold(0u64, |mask, (slot, _)| mask | 1 << slot);
+        self.sweep_owners(presentation, Some(lines), crate::compiled_runtime_arities())
     }
 
     /// An error when the terminals of keys with the lines `support` (`None`: all
@@ -787,11 +828,17 @@ impl PLibrary {
         let algebra = self.coefficient_context();
         let limits = ReductionLimits::default();
         let exact = |error| PError::Engine(ReductionError::ExactAlgebra(error));
-        let rows = self.sweep_terminals(
+        // Without a content digest the rows are kept only when the caller says so.
+        let kept = self.content_digest().is_some() || request.options.trust_identity;
+        let rows = self.sweep_terminals_with(
             request.presentation,
             terminals,
-            request.options.workers,
-            directory,
+            &PTerminalOptions {
+                workers: request.options.workers,
+                directory: directory.filter(|_| kept),
+                memory_gb: request.options.terminal_memory_gb,
+                trust_identity: request.options.trust_identity,
+            },
         )?;
         let mut unresolved = Vec::new();
         for (terminal, reduction) in terminals.iter().zip(&rows) {
@@ -1121,6 +1168,13 @@ mod tests {
         assert!(library.sweep_supports(kite).is_ok());
         // The tables would refuse the key itself.
         let key = IntegralKey::try_new([1i64; 5]).unwrap();
+        library
+            .sweep_supports_keys(kite, std::slice::from_ref(&key))
+            .unwrap();
+        // The only sector of this library is that of the key.
+        assert_eq!(library.smallest_sectors(kite).unwrap(), [0b11111]);
+        assert!(library.sweep_supports_with(kite, &[2, 5]).is_ok());
+        assert!(library.sweep_supports_with(kite, &[2, 4]).is_err());
         let refused = |compiled: &[usize]| {
             library
                 .uncompiled_owner(kite, &key, compiled)

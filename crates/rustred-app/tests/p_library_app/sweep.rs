@@ -12,7 +12,8 @@ use rustred::propagator::error::PError;
 use rustred::propagator::library::{PLibrary, PReduction, PReductionRequest, PUncoveredPolicy};
 use rustred::propagator::presentation::{Presentation, PresentationKind, Slot};
 use rustred::propagator::sweep::{
-    PSweepFailureKind, PSweepOptions, PSweepRequest, RESULT_FILE, SPEC_FILE, SweepReportFile,
+    PSweepFailureKind, PSweepOptions, PSweepRequest, PTerminalOptions, RESULT_FILE, SPEC_FILE,
+    SweepReportFile,
 };
 use rustred::reduction::{OrderedSchedulerOptions, OrderedWeightArithmetic, ReductionLimits};
 use rustred_app::{TangentSweepMode, tangent_sweep};
@@ -158,9 +159,9 @@ fn sweeps_equal_the_tables_on_the_three_loop_tops() {
 
 /// Whether the sweep takes a presentation, and whether it then reduces what it
 /// took: keys of a sector of at most `most` lines (a dot, a numerator), equal to
-/// the tables. A presentation whose owners this build does not have is refused
-/// for the key of all its lines at once, without a sweep; keys of fewer lines may
-/// need fewer owners. `None` for refused keys, else the number of terms.
+/// the tables. Keys whose owners this build does not have are refused at once,
+/// without a sweep; keys of fewer lines may need fewer owners. `None` for refused
+/// keys, else the number of terms.
 fn check_presentation(library: &PLibrary, p: &Presentation, most: usize) -> Option<usize> {
     let context = library.coefficient_context();
     let key = |lines: &[usize], dotted: Option<usize>, numerator: Option<usize>| {
@@ -190,13 +191,14 @@ fn check_presentation(library: &PLibrary, p: &Presentation, most: usize) -> Opti
             },
         })
     };
-    let supported = library.sweep_supports(p.id).is_ok();
+    let takes = |keys: &[IntegralKey]| library.sweep_supports_keys(p.id, keys).is_ok();
     let shifted = p
         .slots
         .iter()
         .any(|slot| matches!(slot, Slot::Line(line) if line.eps_units > 0));
-    if !supported {
-        let corner = vec![(key(&own, None, None), context.integer(1))];
+    let corner = key(&own, None, None);
+    if !takes(std::slice::from_ref(&corner)) {
+        let corner = vec![(corner, context.integer(1))];
         assert_eq!(
             failure(sweep(&corner)),
             PSweepFailureKind::Unsupported,
@@ -217,6 +219,9 @@ fn check_presentation(library: &PLibrary, p: &Presentation, most: usize) -> Opti
     let free = (0..p.slots.len()).rfind(|slot| !own.contains(slot));
     let mut keys = vec![key(&own, None, None), key(&own, own.first().copied(), None)];
     keys.extend(free.map(|slot| key(&own, own.last().copied(), Some(slot))));
+    let taken = takes(&keys);
+    // What a presentation is refused for, every key of it is refused for.
+    assert!(!taken || library.sweep_supports(p.id).is_ok(), "{p:?}");
     let sum: Sum = keys
         .into_iter()
         .zip(1..)
@@ -224,9 +229,7 @@ fn check_presentation(library: &PLibrary, p: &Presentation, most: usize) -> Opti
         .collect();
     let swept = match sweep(&sum) {
         Ok(mut swept) => swept.pop().unwrap(),
-        Err(PError::Sweep(failure))
-            if !supported && failure.kind == PSweepFailureKind::Unsupported =>
-        {
+        Err(PError::Sweep(failure)) if !taken && failure.kind == PSweepFailureKind::Unsupported => {
             return None;
         }
         Err(error) => panic!("{:?} ({:?}): {error}", p.id, p.kind),
@@ -449,9 +452,24 @@ fn terminals_are_reduced_one_by_one_and_kept() {
         .collect();
     keys.push(keys[0].clone());
     let directory = scratch("terminals");
+    // This library has no content digest: its rows are kept only on the caller's
+    // word.
+    assert!(library().content_digest().is_none());
+    assert_eq!(
+        failure(library().sweep_terminals(presentation, &keys, 1, Some(&directory))),
+        PSweepFailureKind::Files
+    );
+    assert!(!directory.exists());
     let step = |workers: usize, directory: Option<&std::path::Path>| {
+        let options = PTerminalOptions {
+            workers,
+            directory,
+            // Room for one request at a time.
+            memory_gb: Some(1.0),
+            trust_identity: true,
+        };
         library()
-            .sweep_terminals(presentation, &keys, workers, directory)
+            .sweep_terminals_with(presentation, &keys, &options)
             .unwrap()
     };
     let same = |found: &[PReduction]| {
