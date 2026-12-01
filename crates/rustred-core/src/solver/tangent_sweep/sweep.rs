@@ -74,6 +74,9 @@ pub struct SweepOptions {
     /// Structures are kept under names with this prefix: sweeps of very
     /// different degrees have their own.
     pub class: String,
+    /// A class whose structures are taken where they are large enough; those that
+    /// are not are kept in the sweep's own class, and these stay as they are.
+    pub base_class: Option<String>,
     /// Whether a sector without a known structure is learned; otherwise it is
     /// an error.
     pub learn: bool,
@@ -103,9 +106,12 @@ pub struct SweepOptions {
 pub struct NullRows {
     /// Right-hand sides.
     pub count: usize,
-    /// Random relations per right-hand side and sector.
+    /// Random relations per right-hand side and sector. (The same ones at every
+    /// point: a relation that few of them give must not be found at one point and
+    /// missed at another.)
     pub rows: usize,
-    /// Largest numerator degree of the seeds.
+    /// Largest numerator degree of the seeds. (Not `everywhere`, seeds of all
+    /// degrees up to those of the demand: [`NullRows::of_demands`].)
     pub seed_degree: usize,
     /// Rows in every sector of the lattice, also without a demand: the box of
     /// a sector then holds the rows as well as the demand. Otherwise only in
@@ -116,11 +122,27 @@ pub struct NullRows {
     pub dots: Vec<(usize, usize)>,
 }
 
+impl NullRows {
+    /// Random relations of all degrees that the demand of a sector holds. The
+    /// multipliers of a reduction are fixed only up to relations between the
+    /// relations of a box; what such a relation leaves in the sectors below is a
+    /// relation among the terminals. Coefficients are unique only when the
+    /// terminals obey none of those. Rows of a low degree ([`Self::everywhere`])
+    /// do not reach all of them.
+    pub fn of_demands(count: usize) -> Self {
+        Self {
+            count,
+            seed_degree: MAX_POWER,
+            ..Self::default()
+        }
+    }
+}
+
 impl Default for NullRows {
     fn default() -> Self {
         Self {
             count: 0,
-            rows: 4,
+            rows: 32,
             seed_degree: 1,
             everywhere: false,
             dots: Vec::new(),
@@ -150,6 +172,7 @@ impl Default for SweepOptions {
             workers: 1,
             cache: None,
             class: String::new(),
+            base_class: None,
             learn: true,
             checkpoints: None,
             certificate: Some(CertificateOptions::default()),
@@ -640,6 +663,8 @@ struct SectorPlan {
     /// Largest powers (per slot), the null rows included.
     maxima: Vec<i16>,
     dotted: Vec<(usize, usize)>,
+    /// The structure to look for.
+    known: String,
     fit: Fit,
 }
 
@@ -1007,9 +1032,20 @@ impl<'a> Run<'a> {
             .collect();
         let lowest = known.fields.values().next().cloned();
         let lowest = lowest.ok_or_else(|| internal("a sector without fields"))?;
+        let mut known_name = shared.structure_name(mask, &dotted);
+        if let Some(base) = &options.base_class {
+            let name = format!("{base}{}", structure_name(mask, &dotted));
+            if let Some(structure) = shared.cache.structure(&name)? {
+                let wanted = (degree + options.rules.rank_margin(lines.len()))
+                    .max(structure.field_degree as usize);
+                if structure.rank as usize >= wanted {
+                    known_name = name;
+                }
+            }
+        }
         let learned = shared
             .cache
-            .structure(&shared.structure_name(mask, &dotted))?
+            .structure(&known_name)?
             .map(|structure| structure.field_degree as usize);
         let fields = match learned {
             Some(own) if own != lowest.degree() => match known.fields.get(&own) {
@@ -1037,6 +1073,7 @@ impl<'a> Run<'a> {
             degree,
             maxima,
             dotted,
+            known: known_name,
             fit,
         })
     }
@@ -1555,6 +1592,7 @@ fn process(
         degree,
         maxima,
         dotted,
+        known,
         fit,
     } = plan;
     let mut fit = fit.clone();
@@ -1580,10 +1618,11 @@ fn process(
             .map(|(_, columns)| *columns)
             .sum()
     };
-    // Those that the demand leaves as local masters.
+    // Those that the demand leaves as local masters. (The null rows do not decide
+    // how large a box is.)
     let left_masters = |sector: &LearnedSector, fit: &Fit| -> Result<usize, SolverError> {
         let mut left: HashSet<Vec<i16>> = HashSet::new();
-        for array in demand.iter().filter(|array| !array.is_empty()) {
+        for array in demand[..base].iter().filter(|array| !array.is_empty()) {
             let reduction = sector.reduce_flat(layout, array, &fit.tables.plan, false)?;
             left.extend(
                 reduction
@@ -1599,7 +1638,7 @@ fn process(
     // of the rules, as the box of a fresh run would. A run that learns uses a
     // box that is open at the demanded degrees only when a fresh run would keep
     // it as well.
-    if let Some(structure) = cache.structure(&name)?
+    if let Some(structure) = cache.structure(known)?
         && structure.rank as usize >= fit.wanted
     {
         box_rank = structure.rank as usize;
@@ -1694,7 +1733,9 @@ fn process(
         for (index, array) in own.iter_mut().enumerate().skip(base) {
             let mut sum: BTreeMap<Vec<i16>, Fe> = BTreeMap::new();
             for _ in 0..nulls.rows {
-                let weight = arith.from_u64(random.random_range(1..point.prime()));
+                // One number whatever the prime is: the relations that follow are the
+                // same at every point.
+                let weight = arith.from_u64(1 + random.random::<u64>() % (point.prime() - 1));
                 for (integral, value) in sector.random_relation(&mut random, seed_degree, maxima) {
                     let entry = sum.entry(integral).or_insert_with(|| arith.zero());
                     *entry = arith.add_mul(*entry, arith.from_u64(value), weight);
@@ -1778,7 +1819,7 @@ fn process(
             .sum(),
         certified,
         enlarged,
-        open: reductions
+        open: reductions[..base]
             .iter()
             .flat_map(|reduction| &reduction.masters)
             .any(|(powers, _)| numerator_degree(powers) > MAX_MASTER_RANK),

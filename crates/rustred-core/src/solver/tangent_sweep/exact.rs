@@ -25,7 +25,7 @@ use crate::family::{IntegralFamily, IntegralKey};
 
 use super::super::SolverError;
 use super::super::sector_box::coefficient_of;
-use super::basis::{Expressed, TerminalBasis, independent};
+use super::basis::{TerminalBasis, independent};
 use super::boxes::{BoxRules, MAX_POWER, SectorBox};
 use super::cache::{SweepCache, SweepCacheOptions, write_atomic};
 use super::certificate::CertificateOptions;
@@ -35,8 +35,8 @@ use super::points::{CertifiedPoints, PointStore, ProbeRecord, read_points};
 use super::sweep::{Demand, NullRows, SweepOptions, Terminals, sectors};
 use super::threads::with_threads;
 use super::value::{
-    GroupRelations, RelationOptions, SweepFunction, group_relations, one, raised_relations,
-    sweep_in_groups, value,
+    GroupRelations, RelationOptions, SweepFunction, group_relations, one, pieces, raised_relations,
+    sweep_in_groups, value, with_nulls,
 };
 
 /// Version of the plans.
@@ -265,6 +265,11 @@ pub struct ExactPlan {
     /// Terminals that the plan adds to the raised sets.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     added: Vec<Vec<Vec<i16>>>,
+    /// Null rows in the sweep of the demands, and in those of the raised sets.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    main_nulls: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    raised_nulls: usize,
     terminals: Vec<Vec<i16>>,
     /// Terminals that the relation sweep reduces again.
     again: Vec<Vec<i16>>,
@@ -278,6 +283,10 @@ pub struct ExactPlan {
     /// The terminals as keys.
     #[serde(skip)]
     keys: Vec<IntegralKey>,
+}
+
+fn is_zero(number: &usize) -> bool {
+    *number == 0
 }
 
 impl ExactPlan {
@@ -340,11 +349,7 @@ impl ExactPlan {
 
     /// The raised sets of a value.
     fn sets(&self) -> Vec<Vec<Vec<i16>>> {
-        let mut sets = self.raised.clone();
-        for (set, added) in sets.iter_mut().zip(&self.added) {
-            set.extend(added.iter().cloned());
-        }
-        sets
+        joined(&self.raised, &self.added)
     }
 
     /// Refuse a plan of another request.
@@ -529,12 +534,14 @@ fn relation_options(
     again: &[Vec<i16>],
     groups: &[Vec<(usize, usize)>],
     raised: &[Vec<Vec<i16>>],
+    raised_nulls: usize,
 ) -> RelationOptions {
     RelationOptions {
         nulls: nulls.clone(),
         again: again.to_vec(),
         groups: groups.to_vec(),
         raised: raised.to_vec(),
+        raised_nulls,
         rules: request.relation_rules.clone(),
         certificate: options.certificate,
     }
@@ -614,21 +621,10 @@ fn plan_in(
     let main = one(sweep_in_groups(
         &request.family,
         std::slice::from_ref(&point),
-        &[demands],
+        std::slice::from_ref(&demands),
         &learn,
     )?)?;
     let raw: BTreeSet<&Vec<i16>> = main.terminals.iter().flat_map(|sum| sum.keys()).collect();
-    let lines = |terminal: &[i16]| terminal.iter().filter(|&&power| power > 0).count();
-    let most = raw
-        .iter()
-        .map(|terminal| lines(terminal))
-        .max()
-        .unwrap_or(0);
-    let mut again: BTreeSet<Vec<i16>> = raw
-        .iter()
-        .filter(|terminal| lines(terminal) + 1 >= most)
-        .map(|terminal| (*terminal).clone())
-        .collect();
     let mut nulls = NullRows {
         count: 16,
         everywhere: true,
@@ -646,101 +642,139 @@ fn plan_in(
         TerminalChoice::Avoiding(terminals) => named(terminals)?.into_iter().collect(),
         _ => BTreeSet::new(),
     };
+    let mut again = reduced_again(&raw, wanted.is_some());
     let raised = request.raised()?;
+    let given: Vec<usize> = raised.iter().map(Vec::len).collect();
     // Sums of integrals that all vanish: nothing to choose.
     let empty = raw.is_empty() && wanted.is_none();
-    // The sweeps of the raised sets do not depend on the null rows.
-    let sweep_sets = |sets: &[Vec<Vec<i16>>]| {
-        one(raised_relations(
+    let at = std::slice::from_ref(&point);
+    let bare = NullRows::default();
+    let sweep_sets = |sets: &[Vec<Vec<i16>>], count: usize| {
+        let relations = relation_options(request, options, &bare, &[], &groups, sets, count);
+        one(raised_relations(&request.family, at, &learn, &relations)?)
+    };
+    // Null rows of the boxes of the demands.
+    let sweep_main_nulls = |count: usize| -> Result<Vec<Terminals>, SolverError> {
+        let options = with_nulls(learn.clone(), count);
+        let mut sweep = one(sweep_in_groups(
             &request.family,
-            std::slice::from_ref(&point),
-            &learn,
-            &relation_options(request, options, &NullRows::default(), &[], &groups, sets),
-        )?)
+            at,
+            std::slice::from_ref(&demands),
+            &options,
+        )?)?;
+        Ok(sweep.terminals.split_off(demands.len()))
     };
     let mut sets = raised.clone();
-    let mut raised_found = if empty {
-        Vec::new()
-    } else {
-        sweep_sets(&sets)?
-    };
-    while add_terminals(&raised, &mut sets, &raised_found) {
-        raised_found = sweep_sets(&sets)?;
+    let mut found = FoundRelations::default();
+    if !empty {
+        found.sets = sweep_sets(&sets, 0)?;
     }
+    while add_terminals(&raised, &mut sets, &found.sets) {
+        found.sets = sweep_sets(&sets, 0)?;
+    }
+    let (mut set_nulls, mut main_nulls) = (0, 0);
     let mut added: Vec<Vec<Vec<i16>>> = Vec::new();
-    let (basis, expressed) = loop {
-        if empty {
-            let basis = TerminalBasis::new(Vec::new())?;
-            break (
-                (basis, Vec::new()),
-                Expressed {
-                    coefficients: Vec::new(),
-                    relations: 0,
-                    checks: 0,
-                },
-            );
+    let mut useful: Vec<Vec<i16>> = Vec::new();
+    let mut relations: Vec<Terminals> = Vec::new();
+    let mut sums_there = main.terminals.clone();
+    if !empty {
+        let mut counts = (NULL_START, NULL_START);
+        found.main_nulls = sweep_main_nulls(counts.1)?;
+        if !raised.is_empty() {
+            found.set_nulls = found.null_rows_of(sweep_sets(&sets, counts.0)?);
         }
-        let list: Vec<Vec<i16>> = again.iter().cloned().collect();
-        let by_group = one(group_relations(
-            &request.family,
-            std::slice::from_ref(&point),
-            &learn,
-            &relation_options(request, options, &nulls, &list, &groups, &[]),
-        )?)?;
-        let found: Vec<Terminals> = by_group
-            .iter()
-            .chain(&raised_found)
-            .flat_map(|group| &group.relations)
-            .cloned()
-            .collect();
-        let basis = match &wanted {
-            None => TerminalBasis::choose_avoiding(point.prime(), &main.terminals, &found, &avoid)?,
-            Some(terminals) => TerminalBasis::new(terminals.clone())?,
+        let needed = loop {
+            if found.groups.is_empty() {
+                let list: Vec<Vec<i16>> = again.iter().cloned().collect();
+                let relations = relation_options(request, options, &nulls, &list, &groups, &[], 0);
+                found.groups = one(group_relations(&request.family, at, &learn, &relations)?)?;
+            }
+            // Terminals that only the relations have (those of the raised sets
+            // apart): the terminals of their sectors are reduced again as well.
+            let outside: BTreeSet<Vec<bool>> = found
+                .groups
+                .iter()
+                .flat_map(|group| &group.relations)
+                .flat_map(|sum| sum.keys())
+                .filter(|terminal| !raw.contains(terminal))
+                .map(|terminal| support(terminal))
+                .collect();
+            let more: Vec<Vec<i16>> = raw
+                .iter()
+                .filter(|terminal| {
+                    outside.contains(&support(terminal)) && !again.contains(**terminal)
+                })
+                .map(|terminal| (*terminal).clone())
+                .collect();
+            if !more.is_empty() {
+                again.extend(more);
+                found.groups.clear();
+                continue;
+            }
+            if found
+                .groups
+                .iter()
+                .any(|group| group.surplus(point.prime()) < NULL_SURPLUS)
+            {
+                nulls.count *= 2;
+                found.groups.clear();
+                continue;
+            }
+            let needed = found.needed(point.prime(), &given);
+            if needed.set_surplus < NULL_SURPLUS {
+                counts.0 *= 2;
+                found.set_nulls = found.null_rows_of(sweep_sets(&sets, counts.0)?);
+                continue;
+            }
+            if needed.main_surplus < NULL_SURPLUS {
+                counts.1 *= 2;
+                found.main_nulls = sweep_main_nulls(counts.1)?;
+                continue;
+            }
+            break needed;
         };
-        // Terminals that only the relations have (those of the raised sets
-        // apart): the terminals of their sectors are reduced again as well.
-        let outside: BTreeSet<Vec<bool>> = by_group
-            .iter()
-            .flat_map(|group| &group.relations)
-            .flat_map(|sum| sum.keys())
-            .filter(|terminal| !raw.contains(terminal))
-            .map(|terminal| support(terminal))
-            .collect();
-        let more: Vec<Vec<i16>> = raw
-            .iter()
-            .filter(|terminal| outside.contains(&support(terminal)) && !again.contains(**terminal))
-            .map(|terminal| (*terminal).clone())
-            .collect();
-        if !more.is_empty() {
-            again.extend(more);
-            continue;
-        }
-        if by_group
-            .iter()
-            .any(|group| group.surplus(point.prime()) < NULL_SURPLUS)
-        {
-            nulls.count *= 2;
-            continue;
-        }
-        let expressed = basis.express(point.prime(), &main.terminals, &found)?;
         // A value needs the null rows that brought a relation, and a few that check
         // them.
-        let given: Vec<usize> = raised.iter().map(Vec::len).collect();
-        let needed = needed_relations(point.prime(), &by_group, &raised_found, &given);
         nulls.count = nulls.count.min(needed.nulls + NULL_CHECKS);
+        let checked = |count: usize| if count == 0 { 0 } else { count + NULL_CHECKS };
+        set_nulls = checked(needed.set_nulls);
+        main_nulls = checked(needed.main_nulls);
         if needed.added.iter().any(|set| !set.is_empty()) {
             added = needed.added;
         }
         // Only the terminals with a reduction of their own are needed.
-        let useful: Vec<Vec<i16>> = by_group
+        useful = found
+            .groups
             .iter()
             .flat_map(|group| group.again.iter().zip(&group.relations))
             .filter(|(_, relation)| !relation.is_empty())
             .map(|(terminal, _)| terminal.clone())
             .collect();
-        break ((basis, useful), expressed);
+        relations = found.all();
+        if set_nulls + main_nulls > 0 {
+            // The boxes can be larger with null rows: the terminals of the values.
+            let sets = joined(&raised, &added);
+            let options_there = with_nulls(learn.clone(), main_nulls);
+            let relations_there =
+                relation_options(request, options, &nulls, &useful, &groups, &sets, set_nulls);
+            let there = one(pieces(
+                &request.family,
+                at,
+                std::slice::from_ref(&demands),
+                &options_there,
+                &relations_there,
+            )?)?;
+            (sums_there, relations) = (there.sweep.terminals, there.found);
+        }
+    }
+    let basis = match (&wanted, empty) {
+        (_, true) => TerminalBasis::new(Vec::new())?,
+        (None, _) => {
+            TerminalBasis::choose_avoiding(point.prime(), &sums_there, &relations, &avoid)?
+        }
+        (Some(terminals), _) => TerminalBasis::new(terminals.clone())?,
     };
-    let (basis, again) = basis;
+    let expressed = basis.express(point.prime(), &sums_there, &relations)?;
     let mut plan = ExactPlan {
         version: EXACT_PLAN_VERSION,
         digest: String::new(),
@@ -752,8 +786,10 @@ fn plan_in(
         relation_rules: request.relation_rules.clone(),
         raised,
         added,
+        main_nulls,
+        raised_nulls: set_nulls,
         terminals: basis.terminals().to_vec(),
-        again,
+        again: useful,
         nulls,
         raw_terminals: raw.len(),
         relations: expressed.relations,
@@ -777,7 +813,7 @@ fn plan_in(
         &second,
         &demands,
         &basis,
-        &learn,
+        &with_nulls(learn.clone(), plan.main_nulls),
         &relation_options(
             request,
             options,
@@ -785,6 +821,7 @@ fn plan_in(
             &plan.again,
             &groups,
             &plan.sets(),
+            plan.raised_nulls,
         ),
     )?;
     if check.expressed.relations > plan.relations {
@@ -806,6 +843,18 @@ const NULL_SURPLUS: usize = 6;
 
 /// Null rows of a value beyond those that find all relations.
 const NULL_CHECKS: usize = 2;
+
+/// Null rows of the boxes of the demands at first.
+const NULL_START: usize = NULL_SURPLUS + NULL_CHECKS;
+
+/// The given terminals of the raised sets and the added ones.
+fn joined(given: &[Vec<Vec<i16>>], added: &[Vec<Vec<i16>>]) -> Vec<Vec<Vec<i16>>> {
+    let mut sets = given.to_vec();
+    for (set, added) in sets.iter_mut().zip(added) {
+        set.extend(added.iter().cloned());
+    }
+    sets
+}
 
 /// Add to every set the terminals of the relations of all sets that the boxes of
 /// its given members hold. (A corner without numerators is not reduced again.) The
@@ -835,66 +884,131 @@ fn add_terminals(
     grown
 }
 
-/// What a value needs of the relations of a plan.
+/// The terminals that are reduced again, in boxes of at least the degree of one seed:
+/// a terminal at the edge of its box can be one of a larger box. All that have a dot or
+/// a numerator (a sector that receives a low degree has a small box at any number of
+/// lines), and those of the sectors with the most lines; when the terminals are
+/// given, only the latter: a relation among the given ones is an error.
+fn reduced_again(raw: &BTreeSet<&Vec<i16>>, given: bool) -> BTreeSet<Vec<i16>> {
+    let lines = |terminal: &[i16]| terminal.iter().filter(|&&power| power > 0).count();
+    let corner = |terminal: &[i16]| terminal.iter().all(|power| (0..=1).contains(power));
+    let most = raw.iter().map(|terminal| lines(terminal)).max();
+    raw.iter()
+        .filter(|terminal| {
+            most.is_some_and(|most| lines(terminal) + 1 >= most) || (!given && !corner(terminal))
+        })
+        .map(|terminal| (*terminal).clone())
+        .collect()
+}
+
+/// The relations among the terminals that a plan finds at its first point.
+#[derive(Default)]
+struct FoundRelations {
+    /// Of the relation sweeps of the groups of dotted lines.
+    groups: Vec<GroupRelations>,
+    /// Of the terminals of the raised sets, and of their null rows.
+    sets: Vec<GroupRelations>,
+    set_nulls: Vec<Vec<Terminals>>,
+    /// Of the null rows in the boxes of the demands.
+    main_nulls: Vec<Terminals>,
+}
+
+/// What a value needs of them.
 struct NeededRelations {
     /// Per raised set: of the terminals beyond the given ones, those that brought a
     /// relation.
     added: Vec<Vec<Vec<i16>>>,
-    /// The null rows up to the last one that brought a relation.
+    /// The null rows up to the last one that brought a relation: of the groups, the
+    /// sets, the demands.
     nulls: usize,
+    set_nulls: usize,
+    main_nulls: usize,
+    /// Null rows that brought nothing new, of the sets (the fewest of one) and of
+    /// the demands.
+    set_surplus: usize,
+    main_surplus: usize,
 }
 
-/// In this order: the given terminals of the sets, the terminals that the groups
-/// reduce again, the other terminals of the sets, the null rows of the groups.
-fn needed_relations(
-    prime: u64,
-    groups: &[GroupRelations],
-    sets: &[GroupRelations],
-    given: &[usize],
-) -> NeededRelations {
-    let first = sets
-        .iter()
-        .zip(given)
-        .flat_map(|(set, &given)| &set.relations[..given]);
-    let again = groups
-        .iter()
-        .flat_map(|group| &group.relations[..group.again.len()]);
-    let others = sets
-        .iter()
-        .zip(given)
-        .flat_map(|(set, &given)| &set.relations[given..]);
-    let nulls = groups
-        .iter()
-        .flat_map(|group| &group.relations[group.again.len()..]);
-    let known = first.clone().count() + again.clone().count();
-    let all: Vec<Terminals> = first
-        .chain(again)
-        .chain(others)
-        .chain(nulls)
-        .cloned()
-        .collect();
-    let new = independent(prime, &all);
-    let mut new = new[known..].iter().copied();
-    let added = sets
-        .iter()
-        .zip(given)
-        .map(|(set, &given)| {
-            let mut kept = set.again[given..].to_vec();
-            kept.retain(|_| new.next() == Some(true));
-            kept
-        })
-        .collect();
-    let nulls = groups
-        .iter()
-        .map(|group| {
-            let count = group.relations.len() - group.again.len();
+impl FoundRelations {
+    /// The null rows of sweeps of the raised sets.
+    fn null_rows_of(&self, sets: Vec<GroupRelations>) -> Vec<Vec<Terminals>> {
+        sets.into_iter()
+            .map(|mut set| set.relations.split_off(set.again.len()))
+            .collect()
+    }
+
+    fn all(&self) -> Vec<Terminals> {
+        self.groups
+            .iter()
+            .chain(&self.sets)
+            .flat_map(|group| &group.relations)
+            .chain(self.set_nulls.iter().flatten())
+            .chain(&self.main_nulls)
+            .cloned()
+            .collect()
+    }
+
+    /// In this order: the given terminals of the sets, the terminals that the
+    /// groups reduce again, the other terminals of the sets, the null rows of the
+    /// groups, the sets and the demands.
+    fn needed(&self, prime: u64, given: &[usize]) -> NeededRelations {
+        let mut all: Vec<Terminals> = Vec::new();
+        for (set, &given) in self.sets.iter().zip(given) {
+            all.extend_from_slice(&set.relations[..given]);
+        }
+        for group in &self.groups {
+            all.extend_from_slice(&group.relations[..group.again.len()]);
+        }
+        let known = all.len();
+        for (set, &given) in self.sets.iter().zip(given) {
+            all.extend_from_slice(&set.relations[given..]);
+        }
+        for group in &self.groups {
+            all.extend_from_slice(&group.relations[group.again.len()..]);
+        }
+        for rows in self.set_nulls.iter().chain([&self.main_nulls]) {
+            all.extend_from_slice(rows);
+        }
+        let new = independent(prime, &all);
+        let mut new = new[known..].iter().copied();
+        let added = self
+            .sets
+            .iter()
+            .zip(given)
+            .map(|(set, &given)| {
+                let mut kept = set.again[given..].to_vec();
+                kept.retain(|_| new.next() == Some(true));
+                kept
+            })
+            .collect();
+        // Rows up to the last new one, and those that are not new.
+        let mut rows = |count: usize| -> (usize, usize) {
             let own: Vec<bool> = new.by_ref().take(count).collect();
-            own.iter().rposition(|&new| new).map_or(0, |last| last + 1)
-        })
-        .max();
-    NeededRelations {
-        added,
-        nulls: nulls.unwrap_or(0),
+            let last = own.iter().rposition(|&new| new);
+            (
+                last.map_or(0, |last| last + 1),
+                own.iter().filter(|&&new| !new).count(),
+            )
+        };
+        let mut nulls = 0;
+        for group in &self.groups {
+            nulls = nulls.max(rows(group.relations.len() - group.again.len()).0);
+        }
+        let (mut set_nulls, mut set_surplus) = (0, usize::MAX);
+        for set in &self.set_nulls {
+            let (count, surplus) = rows(set.len());
+            set_nulls = set_nulls.max(count);
+            set_surplus = set_surplus.min(surplus);
+        }
+        let (main_nulls, main_surplus) = rows(self.main_nulls.len());
+        NeededRelations {
+            added,
+            nulls,
+            set_nulls,
+            main_nulls,
+            set_surplus,
+            main_surplus,
+        }
     }
 }
 
@@ -933,7 +1047,7 @@ fn function(
         Arc::new(move |point: &SweepPoint| demands_at(&sums, point)),
         plan.sums,
         TerminalBasis::new(plan.terminals.clone())?,
-        sweep_options(request, options, false),
+        with_nulls(sweep_options(request, options, false), plan.main_nulls),
         relation_options(
             request,
             options,
@@ -941,6 +1055,7 @@ fn function(
             &plan.again,
             &request.groups()?,
             &plan.sets(),
+            plan.raised_nulls,
         ),
         cache_options(directory),
     )?
@@ -1498,6 +1613,23 @@ mod tests {
     }
 
     #[test]
+    fn terminals_that_a_larger_box_could_reduce_are_reduced_again() {
+        let terminals: [Vec<i16>; 6] = [
+            vec![1, 1, 1, 1, 1, 0],
+            vec![1, 1, 1, 1, 0, 0],
+            vec![1, 1, 1, 0, 0, 0],
+            vec![1, 1, 1, 0, 0, -2],
+            vec![1, 2, 0, 0, 0, 0],
+            vec![1, 1, 0, 0, 0, 0],
+        ];
+        let raw: BTreeSet<&Vec<i16>> = terminals.iter().collect();
+        let of = |list: &[usize]| list.iter().map(|&i| terminals[i].clone()).collect();
+        assert_eq!(reduced_again(&raw, false), of(&[0, 1, 3, 4]));
+        assert_eq!(reduced_again(&raw, true), of(&[0, 1]));
+        assert!(reduced_again(&BTreeSet::new(), false).is_empty());
+    }
+
+    #[test]
     fn a_value_takes_the_relations_that_count() {
         let (a, b, c, e): (&[i16], &[i16], &[i16], &[i16]) = (&[2, 1], &[1, 2], &[1, 1], &[0, 1]);
         let set = relations(
@@ -1513,17 +1645,30 @@ mod tests {
                 &[(c, 8), (e, 0)],
             ],
         );
-        let prime = 1_000_003;
-        let needed = needed_relations(
-            prime,
-            std::slice::from_ref(&group),
-            std::slice::from_ref(&set),
-            &[1],
-        );
+        let row = |sum: &[(&[i16], u64)]| -> Terminals {
+            sum.iter()
+                .map(|(key, value)| (key.to_vec(), *value))
+                .collect()
+        };
+        let f: &[i16] = &[0, 2];
+        let found = FoundRelations {
+            groups: vec![group],
+            sets: vec![set],
+            set_nulls: vec![vec![row(&[(c, 2)]), row(&[(a, 3), (b, 1)])]],
+            main_nulls: vec![row(&[(e, 1)]), row(&[(f, 1), (a, 1)]), row(&[(f, 2)])],
+        };
+        let needed = found.needed(1_000_003, &[1]);
         // The second terminal brings nothing, the third one does; the first null row
         // is then a relation that is known, the second one is new.
         assert_eq!(needed.added, [vec![c.to_vec()]]);
         assert_eq!(needed.nulls, 2);
+        // Those of the set are known then, and one of the main sweep is new.
+        assert_eq!((needed.set_nulls, needed.set_surplus), (0, 2));
+        assert_eq!((needed.main_nulls, needed.main_surplus), (2, 2));
+        assert_eq!(found.all().len(), 3 + 4 + 2 + 3);
+        // Without raised sets there is nothing to wait for.
+        let plain = FoundRelations::default().needed(1_000_003, &[]);
+        assert_eq!((plain.set_surplus, plain.main_surplus), (usize::MAX, 0));
     }
 
     #[test]

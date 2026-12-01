@@ -2289,6 +2289,117 @@ fn raised_sets_replace_terminals() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// The denominators of a five-loop top without triangles (momenta over `k1 .. k5, q`).
+const FIVE_LOOP: [[i64; 6]; 20] = [
+    [0, -1, 0, 0, 0, 0],
+    [0, 0, 0, -1, 0, 0],
+    [0, 0, 0, 0, -1, 0],
+    [1, 1, -1, -1, 1, -1],
+    [0, 1, -1, -1, 1, 0],
+    [0, -1, 1, 1, -1, 1],
+    [-1, -1, 0, 1, -1, 1],
+    [1, 1, 0, -1, 1, 0],
+    [0, 0, 1, 1, 0, 0],
+    [1, 1, 0, 0, 0, 0],
+    [0, 1, -1, -1, 0, 0],
+    [-1, 0, 0, 0, 0, 0],
+    [0, 0, -1, 0, 0, 0],
+    [-1, -1, 0, 1, 0, 0],
+    [1, 0, -1, 0, 0, 0],
+    [1, 0, 0, -1, 0, 0],
+    [1, 0, 0, 0, -1, 0],
+    [0, 1, 0, 0, -1, 0],
+    [0, 1, 0, 0, 0, -1],
+    [0, 0, 0, 1, 0, -1],
+];
+
+/// A sector that receives a low degree has a small box, and an integral at its edge
+/// stays as a terminal although a larger box reduces it. Such a relation among the
+/// terminals must be found at any number of lines: without it the coefficients are
+/// valid, not unique, and of a huge degree (one request of this top: at most 55 points
+/// with the relations, more than 780 without them).
+#[test]
+#[ignore = "long: the plan of a request of a five-loop sector of twelve lines"]
+fn terminals_at_the_edge_of_small_boxes_are_eliminated() {
+    use rustred::family::IntegralKey;
+    use rustred::solver::tangent_sweep::{ExactOptions, ExactRequest, TerminalChoice, plan_exact};
+    let native = five_loop("p70", &FIVE_LOOP);
+    let context = native.coefficient_context();
+    let top = [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13];
+    let corner = |without: &[usize]| {
+        let mut powers = [0i64; 20];
+        for line in top {
+            powers[line] = i64::from(!without.contains(&line));
+        }
+        powers
+    };
+    // The integral of degree two that the smallest box of a sector of ten lines leaves.
+    let mut edge = corner(&[5, 7]);
+    edge[15] = -2;
+    let key = |powers: [i64; 20]| IntegralKey::try_new(powers).unwrap();
+    let sum = vec![
+        (key(edge), context.integer(3)),
+        (key(corner(&[])), context.integer(5)),
+    ];
+    // Nothing else eliminates it, so without its relation this is an error.
+    let request = ExactRequest {
+        terminals: TerminalChoice::Avoiding(vec![key(edge)]),
+        ..ExactRequest::new(native.clone(), top.to_vec(), vec![sum])
+    };
+    let options = ExactOptions {
+        workers: 8,
+        ..ExactOptions::default()
+    };
+    let plan = plan_exact(&request, &options).unwrap();
+    assert!(!plan.terminals().contains(&key(edge)));
+    assert!(plan.terminals().contains(&key(corner(&[]))));
+    // The sector has one master.
+    let own: Vec<&IntegralKey> = plan
+        .terminals()
+        .iter()
+        .filter(|terminal| {
+            let powers = terminal.powers();
+            powers.iter().filter(|&&power| power > 0).count() == 10
+                && (0..20).all(|slot| powers[slot] <= 0 || edge[slot] > 0)
+        })
+        .collect();
+    assert_eq!(own, [&key(corner(&[5, 7]))]);
+}
+
+/// The null rows take the same relations at every point: another prime finds as many
+/// relations among the terminals.
+#[test]
+fn null_rows_are_the_same_relations_at_every_prime() {
+    let native = LA.family();
+    let top = top_lines(&LA);
+    let demand = family_demand(&LA, &top, 12, 2, 0x51);
+    let ranks: Vec<usize> = [PRIME, (1 << 61) - 31, (1 << 62) - 57]
+        .into_iter()
+        .map(|prime| {
+            let point = SweepPoint::new(&native, prime, &[("d", 123_456_789_123)]).unwrap();
+            let options = SweepOptions {
+                top: top.clone(),
+                workers: 4,
+                // Few sparse rows: a relation that few of them give must be found by
+                // the same ones.
+                nulls: NullRows {
+                    rows: 1,
+                    ..NullRows::of_demands(5)
+                },
+                ..SweepOptions::default()
+            };
+            let result = sweep(&native, &point, std::slice::from_ref(&demand), &options).unwrap();
+            let zero: Vec<bool> = result.terminals[1..]
+                .iter()
+                .map(|sum| sum.is_empty())
+                .collect();
+            println!("{prime}: {zero:?}");
+            result.eliminate(prime, 1).unwrap().relations
+        })
+        .collect();
+    assert!(ranks.windows(2).all(|pair| pair[0] == pair[1]), "{ranks:?}");
+}
+
 /// Unused here: keeps the box rules visible in one place.
 #[test]
 fn box_rules_size_the_box() {

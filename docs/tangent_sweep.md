@@ -154,7 +154,8 @@ certificate.
 ## Relations among the terminals
 
 The terminals are not independent. `NullRows` are further right-hand sides that
-are zero: random relations of every sector, summed with random weights, of a low
+are zero: random relations of every sector (the same ones at every point), summed with
+random weights, of a low
 seed degree whatever the degree of the demands. They are put into the sectors
 with a demand, never beyond its degree, or (`everywhere`) into all sectors of the
 lattice. `relations` runs a sweep of its own for them, of a low degree. A terminal
@@ -202,10 +203,19 @@ of the terminals. It learns the sectors and chooses the terminals at one point
 values with the certificate, reconstructs and verifies at a fresh prime.
 `TerminalBasis::choose` is the automatic choice: in every relation the most complex
 terminal is eliminated (lines, numerator degree, dots, powers). The relation sweep
-reduces again the terminals of the sectors with the most lines, and those of
-sectors in which it finds terminals that the main sweep does not have; null rows
-are doubled until enough of them bring no new relation, and a value then takes those
-that are needed and two more. `compute_points` and
+reduces again every terminal with a dot or a numerator, those of the sectors with the
+most lines, and those of sectors in which it finds terminals that the main sweep does
+not have (when the terminals are given: only the last two). Null rows are doubled until
+enough of them bring no new relation, and a value then takes those that are needed and
+two more. There are null rows of three kinds: of a low degree in all sectors, and of all
+degrees in the boxes of the demands and in those of the raised sets
+(`NullRows::of_demands`). The latter say whether the coefficients are unique: the
+multipliers of a reduction are fixed only up to relations between the relations of a
+box, and what these leave in the sectors below are relations among the terminals. A
+terminal that obeys a missing relation does not make a value wrong, but the
+coefficients are then those of one of many representations, whose degree in the
+dimension is huge: a reconstruction that does not settle where others of its kind do
+is a sign of it. `compute_points` and
 `finish_exact` do the same in pieces: the files of points carry the digest of the
 plan, and a file of another plan, a damaged line, or two files that contradict each
 other at a point, are errors. Every value in such a file carries whether its sweeps

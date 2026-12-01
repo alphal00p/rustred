@@ -368,6 +368,7 @@ impl Job {
             again: self.again.clone(),
             groups: Vec::new(),
             raised: Vec::new(),
+            raised_nulls: 0,
             rules: Self::rules(
                 self.args
                     .relation_dot_margin
