@@ -5,14 +5,24 @@ use std::sync::{Mutex, OnceLock};
 
 use super::error::PError;
 
+/// Whether `error` cut a preparation off for a reason of the request that ran
+/// it, not of the library: a Symbolica resource limit among its causes
+/// ([`PError::is_interruption`]), or any error returned while the budget of
+/// the calling thread is exhausted (a cancelled request, a deadline, an RSS
+/// budget). Several preparations turn their cause into text on the way (the
+/// IBP rows of a scheme, for instance), which keeps no resource-limit error.
+pub(crate) fn cut_off(error: &PError) -> bool {
+    error.is_interruption() || symbolica::utils::resources::checkpoint().is_err()
+}
+
 /// The result of a pure, fallible preparation of the library (a route, an
 /// orbit, an owner program, the engine), computed on first use. A value and
-/// a lasting error are kept. An error raised by a Symbolica resource limit
-/// (an elapsed or RSS budget, a cancelled request: a property of the request
-/// that ran the preparation, not of the library, [`PError::is_interruption`])
-/// is returned without being kept, so that a later request prepares again
-/// instead of refusing with the interrupted request's error. Concurrent first
-/// uses wait for one preparation, as with [`OnceLock::get_or_init`].
+/// a lasting error are kept. An error that is a property of the request that
+/// ran the preparation, not of the library ([`cut_off`]: a Symbolica resource
+/// limit, an elapsed or RSS budget or a cancelled request) is returned
+/// without being kept, so that a later request prepares again instead of
+/// refusing with the interrupted request's error. Concurrent first uses wait
+/// for one preparation, as with [`OnceLock::get_or_init`].
 pub(crate) struct Memo<T> {
     cell: OnceLock<Result<T, PError>>,
     preparing: Mutex<()>,
@@ -46,7 +56,7 @@ impl<T> Memo<T> {
         self.cell.take()
     }
 
-    /// The kept result, or `prepare`'s: kept unless it is an interruption.
+    /// The kept result, or `prepare`'s: kept unless it is [`cut_off`].
     pub(crate) fn get_or_init(
         &self,
         prepare: impl FnOnce() -> Result<T, PError>,
@@ -62,7 +72,7 @@ impl<T> Memo<T> {
             return kept.as_ref().map_err(Clone::clone);
         }
         match prepare() {
-            Err(error) if error.is_interruption() => Err(error),
+            Err(error) if cut_off(&error) => Err(error),
             result => self
                 .cell
                 .get_or_init(|| result)
@@ -126,5 +136,57 @@ mod tests {
             Err(lasting.clone())
         );
         assert_eq!(memo.get_or_init(|| Ok(1)), Err(lasting));
+    }
+
+    /// Exhausted budgets: a deadline that has passed, and a cancelled request
+    /// (a monitor that answers "request cancelled", as a caller cancels).
+    fn exhausted_budgets() -> [ResourceBudget; 2] {
+        [
+            ResourceBudget::new(ResourceLimits {
+                max_process_rss_bytes: None,
+                max_elapsed: Some(std::time::Duration::ZERO),
+            }),
+            ResourceBudget::with_memory_monitor(
+                ResourceLimits {
+                    max_process_rss_bytes: Some(u64::MAX),
+                    max_elapsed: None,
+                },
+                || Err("request cancelled".to_owned()),
+            ),
+        ]
+    }
+
+    /// An error whose resource-limit cause was turned into text on the way
+    /// (as the IBP rows of a scheme do) is not kept while the caller's budget
+    /// is exhausted; a value prepared under it is.
+    #[test]
+    fn an_error_under_an_exhausted_budget_is_not_kept() {
+        let text = PError::Generation(
+            "the IBP rows of presentation 1: cannot enforce process RSS budget: request cancelled"
+                .to_owned(),
+        );
+        assert!(!text.is_interruption());
+        for exhausted in exhausted_budgets() {
+            let memo = Memo::<u32>::new();
+            let cut = exhausted.run(|| {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+                memo.get_or_init(|| Err(text.clone())).copied()
+            });
+            assert_eq!(cut, Err(text.clone()));
+            assert!(
+                memo.get().is_none(),
+                "an error under an exhausted budget must not be kept"
+            );
+            assert_eq!(memo.get_or_init(|| Ok(3)), Ok(&3));
+
+            let memo = Memo::<u32>::new();
+            let kept = exhausted.run(|| memo.get_or_init(|| Ok(5)).copied());
+            assert_eq!(kept, Ok(5));
+            assert_eq!(memo.get_or_init(|| Ok(6)), Ok(&5));
+        }
+        // Outside a budget the same error is lasting.
+        let memo = Memo::<u32>::new();
+        assert_eq!(memo.get_or_init(|| Err(text.clone())), Err(text.clone()));
+        assert_eq!(memo.get_or_init(|| Ok(4)), Err(text));
     }
 }

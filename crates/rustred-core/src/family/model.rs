@@ -262,9 +262,23 @@ pub struct IntegralFamily {
     pub(super) derivative_contractions: DerivativeContractions,
 }
 
-/// The lazily built derivative-contraction cache of a family.
-pub(super) type DerivativeContractions =
-    std::sync::OnceLock<Result<Vec<Vec<Vec<DenominatorExpansion>>>, IntegralFamilyError>>;
+/// The lazily built derivative-contraction cache of a family; concurrent
+/// first uses wait for one build. A build cut off by the caller's budget (a
+/// cancelled request, a deadline, an RSS budget: a property of that request,
+/// not of the family) is returned without being kept, so that a later use
+/// builds again.
+#[derive(Debug, Default)]
+pub(super) struct DerivativeContractions {
+    pub(super) cell:
+        std::sync::OnceLock<Result<Vec<Vec<Vec<DenominatorExpansion>>>, IntegralFamilyError>>,
+    pub(super) building: std::sync::Mutex<()>,
+}
+
+impl DerivativeContractions {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+}
 
 impl IntegralFamily {
     pub fn name(&self) -> &str {

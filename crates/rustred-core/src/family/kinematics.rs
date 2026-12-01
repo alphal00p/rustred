@@ -131,15 +131,36 @@ impl IntegralFamily {
         Ok(&cache[denominator][differentiated_loop][contraction_index])
     }
 
-    /// The derivative-contraction cache, built once on first use.
+    /// The derivative-contraction cache, built once on first use; a build cut
+    /// off by the caller's budget is not kept ([`DerivativeContractions`]).
     pub(super) fn derivative_contractions_cache(
         &self,
     ) -> Result<&[Vec<Vec<DenominatorExpansion>>], IntegralFamilyError> {
-        self.derivative_contractions
-            .get_or_init(|| self.build_derivative_contractions())
-            .as_ref()
-            .map(Vec::as_slice)
-            .map_err(Clone::clone)
+        let cache = &self.derivative_contractions;
+        if let Some(kept) = cache.cell.get() {
+            return kept.as_ref().map(Vec::as_slice).map_err(Clone::clone);
+        }
+        let _turn = cache
+            .building
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(kept) = cache.cell.get() {
+            return kept.as_ref().map(Vec::as_slice).map_err(Clone::clone);
+        }
+        match self.build_derivative_contractions() {
+            Err(error)
+                if crate::reduction::resource_limit_error(&error).is_some()
+                    || symbolica::utils::resources::checkpoint().is_err() =>
+            {
+                Err(error)
+            }
+            built => cache
+                .cell
+                .get_or_init(|| built)
+                .as_ref()
+                .map(Vec::as_slice)
+                .map_err(Clone::clone),
+        }
     }
 
     pub(super) fn build_derivative_contractions(

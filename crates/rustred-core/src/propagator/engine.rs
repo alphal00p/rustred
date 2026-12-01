@@ -3631,29 +3631,22 @@ impl<'l> PStepper<'l> {
             // The route must compile (and so be verified) before it is used.
             let source = self.library.presentation(presentation);
             let target = self.library.presentation(owner.presentation);
-            let compiled = engine
-                .routes
-                .get(&(presentation, support))
-                .map(|route| {
-                    route
-                        .get_or_init(|| {
-                            restored_route(
-                                self.library,
-                                source,
-                                target,
-                                map,
-                                support,
-                                owner.support,
-                            )
+            let compiled = engine.routes.get(&(presentation, support)).map(|route| {
+                route
+                    .get_or_init(|| {
+                        restored_route(self.library, source, target, map, support, owner.support)
                             .unwrap_or_else(|| {
                                 compile_route(source, target, map, support, owner.support)
                             })
-                        })
-                        .is_ok()
-                })
-                .unwrap_or(false);
-            if !compiled {
-                return Ok(Arc::new(OwnerOrbit::default()));
+                    })
+                    .map(|_| ())
+            });
+            match compiled {
+                Some(Ok(())) => {}
+                // A route cut off by the request's budget is not a route that
+                // does not compile: the error, so that no empty group is kept.
+                Some(Err(error)) if super::memo::cut_off(&error) => return Err(error),
+                _ => return Ok(Arc::new(OwnerOrbit::default())),
             }
             let owner_orbit = self.orbit(class)?;
             Ok(Arc::new(routed_orbit(source, support, map, owner_orbit)))
@@ -4916,6 +4909,68 @@ mod interruption_tests {
         assert!(cell.get().is_none(), "the interruption must not be kept");
         assert!(cell.get_or_init(compile).is_ok());
         assert!(cell.get().is_some_and(Result::is_ok));
+    }
+
+    fn stepper<'l>(library: &'l PLibrary, engine: &'l PEngine) -> PStepper<'l> {
+        PStepper {
+            library,
+            engine,
+            limits: ReductionLimits::default(),
+            census: PCensusMode::OFF,
+            canonical: true,
+            canonical_routes: true,
+            prefer_high: false,
+            zero_pruning: None,
+            warm: &[],
+            staged: false,
+            counted: false,
+            retain: false,
+        }
+    }
+
+    /// The automorphisms of a routed sector whose route is cut off by an
+    /// exhausted budget are not kept as an empty group (before, the request
+    /// after a cancellation reduced that sector without its symmetries): the
+    /// next request finds the group a fresh library finds.
+    #[test]
+    fn a_route_orbit_cut_off_by_an_interruption_is_prepared_again() {
+        let fresh = crate::propagator::testing::boxed_kite_library().unwrap();
+        let fresh_engine = fresh.started_engine().unwrap();
+        let fresh_stepper = stepper(&fresh, fresh_engine);
+        let mut sectors: Vec<_> = fresh_engine.route_orbits.keys().copied().collect();
+        sectors.sort();
+        let (presentation, support, group) = sectors
+            .into_iter()
+            .find_map(|(presentation, support)| {
+                let orbit = fresh_stepper.route_orbit(presentation, support).unwrap()?;
+                (!orbit.actions.is_empty()).then(|| (presentation, support, orbit.actions.clone()))
+            })
+            .expect("a routed sector with a symmetry");
+
+        let library = crate::propagator::testing::boxed_kite_library().unwrap();
+        let engine = library.started_engine().unwrap();
+        let stepper = stepper(&library, engine);
+        let exhausted = ResourceBudget::new(ResourceLimits {
+            max_process_rss_bytes: None,
+            max_elapsed: Some(std::time::Duration::ZERO),
+        });
+        let cut = exhausted.run(|| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            stepper.route_orbit(presentation, support).map(|_| ())
+        });
+        let error = cut.expect_err("the exhausted budget cuts the route off");
+        assert!(error.is_interruption(), "{error}");
+        assert!(
+            engine.route_orbits[&(presentation, support)]
+                .get()
+                .is_none()
+        );
+        assert!(engine.routes[&(presentation, support)].get().is_none());
+        let orbit = stepper
+            .route_orbit(presentation, support)
+            .unwrap()
+            .expect("a routed sector");
+        assert_eq!(orbit.actions, group);
     }
 }
 

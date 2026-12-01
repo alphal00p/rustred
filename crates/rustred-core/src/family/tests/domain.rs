@@ -126,3 +126,56 @@ fn external_derivative_contractions_include_gram_constants() {
     );
     family.verify_exact_replay().unwrap();
 }
+
+/// The derivative-contraction cache cut off by an exhausted budget (a passed
+/// deadline, a cancelled request) is not kept: the next use builds it.
+#[test]
+fn a_derivative_contraction_cache_cut_off_by_a_budget_is_built_again() {
+    use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+    let context = CoefficientContext::new(["d", "m2", "c", "s", "nu"]);
+    let m2 = context.parameter("m2").unwrap();
+    let family = IntegralFamily::new(
+        "one-loop-one-leg-cut-off",
+        vec!["k".into()],
+        vec!["p".into()],
+        context.clone(),
+        context.parameter("d").unwrap(),
+        vec![
+            AffineDenominator::new(m2.clone(), vec![context.one(), context.zero()]),
+            AffineDenominator::new(
+                context.parameter("c").unwrap(),
+                vec![context.zero(), context.one()],
+            ),
+        ],
+        vec![vec![context.parameter("s").unwrap()]],
+        vec![context.parameter("nu").unwrap(), context.zero()],
+    )
+    .unwrap();
+    let exhausted = [
+        ResourceBudget::new(ResourceLimits {
+            max_process_rss_bytes: None,
+            max_elapsed: Some(std::time::Duration::ZERO),
+        }),
+        ResourceBudget::with_memory_monitor(
+            ResourceLimits {
+                max_process_rss_bytes: Some(u64::MAX),
+                max_elapsed: None,
+            },
+            || Err("request cancelled".to_owned()),
+        ),
+    ];
+    for budget in exhausted {
+        let cut = budget.run(|| {
+            family
+                .derivative_contraction(0, 0, ContractionMomentum::Loop(0))
+                .map(|_| ())
+        });
+        assert!(cut.is_err(), "the exhausted budget cuts the build off");
+        assert!(family.derivative_contractions.cell.get().is_none());
+    }
+    let k_d0 = family
+        .derivative_contraction(0, 0, ContractionMomentum::Loop(0))
+        .unwrap();
+    assert_eq!(k_d0.constant(), &(-(&context.integer(2) * &m2)));
+    assert!(family.derivative_contractions.cell.get().is_some());
+}
