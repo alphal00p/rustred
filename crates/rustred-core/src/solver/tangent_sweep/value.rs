@@ -101,10 +101,18 @@ impl GroupRelations {
         if self.relations.len() == self.again.len() {
             return usize::MAX;
         }
-        independent(prime, &self.relations)[self.again.len()..]
-            .iter()
-            .filter(|&&new| !new)
-            .count()
+        self.new_rows(prime).iter().filter(|&&new| !new).count()
+    }
+
+    /// The null rows up to the last one that brought a new relation.
+    pub(super) fn needed(&self, prime: u64) -> usize {
+        let new = self.new_rows(prime);
+        new.iter().rposition(|&new| new).map_or(0, |last| last + 1)
+    }
+
+    /// Which null rows brought a new relation.
+    fn new_rows(&self, prime: u64) -> Vec<bool> {
+        independent(prime, &self.relations).split_off(self.again.len())
     }
 }
 
@@ -150,7 +158,27 @@ fn add_relations(
     Ok(())
 }
 
-/// The relation sweeps of the groups and of the raised sets, per point.
+/// The options of a relation sweep without null rows.
+fn relation_sweep(options: &SweepOptions, relations: &RelationOptions) -> SweepOptions {
+    SweepOptions {
+        top: options.top.clone(),
+        min_lines: options.min_lines,
+        rules: relations.rules.clone(),
+        cut: options.cut.clone(),
+        workers: options.workers,
+        cache: options.cache.clone(),
+        class: "relations-".into(),
+        learn: options.learn,
+        checkpoints: None,
+        certificate: relations.certificate,
+        replay_relations: options.replay_relations,
+        seed: options.seed,
+        nulls: NullRows::default(),
+        fault: None,
+    }
+}
+
+/// The relation sweeps of the groups, per point.
 pub(super) fn group_relations(
     family: &IntegralFamily,
     points: &[SweepPoint],
@@ -168,22 +196,7 @@ pub(super) fn group_relations(
     };
     let mut all: Vec<Result<Vec<GroupRelations>, SolverError>> =
         points.iter().map(|_| Ok(Vec::new())).collect();
-    let base = SweepOptions {
-        top: options.top.clone(),
-        min_lines: options.min_lines,
-        rules: relations.rules.clone(),
-        cut: options.cut.clone(),
-        workers: options.workers,
-        cache: options.cache.clone(),
-        class: "relations-".into(),
-        learn: options.learn,
-        checkpoints: None,
-        certificate: relations.certificate,
-        replay_relations: options.replay_relations,
-        seed: options.seed,
-        nulls: NullRows::default(),
-        fault: None,
-    };
+    let base = relation_sweep(options, relations);
     for (index, group) in groups.iter().enumerate() {
         // A terminal belongs to the first group that holds its dotted lines; a
         // single group takes all terminals.
@@ -206,12 +219,24 @@ pub(super) fn group_relations(
         };
         add_relations(family, points, &mut all, again, &sweep)?;
     }
+    Ok(all)
+}
+
+/// The sweeps of the raised sets, per point.
+pub(super) fn raised_relations(
+    family: &IntegralFamily,
+    points: &[SweepPoint],
+    options: &SweepOptions,
+    relations: &RelationOptions,
+) -> Result<Vec<Result<Vec<GroupRelations>, SolverError>>, SolverError> {
+    let mut all: Vec<Result<Vec<GroupRelations>, SolverError>> =
+        points.iter().map(|_| Ok(Vec::new())).collect();
+    let sweep = SweepOptions {
+        rules: options.rules.clone(),
+        class: "raised-".into(),
+        ..relation_sweep(options, relations)
+    };
     for set in &relations.raised {
-        let sweep = SweepOptions {
-            rules: options.rules.clone(),
-            class: "raised-".into(),
-            ..base.clone()
-        };
         add_relations(family, points, &mut all, set.clone(), &sweep)?;
     }
     Ok(all)
@@ -224,10 +249,12 @@ fn relations_at(
     options: &SweepOptions,
     relations: &RelationOptions,
 ) -> Result<Vec<Result<Found, SolverError>>, SolverError> {
+    let raised = raised_relations(family, points, options, relations)?;
     Ok(group_relations(family, points, options, relations)?
         .into_iter()
-        .map(|groups| {
-            let mut groups = groups?.into_iter();
+        .zip(raised)
+        .map(|(groups, raised)| {
+            let mut groups = groups?.into_iter().chain(raised?);
             let first = groups
                 .next()
                 .ok_or_else(|| SolverError::Certification("internal: no group".into()))?;

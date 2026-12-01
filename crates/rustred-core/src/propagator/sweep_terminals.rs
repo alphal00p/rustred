@@ -52,8 +52,8 @@ pub struct PTerminalOptions<'a> {
 
 /// The memory that the tables are expected to need for a key, in gigabytes, beyond
 /// the library itself: measured on the terminals of a five-loop top without a
-/// triangle (one dot at 12 lines 20, at 13 lines 60; a numerator or two dots at 14
-/// lines more than 60).
+/// triangle (one dot at 12 lines 20, at 13 lines more than 60; a numerator or two
+/// dots at 14 lines more than 80).
 fn expected_gb(loops: u8, powers: &[i64]) -> f64 {
     let lines = powers.iter().filter(|&&power| power > 0).count();
     let dots: i64 = powers.iter().map(|&power| (power - 1).max(0)).sum();
@@ -63,8 +63,8 @@ fn expected_gb(loops: u8, powers: &[i64]) -> f64 {
     }
     let missing = (3 * usize::from(loops) - 1).saturating_sub(lines);
     match (missing, dots + 2 * rank) {
-        (0, 2..) => 100.0,
-        (1, 1..) => 60.0,
+        (0, 2..) => 150.0,
+        (1, 1..) => 100.0,
         (2, 1..) => 20.0,
         (0 | 1, _) => 10.0,
         _ => 5.0,

@@ -201,7 +201,8 @@ values with the certificate, reconstructs and verifies at a fresh prime.
 terminal is eliminated (lines, numerator degree, dots, powers). The relation sweep
 reduces again the terminals of the sectors with the most lines, and those of
 sectors in which it finds terminals that the main sweep does not have; null rows
-are doubled until enough of them bring no new relation. `compute_points` and
+are doubled until enough of them bring no new relation, and a value then takes those
+that are needed and two more. `compute_points` and
 `finish_exact` do the same in pieces: the files of points carry the digest of the
 plan, and a file of another plan, a damaged line, or two files that contradict each
 other at a point, are errors. Every value in such a file carries whether its sweeps
@@ -221,7 +222,7 @@ refuse for any other reason is `PError::Sweep` (unresolved), not a silent residu
 
 The requests run side by side on the given number of threads, as far as the memory
 that they are expected to need fits: a rough expectation from the lines, dots and
-numerators of the terminal, for five loops 5 to 100 GB, against
+numerators of the terminal, for five loops 5 to 150 GB, against
 `PTerminalOptions::memory_gb` (`PSweepOptions::terminal_memory_gb`; four fifths of
 what the machine and the control groups of the process leave when it is not given).
 A terminal above the limit runs alone; the limit does not bound what a single

@@ -34,7 +34,9 @@ use super::point::SweepPoint;
 use super::points::{CertifiedPoints, PointStore, ProbeRecord, read_points};
 use super::sweep::{Demand, NullRows, SweepOptions, Terminals, sectors};
 use super::threads::with_threads;
-use super::value::{RelationOptions, SweepFunction, group_relations, one, sweep_in_groups, value};
+use super::value::{
+    RelationOptions, SweepFunction, group_relations, one, raised_relations, sweep_in_groups, value,
+};
 
 /// Version of the plans.
 pub const EXACT_PLAN_VERSION: u32 = 1;
@@ -633,6 +635,20 @@ fn plan_in(
     let raised = request.raised()?;
     // Sums of integrals that all vanish: nothing to choose.
     let empty = raw.is_empty() && wanted.is_none();
+    // The sweeps of the raised sets do not depend on the null rows.
+    let raised_found: Vec<Terminals> = if empty {
+        Vec::new()
+    } else {
+        one(raised_relations(
+            &request.family,
+            std::slice::from_ref(&point),
+            &learn,
+            &relation_options(request, options, &nulls, &[], &groups, &raised),
+        )?)?
+        .into_iter()
+        .flat_map(|set| set.relations)
+        .collect()
+    };
     let (basis, expressed) = loop {
         if empty {
             let basis = TerminalBasis::new(Vec::new())?;
@@ -650,11 +666,13 @@ fn plan_in(
             &request.family,
             std::slice::from_ref(&point),
             &learn,
-            &relation_options(request, options, &nulls, &list, &groups, &raised),
+            &relation_options(request, options, &nulls, &list, &groups, &[]),
         )?)?;
         let found: Vec<Terminals> = by_group
             .iter()
-            .flat_map(|group| group.relations.iter().cloned())
+            .flat_map(|group| &group.relations)
+            .chain(&raised_found)
+            .cloned()
             .collect();
         let basis = match &wanted {
             None => TerminalBasis::choose_avoiding(point.prime(), &main.terminals, &found, &avoid)?,
@@ -662,7 +680,7 @@ fn plan_in(
         };
         // Terminals that only the relations have (those of the raised sets
         // apart): the terminals of their sectors are reduced again as well.
-        let outside: BTreeSet<Vec<bool>> = by_group[..groups.len()]
+        let outside: BTreeSet<Vec<bool>> = by_group
             .iter()
             .flat_map(|group| &group.relations)
             .flat_map(|sum| sum.keys())
@@ -686,8 +704,12 @@ fn plan_in(
             continue;
         }
         let expressed = basis.express(point.prime(), &main.terminals, &found)?;
+        // A value needs the null rows that brought a relation, and a few that check
+        // them.
+        let needed = by_group.iter().map(|group| group.needed(point.prime()));
+        nulls.count = nulls.count.min(needed.max().unwrap_or(0) + NULL_CHECKS);
         // Only the terminals with a reduction of their own are needed.
-        let useful: Vec<Vec<i16>> = by_group[..groups.len()]
+        let useful: Vec<Vec<i16>> = by_group
             .iter()
             .flat_map(|group| group.again.iter().zip(&group.relations))
             .filter(|(_, relation)| !relation.is_empty())
@@ -757,6 +779,9 @@ fn plan_in(
 /// Null rows without a new relation before the null rows are taken to have found
 /// all relations of a group.
 const NULL_SURPLUS: usize = 6;
+
+/// Null rows of a value beyond those that find all relations.
+const NULL_CHECKS: usize = 2;
 
 fn support(terminal: &[i16]) -> Vec<bool> {
     terminal.iter().map(|&power| power > 0).collect()
