@@ -91,7 +91,7 @@ pub(super) struct GroupRelations {
     /// those of the null rows.
     pub(super) again: Vec<Vec<i16>>,
     pub(super) relations: Vec<Terminals>,
-    sweep: SweepResult,
+    pub(super) sweep: SweepResult,
 }
 
 impl GroupRelations {
@@ -101,18 +101,10 @@ impl GroupRelations {
         if self.relations.len() == self.again.len() {
             return usize::MAX;
         }
-        self.new_rows(prime).iter().filter(|&&new| !new).count()
-    }
-
-    /// The null rows up to the last one that brought a new relation.
-    pub(super) fn needed(&self, prime: u64) -> usize {
-        let new = self.new_rows(prime);
-        new.iter().rposition(|&new| new).map_or(0, |last| last + 1)
-    }
-
-    /// Which null rows brought a new relation.
-    fn new_rows(&self, prime: u64) -> Vec<bool> {
-        independent(prime, &self.relations).split_off(self.again.len())
+        independent(prime, &self.relations)[self.again.len()..]
+            .iter()
+            .filter(|&&new| !new)
+            .count()
     }
 }
 

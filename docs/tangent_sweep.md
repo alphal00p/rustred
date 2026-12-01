@@ -166,6 +166,9 @@ the rules of the relation sweep; a terminal minus its reduction is a relation.
 sweep per set with the rules of the main sweep: the box of a set has all dotted lines
 of its members, so a member with a dot on one more line opens the box of the others.
 A box has at most four dotted lines; relations that need more come from several sets.
+The sets leave different terminals of a sector, each on its own dotted lines. So the
+exact driver adds to every set the terminals of the other sets that its boxes hold,
+until there are no more, and a value then reduces those that brought a relation.
 With `TerminalChoice::Avoiding` the exact driver eliminates given terminals with them
 (terminals that are expensive to take to the masters, for example).
 

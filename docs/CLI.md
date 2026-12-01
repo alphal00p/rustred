@@ -454,7 +454,7 @@ are relative to the spec's directory):
 | `top` | required | lines of the top sector (slots) |
 | `cut` | `[]` | cut lines: integrals without one of them are dropped; needs `certificate_points` 0 |
 | `terminals` | `"automatic"` | an independent set chosen by the driver, a list of powers, or `{"avoiding": [powers, ..]}`: an independent set without these |
-| `raised` | `[]` | sets of terminals (lists of powers); each set is reduced again in a sweep of its own, in boxes with all dotted lines of the set, for more relations among the terminals |
+| `raised` | `[]` | sets of terminals (lists of powers); each set is reduced again in a sweep of its own, in boxes with all dotted lines of the set, for more relations among the terminals (the plan adds the terminals of the other sets that the boxes of a set hold) |
 | `box_rules`, `relation_rules` | measured | overrides of the margins by number of lines: `{"rank_margin": {"13": 2}, "dot_margin": {"13": 1}}`; the second is for the sweep that finds the relations among the terminals |
 | `work` | required | directory of the plan, structures, fields and points |
 | `workers` | required | threads; 0 for all, 1 spawns none |
