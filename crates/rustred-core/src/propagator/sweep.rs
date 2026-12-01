@@ -6,13 +6,13 @@
 //! coefficients; the terminals, integrals of low rank, then go through the
 //! library's tables to its masters. Terminals in the sectors of a node that the
 //! library declares not closed stay residual, as under
-//! [`PUncoveredPolicy::Retain`].
+//! [`PUncoveredPolicy::Retain`](super::library::PUncoveredPolicy::Retain).
 //!
 //! [`PLibrary::sweep_write`] writes the same request as files for the command
 //! `rustred tangent-sweep`, which needs no library; [`PLibrary::sweep_read`]
 //! reads its result and goes through the tables.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,9 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::algebra::{Coefficient, CoefficientContext, ExactAlgebraLimits};
 use crate::family::{IntegralFamily, IntegralKey};
-use crate::reduction::{
-    OrderedSchedulerOptions, OrderedWeightArithmetic, ReductionError, ReductionLimits,
-};
+use crate::reduction::{ReductionError, ReductionLimits};
 use crate::solver::SolverError;
 use crate::solver::tangent_sweep::{
     BoxRules, CertificateOptions, ExactOptions, ExactReduction, ExactReport, ExactRequest,
@@ -32,9 +30,7 @@ use crate::solver::tangent_sweep::{
 
 use super::basis::parse_coefficient;
 use super::error::PError;
-use super::library::{
-    PBasis, PLibrary, PReduction, PReductionRequest, PStatistics, PTerm, PUncoveredPolicy,
-};
+use super::library::{PBasis, PLibrary, PReduction, PStatistics, PTerm};
 use super::presentation::{Presentation, PresentationKind, Slot, SlotIsp, SlotLine};
 use super::tag::GammaTag;
 use super::{PTerminalId, PresentationId};
@@ -85,7 +81,8 @@ pub struct PSweepRequest<'a> {
     pub options: PSweepOptions,
 }
 
-/// A rough estimate (a factor of two).
+/// A rough estimate (within a factor of 2.5 where it was measured:
+/// [`estimate_exact`]).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PSweepEstimate {
     pub core_hours: f64,
@@ -148,10 +145,10 @@ impl fmt::Display for PSweepFailure {
 }
 
 /// The failures of one presentation.
-struct Context<'a>(&'a Presentation);
+pub(super) struct Context<'a>(pub(super) &'a Presentation);
 
 impl Context<'_> {
-    fn failure(&self, kind: PSweepFailureKind, message: impl fmt::Display) -> PError {
+    pub(super) fn failure(&self, kind: PSweepFailureKind, message: impl fmt::Display) -> PError {
         PError::Sweep(Box::new(PSweepFailure {
             kind,
             presentation: self.0.family.name().to_owned(),
@@ -163,7 +160,7 @@ impl Context<'_> {
         self.failure(PSweepFailureKind::Solver, error)
     }
 
-    fn files(&self, path: &Path, error: impl fmt::Display) -> PError {
+    pub(super) fn files(&self, path: &Path, error: impl fmt::Display) -> PError {
         self.failure(
             PSweepFailureKind::Files,
             format!("{}: {error}", path.display()),
@@ -477,7 +474,7 @@ pub fn statistics(report: &ExactReport) -> serde_json::Value {
 }
 
 /// Limits for coefficients of files: large numerators are expected.
-fn file_limits() -> ExactAlgebraLimits {
+pub(super) fn file_limits() -> ExactAlgebraLimits {
     ExactAlgebraLimits::default()
 }
 
@@ -530,7 +527,7 @@ impl SweepDemand {
 }
 
 /// A coefficient as one text.
-fn fraction(coefficient: &Coefficient) -> String {
+pub(super) fn fraction(coefficient: &Coefficient) -> String {
     format!("({})/({})", coefficient.numerator, coefficient.denominator)
 }
 
@@ -556,9 +553,57 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<Option<T>, Str
 // ----------------------------------------------------------------- library
 
 impl PLibrary {
-    /// Whether the sweep takes keys of this presentation: no eps lines, and few
-    /// enough slots.
+    /// Whether the sweep takes all keys of this presentation: no eps lines, few
+    /// enough slots, and the owner programs that take the terminals to the
+    /// masters are compiled into this build (their arities). Keys with fewer
+    /// lines may need fewer owners: [`Self::sweep_reduce`] asks for those of its
+    /// own keys only.
     pub fn sweep_supports(&self, presentation: PresentationId) -> Result<(), PError> {
+        self.sweep_takes(presentation)?;
+        self.sweep_owners(presentation, None, crate::compiled_runtime_arities())
+    }
+
+    /// An error when the terminals of keys with the lines `support` (`None`: all
+    /// lines) need an owner program of an arity that is not compiled.
+    pub(super) fn sweep_owners(
+        &self,
+        presentation: PresentationId,
+        support: Option<u64>,
+        compiled: &[usize],
+    ) -> Result<(), PError> {
+        let missing: Vec<usize> = self
+            .needed_arities(presentation, support)?
+            .iter()
+            .copied()
+            .filter(|arity| !compiled.contains(arity))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
+        }
+        Err(Context(self.sweep_presentation(presentation)?).failure(
+            PSweepFailureKind::Unsupported,
+            format!(
+                "the terminals need table owners of arity {missing:?}, which this RustRed does not have (compiled: {compiled:?}); rebuild with RUSTRED_RUNTIME_ARITIES including them (feature runtime-arity-selection)"
+            ),
+        ))
+    }
+
+    /// [`Self::sweep_owners`] for the lines of a request.
+    fn sweep_request_owners(
+        &self,
+        request: &PSweepRequest<'_>,
+        exact: &ExactRequest,
+    ) -> Result<(), PError> {
+        let lines = exact.top.iter().fold(0u64, |mask, &line| mask | 1 << line);
+        self.sweep_owners(
+            request.presentation,
+            Some(lines),
+            crate::compiled_runtime_arities(),
+        )
+    }
+
+    /// Whether the sweep itself takes keys of this presentation.
+    fn sweep_takes(&self, presentation: PresentationId) -> Result<(), PError> {
         let presentation = self.sweep_presentation(presentation)?;
         let context = Context(presentation);
         let unsupported =
@@ -576,7 +621,10 @@ impl PLibrary {
         Ok(())
     }
 
-    fn sweep_presentation(&self, id: PresentationId) -> Result<&Arc<Presentation>, PError> {
+    pub(super) fn sweep_presentation(
+        &self,
+        id: PresentationId,
+    ) -> Result<&Arc<Presentation>, PError> {
         self.presentations()
             .get(id.0 as usize)
             .ok_or_else(|| PError::Unsupported(format!("no presentation {}", id.0)))
@@ -584,8 +632,9 @@ impl PLibrary {
 
     /// The refusal that the tables are certain to give for one of the keys,
     /// without any table work: the owner of the key's own sector (routes
-    /// followed) is a node that is not closed, or the key violates the box of a
-    /// boxed node. `None` does not promise that the tables reduce the keys.
+    /// followed) is a node that is not closed or has a program of an arity that
+    /// is not compiled into this build, or the key violates the box of a boxed
+    /// node. `None` does not promise that the tables reduce the keys.
     pub fn sweep_refusal(
         &self,
         presentation: PresentationId,
@@ -603,13 +652,19 @@ impl PLibrary {
                 }));
             }
         }
+        for key in keys {
+            let compiled = crate::compiled_runtime_arities();
+            if let Some(refusal) = self.uncompiled_owner(presentation, key, compiled)? {
+                return Ok(Some(refusal));
+            }
+        }
         self.boxed_refusal(presentation, keys)
     }
 
     /// The request of the sweep: the lines of the top sector are those that some
     /// key has.
     fn sweep_exact_request(&self, request: &PSweepRequest<'_>) -> Result<ExactRequest, PError> {
-        self.sweep_supports(request.presentation)?;
+        self.sweep_takes(request.presentation)?;
         let presentation = self.sweep_presentation(request.presentation)?;
         let context = Context(presentation);
         let mut top = BTreeSet::new();
@@ -646,7 +701,8 @@ impl PLibrary {
         ))
     }
 
-    /// A rough estimate of the cost (a factor of two).
+    /// A rough estimate of the cost ([`estimate_exact`]); the step from the
+    /// terminals to the masters is not in it.
     pub fn sweep_estimate(&self, request: &PSweepRequest<'_>) -> Result<PSweepEstimate, PError> {
         let exact = self.sweep_exact_request(request)?;
         let context = Context(self.sweep_presentation(request.presentation)?);
@@ -673,6 +729,7 @@ impl PLibrary {
     /// terms sorted by basis and tag).
     pub fn sweep_reduce(&self, request: &PSweepRequest<'_>) -> Result<Vec<PReduction>, PError> {
         let exact = self.sweep_exact_request(request)?;
+        self.sweep_request_owners(request, &exact)?;
         let context = Context(self.sweep_presentation(request.presentation)?);
         if let Some(limit) = request.options.core_hour_limit {
             let estimate = self.sweep_estimate(request)?;
@@ -701,44 +758,41 @@ impl PLibrary {
             ..ExactOptions::default()
         };
         let reduction = reduce_exact(&exact, &options).map_err(|error| context.solver(error))?;
-        self.sweep_masters(request, &reduction.terminals, &reduction.coefficients)
+        self.sweep_masters(
+            request,
+            &reduction.terminals,
+            &reduction.coefficients,
+            request.options.directory.as_deref(),
+        )
     }
 
-    /// Sums of terminals through the tables onto the masters.
+    /// Sums of terminals through the tables onto the masters
+    /// ([`Self::sweep_terminals`]).
     fn sweep_masters(
         &self,
         request: &PSweepRequest<'_>,
         terminals: &[IntegralKey],
         coefficients: &[Vec<Coefficient>],
+        directory: Option<&Path>,
     ) -> Result<Vec<PReduction>, PError> {
         let presentation = self.sweep_presentation(request.presentation)?;
         let context = Context(presentation);
         let algebra = self.coefficient_context();
         let limits = ReductionLimits::default();
         let exact = |error| PError::Engine(ReductionError::ExactAlgebra(error));
-        // Every terminal once.
-        let mut rows = Vec::with_capacity(terminals.len());
+        let rows = self.sweep_terminals(
+            request.presentation,
+            terminals,
+            request.options.workers,
+            directory,
+        )?;
         let mut unresolved = Vec::new();
-        for terminal in terminals {
-            let reduction = self.reduce(PReductionRequest {
-                inputs: vec![(request.presentation, terminal.clone(), algebra.one())],
-                arithmetic: OrderedWeightArithmetic::Exact,
-                scheduler: OrderedSchedulerOptions {
-                    threads: request.options.workers.max(1),
-                    ..Default::default()
-                },
-                step_cache: None,
-                uncovered: PUncoveredPolicy::Retain,
-                onto_masters: true,
-                limits,
-                inspector: None,
-            })?;
+        for (terminal, reduction) in terminals.iter().zip(&rows) {
             for term in &reduction.terms {
                 if let Some(refusal) = self.sweep_unresolved(&term.basis)? {
                     unresolved.push(format!("{:?}: {refusal}", terminal.powers()));
                 }
             }
-            rows.push(reduction);
         }
         if !unresolved.is_empty() {
             unresolved.sort();
@@ -757,6 +811,7 @@ impl PLibrary {
             .map(|row| {
                 let mut parts: BTreeMap<(BasisOrder, GammaTag), Vec<Coefficient>> = BTreeMap::new();
                 let mut conditions: Vec<Coefficient> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
                 let mut outside = BTreeSet::new();
                 for (weight, reduction) in row.iter().zip(&rows) {
                     if weight.is_zero() {
@@ -772,7 +827,7 @@ impl PLibrary {
                             .push(product);
                     }
                     for condition in &reduction.nonzero_conditions {
-                        if !conditions.contains(condition) {
+                        if seen.insert(fraction(condition)) {
                             conditions.push(condition.clone());
                         }
                     }
@@ -843,6 +898,7 @@ impl PLibrary {
         label: &str,
     ) -> Result<PSweepPackage, PError> {
         let exact = self.sweep_exact_request(request)?;
+        self.sweep_request_owners(request, &exact)?;
         let presentation = self.sweep_presentation(request.presentation)?;
         let context = Context(presentation);
         let estimate = self.sweep_estimate(request)?;
@@ -907,6 +963,7 @@ impl PLibrary {
         let Some(report) = report else {
             return Ok(None);
         };
+        self.sweep_request_owners(request, &self.sweep_exact_request(request)?)?;
         let digest = self.sweep_digest(request)?;
         if report.digest != digest {
             return Err(context.failure(
@@ -924,7 +981,8 @@ impl PLibrary {
         if coefficients.len() != request.rhs.len() {
             return Err(context.files(&path, "another number of sums"));
         }
-        self.sweep_masters(request, &terminals, &coefficients)
+        let kept = request.options.directory.as_deref().unwrap_or(directory);
+        self.sweep_masters(request, &terminals, &coefficients, Some(kept))
             .map(Some)
     }
 }
@@ -971,5 +1029,53 @@ impl SweepTerminalsSpec {
                 .collect::<Result<_, _>>()
                 .map(TerminalChoice::Fixed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::propagator::testing::boxed_kite_library;
+
+    /// The owner of the two-loop top has five slots: a build without that arity
+    /// refuses before the sweep.
+    #[test]
+    fn missing_owner_arities_are_refused_up_front() {
+        let library = boxed_kite_library().unwrap();
+        let kite = PresentationId(1);
+        let full = Some(0b11111);
+        assert_eq!(
+            *library.needed_arities(kite, full).unwrap(),
+            BTreeSet::from([5])
+        );
+        assert_eq!(
+            library.needed_arities(kite, None).unwrap(),
+            library.needed_arities(kite, full).unwrap()
+        );
+        for compiled in [&[5][..], &[2, 5, 9]] {
+            library.sweep_owners(kite, None, compiled).unwrap();
+            library.sweep_owners(kite, full, compiled).unwrap();
+        }
+        for compiled in [&[][..], &[1, 2, 3, 4, 9]] {
+            match library.sweep_owners(kite, full, compiled) {
+                Err(PError::Sweep(failure)) => {
+                    assert_eq!(failure.kind, PSweepFailureKind::Unsupported);
+                    assert!(failure.message.contains("arity [5]"), "{failure}");
+                }
+                other => panic!("{other:?}"),
+            }
+            // Fewer lines need no such owner.
+            library.sweep_owners(kite, Some(0b01111), compiled).unwrap();
+        }
+        assert!(library.sweep_supports(kite).is_ok());
+        // The tables would refuse the key itself.
+        let key = IntegralKey::try_new([1i64; 5]).unwrap();
+        let refused = |compiled: &[usize]| {
+            library
+                .uncompiled_owner(kite, &key, compiled)
+                .unwrap()
+                .is_some()
+        };
+        assert!(refused(&[1, 2, 3, 4]) && !refused(&[5]));
     }
 }

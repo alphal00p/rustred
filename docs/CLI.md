@@ -427,12 +427,22 @@ Modes (`--mode`):
   of points of one prime, appended to the file; an interrupted range goes on), and
   `finish --points FILE ...` (merge and reconstruct). `finish` says which points
   it needs next: first those of prime 0, then those of the next primes;
-- `estimate`: the rough cost (a factor of two), without any sweep.
+- `estimate`: the rough cost, without any sweep. It was fitted to requests of three
+  to five loops between 12 and 2,300 processor seconds, which it meets within a
+  factor of 2.5 in both directions on the host of the measurement.
+
+`--workers N` replaces the spec's `workers` for one run (the same spec can run on
+hosts with other numbers of cores): it is not a part of the digests, and no result
+depends on it. Everything but the modular sweeps runs on the calling thread, so
+the command enters the computer algebra from one thread whatever the number of
+workers (with `workers` 0, the host's pool, `exact` and `finish` reconstruct in that
+pool).
 
 Exit codes: 0 done; 1 a certificate or a verification failed (the report is
 still written); 4 invalid request; 8 engine or execution failure; 9 points are
-missing (`finish`; `missing` lists the ranges); 2 usage; 3 and 7 input and output
-I/O.
+missing (`finish`; `missing` lists the ranges); 2 usage; 3 the spec cannot be
+opened (a file that the spec names and that is missing is an invalid request, 4);
+7 output I/O.
 
 Spec (schema `rustred.tangent-sweep-spec.v1`; unknown fields are refused; paths
 are relative to the spec's directory):

@@ -412,7 +412,7 @@ USAGE:
     rustred sector-box-reduce --spec SPEC_JSON [--output FILE] [--force]
     rustred tangent-sweep --spec SPEC_JSON [--mode exact|plan|points|finish|estimate]
         [--prime-index I --first N --count M --points-file FILE] [--points FILE]...
-        [--output FILE] [--force]
+        [--workers N] [--output FILE] [--force]
     rustred candidate-inspect --input BUNDLE [--options OPTIONS_JSON] [--output FILE]
     rustred preparation-monitor --snapshot PATH [--once | --json]
     rustred certify-candidates [OPTIONS]

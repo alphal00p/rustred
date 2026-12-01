@@ -1,5 +1,5 @@
-//! `rustred tangent-sweep --spec SPEC_JSON [--mode MODE] ... [--output FILE]
-//! [--force]`.
+//! `rustred tangent-sweep --spec SPEC_JSON [--mode MODE] ... [--workers N]
+//! [--output FILE] [--force]`.
 //!
 //! Exit codes: 0 done; 1 a certificate or a verification failed (the report is
 //! still written); 4 invalid request; 8 engine or execution failure; 9 points
@@ -18,7 +18,7 @@ use crate::TangentSweepMode;
 pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
     let (mut spec, mut output, mut force, mut mode) = (None, None, false, None);
     let (mut prime_index, mut first, mut count) = (None, None, None);
-    let (mut file, mut files) = (None, Vec::new());
+    let (mut file, mut files, mut workers) = (None, Vec::new(), None);
     let mut arguments = arguments.into_iter();
     while let Some(option) = arguments.next() {
         let option = option
@@ -48,6 +48,7 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
             }
             "--force" if !force => force = true,
             "--mode" if mode.is_none() => mode = Some(value()?.to_string_lossy().into_owned()),
+            "--workers" if workers.is_none() => workers = Some(number(value()?)?),
             "--prime-index" if prime_index.is_none() => prime_index = Some(number(value()?)?),
             "--first" if first.is_none() => first = Some(number(value()?)?),
             "--count" if count.is_none() => count = Some(number(value()?)?),
@@ -98,9 +99,12 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
         },
         other => return Err(CliError::Input(format!("unknown mode {other:?}"))),
     };
+    // A spec that cannot be opened is an input failure, not a wrong request.
+    std::fs::File::open(&spec)
+        .map_err(|error| CliError::InputIo(format!("{}: {error}", spec.display())))?;
     let output = output.unwrap_or(StreamPath::Stdio);
     preflight_output_destination(&output, force)?;
-    let outcome = crate::tangent_sweep(&spec, &mode)?;
+    let outcome = crate::tangent_sweep_with(&spec, &mode, workers)?;
     let mut text = serde_json::to_string_pretty(&outcome.report)
         .map_err(|e| CliError::Input(e.to_string()))?;
     text.push('\n');

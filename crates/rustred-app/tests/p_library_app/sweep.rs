@@ -11,7 +11,9 @@ use rustred::propagator::PresentationId;
 use rustred::propagator::error::PError;
 use rustred::propagator::library::{PLibrary, PReduction, PReductionRequest, PUncoveredPolicy};
 use rustred::propagator::presentation::{Presentation, PresentationKind, Slot};
-use rustred::propagator::sweep::{PSweepFailureKind, PSweepOptions, PSweepRequest, SPEC_FILE};
+use rustred::propagator::sweep::{
+    PSweepFailureKind, PSweepOptions, PSweepRequest, RESULT_FILE, SPEC_FILE,
+};
 use rustred::reduction::{OrderedSchedulerOptions, OrderedWeightArithmetic, ReductionLimits};
 use rustred_app::{TangentSweepMode, tangent_sweep};
 
@@ -156,8 +158,9 @@ fn sweeps_equal_the_tables_on_the_three_loop_tops() {
 
 /// Whether the sweep takes a presentation, and whether it then reduces what it
 /// took: keys of a sector of at most `most` lines (a dot, a numerator), equal to
-/// the tables. `None` for a presentation that the sweep refuses, else the number
-/// of terms.
+/// the tables. A presentation whose owners this build does not have is refused
+/// for the key of all its lines at once, without a sweep; keys of fewer lines may
+/// need fewer owners. `None` for refused keys, else the number of terms.
 fn check_presentation(library: &PLibrary, p: &Presentation, most: usize) -> Option<usize> {
     let context = library.coefficient_context();
     let key = |lines: &[usize], dotted: Option<usize>, numerator: Option<usize>| {
@@ -177,10 +180,32 @@ fn check_presentation(library: &PLibrary, p: &Presentation, most: usize) -> Opti
     let mut own: Vec<usize> = (0..p.slots.len())
         .filter(|&slot| matches!(p.slots[slot], Slot::Line(_)))
         .collect();
+    let sweep = |sum: &Sum| {
+        library.sweep_reduce(&PSweepRequest {
+            presentation: p.id,
+            rhs: std::slice::from_ref(sum),
+            options: PSweepOptions {
+                workers: 1,
+                ..PSweepOptions::default()
+            },
+        })
+    };
     let supported = library.sweep_supports(p.id).is_ok();
+    let shifted = p
+        .slots
+        .iter()
+        .any(|slot| matches!(slot, Slot::Line(line) if line.eps_units > 0));
+    if !supported {
+        let corner = vec![(key(&own, None, None), context.integer(1))];
+        assert_eq!(
+            failure(sweep(&corner)),
+            PSweepFailureKind::Unsupported,
+            "{p:?}"
+        );
+    }
     // Take lines out as long as the sector does not vanish.
     let mut position = own.len();
-    while supported && own.len() > most && position > 0 {
+    while !shifted && own.len() > most && position > 0 {
         position -= 1;
         let mut fewer = own.clone();
         fewer.remove(position);
@@ -197,20 +222,13 @@ fn check_presentation(library: &PLibrary, p: &Presentation, most: usize) -> Opti
         .zip(1..)
         .map(|(key, weight)| (key, context.integer(weight)))
         .collect();
-    let swept = library.sweep_reduce(&PSweepRequest {
-        presentation: p.id,
-        rhs: std::slice::from_ref(&sum),
-        options: PSweepOptions {
-            workers: 1,
-            ..PSweepOptions::default()
-        },
-    });
-    if !supported {
-        assert_eq!(failure(swept), PSweepFailureKind::Unsupported, "{p:?}");
-        return None;
-    }
-    let swept = match swept {
+    let swept = match sweep(&sum) {
         Ok(mut swept) => swept.pop().unwrap(),
+        Err(PError::Sweep(failure))
+            if !supported && failure.kind == PSweepFailureKind::Unsupported =>
+        {
+            return None;
+        }
         Err(error) => panic!("{:?} ({:?}): {error}", p.id, p.kind),
     };
     let expected = tables(&sum).unwrap_or_else(|error| panic!("{:?}: {error}", p.id));
@@ -394,6 +412,201 @@ fn packages_go_through_the_command_and_back() {
     }
     let read = library().sweep_read(&request, &directory).unwrap().unwrap();
     assert_eq!(terms(&read), terms(&inline));
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// The step from terminals to masters: equal to a request per key, and kept in
+/// the directory.
+#[test]
+fn terminals_are_reduced_one_by_one_and_kept() {
+    let (_, presentation) = tops().into_iter().next().unwrap();
+    let context = library().coefficient_context();
+    let mut keys: Vec<IntegralKey> = sums(presentation)
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| key)
+        .collect();
+    keys.push(keys[0].clone());
+    let directory = scratch("terminals");
+    let step = |workers: usize, directory: Option<&std::path::Path>| {
+        library()
+            .sweep_terminals(presentation, &keys, workers, directory)
+            .unwrap()
+    };
+    let same = |found: &[PReduction]| {
+        assert_eq!(found.len(), keys.len());
+        for (key, row) in keys.iter().zip(found) {
+            let one = vec![(key.clone(), context.integer(1))];
+            let tables = by_tables(library(), presentation, &one).unwrap();
+            assert_eq!(row.terms, tables.terms);
+            assert_eq!(row.dimension, tables.dimension);
+            assert_eq!(row.nonzero_conditions, tables.nonzero_conditions);
+            assert_eq!(row.outside_certified, tables.outside_certified);
+        }
+    };
+    same(&step(1, None));
+    same(&step(3, Some(&directory)));
+    let file = std::fs::read_dir(&directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| path.extension().is_some_and(|text| text == "jsonl"))
+        .unwrap();
+    let text = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(text.lines().count(), keys.len() - 1);
+    // Nothing to do, and nothing written, the second time.
+    same(&step(1, Some(&directory)));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), text);
+    // A torn last line and a changed row are computed again.
+    let torn = &text[..text.len() - 10];
+    std::fs::write(&file, torn.replacen("\"dimension\"", "\"Dimension\"", 1)).unwrap();
+    same(&step(1, Some(&directory)));
+    let again = std::fs::read_to_string(&file).unwrap();
+    assert_eq!(again.lines().count(), keys.len() + 1);
+    same(&step(1, Some(&directory)));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), again);
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// The modes of the command enter the computer algebra from one thread only,
+/// whatever the number of workers: without a licence a second thread aborts the
+/// process. (Only one such process may run per user and machine: the test does
+/// nothing while there is another one.)
+#[test]
+fn the_command_uses_one_symbolica_thread() {
+    let presentation = library().top_presentation("P2L").unwrap();
+    let powers = |powers: [i64; 5]| IntegralKey::try_new(powers).unwrap();
+    let rhs = vec![vec![
+        (powers([2, 1, 1, 1, 1]), rational(1, -3, 2, -7)),
+        (powers([1, 1, 1, 2, -1]), rational(0, 2, 0, 1)),
+    ]];
+    let directory = scratch("threads");
+    library()
+        .sweep_write(
+            &PSweepRequest {
+                presentation,
+                rhs: &rhs,
+                options: PSweepOptions {
+                    workers: 4,
+                    ..PSweepOptions::default()
+                },
+            },
+            &directory,
+            "threads",
+        )
+        .unwrap();
+    let report = directory.join("report.json");
+    let run = |arguments: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustred"))
+            .env_remove("SYMBOLICA_LICENSE")
+            .args(["tangent-sweep", "--force", "--spec"])
+            .arg(directory.join(SPEC_FILE))
+            .arg("--output")
+            .arg(&report)
+            .args(arguments)
+            .output()
+            .unwrap();
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        (output.status.code(), text)
+    };
+    // With one worker there is one thread: a process that aborts all the same is
+    // not the only one of its kind.
+    let (code, text) = run(&["--mode", "plan", "--workers", "1"]);
+    if code.is_none() {
+        println!("another process without a licence runs: {text}");
+        std::fs::remove_dir_all(&directory).unwrap();
+        return;
+    }
+    assert_eq!(code, Some(0), "{text}");
+    std::fs::remove_dir_all(directory.join("work")).unwrap();
+    let statistics = || -> serde_json::Value {
+        let text = std::fs::read(&report).unwrap();
+        let read: rustred::propagator::sweep::SweepReportFile =
+            serde_json::from_slice(&text).unwrap();
+        read.statistics
+    };
+    let (code, text) = run(&["--mode", "plan"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(statistics()["workers"], 4);
+    // Another number of threads than the spec's: the same plan.
+    let (code, text) = run(&["--mode", "plan", "--workers", "3"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(statistics()["workers"], 3);
+    assert_eq!(run(&["--mode", "plan", "--workers", "many"]).0, Some(4));
+    let mut files: Vec<String> = Vec::new();
+    for round in 0.. {
+        assert!(round < 12);
+        let mut arguments = vec!["--mode", "finish"];
+        for file in &files {
+            arguments.extend(["--points", file]);
+        }
+        let (code, text) = run(&arguments);
+        if code == Some(0) {
+            break;
+        }
+        assert_eq!(code, Some(9), "{text}");
+        let read: rustred::propagator::sweep::SweepReportFile =
+            serde_json::from_slice(&std::fs::read(&report).unwrap()).unwrap();
+        for range in read.missing {
+            let file = directory
+                .join(format!("{}.points", files.len()))
+                .display()
+                .to_string();
+            let numbers = [range.prime_index, range.first, range.count].map(|n| n.to_string());
+            let (code, text) = run(&[
+                "--workers",
+                "2",
+                "--mode",
+                "points",
+                "--prime-index",
+                &numbers[0],
+                "--first",
+                &numbers[1],
+                "--count",
+                &numbers[2],
+                "--points-file",
+                &file,
+            ]);
+            assert_eq!(code, Some(0), "{text}");
+            assert_eq!(statistics()["workers"], 2);
+            files.push(file);
+        }
+    }
+    let first = std::fs::read(directory.join(RESULT_FILE)).unwrap();
+    std::fs::remove_dir_all(directory.join("work")).unwrap();
+    let (code, text) = run(&["--mode", "exact", "--workers", "1"]);
+    assert_eq!(code, Some(0), "{text}");
+    let parts = |text: &[u8]| {
+        let read: rustred::propagator::sweep::SweepReportFile =
+            serde_json::from_slice(text).unwrap();
+        (read.digest, read.terminals, read.sums)
+    };
+    let second = std::fs::read(directory.join(RESULT_FILE)).unwrap();
+    assert_eq!(parts(&first), parts(&second));
+    std::fs::remove_dir_all(&directory).unwrap();
+}
+
+/// The exit code of a spec that cannot be opened is that of input files.
+#[test]
+fn a_missing_spec_is_an_input_failure() {
+    let directory = scratch("missing");
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustred"))
+        .args(["tangent-sweep", "--mode", "estimate", "--spec"])
+        .arg(directory.join(SPEC_FILE))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(3), "{output:?}");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join(SPEC_FILE), "{}").unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustred"))
+        .args(["tangent-sweep", "--mode", "estimate", "--spec"])
+        .arg(directory.join(SPEC_FILE))
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
     std::fs::remove_dir_all(&directory).unwrap();
 }
 

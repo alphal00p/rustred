@@ -1176,6 +1176,33 @@ impl PLibrary {
         Ok(class.and_then(|class| self.open_nodes.get(&class).map(|node| (class, node))))
     }
 
+    /// The refusal of a key whose owner (routes followed) has a program of an
+    /// arity that is not compiled into this build.
+    pub(super) fn uncompiled_owner(
+        &self,
+        presentation: PresentationId,
+        key: &IntegralKey,
+        compiled: &[usize],
+    ) -> Result<Option<PError>, PError> {
+        let class = self
+            .started_engine()?
+            .sector_owner(self, presentation, key.powers())?;
+        let Some(owner) = class.and_then(|class| self.owners.get(&class)) else {
+            return Ok(None);
+        };
+        let arity = self
+            .presentations
+            .get(owner.spec.presentation.0 as usize)
+            .map_or(0, |presentation| presentation.slots.len());
+        Ok(
+            (owner.spec.payload.is_some() && !compiled.contains(&arity)).then(|| {
+                PError::Unsupported(format!(
+                    "custom owner arity {arity} is not compiled into this RustRed (registered: {compiled:?})"
+                ))
+            }),
+        )
+    }
+
     /// The refusal of [`Self::check_boxed_inputs`] for one of the keys.
     pub(super) fn boxed_refusal(
         &self,
@@ -1191,6 +1218,22 @@ impl PLibrary {
             Err(refusal @ PError::OutsideBox { .. }) => Ok(Some(refusal)),
             Err(error) => Err(error),
         }
+    }
+
+    /// The arities of the owner programs that reductions of keys with the lines
+    /// `support` of a presentation (`None`: all its lines) can need
+    /// ([`PEngine::needed_arities`]).
+    pub(super) fn needed_arities(
+        &self,
+        presentation: PresentationId,
+        support: Option<u64>,
+    ) -> Result<Arc<BTreeSet<usize>>, PError> {
+        let engine = self.started_engine()?;
+        let support = match support {
+            Some(support) => support,
+            None => engine.lines(presentation)?,
+        };
+        engine.needed_arities(self, presentation, support)
     }
 
     fn started_engine(&self) -> Result<&PEngine, PError> {

@@ -104,12 +104,12 @@ pub use saved_application::{
     SavedRoutePreparation, SavedRoutePreparationSource, check_saved_application_route_addon,
     load_saved_application_with_route_addon, write_saved_application_route_addon,
 };
-pub use tangent_sweep::{TangentSweepMode, TangentSweepOutcome, tangent_sweep};
 pub use sector_box::{
     DEFAULT_CERTIFICATE_PRIME, LimitsSpec, SECTOR_BOX_ARITIES, SECTOR_BOX_REDUCE_REPORT_SCHEMA,
     SECTOR_BOX_REDUCE_SPEC_SCHEMA, SectorBoxReduceOutcome, SectorBoxReduceSpec, SeedingSpec,
     TubeSpec, rejected_file_name, sector_box_reduce, solution_file_name,
 };
+pub use tangent_sweep::{TangentSweepMode, TangentSweepOutcome, tangent_sweep, tangent_sweep_with};
 
 pub(crate) use routed_campaign::{
     DIAGNOSTIC_PAUSE_VARIABLE, EPOCH_WALK_CHECKPOINT_FORMAT, EPOCH_WALK_CHECKPOINT_SCHEMA,

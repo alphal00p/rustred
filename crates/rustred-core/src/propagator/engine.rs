@@ -24,7 +24,7 @@
 //! [`ORDERED_STEP_CACHE_SCHEMA`]: crate::reduction::ORDERED_STEP_CACHE_SCHEMA
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use smallvec::SmallVec;
 
@@ -541,6 +541,8 @@ pub(crate) struct PEngine {
     /// eng-stage: the tables of the staged route transport, `None` unless
     /// [`route_staged_requested`].
     stage: Option<StageTables>,
+    /// [`Self::needed_arities`] of the sectors that were asked for.
+    arities: RwLock<FastMap<(PresentationId, u64), Arc<BTreeSet<usize>>>>,
 }
 
 /// eng-stage: one term of one power of a source numerator slot's affine
@@ -756,6 +758,7 @@ impl PEngine {
             routes,
             uid: super::step_memo::next_uid(),
             stage,
+            arities: RwLock::default(),
         })
     }
 
@@ -960,10 +963,91 @@ impl PEngine {
                 shape.arity
             )));
         }
-        Ok(match self.sector(library, presentation, shape.support(powers))? {
-            Sector::Zero => None,
-            Sector::Owner(class) | Sector::Routed { class, .. } => Some(class),
-        })
+        Ok(
+            match self.sector(library, presentation, shape.support(powers))? {
+                Sector::Zero => None,
+                Sector::Owner(class) | Sector::Routed { class, .. } => Some(class),
+            },
+        )
+    }
+
+    /// The lines of a presentation.
+    pub(crate) fn lines(&self, presentation: PresentationId) -> Result<u64, PError> {
+        Ok(self.shape(presentation)?.lines)
+    }
+
+    /// The arities of the owners with a payload that reductions of keys with the
+    /// lines `support` or fewer can reach: the owners of the sectors below, of the
+    /// sectors below those owners' own, and of the ends of the edges of their
+    /// lanes. Nodes that are not closed need no payload. A sector that the census
+    /// does not have leads nowhere.
+    pub(crate) fn needed_arities(
+        &self,
+        library: &PLibrary,
+        presentation: PresentationId,
+        support: u64,
+    ) -> Result<Arc<BTreeSet<usize>>, PError> {
+        let start = (presentation, support | self.shape(presentation)?.forced);
+        if let Some(known) = self
+            .arities
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&start)
+        {
+            return Ok(known.clone());
+        }
+        let mut arities = BTreeSet::new();
+        let mut stack = vec![start];
+        let mut seen: FastMap<(PresentationId, u64), ()> = FastMap::default();
+        let mut classes = BTreeSet::new();
+        while let Some(sector) = stack.pop() {
+            if seen.insert(sector, ()).is_some() {
+                continue;
+            }
+            let class = match (self.owner_sectors.get(&sector), self.fates.get(&sector)) {
+                (Some(class), _) => *class,
+                (None, Some(Some(index))) => self.routed[*index as usize].0,
+                (None, _) => continue,
+            };
+            let (at, support) = sector;
+            let removable = support & !self.shape(at)?.forced;
+            for slot in (0..u64::BITS).filter(|slot| removable >> slot & 1 == 1) {
+                stack.push((at, support & !(1 << slot)));
+            }
+            if !classes.insert(class) || library.open_node(class).is_some() {
+                continue;
+            }
+            let (Ok(slot), Some(owner)) = (self.owner(class), library.owner(class)) else {
+                continue;
+            };
+            stack.push((slot.presentation, slot.support));
+            if owner.spec.payload.is_some() {
+                arities.insert(self.shape(owner.spec.presentation)?.arity);
+            }
+            for &edge in &owner.spec.edge_maps {
+                let Some(map) = library.edge_maps().get(edge) else {
+                    continue;
+                };
+                let mut lines = self.shape(map.child)?.forced;
+                for (line, child) in map.line_slots.iter().enumerate() {
+                    if let Some(child) = child
+                        && slot.support >> line & 1 == 1
+                    {
+                        lines |= 1 << child;
+                    }
+                }
+                if let Some(merged) = map.merged_slot {
+                    lines |= 1 << merged;
+                }
+                stack.push((map.child, lines));
+            }
+        }
+        let arities = Arc::new(arities);
+        self.arities
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(start, arities.clone());
+        Ok(arities)
     }
 
     /// needs-compose: whether a key on the sector of `powers` on `presentation` survives [`TARGET_KEEP`].

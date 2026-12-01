@@ -55,7 +55,20 @@ pub fn tangent_sweep(
     spec: &Path,
     mode: &TangentSweepMode,
 ) -> Result<TangentSweepOutcome, AppError> {
-    let prepared = prepare(spec)?;
+    tangent_sweep_with(spec, mode, None)
+}
+
+/// As [`tangent_sweep`], with another number of threads than the spec's. (It is
+/// not a part of the digests.)
+pub fn tangent_sweep_with(
+    spec: &Path,
+    mode: &TangentSweepMode,
+    workers: Option<usize>,
+) -> Result<TangentSweepOutcome, AppError> {
+    let mut prepared = prepare(spec)?;
+    if let Some(workers) = workers {
+        prepared.options.workers = workers;
+    }
     let (request, options) = (&prepared.request, &prepared.options);
     let report =
         |status: &str| SweepReportFile::new(status, &prepared.digest, &prepared.demand.label);
@@ -81,7 +94,10 @@ pub fn tangent_sweep(
             plain(SweepReportFile {
                 plan: Some(plan.digest().to_owned()),
                 terminals: terminals(&plan),
-                statistics: serde_json::json!({ "primes": plan.primes() }),
+                statistics: serde_json::json!({
+                    "primes": plan.primes(),
+                    "workers": options.workers,
+                }),
                 ..report("plan-only")
             })
         }
@@ -91,9 +107,11 @@ pub fn tangent_sweep(
                 Ok(points) => points,
                 Err(error) => return refused(error, report("certificate-failed")),
             };
+            let mut statistics = value(&points)?;
+            statistics["workers"] = options.workers.into();
             plain(SweepReportFile {
                 plan: Some(plan.digest().to_owned()),
-                statistics: value(&points)?,
+                statistics,
                 ..report("points")
             })
         }

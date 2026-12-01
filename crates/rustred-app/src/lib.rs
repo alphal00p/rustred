@@ -22,7 +22,6 @@ pub use application::{
     TubeSpec, rejected_file_name, sector_box_reduce, solution_file_name,
 };
 pub use application::{EntryPowerBudget, FiniteEntryDomain, entry_domain_plan};
-pub use application::{TangentSweepMode, TangentSweepOutcome, tangent_sweep};
 pub use application::{
     FiniteDemandMode, FiniteDemandPolicy, FiniteDemandRunRequest, FiniteDemandRunResult,
     inspect_finite_demand, inspect_finite_demand_with_policy, publish_finite_demand_with_progress,
@@ -88,6 +87,7 @@ pub use application::{
     SavedRoutePreparation, SavedRoutePreparationSource, check_saved_application_route_addon,
     load_saved_application_with_route_addon, write_saved_application_route_addon,
 };
+pub use application::{TangentSweepMode, TangentSweepOutcome, tangent_sweep, tangent_sweep_with};
 #[cfg(feature = "layer-test-support")]
 #[doc(hidden)]
 pub use application::{saved_application_layer_tests, saved_application_unit_tests};
