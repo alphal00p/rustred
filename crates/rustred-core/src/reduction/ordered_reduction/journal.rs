@@ -1,0 +1,1706 @@
+//! par-merge: the forward pass of a recorded (modular) request with its
+//! frontier merges on several threads and the sequential trace.
+//!
+//! The sequential scheduler pops the greatest pending key of the phase,
+//! merges its children into the frontier and records every event in the
+//! trace (`modular`): its slots come from a LIFO free list and its
+//! coefficient references are numbered at their first occurrence, so the
+//! trace is a function of the sequence of events. That sequence is fixed by
+//! the request: within a phase the keys are popped in decreasing order (a
+//! child always descends from its parent, so a key popped later is smaller),
+//! the children of a step in their order, and every merge decision (a new
+//! key, an addition, an exact cancellation) by the probe values of the sums
+//! formed in that order.
+//!
+//! This mode computes the same sequence with the frontier split into hash
+//! shards, one window of pops at a time:
+//!
+//! 1. A *window* is every pending key of the phase at or above a threshold
+//!    `t` (about `window_keys` keys, taken from the shards in parallel),
+//!    closed under same-phase descent above `t`: the steps of the closure are
+//!    computed on the workers. Every key popped before the phase passes `t`
+//!    is a window key, and every same-phase child at or above `t` of a window
+//!    step is one.
+//! 2. A serial pass over the window keys in decreasing order (A) decides
+//!    which are popped (live at their turn) and merges the contributions into
+//!    window keys (a small table). A contribution to any other key (below
+//!    `t` or in a later phase) only joins the queue of its shard.
+//! 3. The shards merge their queues in parallel (B), each in sequential
+//!    order: the outcome of every contribution (new key, addition,
+//!    cancellation) is decided on the same probe sums as sequentially.
+//! 4. A serial pass (C) replays the events in sequential order with their
+//!    outcomes: the recorder's ops, slots and interning, the step accounts
+//!    and step-cache inserts of the adapter, the guards, every counter and
+//!    observation, the terminal merges and the first error. The trace, the
+//!    coefficient tables, the cache records and every counter are those of
+//!    the sequential scheduler (and of the pipelined one, which records the
+//!    same trace), for every thread count and window size.
+//! 5. The shards store the slots of the keys this window admitted (D).
+//!
+//! Pass C of a window runs on the calling thread while a helper thread
+//! prepares the next window of the phase (its roots and pass A), which reads
+//! and pops only the shards. The closure of the window after it is computed
+//! ahead by a speculation thread from its candidates: the first pending keys
+//! of every shard below the threshold and the same-phase children of the
+//! window steps below it, closed above the next threshold (the window size's
+//! candidate, raised to every full shard's last one). Every key the shards
+//! hold at or above that threshold when the window starts is then one of
+//! them; a root that is not (never seen) is closed when its window starts.
+//!
+//! The decisions of A and B use the probe values of the shared coefficient
+//! table, which the workers fill while computing the steps; the recorder
+//! numbers the references in C. A coefficient that fails validation gets
+//! zero probes there; C fails at its first occurrence, as the sequential
+//! scheduler does, before any decision taken after it is used.
+//!
+//! Used for recorded arithmetics (`modular_polynomial`, `modular_sampled`,
+//! `tadic`) on more than one thread with the pre-staged (p) tuning, without a
+//! cross-checked arithmetic, adjoint tail, channel replay, resume directory
+//! or frontier statistics; `RUSTRED_ORDERED_JOURNAL=off` keeps the
+//! pipelined path. `RUSTRED_ORDERED_JOURNAL_WINDOW=n` sets the window size
+//! (default: four times the scheduler's `window_keys`) and
+//! `RUSTRED_ORDERED_JOURNAL_SHARDS=n` the shard count (default: the power of
+//! two at or above 4 x threads, 16 to 256); neither changes a result. One
+//! thread keeps the sequential scheduler (unchanged).
+//!
+//! Memory: the shards hold what one packed frontier holds (each interns its
+//! own priorities); a window holds its steps (children with probe values and
+//! coefficient ids), one outcome per contribution and the shard queues.
+#![allow(clippy::type_complexity)]
+
+use std::collections::BTreeMap;
+use std::hash::BuildHasher;
+use std::sync::OnceLock;
+use std::time::Instant;
+
+use hashbrown::HashTable;
+use rayon::prelude::*;
+
+use super::arithmetic::OrderedWeightArithmetic;
+use super::frontier::{Child, ChildAction, FrontierKey, Packed};
+use super::inspection::{
+    OrderedFrontierEntry, OrderedPhaseBoundary, OrderedPhaseEvent, OrderedStateView,
+};
+use super::modular::{self, ModularRecorder, ModularWeight, Probe, ProbeField, SharedIntern};
+use super::parallel::{ClosureStep, OrderedStepper, Workers, at_or_above, layered_closure};
+use super::{
+    ConcurrentOrderedKernel, FrontierHash, Lifter, OrderedKernel, OrderedOutput, OrderedPosition,
+    OrderedStep, OrderedWeights, Pending, RawOutput, Scheduled, TailOptions, check_descent,
+    check_descent_parts, invariant, merge_terminal_contribution, modular_output,
+    refuse_unaccepted_tadic, replace_monomials, tadic_targets,
+};
+use crate::algebra::Coefficient;
+use crate::family::IntegralKey;
+use crate::reduction::guard_union::GuardIndex;
+use crate::reduction::{ReductionError, ReductionRequest, ReductionStatistics};
+use crate::solver::CandidateOrderedReductionProgress;
+
+/// `RUSTRED_ORDERED_JOURNAL=on|off` (par-merge; default on).
+pub(crate) fn environment() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(test) = TEST.with(std::cell::Cell::get) {
+        return Some(test.0);
+    }
+    static ON: OnceLock<Option<bool>> = OnceLock::new();
+    *ON.get_or_init(|| super::switch_environment("RUSTRED_ORDERED_JOURNAL"))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: (on, window keys, shards) replace the environment on this
+    /// thread (0: the default).
+    pub(super) static TEST: std::cell::Cell<Option<(bool, usize, usize)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn test_sizes() -> (usize, usize) {
+    TEST.with(std::cell::Cell::get)
+        .map_or((0, 0), |test| (test.1, test.2))
+}
+
+#[cfg(not(test))]
+fn test_sizes() -> (usize, usize) {
+    (0, 0)
+}
+
+fn usize_environment(name: &str) -> Option<usize> {
+    std::env::var(name)
+        .ok()
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|&value| value > 0)
+}
+
+/// Window keys per window: `RUSTRED_ORDERED_JOURNAL_WINDOW`, or four times the
+/// scheduler's `window_keys` (measured: fewer windows amortise their set-up).
+fn window_keys(fallback: usize) -> usize {
+    if test_sizes().0 > 0 {
+        return test_sizes().0;
+    }
+    static N: OnceLock<Option<usize>> = OnceLock::new();
+    N.get_or_init(|| usize_environment("RUSTRED_ORDERED_JOURNAL_WINDOW"))
+        .unwrap_or(fallback.saturating_mul(4))
+        .max(1)
+}
+
+/// Shard count: `RUSTRED_ORDERED_JOURNAL_SHARDS` (rounded up to a power of
+/// two) or the power of two at or above `4 * threads`, within 16..=256.
+fn shard_count(threads: usize) -> usize {
+    if test_sizes().1 > 0 {
+        return test_sizes().1.next_power_of_two();
+    }
+    static N: OnceLock<Option<usize>> = OnceLock::new();
+    let wanted = N
+        .get_or_init(|| usize_environment("RUSTRED_ORDERED_JOURNAL_SHARDS"))
+        .unwrap_or_else(|| (4 * threads).clamp(16, 256));
+    wanted.clamp(1, 1 << 12).next_power_of_two()
+}
+
+/// Whether this request runs the journaled forward pass.
+pub(super) fn eligible<K: ConcurrentOrderedKernel>(
+    kernel: &K,
+    arithmetic: &OrderedWeightArithmetic,
+    tail: &TailOptions,
+    threads: usize,
+) -> bool {
+    if threads < 2 || environment() == Some(false) {
+        return false;
+    }
+    let Some((common, _)) = Lifter::of(*arithmetic) else {
+        return false;
+    };
+    !common.cross_check_exact
+        && !tail.enabled
+        && tail.pipeline
+        && tail.prestage
+        && tail.hollow
+        && tail.frontier.fx_hash
+        && tail.frontier.mode != super::frontier::FrontierMode::Classic
+        && !kernel.limits().diagnostics_enabled
+        && !modular::channels::pending()
+        && super::resume::dir().is_none()
+        && std::env::var_os("RUSTRED_ORDERED_FRONTIER_MEMSTATS").is_none()
+        && kernel.detached_stepper().is_some()
+}
+
+/// The trace slot of a pending weight: assigned, or still to be assigned by
+/// the `New` event `index` of window `window` (the current or the previous
+/// one, until step 5 of that window stored it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotRef {
+    Slot(u32),
+    Event { window: u32, index: u32 },
+}
+
+/// A pending weight: its probe values (merge decisions) and its slot.
+#[derive(Clone, Copy)]
+struct JWeight {
+    probe: Probe,
+    slot: SlotRef,
+}
+
+/// One nonzero child of a prepared step.
+struct JChild<K: FrontierKey, P> {
+    key: K,
+    packed: K::Packed,
+    hash: u64,
+    position: Option<OrderedPosition<P>>,
+    /// Shared-table id and probe values of its coefficient.
+    id: u32,
+    probe: Probe,
+}
+
+/// One terminal of a prepared step (zero coefficients included: the
+/// sequential scheduler interns them before it skips them).
+struct JTerminal {
+    key: IntegralKey,
+    id: u32,
+    zero: bool,
+}
+
+/// A step prepared on its worker.
+struct JStep<K: FrontierKey, P> {
+    children: Vec<JChild<K, P>>,
+    terminals: Vec<JTerminal>,
+    conditions: Vec<Coefficient>,
+}
+
+/// What one contribution did, in sequential order.
+#[derive(Debug)]
+enum Outcome {
+    New,
+    Add(SlotRef),
+    Cancel(SlotRef),
+    /// The sequential scheduler fails at this contribution.
+    Fail(ReductionError),
+    /// A vacant key whose position the worker could not compute: the
+    /// scheduler asks the kernel (and fails as the sequential one does).
+    NeedsPosition,
+}
+
+/// The outcome of a child contribution: decided by the serial pass (window
+/// keys), or the next result of a shard.
+enum ChildOutcome {
+    Inside(Outcome),
+    Outside(u32),
+}
+
+/// One window key.
+struct WinKey<K: FrontierKey, P, E, A> {
+    key: K,
+    packed: K::Packed,
+    hash: u64,
+    priority: P,
+    /// Its pending weight during the serial pass (a root's comes from its
+    /// shard).
+    weight: Option<JWeight>,
+    step: Option<Result<JStep<K, P>, E>>,
+    account: Option<A>,
+}
+
+/// A popped window key: its index, its weight at its turn, the range of its
+/// child outcomes, and whether the serial pass stopped in its step.
+struct PopRecord {
+    key: u32,
+    weight: JWeight,
+    outcomes: std::ops::Range<u32>,
+}
+
+/// A contribution queued for a shard.
+struct Queued {
+    event: u32,
+    pop: u32,
+    child: u32,
+    probe: Probe,
+}
+
+/// A shard's result for one queued contribution.
+struct ShardResult {
+    event: u32,
+    outcome: Outcome,
+}
+
+fn shard_of(hash: u64, shards: usize) -> usize {
+    (hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 40) as usize & (shards - 1)
+}
+
+/// Process-wide clocks of the journaled forward pass (`RUSTRED_PAR_STATS`).
+#[derive(Default)]
+struct Clocks {
+    on: bool,
+    select: f64,
+    closure: f64,
+    sort: f64,
+    serial_a: f64,
+    shards_b: f64,
+    serial_c: f64,
+    patch_d: f64,
+    windows: u64,
+    window_keys: u64,
+    pops: u64,
+    inside: u64,
+    outside: u64,
+    admit: f64,
+    /// Wall seconds of pass C overlapped with the next window's preparation.
+    overlap: f64,
+    /// Pass C's sampled split (see `Journal::split`).
+    c_split: [f64; 4],
+}
+
+impl Clocks {
+    fn add_prepared<K: FrontierKey, P, E, A>(&mut self, prepared: &Prepared<K, P, E, A>) {
+        self.select += prepared.seconds[0];
+        self.closure += prepared.seconds[1];
+        self.sort += prepared.seconds[2];
+        self.serial_a += prepared.seconds[3];
+        self.inside += prepared.inside;
+        self.outside += prepared.outside;
+    }
+
+    fn lap(&self, started: &mut Option<Instant>) -> f64 {
+        match started {
+            Some(at) => {
+                let now = Instant::now();
+                let seconds = (now - *at).as_secs_f64();
+                *at = now;
+                seconds
+            }
+            None => 0.0,
+        }
+    }
+}
+
+/// The scheduler's view at a phase boundary (inspection): pending keys in
+/// pop order, terminals, guards.
+struct ShardedState<'a, K: OrderedKernel> {
+    shards: &'a [Packed<K::Key, K::Priority, JWeight>],
+    terminals: &'a BTreeMap<IntegralKey, ModularWeight>,
+    nonzero_conditions: &'a [Coefficient],
+    unpacked: std::cell::OnceCell<Vec<Scheduled<K::Key, K::Priority>>>,
+}
+
+impl<K: OrderedKernel> OrderedStateView for ShardedState<'_, K> {
+    fn frontier(&self) -> Box<dyn Iterator<Item = OrderedFrontierEntry<'_>> + '_> {
+        let unpacked = self.unpacked.get_or_init(|| {
+            let mut all: Vec<Scheduled<K::Key, K::Priority>> = self
+                .shards
+                .iter()
+                .flat_map(|shard| {
+                    shard
+                        .shard_iter()
+                        .map(|(scheduled, _)| scheduled.into_owned())
+                })
+                .collect();
+            // Pop order: earlier phases first, then the greatest key.
+            all.sort_unstable_by(|a, b| b.cmp(a));
+            all
+        });
+        Box::new(unpacked.iter().filter_map(|scheduled| {
+            let (stage, integral) = K::key_view(&scheduled.key)?;
+            Some(OrderedFrontierEntry {
+                phase: scheduled.phase.0,
+                stage,
+                integral,
+                weight: None,
+            })
+        }))
+    }
+    fn terminals(
+        &self,
+    ) -> Box<dyn ExactSizeIterator<Item = (&IntegralKey, Option<&Coefficient>)> + '_> {
+        Box::new(self.terminals.keys().map(|key| (key, None)))
+    }
+    fn nonzero_conditions(&self) -> &[Coefficient] {
+        self.nonzero_conditions
+    }
+}
+
+fn inspect<K: OrderedKernel>(
+    kernel: &mut K,
+    boundary: OrderedPhaseBoundary,
+    phase: usize,
+    progress: &CandidateOrderedReductionProgress,
+    shards: &[Packed<K::Key, K::Priority, JWeight>],
+    terminals: &BTreeMap<IntegralKey, ModularWeight>,
+    nonzero_conditions: &[Coefficient],
+) -> Result<(), K::Error> {
+    let state = ShardedState::<K> {
+        shards,
+        terminals,
+        nonzero_conditions,
+        unpacked: std::cell::OnceCell::new(),
+    };
+    kernel.inspect_phase(OrderedPhaseEvent::new(boundary, phase, *progress, &state))
+}
+
+/// Record the request with the journaled forward pass, then evaluate and
+/// lift its terminals (as `run_modular` does for one recording).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn run<K: ConcurrentOrderedKernel>(
+    kernel: &mut K,
+    request: &mut ReductionRequest,
+    initial: BTreeMap<K::Key, Coefficient>,
+    nonzero_conditions: Vec<Coefficient>,
+    arithmetic: OrderedWeightArithmetic,
+    work: &mut ReductionStatistics,
+    workers: &Workers,
+    window: usize,
+    tail: TailOptions,
+) -> Result<OrderedOutput, K::Error> {
+    let (common, lifter) = Lifter::of(arithmetic).expect("modular arithmetic");
+    refuse_unaccepted_tadic(&*kernel, &arithmetic)?;
+    let mut recorder = ModularRecorder::try_new(kernel.context(), kernel.limits(), common, lifter)?;
+    recorder.set_modular_round(tail.modular_round);
+    recorder.set_par_replay(tail.par_replay);
+    recorder.set_prestage(true);
+    let table = recorder
+        .shared_intern()
+        .ok_or_else(|| invariant("journaled forward pass without its coefficient table"))?;
+    let composer = kernel.terminal_composer();
+    let stepper = kernel
+        .detached_stepper()
+        .ok_or_else(|| invariant("journaled forward pass without a detached stepper"))?;
+    // The stepper's one-time setup tasks run ahead on part of the workers,
+    // as with the pipelined source (`warm_ahead`).
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let output = workers.in_place_scope(|scope| {
+        super::parallel::warm_ahead(scope, workers, &stepper, &stop);
+        let output = forward(
+            kernel,
+            &stepper,
+            &mut recorder,
+            &table,
+            request,
+            initial,
+            nonzero_conditions,
+            work,
+            workers,
+            window_keys(window),
+            shard_count(workers.threads()),
+        );
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        output
+    });
+    drop(stepper);
+    kernel.set_light(false);
+    let output = output?;
+    kernel.forward_finished();
+    let targets = tadic_targets(&*kernel, &arithmetic, &output)?;
+    recorder.set_tadic_variants(kernel.tadic_variants());
+    modular_output(recorder, output, composer.as_deref(), targets).map_err(Into::into)
+}
+
+/// One window prepared for its shard merges: its keys in pop order, the pops
+/// and child outcomes of the serial pass A, and the shard queues.
+struct Prepared<K: FrontierKey, P, E, A> {
+    /// Window number (slot references of its `New` events carry it).
+    window: u32,
+    keys: Vec<WinKey<K, P, E, A>>,
+    pops: Vec<PopRecord>,
+    outcomes: Vec<ChildOutcome>,
+    queues: Vec<Vec<Queued>>,
+    /// Pass A stopped at a failure (pass C returns it).
+    stopped: bool,
+    /// Seconds of selection, closure, sort and pass A (`RUSTRED_PAR_STATS`).
+    seconds: [f64; 4],
+    inside: u64,
+    outside: u64,
+}
+
+/// What the helper thread needs to prepare a window.
+struct Preparer<'a, S: OrderedStepper> {
+    workers: &'a Workers,
+    stepper: &'a S,
+    table: &'a SharedIntern,
+    field: &'a ProbeField,
+    phase: usize,
+    total_phases: usize,
+    per_shard: usize,
+    /// Keys per window (the speculated next window's size).
+    window_keys: usize,
+    shard_count: usize,
+    timed: bool,
+}
+
+/// The keys of a window closure: the steps prepared, in pop order, without
+/// weights, and the threshold they were closed above.
+struct Closed<K: FrontierKey, P, E, A> {
+    threshold: Scheduled<K, P>,
+    keys: Vec<WinKey<K, P, E, A>>,
+}
+
+/// The candidates of the next window (keys below this window's threshold,
+/// in pop order) and its threshold.
+struct Speculation<K, P> {
+    roots: Vec<(K, OrderedPosition<P>)>,
+    threshold: Scheduled<K, P>,
+}
+
+/// The steps of `roots` and of their same-phase descendants at or above
+/// `threshold`, prepared on the workers, as window keys in pop order
+/// (weights unset).
+fn close_keys<S: OrderedStepper>(
+    workers: &Workers,
+    stepper: &S,
+    table: &SharedIntern,
+    roots: Vec<(S::Key, OrderedPosition<S::Priority>)>,
+    threshold: &Scheduled<S::Key, S::Priority>,
+) -> Vec<WinKey<S::Key, S::Priority, S::Error, S::Account>>
+where
+    S::Key: FrontierKey,
+{
+    let closure: Vec<
+        ClosureStep<S::Key, S::Priority, JStep<S::Key, S::Priority>, S::Error, S::Account>,
+    > = layered_closure(workers, stepper, roots, |parent, _, step, found| {
+        prepare(stepper, table, parent, step, found, threshold)
+    });
+    workers.install(|| {
+        let mut keys: Vec<WinKey<S::Key, S::Priority, S::Error, S::Account>> = closure
+            .into_par_iter()
+            .map(|step| {
+                let packed = step.key.pack();
+                let hash = FrontierHash::Fx.hash_one(&packed);
+                WinKey {
+                    key: step.key,
+                    packed,
+                    hash,
+                    priority: step.position.priority,
+                    weight: None,
+                    step: Some(step.result),
+                    account: step.account,
+                }
+            })
+            .collect();
+        keys.par_sort_unstable_by(|a, b| (&b.priority, &b.key).cmp(&(&a.priority, &a.key)));
+        keys
+    })
+}
+
+/// The window index of `keys` (by frontier hash and packed key).
+fn window_index<K: FrontierKey, P, E, A>(keys: &[WinKey<K, P, E, A>]) -> HashTable<u32> {
+    let mut index: HashTable<u32> = HashTable::with_capacity(keys.len());
+    for (at, key) in keys.iter().enumerate() {
+        index.insert_unique(key.hash, at as u32, |&i| keys[i as usize].hash);
+    }
+    index
+}
+
+/// A window whose keys are known, before pass A.
+struct Head<K: FrontierKey, P, E, A> {
+    threshold: Scheduled<K, P>,
+    keys: Vec<WinKey<K, P, E, A>>,
+    index: HashTable<u32>,
+    seconds: [f64; 4],
+}
+
+impl<S: OrderedStepper> Preparer<'_, S>
+where
+    S::Key: FrontierKey,
+    S::Priority: std::hash::Hash,
+{
+    /// Steps 1 of the module docs for the next window of the phase: its
+    /// threshold (the speculated one when `closed` is given, else the
+    /// greatest of the shards' `per_shard`-th keys), its roots popped from the
+    /// shards, its keys (the speculated closure, completed if a root is
+    /// missing), and the candidates of the window after it; `None` when the
+    /// phase has no live key left (its tombstones are then dropped).
+    fn head(
+        &self,
+        shards: &mut [Packed<S::Key, S::Priority, JWeight>],
+        closed: Option<Closed<S::Key, S::Priority, S::Error, S::Account>>,
+    ) -> Option<(
+        Head<S::Key, S::Priority, S::Error, S::Account>,
+        Option<Speculation<S::Key, S::Priority>>,
+    )> {
+        let (phase, workers) = (self.phase, self.workers);
+        let mut lap = self.timed.then(Instant::now);
+        let mut seconds = [0.0; 4];
+        let mut tick = |index: usize, lap: &mut Option<Instant>| {
+            if let Some(at) = lap {
+                let now = Instant::now();
+                seconds[index] += (now - *at).as_secs_f64();
+                *at = now;
+            }
+        };
+        let (threshold, mut keys) = match closed {
+            Some(closed) => (closed.threshold, Some(closed.keys)),
+            None => {
+                let per_shard = self.per_shard;
+                let tops: Vec<Option<(usize, S::Priority, <S::Key as FrontierKey>::Packed)>> =
+                    workers.install(|| {
+                        shards
+                            .par_iter()
+                            .map(|shard| shard.kth_in_phase(phase, per_shard))
+                            .collect()
+                    });
+                let Some((priority, packed)) = tops
+                    .into_iter()
+                    .flatten()
+                    .map(|(_, priority, packed)| (priority, packed))
+                    .max_by(|a, b| {
+                        a.0.cmp(&b.0)
+                            .then_with(|| <S::Key as FrontierKey>::cmp_packed(&a.1, &b.1))
+                    })
+                else {
+                    // No live key left in the phase: drop its tombstones.
+                    workers.install(|| {
+                        shards
+                            .par_iter_mut()
+                            .for_each(|shard| shard.drain_phase(phase))
+                    });
+                    return None;
+                };
+                let threshold = Scheduled {
+                    phase: std::cmp::Reverse(phase),
+                    priority,
+                    key: <S::Key as FrontierKey>::unpack(&packed),
+                };
+                (threshold, None)
+            }
+        };
+        let threshold_packed = threshold.key.pack();
+        let threshold_priority = &threshold.priority;
+        let roots: Vec<
+            Vec<(
+                Scheduled<S::Key, S::Priority>,
+                <S::Key as FrontierKey>::Packed,
+                JWeight,
+            )>,
+        > = workers.install(|| {
+            shards
+                .par_iter_mut()
+                .map(|shard| shard.pop_at_or_above(phase, threshold_priority, &threshold_packed))
+                .collect()
+        });
+        let roots: Vec<(
+            Scheduled<S::Key, S::Priority>,
+            <S::Key as FrontierKey>::Packed,
+            JWeight,
+        )> = roots.into_iter().flatten().collect();
+        if roots.is_empty() && keys.is_some() {
+            // The speculated window holds no pending key (its candidates
+            // cancelled or were never admitted): take the exact threshold.
+            let keys = keys.take();
+            workers.install(move || drop(keys));
+            return self.head(shards, None);
+        }
+        tick(0, &mut lap);
+        let (stepper, table) = (self.stepper, self.table);
+        let mut keys = match keys.take() {
+            Some(keys) => keys,
+            None => close_keys(
+                workers,
+                stepper,
+                table,
+                roots
+                    .iter()
+                    .map(|(scheduled, _, _)| {
+                        (
+                            scheduled.key.clone(),
+                            OrderedPosition {
+                                phase,
+                                priority: scheduled.priority.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
+                &threshold,
+            ),
+        };
+        tick(1, &mut lap);
+        // The roots' weights; a root the speculation did not close (never,
+        // when its candidates covered the shards) is closed now.
+        let mut index = window_index(&keys);
+        let mut missing = Vec::new();
+        for (scheduled, packed, weight) in roots {
+            let hash = FrontierHash::Fx.hash_one(&packed);
+            match index.find(hash, |&i| keys[i as usize].packed == packed) {
+                Some(&at) => keys[at as usize].weight = Some(weight),
+                None => missing.push((scheduled, weight)),
+            }
+        }
+        if !missing.is_empty() {
+            let extra = close_keys(
+                workers,
+                stepper,
+                table,
+                missing
+                    .iter()
+                    .map(|(scheduled, _)| {
+                        (
+                            scheduled.key.clone(),
+                            OrderedPosition {
+                                phase,
+                                priority: scheduled.priority.clone(),
+                            },
+                        )
+                    })
+                    .collect(),
+                &threshold,
+            );
+            for key in extra {
+                if index
+                    .find(key.hash, |&i| keys[i as usize].packed == key.packed)
+                    .is_none()
+                {
+                    keys.push(key);
+                }
+            }
+            workers.install(|| {
+                keys.par_sort_unstable_by(|a, b| (&b.priority, &b.key).cmp(&(&a.priority, &a.key)))
+            });
+            index = window_index(&keys);
+            for (scheduled, weight) in missing {
+                let packed = scheduled.key.pack();
+                let hash = FrontierHash::Fx.hash_one(&packed);
+                let at = *index
+                    .find(hash, |&i| keys[i as usize].packed == packed)
+                    .expect("a closed root is a window key");
+                keys[at as usize].weight = Some(weight);
+            }
+        }
+        // The candidates of the next window: the first `per_shard` pending
+        // keys of every shard and the same-phase children below the
+        // threshold of the window steps. The next threshold is the
+        // `window`-th of them, raised to every full shard's last candidate:
+        // every key the shards hold at or above it is then a candidate, and
+        // every key the window inserts is a child.
+        let per_shard = self.per_shard;
+        let tops: Vec<(Vec<(S::Key, S::Priority)>, bool)> = workers.install(|| {
+            shards
+                .par_iter()
+                .map(|shard| shard.top_in_phase(phase, per_shard))
+                .collect()
+        });
+        let threshold_ref = &threshold;
+        let steps: Vec<&JStep<S::Key, S::Priority>> = keys
+            .iter()
+            .filter_map(|key| match &key.step {
+                Some(Ok(step)) => Some(step),
+                _ => None,
+            })
+            .collect();
+        let steps = &steps;
+        let speculation = workers.install(|| {
+            let mut candidates: Vec<(S::Key, OrderedPosition<S::Priority>)> = steps
+                .par_iter()
+                .flat_map_iter(|step| {
+                    step.children.iter().filter_map(|child| {
+                        let position = child.position.as_ref()?;
+                        (position.phase == phase
+                            && !at_or_above(position, &child.key, threshold_ref))
+                        .then(|| (child.key.clone(), position.clone()))
+                    })
+                })
+                .collect();
+            let mut bound: Option<(S::Priority, S::Key)> = None;
+            for (top, full) in tops {
+                if full && let Some((key, priority)) = top.last() {
+                    if bound.as_ref().is_none_or(|(p, k)| (priority, key) > (p, k)) {
+                        bound = Some((priority.clone(), key.clone()));
+                    }
+                }
+                candidates.extend(
+                    top.into_iter()
+                        .map(|(key, priority)| (key, OrderedPosition { phase, priority })),
+                );
+            }
+            candidates
+                .par_sort_unstable_by(|a, b| (&b.1.priority, &b.0).cmp(&(&a.1.priority, &a.0)));
+            candidates.dedup_by(|a, b| a.0 == b.0);
+            let (last_key, last_position) = candidates
+                .get(self.window_keys.min(candidates.len()).checked_sub(1)?)?
+                .clone();
+            let mut next = (last_position.priority, last_key);
+            if let Some(bound) = bound
+                && (&bound.0, &bound.1) > (&next.0, &next.1)
+            {
+                next = bound;
+            }
+            candidates.retain(|(key, position)| (&position.priority, key) >= (&next.0, &next.1));
+            Some(Speculation {
+                roots: candidates,
+                threshold: Scheduled {
+                    phase: std::cmp::Reverse(phase),
+                    priority: next.0,
+                    key: next.1,
+                },
+            })
+        });
+        tick(2, &mut lap);
+        Some((
+            Head {
+                threshold,
+                keys,
+                index,
+                seconds,
+            },
+            speculation,
+        ))
+    }
+
+    /// Pass A of a window (step 2 of the module docs).
+    fn tail(
+        &self,
+        window: u32,
+        head: Head<S::Key, S::Priority, S::Error, S::Account>,
+    ) -> Prepared<S::Key, S::Priority, S::Error, S::Account> {
+        let Head {
+            threshold,
+            mut keys,
+            index,
+            mut seconds,
+        } = head;
+        let started = self.timed.then(Instant::now);
+        let phase = self.phase;
+        let field = self.field;
+        let total_phases = self.total_phases;
+        let mut pops: Vec<PopRecord> = Vec::new();
+        let mut outcomes: Vec<ChildOutcome> = Vec::new();
+        let mut queues: Vec<Vec<Queued>> = (0..self.shard_count).map(|_| Vec::new()).collect();
+        let (mut stopped, mut inside_count, mut outside_count) = (false, 0u64, 0u64);
+        for at in 0..keys.len() {
+            let Some(weight) = keys[at].weight.take() else {
+                continue;
+            };
+            let first = outcomes.len() as u32;
+            let pop = pops.len() as u32;
+            let parent_probe = weight.probe;
+            let step = match &keys[at].step {
+                Some(Ok(step)) => step,
+                // C fails at this step's absorb.
+                _ => {
+                    pops.push(PopRecord {
+                        key: at as u32,
+                        weight,
+                        outcomes: first..first,
+                    });
+                    stopped = true;
+                    break;
+                }
+            };
+            // The decisions into window keys, applied after the step (it
+            // borrows `keys`). The children of a step are distinct keys,
+            // none of them the parent.
+            let mut inside: Vec<(u32, Option<JWeight>)> = Vec::new();
+            for (child_at, child) in step.children.iter().enumerate() {
+                let event = outcomes.len() as u32;
+                let contribution = field.scale(&parent_probe, &child.probe);
+                let in_window = child
+                    .position
+                    .as_ref()
+                    .is_some_and(|position| at_or_above(position, &child.key, &threshold));
+                if !in_window {
+                    let shard = shard_of(child.hash, self.shard_count);
+                    queues[shard].push(Queued {
+                        event,
+                        pop,
+                        child: child_at as u32,
+                        probe: contribution,
+                    });
+                    outcomes.push(ChildOutcome::Outside(shard as u32));
+                    outside_count += 1;
+                    continue;
+                }
+                inside_count += 1;
+                let Some(&target) =
+                    index.find(child.hash, |&i| keys[i as usize].packed == child.packed)
+                else {
+                    outcomes.push(ChildOutcome::Inside(Outcome::Fail(invariant(
+                        "a journaled window child was not closed",
+                    ))));
+                    stopped = true;
+                    break;
+                };
+                let destination = &keys[target as usize];
+                let (outcome, after) = match destination.weight {
+                    Some(mut existing) => {
+                        // A pending key keeps the position certified at entry.
+                        match check_descent_parts(
+                            phase,
+                            &destination.priority,
+                            phase,
+                            &keys[at].priority,
+                            total_phases,
+                        ) {
+                            Err(error) => (Outcome::Fail(error), destination.weight),
+                            Ok(()) => {
+                                if field.add_is_zero(&mut existing.probe, &contribution) {
+                                    (Outcome::Cancel(existing.slot), None)
+                                } else {
+                                    (Outcome::Add(existing.slot), Some(existing))
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        let position = child
+                            .position
+                            .as_ref()
+                            .expect("in-window children have a position");
+                        match check_descent(position, phase, &keys[at].priority, total_phases) {
+                            Err(error) => (Outcome::Fail(error), None),
+                            Ok(()) => (
+                                Outcome::New,
+                                Some(JWeight {
+                                    probe: contribution,
+                                    slot: SlotRef::Event {
+                                        window,
+                                        index: event,
+                                    },
+                                }),
+                            ),
+                        }
+                    }
+                };
+                let failed = matches!(outcome, Outcome::Fail(_));
+                outcomes.push(ChildOutcome::Inside(outcome));
+                inside.push((target, after));
+                if failed {
+                    stopped = true;
+                    break;
+                }
+            }
+            pops.push(PopRecord {
+                key: at as u32,
+                weight,
+                outcomes: first..outcomes.len() as u32,
+            });
+            for (target, after) in inside {
+                keys[target as usize].weight = after;
+            }
+            if stopped {
+                break;
+            }
+        }
+        if let Some(started) = started {
+            seconds[3] += started.elapsed().as_secs_f64();
+        }
+        Prepared {
+            window,
+            keys,
+            pops,
+            outcomes,
+            queues,
+            stopped,
+            seconds,
+            inside: inside_count,
+            outside: outside_count,
+        }
+    }
+}
+
+/// The scheduler state pass C updates (the sequential journal).
+struct Journal<'a, K: OrderedKernel> {
+    kernel: &'a mut K,
+    weights: &'a mut ModularRecorder,
+    request: &'a mut ReductionRequest,
+    work: &'a mut ReductionStatistics,
+    progress: CandidateOrderedReductionProgress,
+    guards: GuardIndex,
+    nonzero_conditions: Vec<Coefficient>,
+    output: BTreeMap<IntegralKey, ModularWeight>,
+    frontier_keys: usize,
+    placeholder: Coefficient,
+    limits: crate::reduction::ReductionLimits,
+    /// `RUSTRED_PAR_STATS`: pass C's split, sampled every 16th pop
+    /// (observe + absorb, guards, children, terminals + end), and the pops.
+    split: Option<([f64; 4], u64)>,
+}
+
+impl<K: ConcurrentOrderedKernel> Journal<'_, K> {
+    /// Pass C of one window: every sequential effect in order. Returns the
+    /// slots its `New` events received (by event index).
+    fn window(
+        &mut self,
+        prepared: &mut Prepared<K::Key, K::Priority, K::Error, K::Account>,
+        results: &mut [(Vec<ShardResult>, Vec<(u32, u32)>)],
+        previous: (u32, &[u32]),
+    ) -> Result<Vec<u32>, K::Error> {
+        let Prepared {
+            window,
+            keys,
+            pops,
+            outcomes,
+            stopped,
+            ..
+        } = prepared;
+        let window = *window;
+        let coalescing_limit = self
+            .limits
+            .diagnostic_limit(self.limits.max_coalescing_additions);
+        let frame_limit = self.limits.diagnostic_limit(self.limits.max_pending_frames);
+        let mut new_slots: Vec<u32> = vec![u32::MAX; outcomes.len()];
+        let mut cursors = vec![0usize; results.len()];
+        let resolve = |slot: SlotRef, new_slots: &[u32]| -> Result<u32, ReductionError> {
+            let found = match slot {
+                SlotRef::Slot(slot) => Some(slot),
+                SlotRef::Event {
+                    window: from,
+                    index,
+                } if from == window => new_slots.get(index as usize).copied(),
+                SlotRef::Event {
+                    window: from,
+                    index,
+                } if from == previous.0 => previous.1.get(index as usize).copied(),
+                SlotRef::Event { .. } => None,
+            };
+            found
+                .filter(|&slot| slot != u32::MAX)
+                .ok_or_else(|| invariant("a journaled weight names an unassigned slot"))
+        };
+        let Self {
+            kernel,
+            weights,
+            request,
+            work,
+            progress,
+            guards,
+            nonzero_conditions,
+            output,
+            frontier_keys,
+            placeholder,
+            limits,
+            split,
+        } = self;
+        for record in pops.iter() {
+            let mut timer = split.as_mut().and_then(|(_, pops)| {
+                *pops += 1;
+                (*pops % 16 == 0).then(Instant::now)
+            });
+            let mut lap = |at: usize, split: &mut Option<([f64; 4], u64)>| {
+                if let (Some(started), Some((seconds, _))) = (timer.as_mut(), split.as_mut()) {
+                    let now = Instant::now();
+                    seconds[at] += 16.0 * (now - *started).as_secs_f64();
+                    *started = now;
+                }
+            };
+            let window_key = &mut keys[record.key as usize];
+            let node_key = window_key.key.clone();
+            request.release_pending_frame()?;
+            replace_monomials(&mut progress.frontier_coefficient_monomials, 1, 0)?;
+            *frontier_keys = frontier_keys
+                .checked_sub(1)
+                .ok_or_else(|| invariant("journaled frontier census underflow"))?;
+            progress.frontier_keys = *frontier_keys;
+            kernel.observe(progress, Some(&node_key))?;
+            let account = window_key
+                .account
+                .take()
+                .ok_or_else(|| invariant("a journaled step account was consumed twice"))?;
+            kernel.absorb(&node_key, account, &mut **request, &mut **work)?;
+            // The step stays in the window (freed on the workers with it).
+            if matches!(window_key.step, Some(Err(_)))
+                && let Some(Err(error)) = window_key.step.take()
+            {
+                return Err(error);
+            }
+            let Some(Ok(step)) = &window_key.step else {
+                return Err(invariant("a journaled step was consumed twice").into());
+            };
+            lap(0, split);
+            for condition in &step.conditions {
+                guards.intern(nonzero_conditions, condition, |_| Ok(()))?;
+            }
+            lap(1, split);
+            let parent_slot = resolve(record.weight.slot, &new_slots)?;
+            let parent = ModularWeight::layered(parent_slot, record.weight.probe);
+            weights.begin_step(&parent)?;
+            let range = record.outcomes.start as usize..record.outcomes.end as usize;
+            for (offset, event) in range.enumerate() {
+                let child = &step.children[offset];
+                progress.emitted_terms = progress.emitted_terms.saturating_add(1);
+                let outcome = match &mut outcomes[event] {
+                    ChildOutcome::Inside(outcome) => {
+                        std::mem::replace(outcome, Outcome::NeedsPosition)
+                    }
+                    ChildOutcome::Outside(shard) => {
+                        let shard = *shard as usize;
+                        let result = results[shard].0.get_mut(cursors[shard]).ok_or_else(|| {
+                            invariant("a journaled contribution has no shard result")
+                        })?;
+                        if result.event != event as u32 {
+                            return Err(invariant("journaled shard results out of order").into());
+                        }
+                        cursors[shard] += 1;
+                        std::mem::replace(&mut result.outcome, Outcome::NeedsPosition)
+                    }
+                };
+                match outcome {
+                    Outcome::Fail(error) => return Err(error.into()),
+                    Outcome::NeedsPosition => {
+                        kernel.position(&child.key)?;
+                        return Err(
+                            invariant("a journaled child position differs on the workers").into(),
+                        );
+                    }
+                    Outcome::New => {
+                        let reference = weights.journal_ref(child.id)?;
+                        request.retain_pending_frame(frame_limit)?;
+                        let slot = weights.journal_new(reference)?;
+                        new_slots[event] = slot;
+                        replace_monomials(&mut progress.frontier_coefficient_monomials, 0, 1)?;
+                        *frontier_keys += 1;
+                    }
+                    Outcome::Add(slot) => {
+                        let reference = weights.journal_ref(child.id)?;
+                        work.record_coalescing_additions(1);
+                        request.record_coalescing_additions(1, coalescing_limit)?;
+                        weights.journal_add(resolve(slot, &new_slots)?, reference);
+                        replace_monomials(&mut progress.frontier_coefficient_monomials, 1, 1)?;
+                        progress.merged_terms = progress.merged_terms.saturating_add(1);
+                    }
+                    Outcome::Cancel(slot) => {
+                        let reference = weights.journal_ref(child.id)?;
+                        work.record_coalescing_additions(1);
+                        request.record_coalescing_additions(1, coalescing_limit)?;
+                        let slot = resolve(slot, &new_slots)?;
+                        weights.journal_add(slot, reference);
+                        replace_monomials(&mut progress.frontier_coefficient_monomials, 1, 0)?;
+                        weights.journal_cancel(slot);
+                        request.release_pending_frame()?;
+                        progress.cancelled_terms = progress.cancelled_terms.saturating_add(1);
+                        *frontier_keys = frontier_keys
+                            .checked_sub(1)
+                            .ok_or_else(|| invariant("journaled frontier census underflow"))?;
+                    }
+                }
+                progress.peak_frontier_keys = progress.peak_frontier_keys.max(*frontier_keys);
+                progress.peak_frontier_coefficient_monomials = progress
+                    .peak_frontier_coefficient_monomials
+                    .max(progress.frontier_coefficient_monomials);
+            }
+            if record.outcomes.end - record.outcomes.start != step.children.len() as u32 {
+                // A stopped pass ends at a failing outcome (returned above).
+                return Err(invariant("a journaled step lost its outcomes").into());
+            }
+            lap(2, split);
+            for terminal in &step.terminals {
+                let contribution = weights.scale_interned(
+                    &parent,
+                    placeholder,
+                    None,
+                    Some((terminal.id, terminal.zero)),
+                )?;
+                if weights.contribution_is_zero(&contribution) {
+                    continue;
+                }
+                progress.emitted_terms = progress.emitted_terms.saturating_add(1);
+                merge_terminal_contribution(
+                    &mut **weights,
+                    output,
+                    progress,
+                    &mut **work,
+                    &mut **request,
+                    *limits,
+                    terminal.key.clone(),
+                    contribution,
+                )?;
+            }
+            weights.end_step(parent);
+            if crate::propagator::cache_budget::key_boundary(false) {
+                weights.release_handles();
+            }
+            progress.processed_keys = progress.processed_keys.saturating_add(1);
+            progress.frontier_keys = *frontier_keys;
+            progress.peak_frontier_keys = progress.peak_frontier_keys.max(*frontier_keys);
+            progress.terminal_keys = output.len();
+            kernel.observe(progress, Some(&node_key))?;
+            lap(3, split);
+        }
+        if *stopped {
+            return Err(invariant("the journaled serial pass stopped without an error").into());
+        }
+        Ok(new_slots)
+    }
+
+    fn inspect(
+        &mut self,
+        boundary: OrderedPhaseBoundary,
+        phase: usize,
+        shards: &[Packed<K::Key, K::Priority, JWeight>],
+    ) -> Result<(), K::Error> {
+        inspect(
+            self.kernel,
+            boundary,
+            phase,
+            &self.progress,
+            shards,
+            &self.output,
+            &self.nonzero_conditions,
+        )
+    }
+}
+
+/// The forward pass (see the module docs).
+#[allow(clippy::too_many_arguments)]
+fn forward<K: ConcurrentOrderedKernel>(
+    kernel: &mut K,
+    stepper: &K::Detached,
+    weights: &mut ModularRecorder,
+    table: &SharedIntern,
+    request: &mut ReductionRequest,
+    initial: BTreeMap<K::Key, Coefficient>,
+    mut nonzero_conditions: Vec<Coefficient>,
+    work: &mut ReductionStatistics,
+    workers: &Workers,
+    window_keys: usize,
+    shard_count: usize,
+) -> Result<RawOutput<ModularWeight>, K::Error> {
+    let limits = kernel.limits();
+    let total_phases = kernel.phase_count();
+    let mut clocks = Clocks {
+        on: super::parstats::enabled(),
+        ..Default::default()
+    };
+    let started = clocks.on.then(Instant::now);
+    let mut lap = started;
+    let field = weights.probe_field();
+    // Admission, exactly as `admit`: guards, then the nonzero inputs in key
+    // order (position, pending frame, the recorder's `admit`).
+    let mut guards = GuardIndex::new();
+    let initial_conditions = std::mem::take(&mut nonzero_conditions);
+    for condition in &initial_conditions {
+        guards.intern(&mut nonzero_conditions, condition, |_| Ok(()))?;
+    }
+    let mut progress = CandidateOrderedReductionProgress {
+        total_phases,
+        input_keys: initial.len(),
+        ..Default::default()
+    };
+    let mut shards: Vec<Packed<K::Key, K::Priority, JWeight>> =
+        (0..shard_count).map(|_| Packed::shard()).collect();
+    let mut frontier_keys = 0usize;
+    {
+        let mut admitted: Vec<
+            Vec<(
+                u64,
+                <K::Key as FrontierKey>::Packed,
+                Pending<K::Priority, JWeight>,
+            )>,
+        > = (0..shard_count).map(|_| Vec::new()).collect();
+        for (key, coefficient) in initial {
+            if coefficient.is_zero() {
+                continue;
+            }
+            let position = kernel.position(&key)?;
+            if position.phase >= total_phases {
+                return Err(
+                    invariant("ordered entry phase is outside the frozen phase plan").into(),
+                );
+            }
+            request.retain_pending_frame(limits.diagnostic_limit(limits.max_pending_frames))?;
+            let weight = weights.admit(coefficient)?;
+            replace_monomials(
+                &mut progress.frontier_coefficient_monomials,
+                0,
+                weights.monomials(&weight)?,
+            )?;
+            let packed = key.pack();
+            let hash = FrontierHash::Fx.hash_one(&packed);
+            admitted[shard_of(hash, shard_count)].push((
+                hash,
+                packed,
+                Pending {
+                    position,
+                    weight: JWeight {
+                        probe: *weight.probe(),
+                        slot: SlotRef::Slot(weight.slot()),
+                    },
+                },
+            ));
+            frontier_keys += 1;
+        }
+        workers.install(|| {
+            shards
+                .par_iter_mut()
+                .zip(admitted.into_par_iter())
+                .for_each(|(shard, entries)| {
+                    for (hash, packed, pending) in entries {
+                        shard.shard_insert(hash, packed, pending);
+                    }
+                })
+        });
+    }
+    progress.frontier_keys = frontier_keys;
+    progress.peak_frontier_keys = frontier_keys;
+    progress.peak_frontier_coefficient_monomials = progress.frontier_coefficient_monomials;
+    kernel.observe(&progress, None)?;
+    clocks.admit = clocks.lap(&mut lap);
+    let mut journal = Journal {
+        placeholder: kernel.context().zero(),
+        kernel,
+        weights,
+        request,
+        work,
+        progress,
+        guards,
+        nonzero_conditions,
+        output: BTreeMap::new(),
+        frontier_keys,
+        limits,
+        split: clocks.on.then_some(([0.0; 4], 0)),
+    };
+    let per_shard = window_keys.div_ceil(shard_count).max(1);
+    let mut phase_lines: Vec<(usize, u64, f64)> = Vec::new();
+    let mut window = 0u32;
+    // The slots of the previous window's `New` events (keys a prepared
+    // window took from the shards before they were stored there).
+    let mut previous: (u32, Vec<u32>) = (u32::MAX, Vec::new());
+    for phase in 0..total_phases {
+        let phase_started = clocks.on.then(Instant::now);
+        let pops_before = clocks.pops;
+        journal.weights.phase_started(phase);
+        journal.inspect(OrderedPhaseBoundary::Started, phase, &shards)?;
+        workers.install(|| {
+            shards
+                .par_iter_mut()
+                .for_each(|shard| shard.enter_phase(phase))
+        });
+        let preparer = Preparer {
+            workers,
+            stepper,
+            table,
+            field: &field,
+            phase,
+            total_phases,
+            per_shard,
+            window_keys,
+            shard_count,
+            timed: clocks.on,
+        };
+        // The windows of the phase. The closure of the window after next is
+        // computed by a speculation thread from its candidates while the
+        // next window is merged and this one is journaled.
+        std::thread::scope(|outer| -> Result<(), K::Error> {
+            let speculate = |speculation: Speculation<K::Key, K::Priority>| {
+                let Speculation { roots, threshold } = speculation;
+                std::thread::Builder::new()
+                    .name("rustred-journal-speculate".into())
+                    .spawn_scoped(outer, move || {
+                        let keys = workers
+                            .captured(|| close_keys(workers, stepper, table, roots, &threshold));
+                        Closed { threshold, keys }
+                    })
+                    .expect("a journal speculation thread")
+            };
+            window = window.wrapping_add(1);
+            let (mut current, mut pending) =
+                match workers.captured(|| preparer.head(&mut shards, None)) {
+                    None => (None, None),
+                    Some((head, speculation)) => {
+                        let pending = speculation.map(speculate);
+                        (
+                            Some(workers.captured(|| preparer.tail(window, head))),
+                            pending,
+                        )
+                    }
+                };
+            clocks.lap(&mut lap);
+            while let Some(mut prepared) = current {
+                clocks.add_prepared(&prepared);
+                // 3. Shard merges B (each shard in sequential order), reading
+                //    the prepared steps and priorities of the popped keys.
+                let mut results: Vec<(Vec<ShardResult>, Vec<(u32, u32)>)> = {
+                    let views: Vec<Option<(&JStep<K::Key, K::Priority>, &K::Priority)>> = prepared
+                        .pops
+                        .iter()
+                        .map(|record| {
+                            let key = &prepared.keys[record.key as usize];
+                            match &key.step {
+                                Some(Ok(step)) => Some((step, &key.priority)),
+                                _ => None,
+                            }
+                        })
+                        .collect();
+                    let (views, field, window) = (&views, &field, prepared.window);
+                    let queues = std::mem::take(&mut prepared.queues);
+                    workers.install(|| {
+                        shards
+                            .par_iter_mut()
+                            .zip(queues.into_par_iter())
+                            .map(|(shard, queue)| {
+                                merge_shard(shard, window, queue, views, field, phase, total_phases)
+                            })
+                            .collect()
+                    })
+                };
+                clocks.shards_b += clocks.lap(&mut lap);
+                // 4. Pass C of this window on this thread, while a helper
+                //    thread prepares the next window of the phase (its roots
+                //    from the shards, its speculated or computed closure,
+                //    the next speculation, pass A): it reads and pops only
+                //    the shards, which pass C does not touch. Keys it takes
+                //    before step 5 stored their slots carry this window's
+                //    `New` events (`previous`).
+                let next_window = window.wrapping_add(1);
+                let speculate = &speculate;
+                let (journaled, next, c_seconds) = std::thread::scope(|scope| {
+                    let shards = &mut shards;
+                    let preparer = &preparer;
+                    let pending = pending.take();
+                    let helper = std::thread::Builder::new()
+                        .name("rustred-journal-prepare".into())
+                        .spawn_scoped(scope, move || {
+                            let closed = pending.map(|handle| match handle.join() {
+                                Ok(closed) => closed,
+                                Err(panic) => std::panic::resume_unwind(panic),
+                            });
+                            workers.captured(|| match preparer.head(shards, closed) {
+                                None => (None, None),
+                                Some((head, speculation)) => {
+                                    let pending = speculation.map(speculate);
+                                    (Some(preparer.tail(next_window, head)), pending)
+                                }
+                            })
+                        })
+                        .expect("a journal preparation thread");
+                    let c_started = Instant::now();
+                    let journaled = journal.window(
+                        &mut prepared,
+                        &mut results,
+                        (previous.0, previous.1.as_slice()),
+                    );
+                    let c_seconds = c_started.elapsed().as_secs_f64();
+                    let next = match helper.join() {
+                        Ok(next) => next,
+                        Err(panic) => std::panic::resume_unwind(panic),
+                    };
+                    (journaled, next, c_seconds)
+                });
+                let new_slots = journaled?;
+                clocks.serial_c += c_seconds;
+                clocks.overlap += clocks.lap(&mut lap);
+                // 5. The shards store the slots of the keys they admitted.
+                let new_slots_ref = &new_slots;
+                let this_window = prepared.window;
+                workers.install(|| {
+                    shards.par_iter_mut().zip(results.par_iter_mut()).for_each(
+                        |(shard, (_, admitted))| {
+                            for &(id, event) in admitted.iter() {
+                                if let Some(weight) = shard.weight_at_mut(id)
+                                    && weight.slot
+                                        == (SlotRef::Event {
+                                            window: this_window,
+                                            index: event,
+                                        })
+                                {
+                                    weight.slot = SlotRef::Slot(new_slots_ref[event as usize]);
+                                }
+                            }
+                        },
+                    )
+                });
+                clocks.windows += 1;
+                clocks.window_keys += prepared.keys.len() as u64;
+                clocks.pops += prepared.pops.len() as u64;
+                // The window's steps and outcomes are freed on the workers.
+                workers.install(move || {
+                    rayon::join(|| drop(prepared), || drop(results));
+                });
+                previous = (this_window, new_slots);
+                window = next_window;
+                (current, pending) = next;
+                clocks.patch_d += clocks.lap(&mut lap);
+            }
+            Ok(())
+        })?;
+        if journal.frontier_keys != shards.iter().map(Packed::live_len).sum::<usize>() {
+            return Err(invariant("journaled phase diverged from its frontier census").into());
+        }
+        if let Some(started) = phase_started {
+            phase_lines.push((
+                phase,
+                clocks.pops - pops_before,
+                started.elapsed().as_secs_f64(),
+            ));
+        }
+        // Phase end, as `Admitted::finish_phase`.
+        if shards.iter().any(|shard| shard.shard_earlier_than(phase)) {
+            return Err(invariant("ordered phase was regenerated after completion").into());
+        }
+        journal.progress.completed_phases = phase + 1;
+        journal.kernel.observe(&journal.progress, None)?;
+        journal.inspect(OrderedPhaseBoundary::Finished, phase, &shards)?;
+        if crate::propagator::cache_budget::phase_end(false) {
+            journal.weights.release_handles();
+        }
+    }
+    if let Some((seconds, _)) = journal.split {
+        clocks.c_split = seconds;
+    }
+    if let Some(started) = started {
+        report(
+            &clocks,
+            started.elapsed().as_secs_f64(),
+            workers.threads(),
+            shard_count,
+            window_keys,
+            &phase_lines,
+        );
+    }
+    if shards.iter().any(|shard| shard.live_len() != 0) {
+        return Err(invariant("ordered frontier remains after the last phase").into());
+    }
+    let Journal {
+        work,
+        progress,
+        nonzero_conditions,
+        output,
+        ..
+    } = journal;
+    Ok(RawOutput {
+        terms: output,
+        nonzero_conditions,
+        work: *work,
+        progress,
+    })
+}
+
+/// The step of `parent` prepared on its worker: nonzero children with their
+/// packed keys, frontier hashes, positions, coefficient ids and probe values
+/// (the coefficients are dropped here), the terminals with their ids, and
+/// the same-phase children at or above the threshold for the closure.
+fn prepare<S: OrderedStepper>(
+    stepper: &S,
+    table: &SharedIntern,
+    parent: &S::Key,
+    step: OrderedStep<S::Key>,
+    found: &mut Vec<(S::Key, OrderedPosition<S::Priority>)>,
+    threshold: &Scheduled<S::Key, S::Priority>,
+) -> JStep<S::Key, S::Priority>
+where
+    S::Key: FrontierKey,
+{
+    crate::prof!(Prestage);
+    let OrderedStep {
+        terms,
+        terminals,
+        nonzero_conditions,
+    } = step;
+    let mut children = Vec::with_capacity(terms.len());
+    for (child, coefficient) in terms {
+        let later = stepper.later_phase(parent, &child);
+        let position = crate::prof_wrap!(Position, stepper.position(&child)).ok();
+        if !later
+            && let Some(position) = &position
+            && at_or_above(position, &child, threshold)
+        {
+            found.push((child.clone(), position.clone()));
+        }
+        if coefficient.is_zero() {
+            continue;
+        }
+        let hash = modular::coefficient_hash(&coefficient);
+        let (id, probe) = crate::prof_wrap_fine!(Intern, table.id_probe(&coefficient, hash));
+        drop(coefficient);
+        let packed = child.pack();
+        let hash = FrontierHash::Fx.hash_one(&packed);
+        children.push(JChild {
+            key: child,
+            packed,
+            hash,
+            position,
+            id,
+            probe,
+        });
+    }
+    let terminals = terminals
+        .into_iter()
+        .map(|(key, coefficient)| {
+            let hash = modular::coefficient_hash(&coefficient);
+            JTerminal {
+                key,
+                id: crate::prof_wrap_fine!(Intern, table.id(&coefficient, hash)),
+                zero: coefficient.is_zero(),
+            }
+        })
+        .collect();
+    JStep {
+        children,
+        terminals,
+        conditions: nonzero_conditions,
+    }
+}
+
+/// Merge one shard's queue in order (B): the outcome of every contribution,
+/// and the slot ids of the keys it admitted with their `New` events.
+fn merge_shard<Q: FrontierKey, P: Clone + Ord + std::hash::Hash>(
+    shard: &mut Packed<Q, P, JWeight>,
+    window: u32,
+    queue: Vec<Queued>,
+    pops: &[Option<(&JStep<Q, P>, &P)>],
+    field: &ProbeField,
+    phase: usize,
+    total_phases: usize,
+) -> (Vec<ShardResult>, Vec<(u32, u32)>) {
+    let mut results = Vec::with_capacity(queue.len());
+    let mut admitted = Vec::new();
+    for item in queue {
+        let Some((step, parent_priority)) = pops[item.pop as usize] else {
+            unreachable!("only expanded parents contribute")
+        };
+        let child = &step.children[item.child as usize];
+        let mut outcome = Outcome::NeedsPosition;
+        let decided = shard.shard_child(&child.key, child.hash, &child.packed, |found| {
+            Ok::<_, std::convert::Infallible>(match found {
+                Child::Occupied {
+                    phase: entered,
+                    priority,
+                    weight,
+                } => {
+                    if let Err(error) =
+                        check_descent_parts(entered, priority, phase, parent_priority, total_phases)
+                    {
+                        outcome = Outcome::Fail(error);
+                        ChildAction::Keep
+                    } else if field.add_is_zero(&mut weight.probe, &item.probe) {
+                        outcome = Outcome::Cancel(weight.slot);
+                        ChildAction::Remove
+                    } else {
+                        outcome = Outcome::Add(weight.slot);
+                        ChildAction::Keep
+                    }
+                }
+                Child::Vacant(_) => match &child.position {
+                    None => ChildAction::Keep,
+                    Some(position) => {
+                        if let Err(error) =
+                            check_descent(position, phase, parent_priority, total_phases)
+                        {
+                            outcome = Outcome::Fail(error);
+                            ChildAction::Keep
+                        } else {
+                            outcome = Outcome::New;
+                            ChildAction::Insert(Pending {
+                                position: position.clone(),
+                                weight: JWeight {
+                                    probe: item.probe,
+                                    slot: SlotRef::Event {
+                                        window,
+                                        index: item.event,
+                                    },
+                                },
+                            })
+                        }
+                    }
+                },
+            })
+        });
+        let Ok((_, inserted)) = decided;
+        if let Some(id) = inserted {
+            admitted.push((id, item.event));
+        }
+        let stop = matches!(outcome, Outcome::Fail(_) | Outcome::NeedsPosition);
+        results.push(ShardResult {
+            event: item.event,
+            outcome,
+        });
+        if stop {
+            // The request fails here or earlier; later merges are not used.
+            break;
+        }
+    }
+    (results, admitted)
+}
+
+fn report(
+    clocks: &Clocks,
+    total: f64,
+    threads: usize,
+    shards: usize,
+    window: usize,
+    phases: &[(usize, u64, f64)],
+) {
+    super::parstats::write(&format!(
+        "{{\"stage\":\"journal\",\"threads\":{threads},\"shards\":{shards},\"window_keys\":{window},\
+         \"total_seconds\":{total:.6},\"admit_seconds\":{:.6},\"select_seconds\":{:.6},\
+         \"closure_seconds\":{:.6},\"sort_seconds\":{:.6},\"serial_a_seconds\":{:.6},\
+         \"shards_b_seconds\":{:.6},\"serial_c_seconds\":{:.6},\"c_split_absorb_guards_children_terminals\":[{:.3},{:.3},{:.3},{:.3}],\"overlap_seconds\":{:.6},\"patch_d_seconds\":{:.6},\
+         \"windows\":{},\"window_keys_total\":{},\"pops\":{},\"inside_contributions\":{},\
+         \"outside_contributions\":{},\"phases_pops_wall\":[{}]}}",
+        clocks.admit,
+        clocks.select,
+        clocks.closure,
+        clocks.sort,
+        clocks.serial_a,
+        clocks.shards_b,
+        clocks.serial_c,
+        clocks.c_split[0],
+        clocks.c_split[1],
+        clocks.c_split[2],
+        clocks.c_split[3],
+        clocks.overlap,
+        clocks.patch_d,
+        clocks.windows,
+        clocks.window_keys,
+        clocks.pops,
+        clocks.inside,
+        clocks.outside,
+        phases
+            .iter()
+            .map(|(phase, pops, wall)| format!("[{phase},{pops},{wall:.6}]"))
+            .collect::<Vec<_>>()
+            .join(","),
+    ));
+}

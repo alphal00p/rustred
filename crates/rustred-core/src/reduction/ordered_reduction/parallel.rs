@@ -530,6 +530,12 @@ impl Workers {
         self.pool.broadcast(|_| f());
     }
 
+    /// par-merge: `f` on the calling thread inside the request's resource
+    /// budgets (a helper thread of the journaled pass).
+    pub(super) fn captured<R>(&self, f: impl FnOnce() -> R) -> R {
+        self.budget.run_captured(f)
+    }
+
     /// fwd-opt: the worker count.
     pub(super) fn threads(&self) -> usize {
         self.pool.current_num_threads()
@@ -1012,7 +1018,7 @@ fn warm_enabled() -> bool {
 /// one) workers, in the stepper's order, until all ran or `stop` is set. A
 /// step that needs a setup a task is running waits for it, as it would for
 /// another step computing it; the values are the same either way.
-fn warm_ahead<'scope, S: OrderedStepper>(
+pub(super) fn warm_ahead<'scope, S: OrderedStepper>(
     scope: &rayon::Scope<'scope>,
     workers: &'scope Workers,
     stepper: &'scope S,
@@ -4203,5 +4209,230 @@ mod tests {
             "no key was stepped ahead and then cancelled"
         );
         assert!(replayed > 0, "no step was replayed");
+    }
+
+    /// par-merge: the request with the p tuning (phased frontier, pipelined
+    /// pre-staged source, no adjoint tail) on `threads` threads.
+    fn p_tuned(threads: usize, window_keys: usize) -> OrderedSchedulerOptions {
+        OrderedSchedulerOptions {
+            threads,
+            window_keys,
+            profile: OrderedProfile::P,
+            ..Default::default()
+        }
+    }
+
+    /// par-merge: the recorded arithmetics the journaled pass serves.
+    fn recorded() -> [OrderedWeightArithmetic; 2] {
+        let common = ModularCommon {
+            threads: 2,
+            ..Default::default()
+        };
+        [
+            OrderedWeightArithmetic::ModularSampled(
+                common,
+                SampledOptions {
+                    batch_points: 4,
+                    ..Default::default()
+                },
+            ),
+            OrderedWeightArithmetic::ModularPolynomial(
+                common,
+                PolynomialOptions {
+                    lanes: 2,
+                    ..Default::default()
+                },
+            ),
+        ]
+    }
+
+    /// `run` with the journaled pass switched on or off on this thread
+    /// (window and shard count overrides; 0: the default), returning the
+    /// record and the bytes of the traces it recorded.
+    fn run_journal(
+        lattice: &Lattice,
+        initial: &BTreeMap<IntegralKey, Coefficient>,
+        arithmetic: OrderedWeightArithmetic,
+        scheduler: OrderedSchedulerOptions,
+        journal: (bool, usize, usize),
+        cache: Option<&OrderedStepCache>,
+    ) -> (Record, HashSet<ThreadId>, Vec<Vec<u8>>) {
+        super::super::modular::take_recorded_traces();
+        super::super::journal::TEST.with(|test| test.set(Some(journal)));
+        let (record, threads, _) = run_cached(lattice, initial, arithmetic, scheduler, cache);
+        super::super::journal::TEST.with(|test| test.set(None));
+        (record, threads, super::super::modular::take_recorded_traces())
+    }
+
+    /// par-merge: the journaled forward pass (merges on the workers) records
+    /// the sequential trace byte for byte, and reproduces every output,
+    /// counter, observation, step account and inspection of the sequential
+    /// scheduler, at every thread count, window size and shard count; every
+    /// run is repeated to catch an order dependence. The pipelined path
+    /// (journal off) records the same trace.
+    #[test]
+    fn journaled_forward_pass_records_the_sequential_trace() {
+        let caller = std::thread::current().id();
+        let (mut cancellations, mut journaled) = (0, 0);
+        for seed in 0..6 {
+            let lattice = Lattice::new(60, seed);
+            let initial = lattice.initial();
+            for arithmetic in recorded() {
+                let (sequential, used, reference) = run_journal(
+                    &lattice,
+                    &initial,
+                    arithmetic,
+                    p_tuned(1, 4096),
+                    (false, 0, 0),
+                    None,
+                );
+                assert_eq!(used, HashSet::from([caller]));
+                assert_eq!(reference.len(), 1, "one recording");
+                let output = &sequential.output.as_ref().unwrap().0;
+                cancellations +=
+                    output.progress.cancelled_terms + output.progress.terminal_cancellations;
+                let (pipelined, _, traces) = run_journal(
+                    &lattice,
+                    &initial,
+                    arithmetic,
+                    p_tuned(4, 3),
+                    (false, 0, 0),
+                    None,
+                );
+                assert_eq!(pipelined, sequential, "seed {seed} pipelined");
+                assert_eq!(traces, reference, "seed {seed} pipelined trace");
+                for threads in [2, 3, 8] {
+                    for window_keys in [1, 2, 5, 64, 4096] {
+                        for shards in [1, 2, 64] {
+                            for repeat in 0..2 {
+                                let context = format!(
+                                    "seed {seed} {arithmetic:?} t{threads} w{window_keys} s{shards} r{repeat}"
+                                );
+                                let (journal, used, traces) = run_journal(
+                                    &lattice,
+                                    &initial,
+                                    arithmetic,
+                                    p_tuned(threads, window_keys),
+                                    (true, 0, shards),
+                                    None,
+                                );
+                                assert_eq!(journal, sequential, "{context}");
+                                assert_eq!(traces, reference, "{context}: trace bytes");
+                                assert!(used.iter().any(|thread| *thread != caller), "{context}");
+                                journaled += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(journaled > 0);
+        assert!(
+            cancellations > 20,
+            "the fixture must exercise exact erasure ({cancellations})"
+        );
+    }
+
+    /// par-merge: a failing step, and steps that cancel and re-insert one
+    /// destination at every other contribution (window and frontier keys):
+    /// the journaled pass fails, counts and records exactly as the
+    /// sequential scheduler, and its step-cache records are the same bytes.
+    #[test]
+    fn journaled_failures_cancellations_and_cache_records_are_sequential() {
+        let binding = |lattice: &Lattice| {
+            OrderedStepCacheBinding::new(
+                OrderedStepCacheAdapter::CandidateProgram,
+                "ordered journal lattice",
+                &lattice.context,
+                None,
+            )
+        };
+        let mut heavy = Lattice::new(20, 5);
+        let mut heavy_initial = BTreeMap::new();
+        // Many parents of phase 0 merge into the same keys of phase 0 (pending
+        // keys above them: window keys or frontier keys by the window size,
+        // some cancelled before their turn), of a later phase and into
+        // terminals, with alternating signs.
+        for id in 1000..1240 {
+            let sign = if id % 2 == 0 { 1 } else { -1 };
+            heavy.explicit.insert(
+                [0, id],
+                vec![
+                    ([0, id - 3], -1),
+                    ([0, 6], sign),
+                    ([0, 5], 1),
+                    ([2, 1], sign),
+                    ([2, 0], 2),
+                    ([-1, 1], sign),
+                ],
+            );
+            heavy_initial.insert(Lattice::key(0, id), heavy.context.integer(1));
+        }
+        for id in [5, 6, 997, 998, 999] {
+            heavy.explicit.insert([0, id], vec![([-1, id % 4], 1)]);
+        }
+        for id in [0, 1] {
+            heavy.explicit.insert([2, id], vec![([-1, id + 2], 1)]);
+        }
+        let mut poisoned = Lattice::new(60, 3);
+        let (uncached, _) = run(
+            &poisoned,
+            &poisoned.initial(),
+            OrderedWeightArithmetic::Exact,
+            sequential(),
+        );
+        let middle = &uncached.steps[uncached.steps.len() / 2];
+        poisoned
+            .poisoned
+            .insert([middle.powers()[0], middle.powers()[1]]);
+        let poisoned_initial = poisoned.initial();
+        for (lattice, initial, fails) in [
+            (&heavy, heavy_initial, false),
+            (&poisoned, poisoned_initial, true),
+        ] {
+            for arithmetic in recorded() {
+                let cached = |scheduler: OrderedSchedulerOptions, journal: (bool, usize, usize)| {
+                    let directory = Scratch::new("journal-lattice");
+                    let cache =
+                        OrderedStepCache::open(&directory.0, binding(lattice), Default::default())
+                            .unwrap();
+                    let (record, _, traces) = run_journal(
+                        lattice,
+                        &initial,
+                        arithmetic,
+                        scheduler,
+                        journal,
+                        Some(&cache),
+                    );
+                    let statistics = counted(cache.statistics());
+                    cache.save().unwrap();
+                    (record, traces, statistics, listing(&directory.0))
+                };
+                let (sequential, reference, statistics, files) =
+                    cached(p_tuned(1, 4096), (false, 0, 0));
+                assert_eq!(sequential.output.is_err(), fails);
+                if let Ok((output, _)) = &sequential.output {
+                    assert!(output.progress.cancelled_terms > 50, "{:?}", output.progress);
+                    assert!(output.progress.terminal_cancellations > 0, "{:?}", output.progress);
+                }
+                for threads in [2, 8] {
+                    for (window_keys, shards) in [(1, 1), (2, 4), (64, 64), (4096, 2)] {
+                        for repeat in 0..2 {
+                            let context = format!(
+                                "fails {fails} {arithmetic:?} t{threads} w{window_keys} s{shards} r{repeat}"
+                            );
+                            let (journal, traces, journal_statistics, journal_files) = cached(
+                                p_tuned(threads, window_keys),
+                                (true, 0, shards),
+                            );
+                            assert_eq!(journal, sequential, "{context}");
+                            assert_eq!(traces, reference, "{context}: trace bytes");
+                            assert_eq!(journal_statistics, statistics, "{context}");
+                            assert_eq!(journal_files, files, "{context}: cache files");
+                        }
+                    }
+                }
+            }
+        }
     }
 }

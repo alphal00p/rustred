@@ -698,8 +698,9 @@ impl<K: FrontierKey, P: Clone + Ord + Hash, W> Packed<K, P, W> {
         bucket.heap = true;
     }
 
-    /// A new slot (or a revived tombstone) for `packed` at `position`.
-    fn insert(&mut self, hash: u64, packed: K::Packed, pending: Pending<P, W>) {
+    /// A new slot (or a revived tombstone) for `packed` at `position`;
+    /// returns its slot id.
+    fn insert(&mut self, hash: u64, packed: K::Packed, pending: Pending<P, W>) -> u32 {
         let phase = pending.position.phase;
         if let Some(id) = self.find(hash, &packed) {
             let slot = self.slots[id as usize].as_mut().expect("indexed slot");
@@ -710,7 +711,7 @@ impl<K: FrontierKey, P: Clone + Ord + Hash, W> Packed<K, P, W> {
                 // The key returned before its bucket entry was reached.
                 slot.weight = Some(pending.weight);
                 self.live += 1;
-                return;
+                return id;
             }
             // A different position (never produced by a pure position
             // function): the old entry becomes an orphan, popped as a
@@ -744,6 +745,7 @@ impl<K: FrontierKey, P: Clone + Ord + Hash, W> Packed<K, P, W> {
         });
         self.live += 1;
         self.schedule(id, phase);
+        id
     }
 
     fn pop_in_phase(&mut self, phase: usize) -> Option<(Scheduled<K, P>, W)> {
@@ -1693,5 +1695,248 @@ mod tests {
             }
             assert!(classic.is_empty() && packed.is_empty());
         }
+    }
+}
+
+/// par-merge: one shard of the sharded frontier of a journaled forward pass
+/// (`journal.rs`). A shard is a phased packed frontier with the Fx hash that
+/// holds the keys whose frontier hash falls into it; the pop order of the
+/// whole frontier is the merge of the shards' orders (the key order is
+/// total), so sharding changes no decision.
+impl<K: FrontierKey, P: Clone + Ord + Hash, W> Packed<K, P, W> {
+    /// An empty phased shard (Fx hash).
+    pub(crate) fn shard() -> Self {
+        Self::new(true, FrontierHash::Fx)
+    }
+
+    /// Live keys of the shard.
+    pub(crate) fn live_len(&self) -> usize {
+        self.live
+    }
+
+    /// Whether a bucket entry of a phase before `phase` remains.
+    pub(crate) fn shard_earlier_than(&self, phase: usize) -> bool {
+        self.earlier_than(phase)
+    }
+
+    /// The pending entries in pop order (inspection).
+    pub(crate) fn shard_iter(&self) -> impl Iterator<Item = (Cow<'_, Scheduled<K, P>>, &W)> + '_ {
+        self.iter()
+    }
+
+    /// Make `phase` current: its bucket becomes a heap, and later inserts
+    /// into it are sifted in (as `pop_in_phase` does on its first pop).
+    pub(crate) fn enter_phase(&mut self, phase: usize) {
+        self.current = self.current.max(phase);
+        if phase < self.buckets.len() && !self.buckets[phase].heap {
+            let Self {
+                slots,
+                priorities,
+                buckets,
+                ..
+            } = self;
+            Self::heapify(slots, priorities, &mut buckets[phase]);
+        }
+    }
+
+    /// After [`Self::enter_phase`]: the live keys of `phase` in pop order,
+    /// up to the `k`-th: their count and the last one's priority and packed
+    /// key (`None` without a live key).
+    pub(crate) fn kth_in_phase(&self, phase: usize, k: usize) -> Option<(usize, P, K::Packed)> {
+        if phase >= self.buckets.len() || k == 0 {
+            return None;
+        }
+        let bucket = &self.buckets[phase];
+        debug_assert!(bucket.heap || bucket.ids.is_empty());
+        let mut count = 0;
+        let mut last = None;
+        for id in HeapWalk::<K, P, W>::new(&bucket.ids, &self.slots, &self.priorities) {
+            let slot = self.slot(id);
+            if slot.weight.is_none() {
+                continue;
+            }
+            count += 1;
+            last = Some(id);
+            if count == k {
+                break;
+            }
+        }
+        let slot = self.slot(last?);
+        Some((
+            count,
+            self.priorities.get(slot.priority).clone(),
+            slot.key.clone(),
+        ))
+    }
+
+    /// After [`Self::enter_phase`]: the first `k` live keys of `phase` in
+    /// pop order with their priorities, and whether there were `k` of them.
+    pub(crate) fn top_in_phase(&self, phase: usize, k: usize) -> (Vec<(K, P)>, bool) {
+        let mut out = Vec::new();
+        if phase >= self.buckets.len() || k == 0 {
+            return (out, false);
+        }
+        let bucket = &self.buckets[phase];
+        debug_assert!(bucket.heap || bucket.ids.is_empty());
+        for id in HeapWalk::<K, P, W>::new(&bucket.ids, &self.slots, &self.priorities) {
+            let slot = self.slot(id);
+            if slot.weight.is_none() {
+                continue;
+            }
+            out.push((
+                K::unpack(&slot.key),
+                self.priorities.get(slot.priority).clone(),
+            ));
+            if out.len() == k {
+                return (out, true);
+            }
+        }
+        (out, false)
+    }
+
+    /// Pop every live key of `phase` at or above `(priority, packed)`, in
+    /// pop order, with its packed key (after [`Self::enter_phase`]).
+    pub(crate) fn pop_at_or_above(
+        &mut self,
+        phase: usize,
+        priority: &P,
+        packed: &K::Packed,
+    ) -> Vec<(Scheduled<K, P>, K::Packed, W)> {
+        let mut out = Vec::new();
+        if phase >= self.buckets.len() {
+            return out;
+        }
+        loop {
+            let Some(&top) = self.buckets[phase].ids.first() else {
+                break;
+            };
+            let slot = self.slot(top);
+            if slot.weight.is_some()
+                && self
+                    .priorities
+                    .get(slot.priority)
+                    .cmp(priority)
+                    .then_with(|| K::cmp_packed(&slot.key, packed))
+                    == Ordering::Less
+            {
+                break;
+            }
+            // Remove the top entry, exactly as `pop_in_phase` does.
+            let id = {
+                let Self {
+                    slots,
+                    priorities,
+                    buckets,
+                    ..
+                } = self;
+                let bucket = &mut buckets[phase];
+                let last = bucket.ids.len() - 1;
+                bucket.ids.swap(0, last);
+                let id = bucket.ids.pop().expect("nonempty bucket");
+                sift_down(&mut bucket.ids, 0, &|&a, &b| {
+                    Self::cmp_ids(slots, priorities, a, b)
+                });
+                id
+            };
+            self.unindex(id);
+            let slot = self.slots[id as usize].take().expect("live slot");
+            self.free.push(id);
+            let Some(weight) = slot.weight else {
+                self.priorities.release(&self.hasher, slot.priority);
+                continue;
+            };
+            let priority = self.priorities.release_value(&self.hasher, slot.priority);
+            self.live -= 1;
+            out.push((
+                Scheduled {
+                    phase: Reverse(phase),
+                    priority,
+                    key: K::unpack(&slot.key),
+                },
+                slot.key,
+                weight,
+            ));
+        }
+        out
+    }
+
+    /// Drop the entries left in the bucket of `phase` once it has no live
+    /// key (tombstones; as the sequential pops discard them).
+    pub(crate) fn drain_phase(&mut self, phase: usize) {
+        if phase >= self.buckets.len() {
+            return;
+        }
+        for id in std::mem::take(&mut self.buckets[phase].ids) {
+            let slot = self.slot(id);
+            debug_assert!(slot.weight.is_none(), "a live key in a drained phase");
+            if slot.weight.is_some() {
+                // Never: kept scheduled (the phase-end check reports it).
+                self.buckets[phase].ids.push(id);
+                continue;
+            }
+            self.unindex(id);
+            if let Some(slot) = self.slots[id as usize].take() {
+                self.priorities.release(&self.hasher, slot.priority);
+            }
+            self.free.push(id);
+        }
+    }
+
+    /// [`Frontier::child_packed_ref`] on this shard; also returns the slot id
+    /// of an admitted key.
+    pub(crate) fn shard_child<E>(
+        &mut self,
+        key: &K,
+        hash: u64,
+        packed: &K::Packed,
+        f: impl FnOnce(Child<'_, K, P, W>) -> Result<ChildAction<P, W>, E>,
+    ) -> Result<(Option<W>, Option<u32>), E> {
+        debug_assert_eq!(hash, self.hash(packed));
+        let found = self.find(hash, packed);
+        let current = self.current;
+        if let Some(id) = found
+            && let Some(slot) = self.slots[id as usize].as_mut()
+            && let Some(weight) = slot.weight.as_mut()
+        {
+            let later = slot.phase as usize > current;
+            let action = f(Child::Occupied {
+                phase: slot.phase as usize,
+                priority: self.priorities.get(slot.priority),
+                weight,
+            })?;
+            return Ok(match action {
+                ChildAction::Remove => {
+                    if later {
+                        self.later_cancels += 1;
+                    }
+                    let slot = self.slots[id as usize].as_mut().expect("live slot");
+                    self.live -= 1;
+                    (slot.weight.take(), None)
+                }
+                _ => {
+                    if later {
+                        self.later_merges += 1;
+                    }
+                    (None, None)
+                }
+            });
+        }
+        if let ChildAction::Insert(pending) = f(Child::Vacant(key))? {
+            return Ok((None, Some(self.insert(hash, packed.clone(), pending))));
+        }
+        Ok((None, None))
+    }
+
+    /// Admit a key that is not pending (see [`Frontier::insert`]).
+    pub(crate) fn shard_insert(&mut self, hash: u64, packed: K::Packed, pending: Pending<P, W>) {
+        self.insert(hash, packed, pending);
+    }
+
+    /// The weight of a live slot by its id.
+    pub(crate) fn weight_at_mut(&mut self, id: u32) -> Option<&mut W> {
+        if id as usize >= self.slots.len() {
+            return None;
+        }
+        self.slots[id as usize].as_mut()?.weight.as_mut()
     }
 }

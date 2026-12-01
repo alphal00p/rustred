@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, btree_map};
 pub(crate) mod arithmetic;
 pub mod composition;
 mod frontier;
+mod journal;
 mod layered;
 pub(crate) mod memstats;
 mod modular;
@@ -1328,6 +1329,25 @@ pub(crate) fn run_with_options<K: ConcurrentOrderedKernel>(
         // Recorded (sampled or polynomial) and cross-checked weights keep
         // their sequential journal; their steps are computed ahead of time by
         // the workers.
+        OrderedWeightArithmetic::ModularSampled(..)
+        | OrderedWeightArithmetic::ModularPolynomial(..)
+        | OrderedWeightArithmetic::Tadic(..)
+            if journal::eligible(kernel, &arithmetic, &tail, scheduler.threads) =>
+        {
+            // par-merge: the merges of the forward pass on the workers, the
+            // sequential trace.
+            journal::run(
+                kernel,
+                request,
+                initial,
+                nonzero_conditions,
+                arithmetic,
+                &mut work,
+                &workers,
+                scheduler.window_keys,
+                tail,
+            )
+        }
         OrderedWeightArithmetic::ModularSampled(..)
         | OrderedWeightArithmetic::ModularPolynomial(..)
         | OrderedWeightArithmetic::Tadic(..) => {

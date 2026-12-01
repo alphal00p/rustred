@@ -786,6 +786,27 @@ pub(crate) struct SharedIntern {
     probe_field: Zp64,
     probe_points: [Fe; PROBES],
     shards: Vec<std::sync::Mutex<InternShard>>,
+    /// par-merge: a process-unique number of this table (keys the workers'
+    /// front caches, [`FRONT`]).
+    serial: u64,
+}
+
+/// par-merge: tables created in this process ([`SharedIntern::serial`]).
+static INTERN_TABLES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// par-merge: entries of a worker's front cache of [`SharedIntern`] ids.
+const FRONT_ENTRIES: usize = 4096;
+
+type FrontEntry = Option<(u64, u32, std::sync::Arc<InternEntry>)>;
+
+thread_local! {
+    /// par-merge: this thread's direct-mapped cache of the ids it looked up
+    /// in one table (its serial): a hit reads the entry (value and probes)
+    /// without the shard lock. The frequent step coefficients of a window
+    /// hash to few shards; at 32 threads most workers waited on their
+    /// mutexes (gdb backtraces of the 4L bucket requests).
+    static FRONT: std::cell::RefCell<(u64, Vec<FrontEntry>)> =
+        const { std::cell::RefCell::new((0, Vec::new())) };
 }
 
 #[derive(Default)]
@@ -828,6 +849,42 @@ impl SharedIntern {
         hash: u64,
         read: impl Fn(&InternEntry) -> R,
     ) -> (u32, R) {
+        let front = (hash as usize ^ (hash >> 32) as usize) & (FRONT_ENTRIES - 1);
+        let hit = FRONT.with(|cache| {
+            let cache = cache.borrow();
+            if cache.0 != self.serial {
+                return None;
+            }
+            match &cache.1[front] {
+                Some((cached, id, entry)) if *cached == hash && entry.coefficient == *coefficient => {
+                    Some((*id, read(entry)))
+                }
+                _ => None,
+            }
+        });
+        if let Some(hit) = hit {
+            return hit;
+        }
+        let (id, value, entry) = self.id_locked(coefficient, hash, &read);
+        FRONT.with(|cache| {
+            let mut cache = cache.borrow_mut();
+            if cache.0 != self.serial {
+                cache.0 = self.serial;
+                cache.1.clear();
+                cache.1.resize(FRONT_ENTRIES, None);
+            }
+            cache.1[front] = Some((hash, id, entry));
+        });
+        (id, value)
+    }
+
+    /// [`Self::id_with`] under the shard lock; also returns the entry.
+    fn id_locked<R>(
+        &self,
+        coefficient: &Coefficient,
+        hash: u64,
+        read: &impl Fn(&InternEntry) -> R,
+    ) -> (u32, R, std::sync::Arc<InternEntry>) {
         let shard = Self::shard_of(hash);
         let find = |guard: &InternShard| {
             let entries = &guard.entries;
@@ -841,9 +898,11 @@ impl SharedIntern {
         {
             let guard = self.lock(shard);
             if let Some(index) = find(&guard) {
+                let entry = &guard.entries[index as usize];
                 return (
                     (index << INTERN_SHARD_BITS) | shard as u32,
-                    read(&guard.entries[index as usize]),
+                    read(entry),
+                    std::sync::Arc::clone(entry),
                 );
             }
         }
@@ -860,9 +919,11 @@ impl SharedIntern {
             });
         let mut guard = self.lock(shard);
         if let Some(index) = find(&guard) {
+            let entry = &guard.entries[index as usize];
             return (
                 (index << INTERN_SHARD_BITS) | shard as u32,
-                read(&guard.entries[index as usize]),
+                read(entry),
+                std::sync::Arc::clone(entry),
             );
         }
         let index = u32::try_from(guard.entries.len())
@@ -875,10 +936,11 @@ impl SharedIntern {
             probe,
         };
         let value = read(&entry);
-        guard.entries.push(std::sync::Arc::new(entry));
+        let entry = std::sync::Arc::new(entry);
+        guard.entries.push(std::sync::Arc::clone(&entry));
         let InternShard { table, entries } = &mut *guard;
         table.insert_unique(hash, index, |&i| entries[i as usize].hash);
-        ((index << INTERN_SHARD_BITS) | shard as u32, value)
+        ((index << INTERN_SHARD_BITS) | shard as u32, value, entry)
     }
 
     fn entry(&self, id: u32) -> std::sync::Arc<InternEntry> {
@@ -946,6 +1008,7 @@ impl ModularRecorder {
                 probe_field: self.probe_field.clone(),
                 probe_points: self.probe_points,
                 shards: (0..INTERN_SHARDS).map(|_| Default::default()).collect(),
+                serial: INTERN_TABLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             })
         });
     }
@@ -1506,6 +1569,12 @@ impl ModularRecorder {
             terminal_slots: self.terminal_slots as usize,
             phase_starts: self.phase_starts,
         };
+        #[cfg(test)]
+        RECORDED_TRACES.with(|traces| {
+            traces
+                .borrow_mut()
+                .push(trace.canonical_bytes(self.lookups))
+        });
         // 12d2 test hook: a replay that stops after its trace is mapped (as a
         // memory bound or an OOM would); the request's state and trace stay.
         if std::env::var("RUSTRED_RESUME_STOP_IN_REPLAY").as_deref() == Ok("1") {
@@ -1910,6 +1979,39 @@ impl ModularRecorder {
         })();
         self.ops = ops;
         result
+    }
+}
+
+/// par-merge (`journal.rs`): the recorder driven by merge decisions taken
+/// off it, in the sequential order. Each method makes exactly the slot,
+/// interning and op moves of the `OrderedWeights` call it names (the caller
+/// took the probe decisions with [`ProbeField`] on the same values), so the
+/// trace, the coefficient tables and the counters are those of the
+/// sequential scheduler.
+impl ModularRecorder {
+    /// `scale_interned` of a shared-table id: its reference, numbered at its
+    /// first occurrence in the sequence (validation errors surface here).
+    pub(super) fn journal_ref(&mut self, id: u32) -> Result<CoefRef, ReductionError> {
+        self.intern_id(id)
+    }
+
+    /// `insert` of a nonzero contribution: a `New` op in a fresh slot.
+    pub(super) fn journal_new(&mut self, reference: CoefRef) -> Result<u32, ReductionError> {
+        let slot = self.allocate()?;
+        self.ops.push(Op::new(OpTag::New, slot, reference));
+        Ok(slot)
+    }
+
+    /// `merge` into the weight held in `slot`: an `Add` op.
+    pub(super) fn journal_add(&mut self, slot: u32, reference: CoefRef) {
+        self.ops.push(Op::new(OpTag::Add, slot, reference));
+    }
+
+    /// `cancel` of the weight held in `slot`: a `Cancel` op, the slot freed.
+    pub(super) fn journal_cancel(&mut self, slot: u32) {
+        self.ops
+            .push(Op::new(OpTag::Cancel, slot, CoefRef(CONSTANT_FLAG)));
+        self.free_slots.push(slot);
     }
 }
 
@@ -2592,6 +2694,48 @@ pub(super) fn report_line(line: &str) {
 thread_local! {
     static REPORTED: std::cell::RefCell<Vec<ModularStatistics>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// par-merge: the bytes of every trace recorded on this thread.
+    static RECORDED_TRACES: std::cell::RefCell<Vec<Vec<u8>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// par-merge: the traces recorded on the current thread since the last call,
+/// as bytes ([`Trace::canonical_bytes`]; tests only).
+#[cfg(test)]
+pub(crate) fn take_recorded_traces() -> Vec<Vec<u8>> {
+    RECORDED_TRACES.with(|traces| std::mem::take(&mut *traces.borrow_mut()))
+}
+
+#[cfg(test)]
+impl Trace {
+    /// Every byte the replays read (ops with slots and references, the
+    /// coefficient tables in interning order, slot counts) and the phase
+    /// starts and coefficient lookups of the recording.
+    fn canonical_bytes(&self, lookups: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for op in &self.ops {
+            out.extend_from_slice(&op.word.to_le_bytes());
+            out.extend_from_slice(&op.coefficient.0.to_le_bytes());
+        }
+        out.extend_from_slice(b"|constants|");
+        for (numerator, denominator) in &self.constants {
+            out.extend_from_slice(format!("{numerator}/{denominator};").as_bytes());
+        }
+        out.extend_from_slice(b"|polynomials|");
+        for polynomial in &self.polynomials {
+            out.extend_from_slice(
+                format!("{:?};", (&polynomial.numerator, &polynomial.denominator)).as_bytes(),
+            );
+        }
+        out.extend_from_slice(
+            format!(
+                "|slots {} {}|phases {:?}|lookups {lookups}",
+                self.slots, self.terminal_slots, self.phase_starts
+            )
+            .as_bytes(),
+        );
+        out
+    }
 }
 
 /// Statistics reported on the current thread since the last call (tests only).
@@ -2619,6 +2763,11 @@ pub(crate) mod channels {
     pub(crate) fn set<K: 'static>(channels: Vec<BTreeMap<K, Coefficient>>, lambdas: Vec<u64>) {
         IN.with(|cell| *cell.borrow_mut() = Some(Box::new((channels, lambdas))));
         OUT.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    /// par-merge: whether channels are set for the next request (not taken).
+    pub(crate) fn pending() -> bool {
+        IN.with(|cell| cell.borrow().is_some())
     }
 
     #[allow(clippy::type_complexity)]
