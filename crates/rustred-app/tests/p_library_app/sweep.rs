@@ -12,7 +12,7 @@ use rustred::propagator::error::PError;
 use rustred::propagator::library::{PLibrary, PReduction, PReductionRequest, PUncoveredPolicy};
 use rustred::propagator::presentation::{Presentation, PresentationKind, Slot};
 use rustred::propagator::sweep::{
-    PSweepFailureKind, PSweepOptions, PSweepRequest, RESULT_FILE, SPEC_FILE,
+    PSweepFailureKind, PSweepOptions, PSweepRequest, RESULT_FILE, SPEC_FILE, SweepReportFile,
 };
 use rustred::reduction::{OrderedSchedulerOptions, OrderedWeightArithmetic, ReductionLimits};
 use rustred_app::{TangentSweepMode, tangent_sweep};
@@ -412,6 +412,27 @@ fn packages_go_through_the_command_and_back() {
     }
     let read = library().sweep_read(&request, &directory).unwrap().unwrap();
     assert_eq!(terms(&read), terms(&inline));
+    // All values are certified, those of the files as well.
+    let result = directory.join(RESULT_FILE);
+    let text = std::fs::read_to_string(&result).unwrap();
+    let mut report: SweepReportFile = serde_json::from_str(&text).unwrap();
+    let statistics = &report.statistics;
+    assert_eq!(statistics["certified"], statistics["values"]);
+    assert!(statistics["values"].as_u64().unwrap() > 30);
+    // The same sums in another order.
+    report.sums.reverse();
+    std::fs::write(&result, serde_json::to_string(&report).unwrap()).unwrap();
+    assert_eq!(
+        failure(library().sweep_read(&request, &directory)),
+        PSweepFailureKind::Digest
+    );
+    std::fs::write(&result, text).unwrap();
+    assert!(
+        library()
+            .sweep_read(&request, &directory)
+            .unwrap()
+            .is_some()
+    );
     std::fs::remove_dir_all(&directory).unwrap();
 }
 

@@ -31,7 +31,7 @@ use super::cache::{SweepCache, SweepCacheOptions, write_atomic};
 use super::certificate::CertificateOptions;
 use super::groups::dot_groups;
 use super::point::SweepPoint;
-use super::points::{PointStore, ProbeRecord, read_points};
+use super::points::{CertifiedPoints, PointStore, ProbeRecord, read_points};
 use super::sweep::{Demand, NullRows, SweepOptions, Terminals, sectors};
 use super::threads::with_threads;
 use super::value::{RelationOptions, SweepFunction, group_relations, one, sweep_in_groups, value};
@@ -198,7 +198,8 @@ impl Default for ExactOptions {
 /// What an exact reduction did.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ExactReport {
-    /// Values computed or read, over all primes.
+    /// Values computed or read, over all primes (points that cannot be used have
+    /// none).
     pub values: usize,
     /// Values computed by this call.
     pub computed: usize,
@@ -210,7 +211,8 @@ pub struct ExactReport {
     pub relations: usize,
     /// Terminals of a value before the elimination.
     pub raw_terminals: usize,
-    /// Values computed by this call whose sweeps were certified.
+    /// Values, computed or read, whose sweeps were certified: all of them when it
+    /// is [`Self::values`]. The files of points carry the mark.
     pub certified: usize,
     /// Sector seconds of the values computed by this call.
     pub core_seconds: f64,
@@ -351,6 +353,9 @@ pub struct PointReport {
     /// Points of the range that were computed, and that the file had already.
     pub computed: usize,
     pub known: usize,
+    /// Those of the range whose sweeps were certified.
+    #[serde(default)]
+    pub certified: usize,
     /// Points that are poles or that a replay refused.
     pub failed: usize,
     pub core_seconds: f64,
@@ -761,8 +766,9 @@ fn function(
         ),
         cache_options(directory),
     )?
-    .with_hook(Arc::new(move |_, _, value, _| {
+    .with_hook(Arc::new(move |prime, x, value, _| {
         tally.add(
+            (prime, x),
             value.sweep.processor_seconds + value.relations.processor_seconds,
             certified && value.sweep.telescoped,
         );
@@ -775,13 +781,18 @@ struct Tally {
     values: AtomicU64,
     certified: AtomicU64,
     milliseconds: AtomicU64,
+    /// The points of the certified values.
+    points: CertifiedPoints,
 }
 
 impl Tally {
-    fn add(&self, seconds: f64, certified: bool) {
+    fn add(&self, point: (u64, u64), seconds: f64, certified: bool) {
         self.values.fetch_add(1, Ordering::Relaxed);
         self.certified
             .fetch_add(u64::from(certified), Ordering::Relaxed);
+        if certified {
+            self.points.lock().expect("certified").insert(point);
+        }
         self.milliseconds
             .fetch_add((seconds * 1e3) as u64, Ordering::Relaxed);
     }
@@ -816,11 +827,12 @@ pub fn reduce_exact(
         plan.digest(),
         plan.outputs(),
         Some(points.join("exact.points")),
+        tally.points.clone(),
     );
     for file in point_files(&points)? {
         store.merge(read_points(&file, plan.digest(), plan.outputs())?)?;
     }
-    let known = store.len();
+    let known = store.counts();
     let found = on_this_thread(options, || {
         reconstruct_univariate(
             &function,
@@ -881,7 +893,7 @@ fn reduction(
     plan: &ExactPlan,
     found: crate::algebra::reconstruct::Reconstruction,
     tally: &Tally,
-    known: usize,
+    known: (usize, usize),
     started: Instant,
 ) -> Result<ExactReduction, SolverError> {
     let context = request.family.coefficient_context();
@@ -901,7 +913,7 @@ fn reduction(
         terminals: plan.keys.clone(),
         coefficients,
         report: ExactReport {
-            values: known + computed,
+            values: known.0 + computed,
             computed,
             primes: report.primes.iter().map(|prime| prime.prime).collect(),
             verification_primes: report.verifications.iter().map(|v| v.prime).collect(),
@@ -909,7 +921,7 @@ fn reduction(
             max_denominator_degree: report.max_denominator_degree,
             relations: plan.relations,
             raw_terminals: plan.raw_terminals,
-            certified: tally.certified.load(Ordering::Relaxed) as usize,
+            certified: known.1 + tally.certified.load(Ordering::Relaxed) as usize,
             core_seconds: tally.seconds(),
             wall_seconds: started.elapsed().as_secs_f64(),
         },
@@ -951,7 +963,12 @@ pub fn compute_points(
     let started = Instant::now();
     let tally = Arc::new(Tally::default());
     let function = function(request, plan, options, &directory, &tally)?;
-    let mut store = PointStore::new(plan.digest(), plan.outputs(), Some(file.to_path_buf()));
+    let mut store = PointStore::new(
+        plan.digest(),
+        plan.outputs(),
+        Some(file.to_path_buf()),
+        tally.points.clone(),
+    );
     if file.exists() {
         store.merge(read_points(file, plan.digest(), plan.outputs())?)?;
     }
@@ -967,6 +984,7 @@ pub fn compute_points(
         ..PointReport::default()
     };
     if missing.is_empty() {
+        report.certified = store.certified(prime, &points);
         return Ok(report);
     }
     let at = function.at_prime(prime);
@@ -996,6 +1014,7 @@ pub fn compute_points(
             .record(prime, &records)
             .map_err(|error| input(format!("{}: {error}", file.display())))?;
     }
+    report.certified = store.certified(prime, &points);
     report.core_seconds = tally.seconds();
     report.wall_seconds = started.elapsed().as_secs_f64();
     Ok(report)
@@ -1060,7 +1079,8 @@ pub fn finish_exact(
         .clone()
         .ok_or_else(|| input("the points of a plan need its directory".into()))?;
     let started = Instant::now();
-    let mut store = PointStore::new(plan.digest(), plan.outputs(), None);
+    let tally = Arc::new(Tally::default());
+    let mut store = PointStore::new(plan.digest(), plan.outputs(), None, tally.points.clone());
     let own = directory.join("points");
     let mut all: Vec<PathBuf> = files.to_vec();
     if own.is_dir() {
@@ -1069,13 +1089,12 @@ pub fn finish_exact(
     for file in &all {
         store.merge(read_points(file, plan.digest(), plan.outputs())?)?;
     }
-    let known = store.len();
+    let known = store.counts();
     let have: Vec<usize> = plan
         .primes
         .iter()
         .map(|&prime| store.at_prime(prime))
         .collect();
-    let tally = Arc::new(Tally::default());
     let verifier = function(request, plan, options, &directory, &tally)?;
     let absent = Absent {
         outputs: plan.outputs(),

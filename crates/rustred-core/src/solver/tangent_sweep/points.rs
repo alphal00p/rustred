@@ -2,27 +2,46 @@
 //! a file of an interrupted job is read up to its last complete line.
 //!
 //! The first line names the schema, the plan and the number of values. Every
-//! further line is `<prime> <point> <values ...> #<checksum>`, with `failed` in
-//! place of the values at a point that cannot be used.
+//! further line is `<prime> <point> <values ...> #<checksum>`, with `certified`
+//! after the values of a certified sweep, and with `failed` in place of the values
+//! at a point that cannot be used. Version 1 of the schema has no marks: its
+//! values count as not certified. A file of version 1 gets the present schema
+//! when points are appended to it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
 use crate::algebra::reconstruct::ProbeLog;
 
 use super::super::SolverError;
+use super::cache::write_atomic;
 
-const SCHEMA: &str = "rustred.tangent-sweep-points.v1";
+const SCHEMA: &str = "rustred.tangent-sweep-points.v2";
+const UNMARKED_SCHEMA: &str = "rustred.tangent-sweep-points.v1";
+const CERTIFIED: &str = "certified";
 
 /// A point and its values (`None` for a failed point).
 pub(super) type ProbeRecord = (u64, Option<Vec<u64>>);
 
+/// What is known at a point.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct PointValues {
+    /// `None` for a failed point.
+    pub(super) values: Option<Vec<u64>>,
+    /// Whether the sweeps of the values were certified.
+    pub(super) certified: bool,
+}
+
 /// Points per prime.
-pub(super) type PointMap = BTreeMap<u64, BTreeMap<u64, Option<Vec<u64>>>>;
+pub(super) type PointMap = BTreeMap<u64, BTreeMap<u64, PointValues>>;
+
+/// The points `(prime, x)` of the values that were certified in this process.
+pub(super) type CertifiedPoints = Arc<Mutex<HashSet<(u64, u64)>>>;
 
 #[derive(Serialize, Deserialize, PartialEq)]
 struct Header {
@@ -59,7 +78,10 @@ pub(super) fn read_points(
     };
     let header: Header =
         serde_json::from_str(first).map_err(|error| invalid(path, format!("header: {error}")))?;
-    if header.schema != SCHEMA || header.plan != plan || header.outputs != outputs {
+    if ![SCHEMA, UNMARKED_SCHEMA].contains(&header.schema.as_str())
+        || header.plan != plan
+        || header.outputs != outputs
+    {
         return Err(invalid(path, "the points are of another plan"));
     }
     for (number, line) in lines {
@@ -71,7 +93,11 @@ pub(super) fn read_points(
         let mut words = body.split(' ');
         let mut next = || -> Option<u64> { words.next()?.parse().ok() };
         let (prime, x) = (next().ok_or_else(bad)?, next().ok_or_else(bad)?);
-        let rest: Vec<&str> = words.collect();
+        let mut rest: Vec<&str> = words.collect();
+        let certified = rest.last() == Some(&CERTIFIED);
+        if certified {
+            rest.pop();
+        }
         let values = if rest == ["failed"] {
             None
         } else {
@@ -85,20 +111,28 @@ pub(super) fn read_points(
             }
             Some(values)
         };
-        insert(&mut map, prime, x, values)
+        if certified && values.is_none() {
+            return Err(bad());
+        }
+        let point = PointValues { values, certified };
+        insert(&mut map, prime, x, point)
             .map_err(|message| invalid(path, format!("line {}: {message}", number + 1)))?;
     }
     Ok(map)
 }
 
-fn insert(map: &mut PointMap, prime: u64, x: u64, values: Option<Vec<u64>>) -> Result<(), String> {
+fn insert(map: &mut PointMap, prime: u64, x: u64, point: PointValues) -> Result<(), String> {
     let points = map.entry(prime).or_default();
-    match points.get(&x) {
-        Some(known) if *known != values => Err(format!(
+    match points.get_mut(&x) {
+        Some(known) if known.values != point.values => Err(format!(
             "the point {x} of the prime {prime} has two different results"
         )),
-        _ => {
-            points.insert(x, values);
+        Some(known) => {
+            known.certified |= point.certified;
+            Ok(())
+        }
+        None => {
+            points.insert(x, point);
             Ok(())
         }
     }
@@ -110,23 +144,30 @@ pub(super) struct PointStore {
     outputs: usize,
     map: PointMap,
     file: Option<PathBuf>,
+    certified: CertifiedPoints,
 }
 
 impl PointStore {
-    /// New points are appended to `file`.
-    pub(super) fn new(plan: &str, outputs: usize, file: Option<PathBuf>) -> Self {
+    /// New points are appended to `file`; those in `certified` are marked.
+    pub(super) fn new(
+        plan: &str,
+        outputs: usize,
+        file: Option<PathBuf>,
+        certified: CertifiedPoints,
+    ) -> Self {
         Self {
             plan: plan.into(),
             outputs,
             map: PointMap::new(),
             file,
+            certified,
         }
     }
 
     pub(super) fn merge(&mut self, other: PointMap) -> Result<(), SolverError> {
         for (prime, points) in other {
-            for (x, values) in points {
-                insert(&mut self.map, prime, x, values).map_err(SolverError::InvalidInput)?;
+            for (x, point) in points {
+                insert(&mut self.map, prime, x, point).map_err(SolverError::InvalidInput)?;
             }
         }
         Ok(())
@@ -138,9 +179,26 @@ impl PointStore {
             .is_some_and(|points| points.contains_key(&x))
     }
 
-    /// Points of all primes.
-    pub(super) fn len(&self) -> usize {
-        self.map.values().map(BTreeMap::len).sum()
+    /// The values that are known, and how many of them are certified. (Failed
+    /// points have none.)
+    pub(super) fn counts(&self) -> (usize, usize) {
+        let points = self.map.values().flat_map(BTreeMap::values);
+        points
+            .filter(|point| point.values.is_some())
+            .fold((0, 0), |(values, certified), point| {
+                (values + 1, certified + usize::from(point.certified))
+            })
+    }
+
+    /// Certified points of one prime among these.
+    pub(super) fn certified(&self, prime: u64, points: &[u64]) -> usize {
+        let Some(map) = self.map.get(&prime) else {
+            return 0;
+        };
+        points
+            .iter()
+            .filter(|x| map.get(x).is_some_and(|point| point.certified))
+            .count()
     }
 
     /// Points of one prime.
@@ -149,7 +207,7 @@ impl PointStore {
     }
 
     /// Append records to the file: the header when it is new, and after a torn
-    /// line a new one.
+    /// line a new one. A file of another schema version is written anew.
     fn append(&self, path: &Path, prime: u64, records: &[ProbeRecord]) -> std::io::Result<()> {
         let mut text = String::new();
         let old = match std::fs::read(path) {
@@ -161,14 +219,19 @@ impl PointStore {
             .iter()
             .rposition(|&byte| byte == b'\n')
             .map_or(0, |at| at + 1);
-        if complete == 0 {
-            let header = Header {
-                schema: SCHEMA.into(),
-                plan: self.plan.clone(),
-                outputs: self.outputs,
-            };
-            text += &serde_json::to_string(&header).map_err(std::io::Error::other)?;
-            text.push('\n');
+        let first = old[..complete]
+            .iter()
+            .position(|&byte| byte == b'\n')
+            .map_or(0, |at| at + 1);
+        let header = Header {
+            schema: SCHEMA.into(),
+            plan: self.plan.clone(),
+            outputs: self.outputs,
+        };
+        let header = serde_json::to_string(&header).map_err(std::io::Error::other)? + "\n";
+        let current = old[..first] == *header.as_bytes();
+        if !current {
+            text += &header;
         }
         for (x, values) in records {
             let mut line = format!("{prime} {x}");
@@ -178,10 +241,19 @@ impl PointStore {
                     for value in values {
                         let _ = write!(line, " {value}");
                     }
+                    if self.is_certified(prime, *x) {
+                        let _ = write!(line, " {CERTIFIED}");
+                    }
                 }
             }
             let sum = checksum(&line);
             text += &format!("{line} #{sum}\n");
+        }
+        if !current && complete > 0 {
+            // The old lines stay as they are, after the new header.
+            let (head, lines) = text.split_at(header.len());
+            let bytes = [head.as_bytes(), &old[first..complete], lines.as_bytes()].concat();
+            return write_atomic(path, &bytes).map_err(std::io::Error::other);
         }
         let mut file = std::fs::OpenOptions::new()
             .create(true)
@@ -193,6 +265,13 @@ impl PointStore {
         file.write_all(text.as_bytes())?;
         file.sync_data()
     }
+
+    fn is_certified(&self, prime: u64, x: u64) -> bool {
+        self.certified
+            .lock()
+            .expect("certified")
+            .contains(&(prime, x))
+    }
 }
 
 impl ProbeLog for PointStore {
@@ -203,7 +282,7 @@ impl ProbeLog for PointStore {
             .map(|points| {
                 points
                     .iter()
-                    .map(|(&x, values)| (x, values.clone()))
+                    .map(|(&x, point)| (x, point.values.clone()))
                     .collect()
             })
             .unwrap_or_default())
@@ -216,7 +295,11 @@ impl ProbeLog for PointStore {
         };
         self.append(&path, prime, probes)?;
         for (x, values) in probes {
-            insert(&mut self.map, prime, *x, values.clone()).map_err(std::io::Error::other)?;
+            let point = PointValues {
+                values: values.clone(),
+                certified: values.is_some() && self.is_certified(prime, *x),
+            };
+            insert(&mut self.map, prime, *x, point).map_err(std::io::Error::other)?;
         }
         Ok(())
     }
@@ -226,19 +309,33 @@ impl ProbeLog for PointStore {
 mod tests {
     use super::*;
 
+    fn store(path: &Path, certified: &[(u64, u64)]) -> PointStore {
+        let certified = Arc::new(Mutex::new(certified.iter().copied().collect()));
+        PointStore::new("plan", 2, Some(path.to_path_buf()), certified)
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let path =
+            std::env::temp_dir().join(format!("tangent-points-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
     #[test]
     fn point_files_resume_and_refuse() {
-        let path = std::env::temp_dir().join(format!("tangent-points-{}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        let mut store = PointStore::new("plan", 2, Some(path.clone()));
+        let path = scratch("resume");
+        let mut store = store(&path, &[(101, 5)]);
         store
             .record(101, &[(5, Some(vec![7, 8])), (6, None)])
             .unwrap();
         store.record(103, &[(5, Some(vec![1, 2]))]).unwrap();
         let read = read_points(&path, "plan", 2).unwrap();
-        assert_eq!(read[&101][&5], Some(vec![7, 8]));
-        assert_eq!(read[&101][&6], None);
+        assert_eq!(read[&101][&5].values, Some(vec![7, 8]));
+        assert_eq!(read[&101][&6].values, None);
         assert_eq!(read[&103].len(), 1);
+        // The marks of the certified values.
+        assert!(read[&101][&5].certified);
+        assert!(!read[&101][&6].certified && !read[&103][&5].certified);
         // A torn line is left out, and cut before the next record.
         let mut text = std::fs::read_to_string(&path).unwrap();
         text.push_str("103 9 1");
@@ -246,18 +343,54 @@ mod tests {
         assert_eq!(read_points(&path, "plan", 2).unwrap(), read);
         store.record(103, &[(9, Some(vec![3, 4]))]).unwrap();
         let more = read_points(&path, "plan", 2).unwrap();
-        assert_eq!(more[&103][&9], Some(vec![3, 4]));
+        assert_eq!(more[&103][&9].values, Some(vec![3, 4]));
         // Other plans, other counts, changed lines, contradictions.
         assert!(read_points(&path, "other", 2).is_err());
         assert!(read_points(&path, "plan", 3).is_err());
         let text = std::fs::read_to_string(&path).unwrap();
         std::fs::write(&path, text.replace(" 7 8 ", " 7 9 ")).unwrap();
         assert!(read_points(&path, "plan", 2).is_err());
+        // A mark that was added by hand.
+        std::fs::write(&path, text.replace(" 1 2 #", " 1 2 certified #")).unwrap();
+        assert!(read_points(&path, "plan", 2).is_err());
         let mut other = PointMap::new();
-        other.entry(101).or_default().insert(5, Some(vec![7, 9]));
+        let point = PointValues {
+            values: Some(vec![7, 9]),
+            certified: true,
+        };
+        other.entry(101).or_default().insert(5, point);
         assert!(store.merge(other).is_err());
         assert!(store.has(101, 6) && !store.has(101, 7));
-        assert_eq!((store.len(), store.at_prime(103)), (4, 2));
+        assert_eq!((store.counts(), store.at_prime(103)), ((3, 1), 2));
+        assert_eq!(store.certified(101, &[5, 6, 7]), 1);
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn values_of_files_without_marks_are_not_certified() {
+        let path = scratch("marks");
+        // A file of the first version.
+        let mut text =
+            format!("{{\"schema\":\"{UNMARKED_SCHEMA}\",\"plan\":\"plan\",\"outputs\":2}}\n");
+        let line = "101 5 7 8";
+        text += &format!("{line} #{}\n", checksum(line));
+        std::fs::write(&path, &text).unwrap();
+        let read = read_points(&path, "plan", 2).unwrap();
+        assert!(!read[&101][&5].certified);
+        // The same value, certified elsewhere, is certified; the values must agree.
+        let mut store = store(&path, &[(101, 9)]);
+        store.merge(read.clone()).unwrap();
+        assert_eq!(store.counts(), (1, 0));
+        let mut again = read;
+        again.get_mut(&101).unwrap().get_mut(&5).unwrap().certified = true;
+        store.merge(again).unwrap();
+        assert_eq!(store.counts(), (1, 1));
+        // New points give the file the present schema and leave the old lines.
+        store.record(101, &[(9, Some(vec![1, 2]))]).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.starts_with(&format!("{{\"schema\":\"{SCHEMA}\"")));
+        let read = read_points(&path, "plan", 2).unwrap();
+        assert!(!read[&101][&5].certified && read[&101][&9].certified);
         std::fs::remove_file(&path).unwrap();
     }
 }

@@ -902,9 +902,7 @@ impl PLibrary {
         let presentation = self.sweep_presentation(request.presentation)?;
         let context = Context(presentation);
         let estimate = self.sweep_estimate(request)?;
-        let labels: Vec<String> = (0..exact.sums.len())
-            .map(|index| format!("{index}"))
-            .collect();
+        let labels = sum_labels(exact.sums.len());
         let demand =
             SweepDemand::of(&exact, label, &labels).map_err(|error| context.solver(error))?;
         std::fs::create_dir_all(directory).map_err(|error| context.files(directory, error))?;
@@ -950,7 +948,8 @@ impl PLibrary {
     }
 
     /// The result of a package: `None` when it is not there yet; a result of
-    /// another demand than the request's is an error.
+    /// another demand than the request's, or with its sums in another order, is an
+    /// error.
     pub fn sweep_read(
         &self,
         request: &PSweepRequest<'_>,
@@ -975,16 +974,32 @@ impl PLibrary {
                 ),
             ));
         }
+        let labels: Vec<String> = report.sums.iter().map(|sum| sum.label.clone()).collect();
         let (terminals, coefficients) = report
             .reduction(self.coefficient_context())
             .map_err(|message| context.files(&path, message))?;
         if coefficients.len() != request.rhs.len() {
             return Err(context.files(&path, "another number of sums"));
         }
+        // The digest does not see the order of the sums in the result.
+        if labels != sum_labels(request.rhs.len()) {
+            return Err(context.failure(
+                PSweepFailureKind::Digest,
+                format!(
+                    "the sums of {} are labelled {labels:?}, not in the order of the demand",
+                    path.display()
+                ),
+            ));
+        }
         let kept = request.options.directory.as_deref().unwrap_or(directory);
         self.sweep_masters(request, &terminals, &coefficients, Some(kept))
             .map(Some)
     }
+}
+
+/// The labels of the sums of a request in its files: their numbers.
+fn sum_labels(sums: usize) -> Vec<String> {
+    (0..sums).map(|index| index.to_string()).collect()
 }
 
 /// Slots of a family at most.

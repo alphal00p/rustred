@@ -468,6 +468,12 @@ coefficient as a rational function of the dimension. The digest is
 `ExactRequest::digest`; it is recomputed, and a demand whose content has another
 digest is refused.
 
+Point files (schema `rustred.tangent-sweep-points.v2`) mark the values whose sweeps
+were certified; `statistics.certified` of a result counts them over all values,
+computed or read from files, so a result in pieces or of a resumed run has
+`certified` equal to `values` like one in a single go. Files of version 1 have no
+marks and are read as not certified; appending points to one gives it version 2.
+
 Report (schema `rustred.tangent-sweep-report.v1`, `label =
 "uncertified-tangent-sweep"`): `status` (`ok`, `missing-points`,
 `verification-failed`, `certificate-failed`, `plan-only`, `points`, `estimate`),

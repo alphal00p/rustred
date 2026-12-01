@@ -2062,7 +2062,8 @@ fn exact_reductions_in_one_call_and_in_pieces() {
     };
     let whole = reduce_exact(&request, &options).unwrap();
     assert_eq!(whole.digest, request.digest().unwrap());
-    assert!(whole.report.certified > 0 && whole.report.certified == whole.report.computed);
+    assert_eq!(whole.report.computed, whole.report.values);
+    assert!(whole.report.certified > 0 && whole.report.certified == whole.report.values);
     println!("{:?}", whole.report);
     // Both sides on the engine's masters.
     let powers =
@@ -2105,6 +2106,10 @@ fn exact_reductions_in_one_call_and_in_pieces() {
     let again = reduce_exact(&request, &options).unwrap();
     assert_eq!(again.coefficients, whole.coefficients);
     assert!(again.report.computed <= 1, "{:?}", again.report);
+    assert_eq!(
+        (again.report.certified, again.report.values),
+        (whole.report.values, whole.report.values)
+    );
     // The digest: of the sums, not of the order of their terms.
     let mut turned = request.clone();
     turned.sums[0].reverse();
@@ -2150,9 +2155,11 @@ fn exact_reductions_in_one_call_and_in_pieces() {
                     let file = dir.join(format!("part{}.points", files.len()));
                     let first = compute_points(&request, &plan, &pieces, range, &file).unwrap();
                     assert_eq!(first.computed, range.count);
+                    assert_eq!(first.certified + first.failed, range.count);
                     // The same range once more: nothing to do.
                     let second = compute_points(&request, &plan, &pieces, range, &file).unwrap();
                     assert_eq!((second.computed, second.known), (0, range.count));
+                    assert_eq!(second.certified, first.certified);
                     files.push(file);
                 }
             }
@@ -2160,6 +2167,31 @@ fn exact_reductions_in_one_call_and_in_pieces() {
     };
     println!("{rounds} rounds, {} files", files.len());
     assert_eq!(done.coefficients, whole.coefficients);
+    // Every value is certified, though only the last one was computed here.
+    assert_eq!(done.report.certified, done.report.values);
+    assert!(done.report.computed == 1 && done.report.values > 30);
+    // Without the marks in one of the files its values are not certified.
+    let text = std::fs::read_to_string(&files[0]).unwrap();
+    let unmarked: String = text
+        .lines()
+        .map(|line| match line.split_once(" certified #") {
+            Some((body, _)) => {
+                let sum = blake3::hash(body.as_bytes()).to_hex()[..16].to_string();
+                format!("{body} #{sum}\n")
+            }
+            None => format!("{line}\n"),
+        })
+        .collect();
+    assert_ne!(unmarked, text);
+    std::fs::write(&files[0], unmarked).unwrap();
+    match finish_exact(&request, &plan, &pieces, &files).unwrap() {
+        ExactOutcome::Done(some) => {
+            assert_eq!(some.coefficients, whole.coefficients);
+            assert!(some.report.certified < some.report.values);
+        }
+        ExactOutcome::Missing(_) => panic!("nothing is missing"),
+    }
+    std::fs::write(&files[0], text).unwrap();
     // A file of another plan.
     let other = plan_exact(
         &turned,

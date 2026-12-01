@@ -195,7 +195,9 @@ sectors in which it finds terminals that the main sweep does not have; null rows
 are doubled until enough of them bring no new relation. `compute_points` and
 `finish_exact` do the same in pieces: the files of points carry the digest of the
 plan, and a file of another plan, a damaged line, or two files that contradict each
-other at a point, are errors. With `workers = 1` everything runs on the calling
+other at a point, are errors. Every value in such a file carries whether its sweeps
+were certified, and `ExactReport::certified` counts over all values of the result,
+computed or read. With `workers = 1` everything runs on the calling
 thread and no thread is spawned (a caller that is itself a thread of a rayon pool
 runs the work in that pool).
 
@@ -216,7 +218,8 @@ any work. `sweep_refusal` gives the refusal that the
 tables are certain to give for a key without any table work, `sweep_estimate` the
 rough cost, and a request above its `core_hour_limit` is refused. `sweep_write`
 writes the same request as a package for `rustred tangent-sweep`, which needs no
-library; `sweep_read` reads its result and refuses one of another demand.
+library; `sweep_read` reads its result and refuses one of another demand or with the
+sums in another order (by their labels).
 
 ## Checks
 
