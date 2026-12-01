@@ -45,7 +45,7 @@ pub const SWEEP_VERSION: u32 = 4;
 /// Largest degree of the numerator of a free column that counts as a local
 /// master; a free column of a higher degree within the demanded degrees means
 /// that the box is too small.
-const MAX_MASTER_RANK: usize = 2;
+pub(super) const MAX_MASTER_RANK: usize = 2;
 
 /// Degrees of the fields, tried in this order.
 pub(super) const FIELD_DEGREES: std::ops::RangeInclusive<usize> = 2..=3;
@@ -62,6 +62,10 @@ pub struct SweepOptions {
     /// lines is an error unless it is scaleless).
     pub min_lines: usize,
     pub rules: BoxRules,
+    /// Lines that are dotted in the boxes of all sectors that have them, with the
+    /// largest powers. Relations with a dot can reduce integrals without dots that
+    /// those of an undotted box of any degree leave.
+    pub box_dots: Vec<(usize, usize)>,
     /// Cut lines: integrals without one of them are dropped. A sweep with a
     /// cut has no certificate (the integrand identity needs every term).
     pub cut: Vec<usize>,
@@ -168,6 +172,7 @@ impl Default for SweepOptions {
             top: Vec::new(),
             min_lines: 1,
             rules: BoxRules::measured(),
+            box_dots: Vec::new(),
             cut: Vec::new(),
             workers: 1,
             cache: None,
@@ -781,7 +786,7 @@ impl<'a> Run<'a> {
             None => 0,
         };
         let prime = point.prime();
-        let request = (
+        let mut request = (
             point.arith().to_u64(point.dimension()),
             demands
                 .iter()
@@ -799,6 +804,10 @@ impl<'a> Run<'a> {
                 })
                 .collect::<Vec<_>>(),
         );
+        // (After the demands, so that a checkpoint is of these boxes.)
+        for &(line, power) in &options.box_dots {
+            request.1.push((u64::MAX - line as u64, power as u64));
+        }
         if let Some((integral, _)) = demands
             .iter()
             .flatten()
@@ -811,6 +820,9 @@ impl<'a> Run<'a> {
         }
         if everywhere && options.nulls.dots.iter().any(|&(line, _)| line >= slots) {
             return Err(input("a dotted line of the null rows is no slot".into()));
+        }
+        if options.box_dots.iter().any(|&(line, _)| line >= slots) {
+            return Err(input("a dotted line of the boxes is no slot".into()));
         }
         let shape = shared.cache.shape().clone();
         let base = demands.len();
@@ -1010,6 +1022,11 @@ impl<'a> Run<'a> {
         let mut maxima = vec![0i16; shared.slots];
         for (layout, array) in bundles.iter().flatten() {
             layout.measure(arith, array, &mut maxima, &mut degree);
+        }
+        for &(line, power) in &options.box_dots {
+            if mask >> line & 1 == 1 {
+                maxima[line] = maxima[line].max(power as i16);
+            }
         }
         let nulls = &options.nulls;
         if nulls.count > 0 && nulls.everywhere {

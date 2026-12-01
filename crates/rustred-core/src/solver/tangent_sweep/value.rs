@@ -159,6 +159,7 @@ fn relation_sweep(options: &SweepOptions, relations: &RelationOptions) -> SweepO
         top: options.top.clone(),
         min_lines: options.min_lines,
         rules: relations.rules.clone(),
+        box_dots: Vec::new(),
         cut: options.cut.clone(),
         workers: options.workers,
         cache: options.cache.clone(),

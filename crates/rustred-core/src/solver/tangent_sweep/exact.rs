@@ -14,6 +14,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::algebra::reconstruct::{
@@ -26,13 +27,15 @@ use crate::family::{IntegralFamily, IntegralKey};
 use super::super::SolverError;
 use super::super::sector_box::coefficient_of;
 use super::basis::{TerminalBasis, independent};
-use super::boxes::{BoxRules, MAX_POWER, SectorBox};
+use super::boxes::{BoxRules, MAX_DOTTED, MAX_POWER, SectorBox};
 use super::cache::{SweepCache, SweepCacheOptions, write_atomic};
 use super::certificate::CertificateOptions;
 use super::groups::{DotGroup, dot_groups};
 use super::point::SweepPoint;
 use super::points::{CertifiedPoints, PointStore, ProbeRecord, read_points};
-use super::sweep::{Demand, NullRows, SweepOptions, Terminals, sectors};
+use super::sweep::{
+    Demand, MAX_MASTER_RANK, NullRows, SweepOptions, Terminals, sectors, sweep_points,
+};
 use super::threads::with_threads;
 use super::value::{
     GroupRelations, RelationOptions, SweepFunction, group_relations, one, pieces, raised_relations,
@@ -270,6 +273,10 @@ pub struct ExactPlan {
     main_nulls: usize,
     #[serde(default, skip_serializing_if = "is_zero")]
     raised_nulls: usize,
+    /// Lines that are dotted in the boxes of the demands
+    /// ([`SweepOptions::box_dots`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    box_dots: Vec<(usize, usize)>,
     terminals: Vec<Vec<i16>>,
     /// Terminals that the relation sweep reduces again.
     again: Vec<Vec<i16>>,
@@ -618,12 +625,33 @@ fn plan_in(
         ..sweep_options(request, options, true)
     };
     let groups = request.groups()?;
-    let main = one(sweep_in_groups(
-        &request.family,
-        std::slice::from_ref(&point),
-        std::slice::from_ref(&demands),
-        &learn,
-    )?)?;
+    let sweep_main = |learn: &SweepOptions| {
+        one(sweep_in_groups(
+            &request.family,
+            std::slice::from_ref(&point),
+            std::slice::from_ref(&demands),
+            learn,
+        )?)
+    };
+    let mut learn = learn;
+    let mut main = sweep_main(&learn)?;
+    // Terminals of a high degree: boxes with a dotted line reduce what boxes of any
+    // degree without one leave.
+    let dotted = groups.iter().map(Vec::len).max().unwrap_or(0);
+    while learn.box_dots.len() < MAX_BOX_DOTS && dotted + learn.box_dots.len() < MAX_DOTTED {
+        let open: BTreeSet<&Vec<i16>> = main
+            .terminals
+            .iter()
+            .flat_map(|sum| sum.keys())
+            .filter(|terminal| rank_of(terminal) > MAX_MASTER_RANK)
+            .collect();
+        let Some(line) = closing_line(request, options, directory, &point, &learn, &open)? else {
+            break;
+        };
+        learn.box_dots.push((line, 2));
+        main = sweep_main(&learn)?;
+    }
+    let learn = learn;
     let raw: BTreeSet<&Vec<i16>> = main.terminals.iter().flat_map(|sum| sum.keys()).collect();
     let mut nulls = NullRows {
         count: 16,
@@ -788,6 +816,7 @@ fn plan_in(
         added,
         main_nulls,
         raised_nulls: set_nulls,
+        box_dots: learn.box_dots.clone(),
         terminals: basis.terminals().to_vec(),
         again: useful,
         nulls,
@@ -882,6 +911,92 @@ fn add_terminals(
         grown |= set.len() > own.len();
     }
     grown
+}
+
+/// Dotted lines that a plan adds to the boxes of the demands at most.
+const MAX_BOX_DOTS: usize = 2;
+
+/// The degree of the numerator.
+fn rank_of(powers: &[i16]) -> usize {
+    powers.iter().map(|&power| (-power.min(0)) as usize).sum()
+}
+
+/// The line with whose dot the boxes leave the fewest of the open terminals, if one
+/// leaves fewer: tried for every sector by itself, with the sector's lines cut.
+fn closing_line(
+    request: &ExactRequest,
+    options: &ExactOptions,
+    directory: &Path,
+    point: &SweepPoint,
+    learn: &SweepOptions,
+    open: &BTreeSet<&Vec<i16>>,
+) -> Result<Option<usize>, SolverError> {
+    let mut sectors: BTreeMap<Vec<usize>, Vec<Demand>> = BTreeMap::new();
+    for terminal in open {
+        let lines = (0..terminal.len()).filter(|&slot| terminal[slot] > 0);
+        sectors
+            .entry(lines.collect())
+            .or_default()
+            .push(vec![((*terminal).clone(), 1)]);
+    }
+    let cache = Arc::new(SweepCache::new(
+        &request.family,
+        SweepCacheOptions {
+            structures: None,
+            ..cache_options(directory)
+        },
+    )?);
+    let taken: BTreeSet<usize> = learn.box_dots.iter().map(|&(line, _)| line).collect();
+    let trials: Vec<(usize, &Vec<usize>, &Vec<Demand>)> = sectors
+        .iter()
+        .flat_map(|(lines, demands)| {
+            let free = lines.iter().filter(|&line| !taken.contains(line));
+            free.map(move |&line| (line, lines, demands))
+        })
+        .collect();
+    // What every trial leaves: integrals of a high degree, integrals.
+    let left: Vec<(usize, &Vec<usize>, (usize, usize))> = with_threads(options.workers, || {
+        trials
+            .into_par_iter()
+            .map(|(line, lines, demands)| {
+                let mut box_dots = learn.box_dots.clone();
+                box_dots.push((line, 2));
+                let cut: BTreeSet<usize> = lines.iter().chain(&request.cut).copied().collect();
+                let trial = SweepOptions {
+                    top: lines.clone(),
+                    min_lines: lines.len(),
+                    cut: cut.into_iter().collect(),
+                    box_dots,
+                    workers: 0,
+                    cache: Some(cache.clone()),
+                    certificate: None,
+                    ..learn.clone()
+                };
+                let result = one(sweep_points(
+                    &request.family,
+                    std::slice::from_ref(point),
+                    std::slice::from_ref(demands),
+                    &trial,
+                )?)?;
+                let there: BTreeSet<&Vec<i16>> =
+                    result.terminals.iter().flat_map(|sum| sum.keys()).collect();
+                let high = there.iter().filter(|t| rank_of(t) > MAX_MASTER_RANK);
+                Ok((line, lines, (high.count(), there.len())))
+            })
+            .collect::<Result<_, SolverError>>()
+    })?;
+    // A sector without the line stays as it is.
+    let mut scores: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    for &(line, lines, (high, all)) in &left {
+        let score = scores.entry(line).or_insert((open.len(), open.len()));
+        score.0 = score.0 - sectors[lines].len() + high;
+        score.1 = score.1 - sectors[lines].len() + all;
+    }
+    Ok(scores
+        .into_iter()
+        .filter(|(_, (high, _))| *high < open.len())
+        .min_by_key(|&(line, score)| (score, line))
+        .map(|(line, _)| line))
 }
 
 /// The terminals that are reduced again, in boxes of at least the degree of one seed:
@@ -1047,7 +1162,13 @@ fn function(
         Arc::new(move |point: &SweepPoint| demands_at(&sums, point)),
         plan.sums,
         TerminalBasis::new(plan.terminals.clone())?,
-        with_nulls(sweep_options(request, options, false), plan.main_nulls),
+        with_nulls(
+            SweepOptions {
+                box_dots: plan.box_dots.clone(),
+                ..sweep_options(request, options, false)
+            },
+            plan.main_nulls,
+        ),
         relation_options(
             request,
             options,
@@ -1448,7 +1569,10 @@ fn missing_ranges(
         return Vec::new();
     };
     let need = have[first] + asked(first);
-    (first..primes.min(first + 4))
+    // The second prime says how many points a prime needs; three more than that are
+    // needed by nearly every result, later ones one at a time.
+    let ahead = if first == 1 { 4 } else { 1 };
+    (first..primes.min(first + ahead))
         .filter(|&index| have[index] < need)
         .map(|index| PointRange {
             prime_index: index,
