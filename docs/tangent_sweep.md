@@ -98,9 +98,16 @@ top sector at one value of the dimension and one prime. The demand of a sector i
 the demand of the sectors above it plus the pinched terms of their reductions;
 scaleless sectors are dropped, with `cut` also the sectors without a cut line.
 The box of a sector is the demand's degree plus the margin of `BoxRules`, and the
-dotted lines of the demand. A box that stays open at the demanded degrees is
-enlarged and learned again, up to three times; one that is still open then is
-used, and `SectorReport::open` says so. The local masters of all sectors are the
+dotted lines of the demand. The fields have the lowest degree (two or three) that
+has any. A box with a free integral of a numerator degree above two within the
+demanded degrees is *open*; it is enlarged and learned again, up to three times,
+as long as an enlargement closes at least half of what was open. If the demand
+then still leaves a local master of such a degree, the sector is learned with the
+fields of the next degree as well (the fields of the lower degree times the
+numerators of the sector, and those that no product gives). A demand that leaves
+such a master after that is reduced all the same, and `SectorReport::open` says
+so. The structure of a sector records the degree of its fields, and a replay uses
+the fields of that degree. The local masters of all sectors are the
 terminals of the sweep. The example `tangent_sweep_point` runs one value. Its
 exit code is 0 when the sweep and all its checks passed and 1 otherwise: a
 refused input, a file of another sweep, or a check that failed; the reason is on
@@ -124,7 +131,7 @@ A `SweepCache` is shared by the sweeps of one family:
   to every line of the sector again;
 - the structures, in memory and in files. A structure is replayed only when its
   box has the degree that a fresh run would start from (demand plus margin) and is
-  not open at the demanded degrees, or is as large as a fresh run would make it;
+  not open at the demanded degrees, or is one that a fresh run would keep;
   otherwise the sector is learned again and the file replaced;
 - the rows of every sector without the dimension, and the targets of its pushes.
 
@@ -196,10 +203,16 @@ runs the work in that pool).
 
 `PLibrary::sweep_reduce` takes sums of keys of one presentation and returns, per
 sum, what `PLibrary::reduce` returns with `onto_masters`: the terminals go through
-the tables once. Terminals in the sectors of a node that the library declares not
+the tables once, each as a request of its own (`PLibrary::sweep_terminals`, which is
+public: the step can be run before or after a sweep). The requests run side by
+side on the given number of threads, and with a directory every finished terminal
+is kept there. Terminals in the sectors of a node that the library declares not
 closed stay residual; a terminal that the tables refuse for any other reason is
 `PError::Sweep` (unresolved), not a silent residual. `sweep_supports` refuses
-presentations with a power shift, `sweep_refusal` gives the refusal that the
+presentations with a power shift, and those whose terminals need owner programs of
+an arity that the build does not have (`RUSTRED_RUNTIME_ARITIES`); `sweep_reduce`,
+`sweep_write` and `sweep_read` ask the same for the lines of their own keys, before
+any work. `sweep_refusal` gives the refusal that the
 tables are certain to give for a key without any table work, `sweep_estimate` the
 rough cost, and a request above its `core_hour_limit` is refused. `sweep_write`
 writes the same request as a package for `rustred tangent-sweep`, which needs no
@@ -245,9 +258,14 @@ terminal convention, not here.
 - The points of one `sweep_points` call may differ in the dimension only: a point
   of other denominators or invariants is refused, and `SweepFunction`,
   `reduce_exact` and the library entry take functions of the dimension only.
-  A `SweepCache` may hold points of any kinematics, each with fields of its own.
+  A `SweepCache` may hold points of any kinematics, each with fields of its own in
+  memory; a directory of field files belongs to one kinematic point (fields that
+  are not tangent at another point are refused when they are read).
 - The sweep uses fields of degree two, or three where there is none of degree
-  two; a sector without a field of these degrees is an error.
+  two or those of degree two do not close the demand; a sector without a field of
+  these degrees is an error.
+- Terminals of a node that is not closed: no shipped package declares such a
+  node, so that path is tested on no shipped data.
 - One prime per point; a family with a vanishing denominator of a coefficient at
   the point is refused.
 - The free columns are the hardest columns of the fixed column order

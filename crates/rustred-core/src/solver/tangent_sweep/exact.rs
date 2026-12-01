@@ -364,7 +364,7 @@ pub enum ExactOutcome {
     Missing(Vec<PointRange>),
 }
 
-/// A rough estimate (a factor of two).
+/// A rough estimate ([`estimate_exact`]).
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
 pub struct ExactEstimate {
     pub sectors: usize,
@@ -418,21 +418,33 @@ struct Directory {
 
 impl Directory {
     fn new(options: &ExactOptions) -> Result<Self, SolverError> {
-        static COUNT: AtomicU64 = AtomicU64::new(0);
-        let (path, temporary) = match &options.directory {
-            Some(path) => (path.clone(), false),
-            None => (
-                std::env::temp_dir().join(format!(
-                    "rustred-tangent-sweep-{}-{}",
-                    std::process::id(),
-                    COUNT.fetch_add(1, Ordering::Relaxed)
-                )),
-                true,
-            ),
-        };
-        std::fs::create_dir_all(&path)
-            .map_err(|error| input(format!("{}: {error}", path.display())))?;
-        Ok(Self { path, temporary })
+        let failed = |path: &Path, error| input(format!("{}: {error}", path.display()));
+        if let Some(path) = &options.directory {
+            std::fs::create_dir_all(path).map_err(|error| failed(path, error))?;
+            return Ok(Self {
+                path: path.clone(),
+                temporary: false,
+            });
+        }
+        // Process numbers are not unique in a directory that several hosts or
+        // containers share: the name is random, and must be new.
+        loop {
+            let path = std::env::temp_dir().join(format!(
+                "rustred-tangent-sweep-{}-{:016x}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            match std::fs::create_dir(&path) {
+                Ok(()) => {
+                    return Ok(Self {
+                        path,
+                        temporary: true,
+                    });
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(failed(&path, error)),
+            }
+        }
     }
 }
 
@@ -458,7 +470,7 @@ fn sweep_options(request: &ExactRequest, options: &ExactOptions, learn: bool) ->
         min_lines: 1,
         rules: request.rules.clone(),
         cut: sorted(&request.cut),
-        workers: 0,
+        workers: options.workers,
         learn,
         certificate: options.certificate,
         replay_relations: 1_000,
@@ -515,9 +527,7 @@ pub fn plan_exact(
     options: &ExactOptions,
 ) -> Result<ExactPlan, SolverError> {
     let directory = Directory::new(options)?;
-    with_threads(options.workers, || {
-        plan_in(request, options, &directory.path)
-    })
+    plan_in(request, options, &directory.path)
 }
 
 fn plan_in(
@@ -787,45 +797,56 @@ pub fn reduce_exact(
     options: &ExactOptions,
 ) -> Result<ExactReduction, SolverError> {
     let directory = Directory::new(options)?;
-    with_threads(options.workers, || {
-        let started = Instant::now();
-        let plan = plan_in(request, options, &directory.path)?;
-        let tally = Arc::new(Tally::default());
-        if plan.terminals.is_empty() {
-            return Ok(ExactReduction {
-                digest: plan.request.clone(),
-                terminals: Vec::new(),
-                coefficients: vec![Vec::new(); plan.sums],
-                report: ExactReport::default(),
-            });
-        }
-        let function = function(request, &plan, options, &directory.path, &tally)?;
-        let points = directory.path.join("points");
-        std::fs::create_dir_all(&points)
-            .map_err(|error| input(format!("{}: {error}", points.display())))?;
-        let mut store = PointStore::new(
-            plan.digest(),
-            plan.outputs(),
-            Some(points.join("exact.points")),
-        );
-        for file in point_files(&points)? {
-            store.merge(read_points(&file, plan.digest(), plan.outputs())?)?;
-        }
-        let known = store.len();
-        let found = reconstruct_univariate(
+    let started = Instant::now();
+    let plan = plan_in(request, options, &directory.path)?;
+    let tally = Arc::new(Tally::default());
+    if plan.terminals.is_empty() {
+        return Ok(ExactReduction {
+            digest: plan.request.clone(),
+            terminals: Vec::new(),
+            coefficients: vec![Vec::new(); plan.sums],
+            report: ExactReport::default(),
+        });
+    }
+    let function = function(request, &plan, options, &directory.path, &tally)?;
+    let points = directory.path.join("points");
+    std::fs::create_dir_all(&points)
+        .map_err(|error| input(format!("{}: {error}", points.display())))?;
+    let mut store = PointStore::new(
+        plan.digest(),
+        plan.outputs(),
+        Some(points.join("exact.points")),
+    );
+    for file in point_files(&points)? {
+        store.merge(read_points(&file, plan.digest(), plan.outputs())?)?;
+    }
+    let known = store.len();
+    let found = on_this_thread(options, || {
+        reconstruct_univariate(
             &function,
             &function,
             &univariate(&plan, options),
             Some(&mut store),
-        );
-        if let Some(error) = function.error() {
-            return Err(SolverError::Certification(format!(
-                "a value failed: {error}"
-            )));
-        }
-        let found = found.map_err(reconstruction_error)?;
-        reduction(request, &plan, found, &tally, known, started)
-    })
+        )
+    })?;
+    if let Some(error) = function.error() {
+        return Err(SolverError::Certification(format!(
+            "a value failed: {error}"
+        )));
+    }
+    let found = found.map_err(reconstruction_error)?;
+    reduction(request, &plan, found, &tally, known, started)
+}
+
+/// Run the reconstruction on the calling thread. The computer algebra of the
+/// family's coefficients is entered from that thread alone; the sweeps, modular
+/// arithmetic, have the threads of the options. (With 0 threads all of it runs
+/// in the caller's pool.)
+fn on_this_thread<T: Send>(
+    options: &ExactOptions,
+    work: impl FnOnce() -> T + Send,
+) -> Result<T, SolverError> {
+    with_threads(options.workers.min(1), || Ok(work()))
 }
 
 /// Options of the reconstruction: one group of functions per sum.
@@ -927,59 +948,57 @@ pub fn compute_points(
         .directory
         .clone()
         .ok_or_else(|| input("the points of a plan need its directory".into()))?;
-    with_threads(options.workers, || {
-        let started = Instant::now();
-        let tally = Arc::new(Tally::default());
-        let function = function(request, plan, options, &directory, &tally)?;
-        let mut store = PointStore::new(plan.digest(), plan.outputs(), Some(file.to_path_buf()));
-        if file.exists() {
-            store.merge(read_points(file, plan.digest(), plan.outputs())?)?;
+    let started = Instant::now();
+    let tally = Arc::new(Tally::default());
+    let function = function(request, plan, options, &directory, &tally)?;
+    let mut store = PointStore::new(plan.digest(), plan.outputs(), Some(file.to_path_buf()));
+    if file.exists() {
+        store.merge(read_points(file, plan.digest(), plan.outputs())?)?;
+    }
+    let points = points_of(plan, range);
+    let missing: Vec<u64> = points
+        .iter()
+        .copied()
+        .filter(|&x| !store.has(prime, x))
+        .collect();
+    let mut report = PointReport {
+        prime,
+        known: points.len() - missing.len(),
+        ..PointReport::default()
+    };
+    if missing.is_empty() {
+        return Ok(report);
+    }
+    let at = function.at_prime(prime);
+    let at = match (at, function.error()) {
+        (_, Some(error)) => return Err(SolverError::Certification(error)),
+        (None, None) => return Err(input(format!("the prime {prime} cannot be used"))),
+        (Some(at), None) => at,
+    };
+    for chunk in missing.chunks(options.batch.max(1)) {
+        let results = at.probe(chunk);
+        if let Some(error) = function.error() {
+            return Err(SolverError::Certification(format!(
+                "a value failed: {error}"
+            )));
         }
-        let points = points_of(plan, range);
-        let missing: Vec<u64> = points
+        let records: Vec<ProbeRecord> = chunk
             .iter()
             .copied()
-            .filter(|&x| !store.has(prime, x))
+            .zip(results.into_iter().map(Result::ok))
             .collect();
-        let mut report = PointReport {
-            prime,
-            known: points.len() - missing.len(),
-            ..PointReport::default()
-        };
-        if missing.is_empty() {
-            return Ok(report);
-        }
-        let at = function.at_prime(prime);
-        let at = match (at, function.error()) {
-            (_, Some(error)) => return Err(SolverError::Certification(error)),
-            (None, None) => return Err(input(format!("the prime {prime} cannot be used"))),
-            (Some(at), None) => at,
-        };
-        for chunk in missing.chunks(options.batch.max(1)) {
-            let results = at.probe(chunk);
-            if let Some(error) = function.error() {
-                return Err(SolverError::Certification(format!(
-                    "a value failed: {error}"
-                )));
-            }
-            let records: Vec<ProbeRecord> = chunk
-                .iter()
-                .copied()
-                .zip(results.into_iter().map(Result::ok))
-                .collect();
-            report.computed += records.len();
-            report.failed += records
-                .iter()
-                .filter(|(_, values)| values.is_none())
-                .count();
-            store
-                .record(prime, &records)
-                .map_err(|error| input(format!("{}: {error}", file.display())))?;
-        }
-        report.core_seconds = tally.seconds();
-        report.wall_seconds = started.elapsed().as_secs_f64();
-        Ok(report)
-    })
+        report.computed += records.len();
+        report.failed += records
+            .iter()
+            .filter(|(_, values)| values.is_none())
+            .count();
+        store
+            .record(prime, &records)
+            .map_err(|error| input(format!("{}: {error}", file.display())))?;
+    }
+    report.core_seconds = tally.seconds();
+    report.wall_seconds = started.elapsed().as_secs_f64();
+    Ok(report)
 }
 
 /// The points of a range, in the order in which the reconstruction asks.
@@ -1040,54 +1059,54 @@ pub fn finish_exact(
         .directory
         .clone()
         .ok_or_else(|| input("the points of a plan need its directory".into()))?;
-    with_threads(options.workers, || {
-        let started = Instant::now();
-        let mut store = PointStore::new(plan.digest(), plan.outputs(), None);
-        let own = directory.join("points");
-        let mut all: Vec<PathBuf> = files.to_vec();
-        if own.is_dir() {
-            all.extend(point_files(&own)?);
-        }
-        for file in &all {
-            store.merge(read_points(file, plan.digest(), plan.outputs())?)?;
-        }
-        let known = store.len();
-        let have: Vec<usize> = plan
-            .primes
-            .iter()
-            .map(|&prime| store.at_prime(prime))
-            .collect();
-        let tally = Arc::new(Tally::default());
-        let verifier = function(request, plan, options, &directory, &tally)?;
-        let absent = Absent {
-            outputs: plan.outputs(),
-            asked: Mutex::new(HashMap::new()),
-        };
-        // All points of one round in one call: what is missing is then counted.
-        let univariate = UnivariateOptions {
-            bunch: MAX_POINTS,
-            max_points_per_prime: MAX_POINTS,
-            ..univariate(plan, options)
-        };
-        let found = reconstruct_univariate(&&absent, &verifier, &univariate, Some(&mut store));
-        if let Some(error) = verifier.error() {
-            return Err(SolverError::Certification(format!(
-                "a value failed: {error}"
-            )));
-        }
-        match found {
-            Ok(found) => reduction(request, plan, found, &tally, known, started)
-                .map(|reduction| ExactOutcome::Done(Box::new(reduction))),
-            Err(error) => {
-                let asked = absent.asked.lock().expect("asked");
-                let missing = missing_ranges(plan, &have, &asked, options.max_primes);
-                if missing.is_empty() {
-                    return Err(reconstruction_error(error));
-                }
-                Ok(ExactOutcome::Missing(missing))
+    let started = Instant::now();
+    let mut store = PointStore::new(plan.digest(), plan.outputs(), None);
+    let own = directory.join("points");
+    let mut all: Vec<PathBuf> = files.to_vec();
+    if own.is_dir() {
+        all.extend(point_files(&own)?);
+    }
+    for file in &all {
+        store.merge(read_points(file, plan.digest(), plan.outputs())?)?;
+    }
+    let known = store.len();
+    let have: Vec<usize> = plan
+        .primes
+        .iter()
+        .map(|&prime| store.at_prime(prime))
+        .collect();
+    let tally = Arc::new(Tally::default());
+    let verifier = function(request, plan, options, &directory, &tally)?;
+    let absent = Absent {
+        outputs: plan.outputs(),
+        asked: Mutex::new(HashMap::new()),
+    };
+    // All points of one round in one call: what is missing is then counted.
+    let univariate = UnivariateOptions {
+        bunch: MAX_POINTS,
+        max_points_per_prime: MAX_POINTS,
+        ..univariate(plan, options)
+    };
+    let found = on_this_thread(options, || {
+        reconstruct_univariate(&&absent, &verifier, &univariate, Some(&mut store))
+    })?;
+    if let Some(error) = verifier.error() {
+        return Err(SolverError::Certification(format!(
+            "a value failed: {error}"
+        )));
+    }
+    match found {
+        Ok(found) => reduction(request, plan, found, &tally, known, started)
+            .map(|reduction| ExactOutcome::Done(Box::new(reduction))),
+        Err(error) => {
+            let asked = absent.asked.lock().expect("asked");
+            let missing = missing_ranges(plan, &have, &asked, options.max_primes);
+            if missing.is_empty() {
+                return Err(reconstruction_error(error));
             }
+            Ok(ExactOutcome::Missing(missing))
         }
-    })
+    }
 }
 
 /// Most points of one prime.
@@ -1129,9 +1148,10 @@ fn missing_ranges(
 
 /// A rough estimate, from the boxes of the sectors alone.
 ///
-/// The seconds per integral of a box are those of the five-loop propagator
-/// sweeps; the numbers of points and primes grow with the degree and the dots
-/// of the demand as they did there.
+/// The seconds per integral of a box, per sector and per field, and the growth of
+/// the degrees with the demand, are fits to reductions of three to five loops on
+/// one busy host: 18 requests between 12 and 2,300 processor seconds are met
+/// within a factor of 2.5 in both directions. Other hosts and loads come on top.
 pub fn estimate_exact(request: &ExactRequest) -> Result<ExactEstimate, SolverError> {
     let cache = SweepCache::new(&request.family, SweepCacheOptions::default())?;
     let options = sweep_options(request, &ExactOptions::default(), false);
@@ -1155,9 +1175,12 @@ pub fn estimate_exact(request: &ExactRequest) -> Result<ExactEstimate, SolverErr
         arrives[lines] = arrives[lines + 1].min((arrives[lines + 1] + margin).saturating_sub(1));
     }
     let mut estimate = ExactEstimate::default();
-    let mut seconds = 0.0;
+    // Seconds per value that grow with the boxes.
+    let mut boxes = 0.0;
+    let mut lowest = top;
     for mask in sectors(&options, &cache)? {
         let lines: Vec<usize> = (0..slots).filter(|slot| mask >> slot & 1 == 1).collect();
+        lowest = lowest.min(lines.len());
         let degree = (arrives[lines.len()] + request.rules.rank_margin(lines.len())).min(MAX_POWER);
         let mut columns = 0.0;
         for dots in &groups {
@@ -1176,31 +1199,53 @@ pub fn estimate_exact(request: &ExactRequest) -> Result<ExactEstimate, SolverErr
             11 => 45.0,
             _ => 22.0,
         };
-        // The smallest sectors cost some ten milliseconds all the same.
-        seconds += columns * cost * 1e-6 + 0.012;
+        boxes += columns * cost * 1e-6;
         estimate.sectors += 1;
     }
-    let size = (rank + dots).max(1);
-    let first = 23 * size + 8;
-    let later = 13 * size + 8;
-    let primes = 2 + size.div_ceil(2);
-    estimate.values = first + later * primes;
-    estimate.core_hours_per_value = seconds * request.sums.len().max(1) as f64 / 3600.0;
-    if request.sums.len() > 1 {
-        // The replay is shared: a further sum costs about a quarter.
-        estimate.core_hours_per_value =
-            seconds * (1.0 + 0.25 * (request.sums.len() - 1) as f64) / 3600.0;
-    }
-    // The fields are made once per prime: 3 s per sector of a family with
-    // twenty slots.
-    let fields = 3.0 * (slots as f64 / 20.0).powi(6) * estimate.sectors as f64;
-    estimate.learn_core_hours = (6.0 * seconds + fields * (primes + 2) as f64) / 3600.0;
-    estimate.core_hours =
-        estimate.learn_core_hours + estimate.core_hours_per_value * estimate.values as f64;
+    let sectors = estimate.sectors as f64;
+    let beyond = slots as f64 - 9.0;
+    // Seconds per sector and value whatever the box (fields read and rows made
+    // for a bunch of points, the relation sweep), and seconds per sector and
+    // prime for the generation of the fields.
+    let fixed = 0.0053 * 1.5f64.powf(beyond);
+    let generation = 0.02 * 1.62f64.powf(beyond);
+    // The degree of the coefficients in the dimension: it grows with the levels
+    // below the top and with the degree and dots of the integrals.
+    let depth = (top - lowest) as f64;
+    let size = (rank + dots) as f64;
+    let degree = 5.0 + 0.06 * 1.2f64.powf(slots as f64 - 14.0) * depth * depth * size;
+    let primes = 2 + (degree / 16.0) as usize;
+    let degree = degree as usize;
+    estimate.values = 2 * degree + 6 + (primes - 1) * (degree + 2) + 1;
+    // The replay is shared: a further sum costs about a quarter.
+    let sums = 1.0 + 0.25 * (request.sums.len().max(1) - 1) as f64;
+    let value = sectors * fixed * groups.len() as f64 + boxes * sums;
+    estimate.core_hours_per_value = value / 3600.0;
+    // The fields of two primes are made while the sectors are learned.
+    estimate.learn_core_hours = (2.0 * generation * sectors + 10.0 * boxes + value) / 3600.0;
+    estimate.core_hours = estimate.learn_core_hours
+        + generation * sectors * (primes - 1) as f64 / 3600.0
+        + estimate.core_hours_per_value * estimate.values as f64;
     Ok(estimate)
 }
 
 /// Monomials of at most a degree.
 fn monomials(variables: usize, degree: usize) -> f64 {
     (1..=variables).fold(1.0, |value, k| value * (degree + k) as f64 / k as f64)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn temporary_directories_are_new_and_removed() {
+        let options = ExactOptions::default();
+        let all: Vec<Directory> = (0..8).map(|_| Directory::new(&options).unwrap()).collect();
+        let paths: BTreeSet<PathBuf> = all.iter().map(|one| one.path.clone()).collect();
+        assert_eq!(paths.len(), all.len());
+        assert!(paths.iter().all(|path| path.is_dir()));
+        drop(all);
+        assert!(paths.iter().all(|path| !path.exists()));
+    }
 }

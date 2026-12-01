@@ -21,6 +21,7 @@
 //! sector) and, through the pinching terms of the used relations, of integrals
 //! with a line of the sector pinched.
 
+mod late;
 mod push;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -36,6 +37,7 @@ use super::flat::{Layout, SweepShape};
 use super::point::{Arith, Deferred, Fe, SweepPoint};
 use super::rows::{RowField, Rows, Templates, Terms};
 use super::threads::with_threads;
+use late::{Candidate, LateBasis};
 use push::Children;
 pub(super) use push::PushPlan;
 
@@ -202,12 +204,6 @@ struct Level {
 struct Late {
     field: u32,
     seed: Seed,
-    /// Coefficients of the raw relation on the parameters, after the
-    /// elimination of everything that is solved.
-    raw: Vec<Fe>,
-    /// The same relation fully reduced against the other late relations: one
-    /// on its own pivot, zero on the other pivots.
-    weights: Vec<Fe>,
     /// The parameter that the relation fixes.
     pivot: usize,
 }
@@ -471,8 +467,8 @@ pub struct LearnedSector {
     parameter_of: Vec<i32>,
     /// Random values: a solution of the box's relations.
     solution: Vec<Fe>,
-    /// The matrix of the late relations, inverted.
-    inverse: Vec<Vec<Fe>>,
+    /// The late relations on the parameters, factorised.
+    basis: LateBasis,
     report: LearnReport,
     /// Dot-state index after subtracting a dot pattern: `[state][pattern]`.
     targets: Vec<Vec<i32>>,
@@ -625,7 +621,7 @@ impl LearnedSector {
             parameters: Vec::new(),
             parameter_of: vec![-1; count],
             solution: vec![arith.zero(); count],
-            inverse: Vec::new(),
+            basis: LateBasis::default(),
             report: LearnReport {
                 columns: count,
                 ..LearnReport::default()
@@ -1071,11 +1067,6 @@ impl LearnedSector {
         self.parameters.push(column);
         let value = self.arith.from_u64(random.random());
         self.solution[column as usize] = value;
-        for late in &mut self.late {
-            late.weights
-                .resize(self.parameters.len(), self.arith.zero());
-            late.raw.resize(self.parameters.len(), self.arith.zero());
-        }
     }
 
     fn solve_level(
@@ -1231,84 +1222,74 @@ impl LearnedSector {
         degree: usize,
         state: usize,
     ) -> Result<(), SolverError> {
-        for record in records {
-            let seed = Seed {
-                degree,
-                state,
-                monomial: record.seed as usize,
-            };
-            if record.field as usize >= self.rows.fields.len()
-                || seed.monomial >= self.columns.monomials[degree].len()
+        let seed_of = |record: &LateRecord| Seed {
+            degree,
+            state,
+            monomial: record.seed as usize,
+        };
+        if records.iter().any(|record| {
+            record.field as usize >= self.rows.fields.len()
+                || record.seed as usize >= self.columns.monomials[degree].len()
                 || record.pivot as usize >= self.columns.count
-            {
-                return Err(ReplayRefusal::Mismatch.error("a relation of another box"));
-            }
-            let pivot = self.parameter_of[record.pivot as usize];
-            if pivot < 0 {
-                return Err(
-                    ReplayRefusal::Late.error("the pivot of a late relation is no parameter")
-                );
-            }
-            let weights = self.late_row(record.field, seed)?;
-            if !self.add_late(record.field, seed, weights, Some(pivot as usize))? {
-                return Err(ReplayRefusal::Late
-                    .error("a late relation does not fix its recorded parameter"));
+        }) {
+            return Err(ReplayRefusal::Mismatch.error("a relation of another box"));
+        }
+        // The pivots are known, so the order is fixed: rows are made and
+        // eliminated side by side, some at a time.
+        for records in records.chunks(64) {
+            let rows = records
+                .par_iter()
+                .map(|record| self.late_row(record.field, seed_of(record)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut candidates = self.basis.eliminate(&self.arith, rows);
+            candidates.reverse();
+            for record in records {
+                let pivot = self.parameter_of[record.pivot as usize];
+                if pivot < 0 {
+                    return Err(
+                        ReplayRefusal::Late.error("the pivot of a late relation is no parameter")
+                    );
+                }
+                let candidate = candidates
+                    .pop()
+                    .ok_or_else(|| internal("a late relation"))?;
+                if self.arith.is_zero(candidate.values[pivot as usize]) {
+                    return Err(ReplayRefusal::Late
+                        .error("a late relation does not fix its recorded parameter"));
+                }
+                self.add_late(
+                    record.field,
+                    seed_of(record),
+                    candidate,
+                    pivot as usize,
+                    &mut candidates,
+                )?;
             }
         }
         Ok(())
     }
 
-    /// Reduce a relation against the late ones and add it. With `pivot` the
-    /// relation must have that parameter; otherwise it is its hardest
-    /// parameter. Whether the relation is independent.
+    /// The hardest parameter on which a relation has a weight.
+    fn hardest(&self, values: &[Fe]) -> Option<usize> {
+        (0..values.len())
+            .filter(|&p| !self.arith.is_zero(values[p]))
+            .max_by_key(|&p| self.columns.hardness[self.parameters[p] as usize])
+    }
+
+    /// Add a relation that fixes a parameter, and eliminate it from others.
     fn add_late(
         &mut self,
         field: u32,
         seed: Seed,
-        weights: Vec<Fe>,
-        pivot: Option<usize>,
-    ) -> Result<bool, SolverError> {
-        let mut reduced = weights.clone();
-        for late in &self.late {
-            let value = reduced[late.pivot];
-            if !self.arith.is_zero(value) {
-                let factor = self.arith.neg(value);
-                self.arith.axpy(&mut reduced, &late.weights, factor);
-            }
-        }
-        let pivot = match pivot {
-            Some(pivot) if self.arith.is_zero(reduced[pivot]) => return Ok(false),
-            Some(pivot) => pivot,
-            None => {
-                let hardest = (0..reduced.len())
-                    .filter(|&p| !self.arith.is_zero(reduced[p]))
-                    .max_by_key(|&p| self.columns.hardness[self.parameters[p] as usize]);
-                match hardest {
-                    Some(pivot) => pivot,
-                    None => return Ok(false),
-                }
-            }
-        };
-        let inverse = self
-            .arith
-            .inv(reduced[pivot])
+        candidate: Candidate,
+        pivot: usize,
+        others: &mut [Candidate],
+    ) -> Result<(), SolverError> {
+        self.basis
+            .add(&self.arith, candidate, pivot, others)
             .ok_or_else(|| internal("pivot of a late relation"))?;
-        self.arith.scale(&mut reduced, inverse);
-        for late in &mut self.late {
-            let value = late.weights[pivot];
-            if !self.arith.is_zero(value) {
-                let factor = self.arith.neg(value);
-                self.arith.axpy(&mut late.weights, &reduced, factor);
-            }
-        }
-        self.late.push(Late {
-            field,
-            seed,
-            raw: weights,
-            weights: reduced,
-            pivot,
-        });
-        Ok(true)
+        self.late.push(Late { field, seed, pivot });
+        Ok(())
     }
 
     /// Peel blocks: seeds that solve columns of the level alone.
@@ -1995,26 +1976,45 @@ impl LearnedSector {
             }
             let mut violated = violated;
             violated.sort_by_key(|&(field, monomial)| (monomial, field));
-            // Sample relations until two in a row give nothing new.
+            // Sample relations until two in a row give nothing new. Some are
+            // prepared ahead, side by side; the random numbers are those of the
+            // relations that are looked at.
             let mut made = 0;
             let mut dependent = 0;
-            for _ in 0..64 {
-                if dependent >= 2 {
-                    break;
+            let mut ahead = random.clone();
+            let picks: Vec<(u32, Seed)> = (0..64)
+                .map(|_| {
+                    let (field, monomial) = violated[ahead.random_range(0..violated.len())];
+                    let seed = Seed {
+                        degree,
+                        state,
+                        monomial,
+                    };
+                    (field, seed)
+                })
+                .collect();
+            'samples: for chunk in picks.chunks(rayon::current_num_threads().clamp(1, 16)) {
+                let rows = chunk
+                    .par_iter()
+                    .map(|&(field, seed)| self.late_row(field, seed))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let mut candidates = self.basis.eliminate(&self.arith, rows);
+                candidates.reverse();
+                for &(field, seed) in chunk {
+                    if dependent >= 2 {
+                        break 'samples;
+                    }
+                    random.random_range(0..violated.len());
+                    let candidate = candidates.pop().ok_or_else(|| internal("a sample"))?;
+                    match self.hardest(&candidate.values) {
+                        None => dependent += 1,
+                        Some(pivot) => {
+                            self.add_late(field, seed, candidate, pivot, &mut candidates)?;
+                            dependent = 0;
+                            made += 1;
+                        }
+                    }
                 }
-                let &(field, monomial) = &violated[random.random_range(0..violated.len())];
-                let seed = Seed {
-                    degree,
-                    state,
-                    monomial,
-                };
-                let weights = self.late_row(field, seed)?;
-                if !self.add_late(field, seed, weights, None)? {
-                    dependent += 1;
-                    continue;
-                }
-                dependent = 0;
-                made += 1;
             }
             if made == 0 {
                 return Err(SolverError::Certification(
@@ -2028,7 +2028,7 @@ impl LearnedSector {
 
     /// The coefficients of a relation on the parameters: the relation minus
     /// everything that the elimination solves.
-    fn late_row(&mut self, field: u32, seed: Seed) -> Result<Vec<Fe>, SolverError> {
+    fn late_row(&self, field: u32, seed: Seed) -> Result<Vec<Fe>, SolverError> {
         let mut weights = vec![Deferred::default(); self.columns.count];
         let mut columns = Vec::new();
         self.shift_columns(seed, false, &mut columns);
@@ -2052,16 +2052,7 @@ impl LearnedSector {
             .iter()
             .map(|&column| self.solution[column as usize])
             .collect();
-        // The relations are fully reduced against each other: fix the pivots.
-        for late in &self.late {
-            let mut sum = arith.zero();
-            for (position, weight) in late.weights.iter().enumerate() {
-                if position != late.pivot && !arith.is_zero(*weight) {
-                    sum = arith.add_mul(sum, *weight, values[position]);
-                }
-            }
-            values[late.pivot] = arith.neg(sum);
-        }
+        self.basis.fix(&arith, &mut values);
         for (position, &column) in self.parameters.iter().enumerate() {
             self.solution[column as usize] = values[position];
         }
@@ -2261,54 +2252,8 @@ impl LearnedSector {
         Ok(())
     }
 
-    /// Inverse of the matrix of the late relations, and the report.
+    /// The report.
     fn finish(&mut self) -> Result<(), SolverError> {
-        let arith = self.arith.clone();
-        let count = self.late.len();
-        // Two matrices: rows `late i`, columns `pivot j`.
-        let mut matrix: Vec<Vec<Fe>> = self
-            .late
-            .iter()
-            .map(|late| {
-                let mut row = self
-                    .late
-                    .iter()
-                    .map(|other| late.raw.get(other.pivot).copied().unwrap_or(arith.zero()))
-                    .collect::<Vec<_>>();
-                row.resize(count, arith.zero());
-                row
-            })
-            .collect();
-        for (position, row) in matrix.iter_mut().enumerate() {
-            row.extend((0..count).map(|c| {
-                if c == position {
-                    arith.one()
-                } else {
-                    arith.zero()
-                }
-            }));
-        }
-        for column in 0..count {
-            let pivot = (column..count)
-                .find(|&row| !arith.is_zero(matrix[row][column]))
-                .ok_or_else(|| internal("the late relations are dependent"))?;
-            matrix.swap(column, pivot);
-            let inverse = arith
-                .inv(matrix[column][column])
-                .ok_or_else(|| internal("pivot of the late relations"))?;
-            arith.scale(&mut matrix[column], inverse);
-            let pivot_row = matrix[column].clone();
-            for (row, entries) in matrix.iter_mut().enumerate() {
-                if row != column && !arith.is_zero(entries[column]) {
-                    let factor = arith.neg(entries[column]);
-                    arith.axpy(entries, &pivot_row, factor);
-                }
-            }
-        }
-        self.inverse = matrix
-            .into_iter()
-            .map(|row| row[count..].to_vec())
-            .collect();
         let free = self.final_free();
         let mut report = LearnReport {
             columns: self.columns.count,
@@ -2520,17 +2465,13 @@ impl LearnedSector {
             let mut first = weights.clone();
             self.adjoint(&mut first, &mut None)?;
             let left: Vec<Fe> = self
-                .late
+                .parameters
                 .iter()
-                .map(|late| arith.settle(first[self.parameters[late.pivot] as usize]))
+                .map(|&column| arith.settle(first[column as usize]))
                 .collect();
             let mut columns = Vec::new();
-            for (index, late) in self.late.iter().enumerate() {
-                // weight of the late relation
-                let mut sum = arith.zero();
-                for (left, row) in left.iter().zip(&self.inverse) {
-                    sum = arith.add_mul(sum, *left, row[index]);
-                }
+            let combination = self.basis.combination(arith, left);
+            for (late, sum) in self.late.iter().zip(combination) {
                 if arith.is_zero(sum) {
                     continue;
                 }

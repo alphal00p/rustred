@@ -164,7 +164,10 @@ impl SectorBox {
             }
         }
         if kept.len() > MAX_DOTTED {
-            return Err(input(format!("more than {MAX_DOTTED} dotted lines")));
+            let dotted: Vec<usize> = kept.iter().map(|&(line, _)| line).collect();
+            return Err(input(format!(
+                "more than {MAX_DOTTED} dotted lines ({dotted:?}) in the sector of the lines {lines:?}"
+            )));
         }
         kept.sort_unstable();
         let mut lines = lines.to_vec();

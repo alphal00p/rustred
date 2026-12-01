@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use crate::family::IntegralFamily;
 
 use super::super::SolverError;
-use super::boxes::{BoxRules, MAX_POWER, SectorBox};
+use super::boxes::{BoxRules, MAX_DOTTED, MAX_POWER, SectorBox};
 use super::cache::{SectorTables, SweepCache, SweepCacheOptions, TableKey, write_atomic};
 use super::certificate::{CertificateContext, CertificateOptions};
 use super::fields::TangentFields;
@@ -40,7 +40,7 @@ use super::point::{Fe, SweepPoint};
 use super::threads::with_threads;
 
 /// Version of the sweep's files (checkpoints, structure names).
-pub const SWEEP_VERSION: u32 = 3;
+pub const SWEEP_VERSION: u32 = 4;
 
 /// Largest degree of the numerator of a free column that counts as a local
 /// master; a free column of a higher degree within the demanded degrees means
@@ -179,9 +179,11 @@ pub struct SectorReport {
     pub certified: usize,
     /// Enlargements of the box beyond the rules.
     pub enlarged: usize,
-    /// Whether a free integral of a degree that counts as too high for a local
-    /// master is left within the demanded degrees, after all enlargements.
+    /// Whether a right-hand side has a local master of a degree that counts as
+    /// too high, after all enlargements and with the fields of every degree.
     pub open: bool,
+    /// Degree of the fields.
+    pub field_degree: usize,
     /// Largest elimination front.
     pub front: usize,
     /// Pinched terms added up in the pushes.
@@ -605,6 +607,11 @@ impl<'a> Shared<'a> {
         })
     }
 
+    /// The name of the structure of a sector and its dotted lines.
+    fn structure_name(&self, mask: u64, dotted: &[(usize, usize)]) -> String {
+        format!("{}{}", self.options.class, structure_name(mask, dotted))
+    }
+
     /// Whether the integrals of a sector are zero: scaleless, or without a cut
     /// line.
     fn vanishes(&self, mask: u64) -> Result<bool, SolverError> {
@@ -617,7 +624,6 @@ impl<'a> Shared<'a> {
 struct Tables {
     mask: u64,
     lines: Vec<usize>,
-    fields: Arc<TangentFields>,
     /// Per point of the sector; `None` for a point that failed.
     plans: Vec<Option<SectorPlan>>,
     field_seconds: f64,
@@ -629,15 +635,31 @@ struct SectorPlan {
     layout: Arc<Layout>,
     /// Per right-hand side, in this layout.
     demand: Vec<Vec<Fe>>,
-    /// Demanded degree and largest powers (per slot), the null rows included.
-    rank: usize,
+    /// Demanded degree, without the null rows.
+    degree: usize,
+    /// Largest powers (per slot), the null rows included.
     maxima: Vec<i16>,
+    dotted: Vec<(usize, usize)>,
+    fit: Fit,
+}
+
+/// What depends on the degree of the fields.
+#[derive(Clone)]
+struct Fit {
+    fields: Arc<TangentFields>,
+    /// Demanded degree, the null rows included.
+    rank: usize,
     /// Largest degree of the seeds of null rows.
     seeds: Option<usize>,
-    dotted: Vec<(usize, usize)>,
     /// Degree of the box that a fresh run starts from.
     wanted: usize,
     tables: Arc<SectorTables>,
+}
+
+/// Fields and rows of one sector, by degree and box.
+struct Known {
+    fields: BTreeMap<usize, Arc<TangentFields>>,
+    tables: HashMap<TableKey, Arc<SectorTables>>,
 }
 
 impl Tables {
@@ -655,12 +677,15 @@ impl Tables {
         let fields = fields_of(&shared.cache, shared.family, point, &lines)?;
         let field_seconds = started.elapsed().as_secs_f64();
         let started = Instant::now();
-        let mut known: HashMap<TableKey, Arc<SectorTables>> = HashMap::new();
+        let mut known = Known {
+            fields: [(fields.degree(), fields)].into(),
+            tables: HashMap::new(),
+        };
         let plans = list
             .iter()
             .map(|(index, demand)| {
                 let run = &runs[*index];
-                run.plan(shared, mask, &lines, &fields, demand, &mut known)
+                run.plan(shared, mask, &lines, demand, &mut known)
                     .map_err(|error| run.fail(error))
                     .ok()
             })
@@ -668,7 +693,6 @@ impl Tables {
         Ok(Self {
             mask,
             lines,
-            fields,
             plans,
             field_seconds,
             table_seconds: started.elapsed().as_secs_f64(),
@@ -885,6 +909,11 @@ impl<'a> Run<'a> {
         for (index, demand) in self.demands.iter().enumerate() {
             for (integral, coefficient) in demand {
                 let mask = sector_mask(integral, shared.top)?;
+                if integral.iter().filter(|&&power| power > 1).count() > MAX_DOTTED {
+                    return Err(SolverError::InvalidInput(format!(
+                        "the integral {integral:?} has more than {MAX_DOTTED} dotted lines"
+                    )));
+                }
                 if shared.vanishes(mask)? {
                     self.dropped += 1;
                     if let Some(context) = &self.context {
@@ -939,43 +968,32 @@ impl<'a> Run<'a> {
             .collect()
     }
 
-    /// The box of a sector and the rows on it.
+    /// The box of a sector and the rows on it. The fields have the lowest degree
+    /// that has any, or the degree of the sector's structure.
     fn plan(
         &self,
         shared: &Shared<'_>,
         mask: u64,
         lines: &[usize],
-        fields: &TangentFields,
         bundles: &[Bundle],
-        known: &mut HashMap<TableKey, Arc<SectorTables>>,
+        known: &mut Known,
     ) -> Result<SectorPlan, SolverError> {
         let options = shared.options;
         let arith = self.point.arith();
-        let degree = fields.degree();
         // Demanded degree and powers.
-        let mut rank = 0usize;
+        let mut degree = 0usize;
         let mut maxima = vec![0i16; shared.slots];
         for (layout, array) in bundles.iter().flatten() {
-            layout.measure(arith, array, &mut maxima, &mut rank);
+            layout.measure(arith, array, &mut maxima, &mut degree);
         }
-        // Null rows: the largest degree of their seeds. They enlarge the box
-        // only when they are wanted in every sector.
         let nulls = &options.nulls;
-        let seeds = match (nulls.count, nulls.everywhere) {
-            (0, _) => None,
-            (_, true) => {
-                rank = rank.max(nulls.seed_degree + degree);
-                for &(line, power) in &nulls.dots {
-                    if mask >> line & 1 == 1 {
-                        maxima[line] = maxima[line].max(power as i16);
-                    }
+        if nulls.count > 0 && nulls.everywhere {
+            for &(line, power) in &nulls.dots {
+                if mask >> line & 1 == 1 {
+                    maxima[line] = maxima[line].max(power as i16);
                 }
-                Some(nulls.seed_degree)
             }
-            (_, false) => rank
-                .checked_sub(degree)
-                .map(|limit| limit.min(nulls.seed_degree)),
-        };
+        }
         let layout = self.shape.layout(mask, &dotted_lines(&maxima))?;
         let demand = bundles
             .iter()
@@ -987,37 +1005,98 @@ impl<'a> Run<'a> {
             .filter(|&&line| maxima[line] > 1)
             .map(|&line| (line, (maxima[line] + dot_margin) as usize))
             .collect();
-        let margin = options.rules.rank_margin(lines.len());
-        let wanted = (rank + margin).max(degree);
+        let lowest = known.fields.values().next().cloned();
+        let lowest = lowest.ok_or_else(|| internal("a sector without fields"))?;
+        let learned = shared
+            .cache
+            .structure(&shared.structure_name(mask, &dotted))?
+            .map(|structure| structure.field_degree as usize);
+        let fields = match learned {
+            Some(own) if own != lowest.degree() => match known.fields.get(&own) {
+                Some(fields) => fields.clone(),
+                None => {
+                    let fields = shared.cache.fields(shared.family, self.point, lines, own)?;
+                    known.fields.insert(own, fields.clone());
+                    fields
+                }
+            },
+            _ => lowest,
+        };
+        let fit = self.fit(
+            shared,
+            mask,
+            lines,
+            fields,
+            degree,
+            &dotted,
+            &mut known.tables,
+        )?;
+        Ok(SectorPlan {
+            layout,
+            demand,
+            degree,
+            maxima,
+            dotted,
+            fit,
+        })
+    }
+
+    /// The box and the rows for these fields.
+    #[allow(clippy::too_many_arguments)]
+    fn fit(
+        &self,
+        shared: &Shared<'_>,
+        mask: u64,
+        lines: &[usize],
+        fields: Arc<TangentFields>,
+        demanded: usize,
+        dotted: &[(usize, usize)],
+        known: &mut HashMap<TableKey, Arc<SectorTables>>,
+    ) -> Result<Fit, SolverError> {
+        let options = shared.options;
+        let degree = fields.degree();
+        // Null rows: the largest degree of their seeds. They enlarge the box
+        // only when they are wanted in every sector.
+        let nulls = &options.nulls;
+        let mut rank = demanded;
+        let seeds = match (nulls.count, nulls.everywhere) {
+            (0, _) => None,
+            (_, true) => {
+                rank = rank.max(nulls.seed_degree + degree);
+                Some(nulls.seed_degree)
+            }
+            (_, false) => rank
+                .checked_sub(degree)
+                .map(|limit| limit.min(nulls.seed_degree)),
+        };
+        let wanted = (rank + options.rules.rank_margin(lines.len())).max(degree);
         // Without a certificate, terms in vanishing sectors are not even made.
         let key = TableKey {
             kinematics: self.point.kinematics(),
             mask,
-            dotted: dotted.clone(),
+            degree,
+            dotted: dotted.to_vec(),
             cut: options.cut.clone(),
             filtered: self.context.is_none(),
         };
         let tables = match known.get(&key) {
             Some(tables) => tables.clone(),
             None => {
-                let bx = SectorBox::new(shared.slots, lines, &dotted, degree, None)?;
+                let bx = SectorBox::new(shared.slots, lines, dotted, degree, None)?;
                 let tables =
                     shared
                         .cache
-                        .tables(key.clone(), self.point, fields, &bx, &|mask| {
+                        .tables(key.clone(), self.point, &fields, &bx, &|mask| {
                             shared.vanishes(mask)
                         })?;
                 known.insert(key, tables.clone());
                 tables
             }
         };
-        Ok(SectorPlan {
-            layout,
-            demand,
+        Ok(Fit {
+            fields,
             rank,
-            maxima,
             seeds,
-            dotted,
             wanted,
             tables,
         })
@@ -1319,6 +1398,23 @@ pub(super) fn fields_of(
     )))
 }
 
+/// The fields of the next degree that has any, above those of a sector.
+fn next_fields(
+    cache: &SweepCache,
+    family: &IntegralFamily,
+    point: &SweepPoint,
+    lines: &[usize],
+    fields: &TangentFields,
+) -> Result<Option<Arc<TangentFields>>, SolverError> {
+    for degree in fields.degree() + 1..=*FIELD_DEGREES.end() {
+        let next = cache.fields(family, point, lines, degree)?;
+        if next.action_rank() > 0 {
+            return Ok(Some(next));
+        }
+    }
+    Ok(None)
+}
+
 /// Add the integrand of an integral (times its coefficient) to the sums at the
 /// random points.
 fn add_integrand(
@@ -1452,56 +1548,76 @@ fn process(
 ) -> Result<SectorOutput, SolverError> {
     let (options, cache, slots) = (shared.options, &shared.cache, shared.slots);
     let (point, shape, context) = (run.point, &run.shape, run.context.as_ref());
-    let (mask, lines, fields) = (common.mask, &common.lines, &common.fields);
+    let (mask, lines) = (common.mask, &common.lines);
     let SectorPlan {
         layout,
         demand,
+        degree,
         maxima,
         dotted,
-        tables,
-        rank,
-        seeds,
-        wanted,
+        fit,
     } = plan;
-    let (rank, seeds, wanted) = (*rank, *seeds, *wanted);
+    let mut fit = fit.clone();
     let arith = point.arith();
     let base = run.demands.len();
     let nulls = &options.nulls;
     let started = Instant::now();
     let boxed = |rank: usize| SectorBox::new(slots, lines, dotted, rank, None);
     let solve_started = Instant::now();
-    let name = format!("{}{}", options.class, structure_name(mask, dotted));
+    let name = shared.structure_name(mask, dotted);
     let mut replayed = false;
     let mut enlarged = 0usize;
     let mut sector = None;
     let mut box_rank = 0;
-    let mut open = false;
-    let is_open = |sector: &LearnedSector| {
+    // Free integrals within the demanded degrees of a degree that counts as too
+    // high for a local master.
+    let open_columns = |sector: &LearnedSector, rank: usize| -> usize {
         sector
             .report()
             .free_by_level
-            .keys()
-            .any(|&(degree, _)| degree > MAX_MASTER_RANK && degree <= rank)
+            .iter()
+            .filter(|((degree, _), _)| *degree > MAX_MASTER_RANK && *degree <= rank)
+            .map(|(_, columns)| *columns)
+            .sum()
+    };
+    // Those that the demand leaves as local masters.
+    let left_masters = |sector: &LearnedSector, fit: &Fit| -> Result<usize, SolverError> {
+        let mut left: HashSet<Vec<i16>> = HashSet::new();
+        for array in demand.iter().filter(|array| !array.is_empty()) {
+            let reduction = sector.reduce_flat(layout, array, &fit.tables.plan, false)?;
+            left.extend(
+                reduction
+                    .masters
+                    .into_iter()
+                    .map(|(powers, _)| powers)
+                    .filter(|powers| numerator_degree(powers) > MAX_MASTER_RANK),
+            );
+        }
+        Ok(left.len())
     };
     // A known structure is used when its box holds the demand with the margin
-    // of the rules, as the box of a fresh run would. A box that is open at the
-    // demanded degrees is used only when a fresh run would keep it as well:
-    // after all enlargements.
+    // of the rules, as the box of a fresh run would. A run that learns uses a
+    // box that is open at the demanded degrees only when a fresh run would keep
+    // it as well.
     if let Some(structure) = cache.structure(&name)?
-        && structure.rank as usize >= wanted
+        && structure.rank as usize >= fit.wanted
     {
         box_rank = structure.rank as usize;
         let replay = LearnedSector::replay_with(
             &structure,
-            &tables.templates,
-            fields,
+            &fit.tables.templates,
+            &fit.fields,
             point,
             &boxed(box_rank)?,
             &learn_options(options),
             options.replay_relations,
         )?;
-        open = is_open(&replay);
-        if !open || box_rank >= wanted + MAX_EXTRA_MARGIN {
+        let last = fit.fields.degree() == *FIELD_DEGREES.end();
+        if !options.learn
+            || open_columns(&replay, fit.rank) == 0
+            || (last && box_rank > fit.wanted)
+            || left_masters(&replay, &fit)? == 0
+        {
             replayed = true;
             sector = Some(replay);
         }
@@ -1509,32 +1625,62 @@ fn process(
     if sector.is_none() {
         if !options.learn {
             return Err(SolverError::InvalidInput(format!(
-                "no structure of degree {wanted} for {name}"
+                "no structure of degree {} for {name}",
+                fit.wanted
             )));
         }
+        let lowest = fit.fields.degree();
+        let mut before: Option<usize> = None;
+        let mut attempt = 0;
         loop {
-            let full = wanted + enlarged;
+            let full = fit.wanted + attempt;
             if full > MAX_POWER {
                 return Err(internal("a box beyond the largest degree"));
             }
             let learned = LearnedSector::learn_with(
-                &tables.templates,
-                fields,
+                &fit.tables.templates,
+                &fit.fields,
                 point,
                 &boxed(full)?,
                 &learn_options(options),
             )?;
-            open = is_open(&learned);
-            if open && enlarged < MAX_EXTRA_MARGIN {
-                enlarged += 1;
+            let open = open_columns(&learned, fit.rank);
+            // A larger box that closes less than half of what was open does not
+            // help. What counts then is what the demand leaves.
+            let slow = before.is_some_and(|before| 2 * open > before);
+            let last = attempt == MAX_EXTRA_MARGIN || slow;
+            let closed = open == 0
+                || ((last || fit.fields.degree() > lowest) && left_masters(&learned, &fit)? == 0);
+            if !closed && !last {
+                before = Some(open);
+                attempt += 1;
+                continue;
+            }
+            // The fields of the next degree contain those of this one (times a
+            // coordinate), and close no less.
+            if !closed
+                && let Some(next) = next_fields(cache, shared.family, point, lines, &fit.fields)?
+            {
+                let none = &mut HashMap::new();
+                fit = run.fit(shared, mask, lines, next, *degree, dotted, none)?;
+                (before, attempt) = (None, 0);
                 continue;
             }
             box_rank = full;
+            enlarged = attempt;
             cache.keep_structure(&name, learned.structure())?;
             sector = Some(learned);
             break;
         }
     }
+    let Fit {
+        fields,
+        rank: _,
+        seeds,
+        wanted: _,
+        tables,
+    } = &fit;
+    let seeds = *seeds;
     let sector = sector.ok_or_else(|| internal("no local solve"))?;
     let solve_seconds = solve_started.elapsed().as_secs_f64();
     // Random relations of the sector for the null right-hand sides.
@@ -1632,7 +1778,11 @@ fn process(
             .sum(),
         certified,
         enlarged,
-        open,
+        open: reductions
+            .iter()
+            .flat_map(|reduction| &reduction.masters)
+            .any(|(powers, _)| numerator_degree(powers) > MAX_MASTER_RANK),
+        field_degree: fields.degree(),
         front: sector.report().front,
         pinched_terms: reductions.iter().map(|r| r.pinched_terms).sum(),
         field_seconds: 0.0,
@@ -1662,6 +1812,14 @@ fn learn_options(options: &SweepOptions) -> LearnOptions {
         seed: options.seed,
         ..LearnOptions::default()
     }
+}
+
+/// The degree of the numerator of an integral.
+fn numerator_degree(powers: &[i16]) -> usize {
+    powers
+        .iter()
+        .map(|&power| usize::from(power.min(0).unsigned_abs()))
+        .sum()
 }
 
 /// File name of a structure: the sector and its dotted lines.

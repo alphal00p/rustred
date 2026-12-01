@@ -1314,9 +1314,8 @@ fn check_demands<const N: usize>(
 ) -> SweepResult {
     let native = family.family();
     let point = point(&native);
-    let top = top_lines(family);
     let options = SweepOptions {
-        top: top.clone(),
+        top: top_lines(family),
         workers: 4,
         cache: directory.map(|d| cache(&native, Some(d.join("structs")), None)),
         checkpoints: directory.map(|d| d.join("checkpoints")),
@@ -1413,6 +1412,101 @@ fn sectors_have_their_own_dotted_lines() {
     ];
     let result = check_demands::<9>(&LA, demand, other, None);
     assert!(result.telescoped && result.terminals[0].len() > 2);
+}
+
+/// A sector whose fields of the lowest degree do not close its box is learned
+/// with those of the next degree, and replayed with them.
+#[test]
+fn fields_of_the_next_degree_close_a_box() {
+    let native = LA.family();
+    let point = point(&native);
+    let top = top_lines(&LA);
+    let dir = scratch("degrees");
+    let demands = [
+        vec![
+            (vec![1, 1, 1, 1, 1, 1, 1, 1, -4], 3),
+            (vec![2, 1, 1, 1, 1, 1, 1, 1, -3], 5),
+        ],
+        vec![(vec![1, 1, 1, 1, 1, 1, 1, 1, -3], 1)],
+    ];
+    let run = |cache: Option<Arc<SweepCache>>, learn: bool| -> SweepResult {
+        let options = SweepOptions {
+            top: top.clone(),
+            workers: 4,
+            cache,
+            learn,
+            ..SweepOptions::default()
+        };
+        sweep(&native, &point, &demands, &options).unwrap()
+    };
+    let files = || {
+        Some(cache(
+            &native,
+            Some(dir.join("structs")),
+            Some(dir.join("fields")),
+        ))
+    };
+    let degrees = |result: &SweepResult| -> Vec<usize> {
+        result
+            .sectors
+            .iter()
+            .filter(|sector| sector.lines == top)
+            .map(|sector| sector.field_degree)
+            .collect()
+    };
+    let whole = run(None, true);
+    assert_eq!(degrees(&whole), [2]);
+    // An incomplete set of fields of degree two.
+    let full = TangentFields::generate(
+        &native,
+        &point,
+        &top,
+        &TangentOptions {
+            degree: 2,
+            workers: 2,
+        },
+    )
+    .unwrap();
+    let few = full.truncated(1);
+    assert_eq!(few.action_rank(), 1);
+    std::fs::create_dir_all(dir.join("fields")).unwrap();
+    std::fs::write(
+        dir.join(format!("fields/fields-1-{PRIME}-2-ff.fields")),
+        few.to_bytes(&point).unwrap(),
+    )
+    .unwrap();
+    let learned = run(files(), true);
+    assert_eq!(degrees(&learned), [3]);
+    assert!(learned.sectors.iter().all(|sector| !sector.open));
+    let replayed = run(files(), false);
+    assert_eq!(degrees(&replayed), [3]);
+    assert!(replayed.sectors.iter().all(|sector| sector.replayed));
+    assert_eq!(learned.terminals, replayed.terminals);
+    // The same element on the engine's masters.
+    let lists: Vec<Vec<WeightedIntegral>> = [&whole, &learned]
+        .iter()
+        .flat_map(|result| &result.terminals)
+        .map(|terminals| terminals.iter().map(|(k, v)| (k.clone(), *v)).collect())
+        .collect();
+    let mut all: Vec<[i16; 9]> = lists
+        .iter()
+        .flatten()
+        .map(|(powers, _)| powers.as_slice().try_into().unwrap())
+        .collect();
+    all.sort_unstable();
+    all.dedup();
+    let (masters, values) = closed_engine(native.clone(), &all);
+    let reduced: Vec<Vec<u64>> = lists
+        .iter()
+        .map(|list| on_masters(list, &values, masters.len()))
+        .collect();
+    assert_eq!(reduced[..2], reduced[2..]);
+    assert!(
+        reduced
+            .iter()
+            .all(|row| row.iter().any(|&value| value != 0))
+    );
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 /// Sums with dots on every line, in groups of dotted lines.
@@ -2081,7 +2175,7 @@ fn exact_reductions_in_one_call_and_in_pieces() {
     };
     assert!(finish_exact(&turned, &other, &there, &files).is_err());
     let estimate = estimate_exact(&request).unwrap();
-    assert!(estimate.core_hours > 0.0 && estimate.sectors > 10 && estimate.values > 50);
+    assert!(estimate.core_hours > 0.0 && estimate.sectors > 10 && estimate.values > 10);
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -2601,4 +2695,249 @@ fn values_on_fixed_terminals_reconstruct_exactly() {
         exact.report.known_denominators
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+// ------------------------------------------------------------------ estimates
+
+/// User and system seconds of this process.
+fn cpu_seconds() -> f64 {
+    let text = std::fs::read_to_string("/proc/self/stat").unwrap_or_default();
+    let fields: Vec<&str> = text
+        .rsplit(')')
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .collect();
+    [11, 12]
+        .iter()
+        .filter_map(|&at| fields.get(at)?.parse::<f64>().ok())
+        .sum::<f64>()
+        / 100.0
+}
+
+/// A request of one family: sums of keys given as dots and numerators on the
+/// corner of the lines `top`.
+struct CostCase {
+    name: String,
+    family: Arc<IntegralFamily>,
+    top: Vec<usize>,
+    /// Per sum, per key: `(position among the lines, power)` and
+    /// `(position among the other slots, power)`.
+    sums: Vec<Vec<KeyShape>>,
+}
+
+type KeyShape = (Vec<(usize, i64)>, Vec<(usize, i64)>);
+
+impl CostCase {
+    fn request(&self) -> rustred::solver::tangent_sweep::ExactRequest {
+        use rustred::family::IntegralKey;
+        let slots = self.family.denominator_count();
+        let free: Vec<usize> = (0..slots).filter(|s| !self.top.contains(s)).collect();
+        let context = self.family.coefficient_context();
+        let sums = self
+            .sums
+            .iter()
+            .map(|sum| {
+                sum.iter()
+                    .zip(1i64..)
+                    .map(|((dots, numerators), weight)| {
+                        let mut powers = vec![0i64; slots];
+                        for &line in &self.top {
+                            powers[line] = 1;
+                        }
+                        for &(line, power) in dots {
+                            powers[self.top[line]] = power;
+                        }
+                        for &(slot, power) in numerators {
+                            powers[free[slot % free.len()]] -= power;
+                        }
+                        let key = IntegralKey::try_new(powers).unwrap();
+                        (key, context.integer(weight))
+                    })
+                    .collect()
+            })
+            .collect();
+        rustred::solver::tangent_sweep::ExactRequest::new(
+            self.family.clone(),
+            self.top.clone(),
+            sums,
+        )
+    }
+}
+
+fn cost_cases() -> Vec<CostCase> {
+    use rustred::propagator::families::{P_FAMILIES_V1_JSON, load_p_families};
+    use rustred::propagator::presentation::Slot;
+    let mut cases = Vec::new();
+    let dot = |line: usize| (vec![(line, 2)], vec![]);
+    let numerator = |slot: usize, power: i64| (vec![], vec![(slot, power)]);
+    let small = || vec![dot(0), numerator(0, 2)];
+    let (_, presentations) = load_p_families(P_FAMILIES_V1_JSON).unwrap();
+    for p in &presentations {
+        let top: Vec<usize> = (0..p.slots.len())
+            .filter(|&slot| matches!(p.slots[slot], Slot::Line(_)))
+            .collect();
+        let name = p.family.name().to_owned();
+        let mut add = |label: &str, top: Vec<usize>, sums: Vec<Vec<KeyShape>>| {
+            cases.push(CostCase {
+                name: format!("{name} {label}"),
+                family: p.family.clone(),
+                top,
+                sums,
+            });
+        };
+        if p.loops < 3 {
+            add("small", top, vec![small()]);
+            continue;
+        }
+        add("small", top.clone(), vec![small()]);
+        if p.loops == 3 {
+            add("rank4", top.clone(), vec![vec![numerator(0, 4)]]);
+            add(
+                "two dots",
+                top.clone(),
+                vec![vec![(vec![(0, 2), (3, 2)], vec![(0, 1)])]],
+            );
+            add(
+                "three sums",
+                top,
+                vec![small(), vec![dot(2)], vec![dot(4), numerator(0, 3)]],
+            );
+        } else {
+            let fewer: Vec<usize> = top[..top.len() - 2].to_vec();
+            add("9 lines", fewer, vec![small()]);
+            add("rank4", top, vec![vec![numerator(0, 2), numerator(1, 4)]]);
+        }
+    }
+    for (name, family, removed) in [
+        ("T266", t266(), &[5usize, 6, 7, 8, 2, 3][..]),
+        ("T266b", t266(), &[7, 8, 13, 5, 10][..]),
+    ] {
+        for count in 2..=removed.len() {
+            let gone = &removed[..count];
+            let top: Vec<usize> = (0..14).filter(|line| !gone.contains(line)).collect();
+            let sums = [
+                ("", vec![small()]),
+                (
+                    " size 6",
+                    vec![vec![(vec![(0, 2)], vec![(0, 2), (1, 1), (2, 2)])]],
+                ),
+                (
+                    " size 9",
+                    vec![vec![(vec![(0, 3)], vec![(0, 2), (1, 3), (2, 2)])]],
+                ),
+            ];
+            for (label, sums) in sums {
+                cases.push(CostCase {
+                    name: format!("{name} {} lines{label};", top.len()),
+                    family: family.clone(),
+                    top: top.clone(),
+                    sums,
+                });
+            }
+        }
+    }
+    cases
+}
+
+/// Measured costs (processor seconds on a loaded host) and the estimates.
+#[test]
+fn estimates_are_near_the_measured_costs() {
+    use rustred::solver::tangent_sweep::estimate_exact;
+    const MEASURED: [(&str, f64); 18] = [
+        ("P3L_LA small", 12.0),
+        ("P3L_LA rank4", 11.6),
+        ("P3L_LA two dots", 16.9),
+        ("P3L_LA three sums", 25.0),
+        ("P3L_BE small", 14.8),
+        ("P3L_NO small", 16.0),
+        ("P3L_NO two dots", 23.7),
+        ("P3L_NO three sums", 38.6),
+        ("P4L_LA4 9 lines", 56.5),
+        ("P4L_LA4 small", 705.0),
+        ("P4L_LA4 rank4", 810.0),
+        ("T266 8 lines;", 330.0),
+        ("T266 8 lines size 6;", 356.0),
+        ("T266b 9 lines;", 535.0),
+        ("T266 9 lines;", 724.0),
+        ("T266b 9 lines size 6;", 387.0),
+        ("T266 10 lines;", 2143.0),
+        ("T266b 10 lines;", 2269.0),
+    ];
+    let cases = cost_cases();
+    for (name, seconds) in MEASURED {
+        let case = cases.iter().find(|case| case.name == name).unwrap();
+        let estimate = estimate_exact(&case.request()).unwrap();
+        let ratio = estimate.core_hours * 3600.0 / seconds;
+        println!(
+            "{name}: {:.0} s estimated, {seconds} s measured, {ratio:.2}, {} values, {:.3} s each, learn {:.0} s",
+            estimate.core_hours * 3600.0,
+            estimate.values,
+            estimate.core_hours_per_value * 3600.0,
+            estimate.learn_core_hours * 3600.0
+        );
+        assert!((0.4..2.5).contains(&ratio), "{name}: {ratio}");
+    }
+}
+
+/// Costs of exact reductions next to their estimates, for the calibration of
+/// `estimate_exact` (`COST_ONLY` selects the cases whose name contains it).
+#[test]
+#[ignore = "long: exact reductions of many requests, with their costs"]
+fn measured_costs() {
+    use rustred::solver::tangent_sweep::{ExactOptions, estimate_exact, plan_exact, reduce_exact};
+    let only = std::env::var("COST_ONLY").unwrap_or_default();
+    let workers: usize = std::env::var("COST_WORKERS").map_or(4, |text| text.parse().unwrap());
+    for case in cost_cases() {
+        if !case.name.contains(&only) {
+            continue;
+        }
+        let request = case.request();
+        let estimate = estimate_exact(&request).unwrap();
+        // Nonvanishing sectors per number of lines.
+        let router = IdentityRouter::shared(&case.family).unwrap();
+        let mut sectors = BTreeMap::new();
+        for mask in 1u64..1 << case.top.len() {
+            let bits = case
+                .top
+                .iter()
+                .enumerate()
+                .filter(|(position, _)| mask >> position & 1 == 1)
+                .fold(0u64, |bits, (_, &line)| bits | 1 << line);
+            if !router.is_zero_bits(bits).unwrap() {
+                *sectors.entry(mask.count_ones()).or_insert(0usize) += 1;
+            }
+        }
+        let dir = scratch("cost");
+        let options = ExactOptions {
+            workers,
+            directory: Some(dir.clone()),
+            ..ExactOptions::default()
+        };
+        let before = cpu_seconds();
+        plan_exact(&request, &options).unwrap();
+        let planned = cpu_seconds();
+        let result = reduce_exact(&request, &options).unwrap();
+        let done = cpu_seconds();
+        std::fs::remove_dir_all(&dir).unwrap();
+        println!(
+            "COST {}: slots {} lines {} sums {} sectors {sectors:?} terminals {} | plan {:.1} s values {:.1} s of {} at {} primes, degrees {}/{}, sector seconds {:.1} | estimate {:.1} s, {} values, {:.3} s each, learn {:.1} s",
+            case.name,
+            case.family.denominator_count(),
+            case.top.len(),
+            case.sums.len(),
+            result.terminals.len(),
+            planned - before,
+            done - planned,
+            result.report.values,
+            result.report.primes.len(),
+            result.report.max_numerator_degree,
+            result.report.max_denominator_degree,
+            result.report.core_seconds,
+            estimate.core_hours * 3600.0,
+            estimate.values,
+            estimate.core_hours_per_value * 3600.0,
+            estimate.learn_core_hours * 3600.0,
+        );
+    }
 }

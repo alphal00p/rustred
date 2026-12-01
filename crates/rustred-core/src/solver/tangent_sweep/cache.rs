@@ -16,6 +16,7 @@ use super::local::PushPlan;
 use super::point::SweepPoint;
 use super::rows::{IsZero, Templates};
 use super::structure::SectorStructure;
+use super::sweep::FIELD_DEGREES;
 
 /// Where a [`SweepCache`] keeps its entries.
 #[derive(Clone, Debug, Default)]
@@ -46,6 +47,8 @@ pub(super) struct TableKey {
     /// The point's kinematics (prime included).
     pub(super) kinematics: u64,
     pub(super) mask: u64,
+    /// Degree of the fields.
+    pub(super) degree: usize,
     pub(super) dotted: Vec<(usize, usize)>,
     pub(super) cut: Vec<usize>,
     /// Whether terms in vanishing sectors are left out.
@@ -222,7 +225,16 @@ impl SweepCache {
             }
             None => {
                 self.generated.fetch_add(1, Ordering::Relaxed);
-                let fields = TangentFields::generate_here(family, point, lines, degree)?;
+                let below = degree
+                    .checked_sub(1)
+                    .filter(|below| FIELD_DEGREES.contains(below));
+                let fields = match below {
+                    Some(below) => {
+                        let lower = self.fields(family, point, lines, below)?;
+                        TangentFields::generate_above(family, point, &lower)?
+                    }
+                    None => TangentFields::generate_here(family, point, lines, degree)?,
+                };
                 if let Some(path) = &path {
                     write_atomic(path, &fields.to_bytes(point)?)?;
                 }

@@ -345,7 +345,11 @@ impl Job {
             min_lines: self.args.min_lines,
             rules,
             cut: self.args.cut.clone(),
-            workers: 0,
+            // `solve` runs bunches of points side by side in one pool.
+            workers: match self.args.mode.as_str() {
+                "solve" => 0,
+                _ => self.args.workers,
+            },
             certificate: None,
             replay_relations: 1_000,
             seed: self.args.seed,
@@ -723,33 +727,33 @@ fn run() -> Result<(), String> {
     if !job.args.out.as_os_str().is_empty() {
         std::fs::create_dir_all(&job.args.out).map_err(|e| e.to_string())?;
     }
-    rayon::ThreadPoolBuilder::new()
-        .num_threads(job.args.workers)
-        .build()
-        .map_err(|e| e.to_string())?
-        .install(|| match job.args.mode.as_str() {
-            "learn" | "value" => {
-                let cache =
-                    Arc::new(SweepCache::new(&job.family, job.cache()).map_err(|e| e.to_string())?);
-                let learn = job.args.mode == "learn";
-                if job.args.basis.is_some() {
-                    job.values(learn, &cache)?;
-                } else {
-                    for &d in &job.args.d {
-                        job.single(d, learn, &cache)?;
-                    }
+    match job.args.mode.as_str() {
+        "learn" | "value" => {
+            let cache =
+                Arc::new(SweepCache::new(&job.family, job.cache()).map_err(|e| e.to_string())?);
+            let learn = job.args.mode == "learn";
+            if job.args.basis.is_some() {
+                job.values(learn, &cache)?;
+            } else {
+                for &d in &job.args.d {
+                    job.single(d, learn, &cache)?;
                 }
-                println!(
-                    "fields {:?}, cpu {:.1} s",
-                    cache.statistics(),
-                    cpu_seconds()
-                );
-                Ok(())
             }
-            "probe" => job.probe(),
-            "solve" => job.solve(),
-            other => Err(format!("unknown mode {other}")),
-        })
+            println!(
+                "fields {:?}, cpu {:.1} s",
+                cache.statistics(),
+                cpu_seconds()
+            );
+            Ok(())
+        }
+        "probe" => job.probe(),
+        "solve" => rayon::ThreadPoolBuilder::new()
+            .num_threads(job.args.workers)
+            .build()
+            .map_err(|e| e.to_string())?
+            .install(|| job.solve()),
+        other => Err(format!("unknown mode {other}")),
+    }
 }
 
 fn main() -> ExitCode {

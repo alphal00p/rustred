@@ -45,6 +45,11 @@ pub(super) fn dot_groups<'a>(
     let mut largest: BTreeMap<usize, usize> = BTreeMap::new();
     for integral in integrals {
         let set = dotted(integral);
+        if set.len() > MAX_DOTTED {
+            return Err(SolverError::InvalidInput(format!(
+                "the integral {integral:?} has more than {MAX_DOTTED} dotted lines"
+            )));
+        }
         for &line in &set {
             let entry = largest.entry(line).or_insert(1);
             *entry = (*entry).max(integral[line] as usize);
@@ -56,11 +61,6 @@ pub(super) fn dot_groups<'a>(
     sets.sort_by_key(|set| (std::cmp::Reverse(set.len()), set.clone()));
     let mut groups: Vec<BTreeSet<usize>> = Vec::new();
     for set in sets {
-        if set.len() > MAX_DOTTED {
-            return Err(SolverError::InvalidInput(format!(
-                "an integral with more than {MAX_DOTTED} dotted lines"
-            )));
-        }
         let fits = groups.iter_mut().find(|group| {
             let more = set.iter().filter(|line| !group.contains(line)).count();
             more == 0 || group.len() + more <= GROUP_LINES
@@ -155,6 +155,7 @@ mod tests {
         assert!(parts.iter().all(|part| part[1].is_empty()));
         assert_eq!(dot_groups([]).unwrap().len(), 1);
         let many = vec![2i16; 5];
-        assert!(dot_groups([many.as_slice()]).is_err());
+        let refused = dot_groups([many.as_slice()]).unwrap_err().to_string();
+        assert!(refused.contains("[2, 2, 2, 2, 2]"), "{refused}");
     }
 }

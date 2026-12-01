@@ -204,7 +204,7 @@ impl TangentFields {
         }
         let tables = Tables::new(geometry.coordinates(), options.degree)?;
         with_threads(options.workers, || {
-            Self::build(&geometry, &tables, arith, point.prime(), lines)
+            Self::build(&geometry, &tables, arith, point.prime(), lines, None)
         })
     }
 
@@ -220,7 +220,37 @@ impl TangentFields {
         let geometry = Geometry::new(family, point)?;
         check_lines(lines, geometry.denominators())?;
         let tables = Tables::new(geometry.coordinates(), degree)?;
-        Self::build(&geometry, &tables, point.arith(), point.prime(), lines)
+        Self::build(
+            &geometry,
+            &tables,
+            point.arith(),
+            point.prime(),
+            lines,
+            None,
+        )
+    }
+
+    /// The fields of one degree more than those of `lower`, as a set that gives
+    /// the same relations in the sector: the products of the fields of `lower`
+    /// with the numerators of the sector and the homogenising coordinate, and
+    /// the fields that no product with any coordinate gives. (A product with a
+    /// line gives a relation of the sector without that line.) The products are
+    /// as sparse as the fields of `lower`; a basis of all fields is not.
+    pub(super) fn generate_above(
+        family: &IntegralFamily,
+        point: &SweepPoint,
+        lower: &Self,
+    ) -> Result<Self, SolverError> {
+        let geometry = Geometry::new(family, point)?;
+        let tables = Tables::new(geometry.coordinates(), lower.degree + 1)?;
+        Self::build(
+            &geometry,
+            &tables,
+            point.arith(),
+            point.prime(),
+            &lower.lines,
+            Some(lower).filter(|lower| !lower.components.is_empty()),
+        )
     }
 
     fn build(
@@ -229,6 +259,7 @@ impl TangentFields {
         arith: &Arith,
         prime: u64,
         lines: &[usize],
+        lower: Option<&Self>,
     ) -> Result<Self, SolverError> {
         let components = geometry.components();
         let unknowns = components * tables.middle.len();
@@ -247,8 +278,30 @@ impl TangentFields {
                 "{failed} of {nullity} fields are not tangent to the sector's lines"
             )));
         }
-        // Independent actions: greedy on evaluations, smallest fields first.
+        // Independent actions: greedy on evaluations, the products of lower
+        // fields first, then the smallest fields.
         let evaluations = Evaluation::new(geometry, tables, arith, nullity);
+        let mut basis = Echelon::new(arith, evaluations.width(geometry));
+        let mut kept: Vec<Vec<(u32, Fe)>> = Vec::new();
+        if let Some(lower) = lower {
+            let below = Tables::new(geometry.coordinates(), lower.degree)?;
+            let numerators =
+                (0..geometry.coordinates()).filter(|coordinate| !lines.contains(coordinate));
+            for coordinate in numerators.chain(lines.iter().copied()) {
+                for vector in &lower.components {
+                    let product = product(&below, components, vector, coordinate);
+                    if !is_tangent(geometry, tables, arith, lines, &product) {
+                        return Err(SolverError::Certification(
+                            "a product of a field is not tangent to the sector's lines".into(),
+                        ));
+                    }
+                    let new = basis.insert(evaluations.signature(arith, &product));
+                    if new && !lines.contains(&coordinate) {
+                        kept.push(product);
+                    }
+                }
+            }
+        }
         let signatures = kernel
             .vectors
             .par_iter()
@@ -256,11 +309,9 @@ impl TangentFields {
             .collect::<Vec<_>>();
         let mut order: Vec<usize> = (0..nullity).collect();
         order.sort_by_key(|&q| (kernel.vectors[q].len(), q));
-        let mut basis = Echelon::new(arith, evaluations.width(geometry));
-        let mut kept = Vec::new();
         for &q in &order {
             if basis.insert(signatures[q].clone()) {
-                kept.push(q);
+                kept.push(kernel.vectors[q].clone());
             }
         }
         if basis.rank() == basis.width() {
@@ -270,9 +321,8 @@ impl TangentFields {
         }
         let actions = kept
             .par_iter()
-            .map(|&q| action(geometry, tables, arith, &kernel.vectors[q]))
+            .map(|vector| action(geometry, tables, arith, vector))
             .collect::<Vec<_>>();
-        let components = kept.iter().map(|&q| kernel.vectors[q].clone()).collect();
         Ok(Self {
             lines: lines.to_vec(),
             degree: tables.degree,
@@ -282,7 +332,7 @@ impl TangentFields {
             nullity,
             prime,
             actions,
-            components,
+            components: kept,
         })
     }
 
@@ -424,6 +474,14 @@ impl TangentFields {
 
     pub fn prime(&self) -> u64 {
         self.prime
+    }
+
+    /// The first `count` fields only: an incomplete set, for tests.
+    #[doc(hidden)]
+    pub fn truncated(mut self, count: usize) -> Self {
+        self.actions.truncate(count);
+        self.components.truncate(count);
+        self
     }
 
     /// Negate the divergence part of one field's relations, leaving its
@@ -678,6 +736,25 @@ fn kernel(
         )
         .collect();
     Ok(Kernel { vectors })
+}
+
+/// The product of a field and a coordinate.
+fn product(
+    tables: &Tables,
+    components: usize,
+    vector: &[(u32, Fe)],
+    coordinate: usize,
+) -> Vec<(u32, Fe)> {
+    let mut product: Vec<(u32, Fe)> = vector
+        .iter()
+        .map(|&(column, value)| {
+            let (t, component) = (column as usize / components, column as usize % components);
+            let raised = tables.raised[t * tables.coordinates + coordinate] as usize;
+            ((raised * components + component) as u32, value)
+        })
+        .collect();
+    product.sort_by_key(|&(column, _)| column);
+    product
 }
 
 /// Whether `V(x_j)` is divisible by `x_j` for every line, by application.

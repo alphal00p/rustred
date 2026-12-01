@@ -19,6 +19,7 @@ use super::point::SweepPoint;
 use super::sweep::{
     Demand, FIELD_DEGREES, NullRows, SweepOptions, SweepResult, Terminals, sectors, sweep_points,
 };
+use super::threads::with_threads;
 
 /// How a value finds the relations among its terminals: a second sweep, of a
 /// low degree, whose right-hand sides are zero.
@@ -340,7 +341,7 @@ pub type ValueHook = Arc<dyn Fn(u64, u64, &SweepValue, f64) + Send + Sync>;
 
 impl SweepFunction {
     /// `sums` is the number of right-hand sides of `demands`. The sweeps run in
-    /// the caller's thread pool; `options.cache` is ignored, every prime has
+    /// `options.workers` threads; `options.cache` is ignored, every prime has
     /// its own cache with the structures of `cache`.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
@@ -400,12 +401,13 @@ impl SweepFunction {
         // The fields do not depend on the parameter.
         let point = SweepPoint::new(&self.family, prime, &[(&self.variable, 2)])?;
         let slots = self.family.denominator_count();
-        sectors(&self.options, &cache)?
-            .into_par_iter()
-            .try_for_each(|mask| {
+        let sectors = sectors(&self.options, &cache)?;
+        with_threads(self.options.workers, || {
+            sectors.into_par_iter().try_for_each(|mask| {
                 let lines: Vec<usize> = (0..slots).filter(|slot| mask >> slot & 1 == 1).collect();
                 cache.prepare(&self.family, &point, &lines, FIELD_DEGREES)
-            })?;
+            })
+        })?;
         Ok(Arc::new(cache))
     }
 
