@@ -458,7 +458,7 @@ enum Sector<'e> {
 /// Scheduling tables of one library and its lazily compiled routes; pure
 /// functions of the library, built on its first reduction.
 /// A lazily searched and authenticated automorphism group (M5 R0 A2).
-type OrbitCell = OnceLock<Result<Arc<OwnerOrbit>, PError>>;
+type OrbitCell = super::memo::Memo<Arc<OwnerOrbit>>;
 
 /// fwd-opt: a fast deterministic hasher for the engine's sector and owner
 /// tables (looked up several times per child of every step; the tables are
@@ -525,7 +525,7 @@ pub(crate) struct PEngine {
     /// tests need no ordered-map search.
     fates: FastMap<(PresentationId, u64), Option<u32>>,
     routed: Vec<(OwnerClassId, SignedAffineLoopMap)>,
-    routes: FastMap<(PresentationId, u64), OnceLock<Result<Prepared, PError>>>,
+    routes: FastMap<(PresentationId, u64), super::memo::Memo<Prepared>>,
     /// The verified automorphisms of each owner sector, found on the owner's
     /// first canonicalised key (M5 R0 A2).
     orbits: FastMap<OwnerClassId, OrbitCell>,
@@ -701,11 +701,11 @@ impl PEngine {
             .sectors
             .iter()
             .filter(|(_, fate)| matches!(fate, PSectorFate::Owner { .. }))
-            .map(|(&sector, _)| (sector, OnceLock::new()))
+            .map(|(&sector, _)| (sector, super::memo::Memo::new()))
             .collect();
         let orbits = owners
             .keys()
-            .map(|&class| (class, OnceLock::new()))
+            .map(|&class| (class, super::memo::Memo::new()))
             .collect();
         let route_orbits = census
             .sectors
@@ -713,9 +713,9 @@ impl PEngine {
             .filter(|(sector, fate)| {
                 matches!(fate, PSectorFate::Owner { .. }) && !owner_sectors.contains_key(*sector)
             })
-            .map(|(&sector, _)| (sector, OnceLock::new()))
+            .map(|(&sector, _)| (sector, super::memo::Memo::new()))
             .collect();
-        let presentation_orbits = shapes.iter().map(|_| OnceLock::new()).collect();
+        let presentation_orbits = shapes.iter().map(|_| super::memo::Memo::new()).collect();
         let mut fates = FastMap::default();
         let mut routed = Vec::new();
         let mut sources = Vec::new();
@@ -2118,11 +2118,14 @@ pub(crate) fn verify_route(
 ) -> Result<symmetry::VerifiedMap, PError> {
     let context = source.family.coefficient_context();
     let (loops_in, loops_out) = (usize::from(map.loops_in), usize::from(map.loops_out));
-    let malformed = |error: symmetry::Error| {
-        PError::MalformedLibrary(format!(
+    // A Symbolica resource limit (a cancelled request, an elapsed or RSS
+    // budget) stays a resource error, which the route memo does not keep.
+    let malformed = |error: symmetry::Error| match crate::reduction::resource_limit_error(&error) {
+        Some(limit) => PError::Engine(ReductionError::Resources(limit.clone())),
+        None => PError::MalformedLibrary(format!(
             "the route of sector {source_support:#x} of presentation {}: {error}",
             source.id.0
-        ))
+        )),
     };
     let matrix = |rows, columns, values: &[i64]| {
         CoefficientMatrix::try_new(
@@ -2630,8 +2633,6 @@ impl<'l> PStepper<'l> {
                 restored_route(self.library, source, target, map, support, owner.support)
                     .unwrap_or_else(|| compile_route(source, target, map, support, owner.support))
             })
-            .as_ref()
-            .map_err(Clone::clone)
     }
 
     /// eng-stage: the staged transport of `cell` (built on first use: one
@@ -3032,9 +3033,7 @@ impl<'l> PStepper<'l> {
                 crate::prof!(RouteCompile);
                 restored_route(self.library, source, target, map, support, owner.support)
                     .unwrap_or_else(|| compile_route(source, target, map, support, owner.support))
-            })
-            .as_ref()
-            .map_err(Clone::clone)?;
+            })?;
         // eng-stage: two or more numerator powers go through the stages.
         if self.staged && Self::staged_rank(powers, support) >= 2 {
             return self.staged_route_step(presentation, support, prepared, powers, tag_slots);
@@ -3584,8 +3583,6 @@ impl<'l> PStepper<'l> {
                 }
                 owner_orbit(source, shape.lines).map(Arc::new)
             })
-            .as_ref()
-            .map_err(Clone::clone)
     }
 
     fn canonical_route(
@@ -3618,52 +3615,49 @@ impl<'l> PStepper<'l> {
         let Some(cell) = engine.route_orbits.get(&(presentation, support)) else {
             return Ok(None);
         };
-        let orbit = cell
-            .get_or_init(|| {
-                crate::prof!(OrbitInit);
-                if super::library::orbit_off_nodes()
-                    .contains(self.library.presentation(presentation).family.name())
-                {
-                    return Ok(Arc::new(OwnerOrbit::default()));
-                }
-                let Ok(Sector::Routed { class, map }) =
-                    engine.sector(self.library, presentation, support)
-                else {
-                    return Ok(Arc::new(OwnerOrbit::default()));
-                };
-                let owner = engine.owner(class)?;
-                // The route must compile (and so be verified) before it is used.
-                let source = self.library.presentation(presentation);
-                let target = self.library.presentation(owner.presentation);
-                let compiled = engine
-                    .routes
-                    .get(&(presentation, support))
-                    .map(|route| {
-                        route
-                            .get_or_init(|| {
-                                restored_route(
-                                    self.library,
-                                    source,
-                                    target,
-                                    map,
-                                    support,
-                                    owner.support,
-                                )
-                                .unwrap_or_else(|| {
-                                    compile_route(source, target, map, support, owner.support)
-                                })
+        let orbit = cell.get_or_init(|| {
+            crate::prof!(OrbitInit);
+            if super::library::orbit_off_nodes()
+                .contains(self.library.presentation(presentation).family.name())
+            {
+                return Ok(Arc::new(OwnerOrbit::default()));
+            }
+            let Ok(Sector::Routed { class, map }) =
+                engine.sector(self.library, presentation, support)
+            else {
+                return Ok(Arc::new(OwnerOrbit::default()));
+            };
+            let owner = engine.owner(class)?;
+            // The route must compile (and so be verified) before it is used.
+            let source = self.library.presentation(presentation);
+            let target = self.library.presentation(owner.presentation);
+            let compiled = engine
+                .routes
+                .get(&(presentation, support))
+                .map(|route| {
+                    route
+                        .get_or_init(|| {
+                            restored_route(
+                                self.library,
+                                source,
+                                target,
+                                map,
+                                support,
+                                owner.support,
+                            )
+                            .unwrap_or_else(|| {
+                                compile_route(source, target, map, support, owner.support)
                             })
-                            .is_ok()
-                    })
-                    .unwrap_or(false);
-                if !compiled {
-                    return Ok(Arc::new(OwnerOrbit::default()));
-                }
-                let owner_orbit = self.orbit(class)?;
-                Ok(Arc::new(routed_orbit(source, support, map, owner_orbit)))
-            })
-            .as_ref()
-            .map_err(Clone::clone)?;
+                        })
+                        .is_ok()
+                })
+                .unwrap_or(false);
+            if !compiled {
+                return Ok(Arc::new(OwnerOrbit::default()));
+            }
+            let owner_orbit = self.orbit(class)?;
+            Ok(Arc::new(routed_orbit(source, support, map, owner_orbit)))
+        })?;
         Ok(Some(orbit))
     }
 
@@ -3697,8 +3691,6 @@ impl<'l> PStepper<'l> {
                 }
                 owner_orbit(source, slot.support).map(Arc::new)
             })
-            .as_ref()
-            .map_err(Clone::clone)
     }
 
     /// fwd-opt: the compiled route of sector `support` of `presentation` (as
@@ -4877,6 +4869,53 @@ impl<'l> ConcurrentStepCacheKernel for PKernel<'l, '_> {
         view: IntegralKey,
     ) -> Result<PKey, PError> {
         stepper.recorded_key(stage, view)
+    }
+}
+
+#[cfg(test)]
+mod interruption_tests {
+    use super::*;
+    use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+
+    /// A route preparation cut off by an exhausted budget (a cancelled
+    /// request, a deadline) is not kept: the next request prepares the route
+    /// again instead of refusing with the first request's error (before, the
+    /// memo kept it and the library refused every later request with
+    /// "malformed p library ... request cancelled").
+    #[test]
+    fn a_route_cut_off_by_an_interruption_is_prepared_again() {
+        let library = crate::propagator::testing::boxed_kite_library().unwrap();
+        let engine = library.started_engine().unwrap();
+        let mut sectors: Vec<_> = engine.routes.keys().copied().collect();
+        sectors.sort();
+        let (presentation, support, class, map) = sectors
+            .into_iter()
+            .find_map(|(presentation, support)| {
+                match engine.sector(&library, presentation, support) {
+                    Ok(Sector::Routed { class, map }) => Some((presentation, support, class, map)),
+                    _ => None,
+                }
+            })
+            .expect("a routed sector");
+        let owner = engine.owner(class).unwrap();
+        let source = library.presentation(presentation);
+        let target = library.presentation(owner.presentation);
+        let compile = || compile_route(source, target, map, support, owner.support);
+        let cell = &engine.routes[&(presentation, support)];
+        let exhausted = ResourceBudget::new(ResourceLimits {
+            max_process_rss_bytes: None,
+            max_elapsed: Some(std::time::Duration::ZERO),
+        });
+        let cut = exhausted.run(|| {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            cell.get_or_init(compile).map(|_| ())
+        });
+        let error = cut.expect_err("the exhausted budget cuts the route off");
+        assert!(error.is_interruption(), "{error}");
+        assert!(!error.to_string().contains("malformed"), "{error}");
+        assert!(cell.get().is_none(), "the interruption must not be kept");
+        assert!(cell.get_or_init(compile).is_ok());
+        assert!(cell.get().is_some_and(Result::is_ok));
     }
 }
 

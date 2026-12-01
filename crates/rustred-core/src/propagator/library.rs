@@ -103,14 +103,14 @@ pub struct POwnerSpec {
 #[derive(Debug)]
 pub struct POwner {
     pub spec: POwnerSpec,
-    program: OnceLock<Result<OwnerProgram, PError>>,
+    program: super::memo::Memo<OwnerProgram>,
 }
 
 impl POwner {
     fn new(spec: POwnerSpec) -> Self {
         Self {
             spec,
-            program: OnceLock::new(),
+            program: super::memo::Memo::new(),
         }
     }
 
@@ -118,7 +118,7 @@ impl POwner {
     fn seeded(spec: POwnerSpec, program: OwnerProgram) -> Self {
         Self {
             spec,
-            program: OnceLock::from(Ok(program)),
+            program: super::memo::Memo::from(Ok(program)),
         }
     }
 
@@ -129,28 +129,25 @@ impl POwner {
 
     /// The owner's program: the seeded one, or built once through [`lane_program`].
     pub fn program(&self, library: &PLibrary) -> Result<&OwnerProgram, PError> {
-        self.program
-            .get_or_init(|| {
-                // b7-schemeload: RUSTRED_P_PROGRAM_TIMING=1 prints every
-                // program build (lane, owner, seconds) on stderr.
-                static TIMING: OnceLock<bool> = OnceLock::new();
-                if !*TIMING.get_or_init(|| {
-                    std::env::var("RUSTRED_P_PROGRAM_TIMING").is_ok_and(|v| v == "1")
-                }) {
-                    return lane_program(library, &self.spec);
-                }
-                let started = std::time::Instant::now();
-                let program = lane_program(library, &self.spec);
-                eprintln!(
-                    "p program {:?} owner {:016x}: {:.3} s",
-                    self.spec.lane,
-                    self.spec.class.0,
-                    started.elapsed().as_secs_f64()
-                );
-                program
-            })
-            .as_ref()
-            .map_err(Clone::clone)
+        self.program.get_or_init(|| {
+            // b7-schemeload: RUSTRED_P_PROGRAM_TIMING=1 prints every
+            // program build (lane, owner, seconds) on stderr.
+            static TIMING: OnceLock<bool> = OnceLock::new();
+            if !*TIMING
+                .get_or_init(|| std::env::var("RUSTRED_P_PROGRAM_TIMING").is_ok_and(|v| v == "1"))
+            {
+                return lane_program(library, &self.spec);
+            }
+            let started = std::time::Instant::now();
+            let program = lane_program(library, &self.spec);
+            eprintln!(
+                "p program {:?} owner {:016x}: {:.3} s",
+                self.spec.lane,
+                self.spec.class.0,
+                started.elapsed().as_secs_f64()
+            );
+            program
+        })
     }
 }
 
@@ -447,7 +444,7 @@ pub struct PLibrary {
     /// The content digest of the package it was loaded from (the loader's
     /// record of `p-content.json`), see [`Self::content_digest`].
     content: OnceLock<PContentDigest>,
-    engine: OnceLock<Result<PEngine, PError>>,
+    engine: super::memo::Memo<PEngine>,
     /// Orbit canonicalisation of Apply keys (M5 R0 A2); off by default
     /// (M5 batch 2: opt-in until the coordinator switches it on).
     orbit_canonicalization: AtomicBool,
@@ -1236,11 +1233,8 @@ impl PLibrary {
         engine.needed_arities(self, presentation, support)
     }
 
-    fn started_engine(&self) -> Result<&PEngine, PError> {
-        self.engine
-            .get_or_init(|| PEngine::new(self))
-            .as_ref()
-            .map_err(Clone::clone)
+    pub(crate) fn started_engine(&self) -> Result<&PEngine, PError> {
+        self.engine.get_or_init(|| PEngine::new(self))
     }
 
     /// Reduce one weighted sum of inputs of one loop count onto the terminals
@@ -1329,11 +1323,7 @@ impl PLibrary {
                 binding.unresolved_policy,
             )?;
         }
-        let engine = self
-            .engine
-            .get_or_init(|| PEngine::new(self))
-            .as_ref()
-            .map_err(Clone::clone)?;
+        let engine = self.engine.get_or_init(|| PEngine::new(self))?;
         if !retain {
             self.check_boxed_inputs(engine, &inputs)
                 .map_err(with_request)?;
@@ -1730,11 +1720,7 @@ impl PLibrary {
         let loops = self.request_loops(&union)?;
         let context = Arc::new(self.request_context(&union));
         let with_request = |error: PError| error.with_request(&context);
-        let engine = self
-            .engine
-            .get_or_init(|| PEngine::new(self))
-            .as_ref()
-            .map_err(Clone::clone)?;
+        let engine = self.engine.get_or_init(|| PEngine::new(self))?;
         if !retain {
             self.check_boxed_inputs(engine, &union)
                 .map_err(with_request)?;
@@ -2330,7 +2316,7 @@ impl PLibraryBuilder {
             retained: Default::default(),
             source: OnceLock::new(),
             content: OnceLock::new(),
-            engine: OnceLock::new(),
+            engine: super::memo::Memo::new(),
             orbit_canonicalization: AtomicBool::new(orbit_default),
             route_canonicalization: AtomicBool::new(route_canonicalization_default()),
             orbit_prefer_high: AtomicBool::new(true),

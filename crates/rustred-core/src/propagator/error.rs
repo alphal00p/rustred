@@ -382,6 +382,16 @@ impl std::error::Error for PError {
     }
 }
 
+impl PError {
+    /// Whether a Symbolica resource limit (an elapsed or RSS budget, a
+    /// cancelled request) raised this error, anywhere in its causes: a
+    /// property of the request that ran into it, not of the library, so a
+    /// preparation that failed with it is not kept ([`super::memo::Memo`]).
+    pub fn is_interruption(&self) -> bool {
+        crate::reduction::resource_limit_error(self).is_some()
+    }
+}
+
 impl From<ReductionError> for PError {
     fn from(error: ReductionError) -> Self {
         Self::Engine(error)

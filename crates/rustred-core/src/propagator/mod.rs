@@ -13,6 +13,7 @@ pub mod error;
 pub mod families;
 pub mod lane;
 pub mod library;
+pub(crate) mod memo;
 pub(crate) mod orbit;
 pub mod path_census;
 pub mod payload_cache;
