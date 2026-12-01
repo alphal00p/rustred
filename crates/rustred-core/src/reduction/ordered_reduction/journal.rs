@@ -1454,10 +1454,13 @@ fn forward<K: ConcurrentOrderedKernel>(
                 clocks.windows += 1;
                 clocks.window_keys += prepared.keys.len() as u64;
                 clocks.pops += prepared.pops.len() as u64;
-                // The window's steps and outcomes are freed on the workers.
-                workers.install(move || {
-                    rayon::join(|| drop(prepared), || drop(results));
-                });
+                // The window's steps and outcomes are freed on a thread of
+                // their own while the next window runs (the phase's scope
+                // joins it).
+                std::thread::Builder::new()
+                    .name("rustred-journal-free".into())
+                    .spawn_scoped(outer, move || drop((prepared, results)))
+                    .expect("a journal free thread");
                 previous = (this_window, new_slots);
                 window = next_window;
                 (current, pending) = next;
