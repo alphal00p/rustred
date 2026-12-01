@@ -16,6 +16,7 @@ use super::cache::{SweepCache, SweepCacheOptions, SweepCacheStatistics};
 use super::certificate::CertificateOptions;
 use super::groups::{DotGroup, add_results, dot_groups, split};
 use super::point::SweepPoint;
+use super::structure::REFUSED;
 use super::sweep::{
     Demand, FIELD_DEGREES, NullRows, SweepOptions, SweepResult, Terminals, sectors, sweep_points,
 };
@@ -33,6 +34,14 @@ pub struct RelationOptions {
     /// Sweeps with different dotted lines, in place of [`NullRows::dots`]: one
     /// sweep for each list of lines and largest powers.
     pub groups: Vec<Vec<(usize, usize)>>,
+    /// Sets of terminals that are reduced again in a sweep of their own, one per
+    /// set, in boxes with all dotted lines of the set and the rules of the main
+    /// sweep. A terminal with a dot on one more line opens the box of the others;
+    /// the relations that a box of at most four dotted lines does not have come
+    /// from several sets.
+    pub raised: Vec<Vec<Vec<i16>>>,
+    /// Null rows ([`NullRows::of_demands`]) in the sweep of every raised set.
+    pub raised_nulls: usize,
     pub rules: BoxRules,
     pub certificate: Option<CertificateOptions>,
 }
@@ -47,6 +56,8 @@ impl Default for RelationOptions {
             },
             again: Vec::new(),
             groups: Vec::new(),
+            raised: Vec::new(),
+            raised_nulls: 0,
             rules: BoxRules::measured(),
             certificate: None,
         }
@@ -84,17 +95,84 @@ pub(super) struct GroupRelations {
     /// those of the null rows.
     pub(super) again: Vec<Vec<i16>>,
     pub(super) relations: Vec<Terminals>,
-    sweep: SweepResult,
+    pub(super) sweep: SweepResult,
 }
 
 impl GroupRelations {
-    /// Null rows that brought no new relation. Random rows span all relations as
-    /// soon as there are some of them.
+    /// Null rows that brought no new relation (no limit without null rows). Random
+    /// rows span all relations as soon as there are some of them.
     pub(super) fn surplus(&self, prime: u64) -> usize {
+        if self.relations.len() == self.again.len() {
+            return usize::MAX;
+        }
         independent(prime, &self.relations)[self.again.len()..]
             .iter()
             .filter(|&&new| !new)
             .count()
+    }
+}
+
+/// The relations of terminals that are reduced again, and of the null rows of
+/// the options, at every point.
+fn add_relations(
+    family: &IntegralFamily,
+    points: &[SweepPoint],
+    all: &mut [Result<Vec<GroupRelations>, SolverError>],
+    again: Vec<Vec<i16>>,
+    options: &SweepOptions,
+) -> Result<(), SolverError> {
+    let demands: Vec<Demand> = again
+        .iter()
+        .map(|terminal| vec![(terminal.clone(), 1)])
+        .collect();
+    let results = sweep_points(family, points, &vec![demands; points.len()], options)?;
+    for ((all, result), point) in all.iter_mut().zip(results).zip(points) {
+        let Ok(list) = all else {
+            continue;
+        };
+        match result {
+            Err(error) => *all = Err(error),
+            Ok(sweep) => {
+                let mut found = sweep.terminals.clone();
+                for (sum, terminal) in found.iter_mut().zip(&again) {
+                    // terminal - its reduction = 0
+                    let entry = sum.entry(terminal.clone()).or_insert(0);
+                    *entry = match *entry {
+                        0 => point.prime() - 1,
+                        value => value - 1,
+                    };
+                    sum.retain(|_, value| *value != 0);
+                }
+                list.push(GroupRelations {
+                    again: again.clone(),
+                    relations: found,
+                    sweep,
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The options of a relation sweep without null rows.
+fn relation_sweep(options: &SweepOptions, relations: &RelationOptions) -> SweepOptions {
+    SweepOptions {
+        top: options.top.clone(),
+        min_lines: options.min_lines,
+        rules: relations.rules.clone(),
+        box_dots: Vec::new(),
+        cut: options.cut.clone(),
+        workers: options.workers,
+        cache: options.cache.clone(),
+        class: "relations-".into(),
+        base_class: None,
+        learn: options.learn,
+        checkpoints: None,
+        certificate: relations.certificate,
+        replay_relations: options.replay_relations,
+        seed: options.seed,
+        nulls: NullRows::default(),
+        fault: None,
     }
 }
 
@@ -116,6 +194,7 @@ pub(super) fn group_relations(
     };
     let mut all: Vec<Result<Vec<GroupRelations>, SolverError>> =
         points.iter().map(|_| Ok(Vec::new())).collect();
+    let base = relation_sweep(options, relations);
     for (index, group) in groups.iter().enumerate() {
         // A terminal belongs to the first group that holds its dotted lines; a
         // single group takes all terminals.
@@ -128,60 +207,50 @@ pub(super) fn group_relations(
             })
             .cloned()
             .collect();
-        let demands: Vec<Demand> = again
-            .iter()
-            .map(|terminal| vec![(terminal.clone(), 1)])
-            .collect();
-        let results = sweep_points(
-            family,
-            points,
-            &vec![demands; points.len()],
-            &SweepOptions {
-                top: options.top.clone(),
-                min_lines: options.min_lines,
-                rules: relations.rules.clone(),
-                cut: options.cut.clone(),
-                workers: options.workers,
-                cache: options.cache.clone(),
-                class: "relations-".into(),
-                learn: options.learn,
-                checkpoints: None,
-                certificate: relations.certificate,
-                replay_relations: options.replay_relations,
-                seed: options.seed,
-                nulls: NullRows {
-                    everywhere: true,
-                    dots: group.dots.clone(),
-                    ..relations.nulls.clone()
-                },
-                fault: None,
+        let sweep = SweepOptions {
+            nulls: NullRows {
+                everywhere: true,
+                dots: group.dots.clone(),
+                ..relations.nulls.clone()
             },
-        )?;
-        for ((all, result), point) in all.iter_mut().zip(results).zip(points) {
-            let Ok(list) = all else {
-                continue;
-            };
-            match result {
-                Err(error) => *all = Err(error),
-                Ok(sweep) => {
-                    let mut found = sweep.terminals.clone();
-                    for (sum, terminal) in found.iter_mut().zip(&again) {
-                        // terminal - its reduction = 0
-                        let entry = sum.entry(terminal.clone()).or_insert(0);
-                        *entry = match *entry {
-                            0 => point.prime() - 1,
-                            value => value - 1,
-                        };
-                        sum.retain(|_, value| *value != 0);
-                    }
-                    list.push(GroupRelations {
-                        again: again.clone(),
-                        relations: found,
-                        sweep,
-                    });
-                }
-            }
-        }
+            ..base.clone()
+        };
+        add_relations(family, points, &mut all, again, &sweep)?;
+    }
+    Ok(all)
+}
+
+/// The same sweep with null rows ([`NullRows::of_demands`]). Its sectors can get
+/// higher degrees: their structures are kept apart.
+pub(super) fn with_nulls(options: SweepOptions, count: usize) -> SweepOptions {
+    if count == 0 {
+        return options;
+    }
+    SweepOptions {
+        class: format!("{}nulls-", options.class),
+        base_class: Some(options.class.clone()),
+        nulls: NullRows::of_demands(count),
+        ..options
+    }
+}
+
+/// The sweeps of the raised sets, per point.
+pub(super) fn raised_relations(
+    family: &IntegralFamily,
+    points: &[SweepPoint],
+    options: &SweepOptions,
+    relations: &RelationOptions,
+) -> Result<Vec<Result<Vec<GroupRelations>, SolverError>>, SolverError> {
+    let mut all: Vec<Result<Vec<GroupRelations>, SolverError>> =
+        points.iter().map(|_| Ok(Vec::new())).collect();
+    let sweep = SweepOptions {
+        rules: options.rules.clone(),
+        class: "raised-".into(),
+        ..relation_sweep(options, relations)
+    };
+    let sweep = with_nulls(sweep, relations.raised_nulls);
+    for set in &relations.raised {
+        add_relations(family, points, &mut all, set.clone(), &sweep)?;
     }
     Ok(all)
 }
@@ -193,10 +262,12 @@ fn relations_at(
     options: &SweepOptions,
     relations: &RelationOptions,
 ) -> Result<Vec<Result<Found, SolverError>>, SolverError> {
+    let raised = raised_relations(family, points, options, relations)?;
     Ok(group_relations(family, points, options, relations)?
         .into_iter()
-        .map(|groups| {
-            let mut groups = groups?.into_iter();
+        .zip(raised)
+        .map(|(groups, raised)| {
+            let mut groups = groups?.into_iter().chain(raised?);
             let first = groups
                 .next()
                 .ok_or_else(|| SolverError::Certification("internal: no group".into()))?;
@@ -218,6 +289,7 @@ pub(super) fn sweep_in_groups(
     demands: &[Vec<Demand>],
     options: &SweepOptions,
 ) -> Result<Vec<Result<SweepResult, SolverError>>, SolverError> {
+    // (Null rows of the groups are added like the sums: a sum of relations.)
     let groups = dot_groups(
         demands
             .iter()
@@ -276,6 +348,47 @@ pub fn value(
     )?)
 }
 
+/// What a value is made of, before it is written on a basis.
+pub(super) struct Pieces {
+    /// The sweep of the demands; its terminals are those of the sums only.
+    pub(super) sweep: SweepResult,
+    pub(super) relations: SweepResult,
+    /// Sums of terminals that are zero: of the relation sweeps, then of the null
+    /// rows of the sweep of the demands.
+    pub(super) found: Vec<Terminals>,
+}
+
+pub(super) fn pieces(
+    family: &IntegralFamily,
+    points: &[SweepPoint],
+    demands: &[Vec<Demand>],
+    options: &SweepOptions,
+    relation_options: &RelationOptions,
+) -> Result<Vec<Result<Pieces, SolverError>>, SolverError> {
+    if options.nulls.count > 0 && options.nulls.everywhere {
+        return Err(SolverError::InvalidInput(
+            "null rows everywhere belong into the relation sweep".into(),
+        ));
+    }
+    let results = sweep_in_groups(family, points, demands, options)?;
+    let found = relations_at(family, points, options, relation_options)?;
+    Ok(results
+        .into_iter()
+        .zip(found)
+        .zip(demands)
+        .map(|((result, found), demands)| {
+            let mut sweep = result?;
+            let (mut found, relations) = found?;
+            found.extend(sweep.terminals.split_off(demands.len()));
+            Ok(Pieces {
+                sweep,
+                relations,
+                found,
+            })
+        })
+        .collect())
+}
+
 /// [`value`] at several points of one prime side by side ([`sweep_points`]).
 pub fn value_points(
     family: &IntegralFamily,
@@ -285,25 +398,16 @@ pub fn value_points(
     options: &SweepOptions,
     relation_options: &RelationOptions,
 ) -> Result<Vec<Result<SweepValue, SolverError>>, SolverError> {
-    if options.nulls.count > 0 {
-        return Err(SolverError::InvalidInput(
-            "a value finds its relations in a sweep of their own".into(),
-        ));
-    }
-    let results = sweep_in_groups(family, points, demands, options)?;
-    let found = relations_at(family, points, options, relation_options)?;
-    Ok(results
+    Ok(pieces(family, points, demands, options, relation_options)?
         .into_iter()
-        .zip(found)
         .zip(points)
-        .map(|((result, found), point)| {
-            let result = result?;
-            let (found, relations) = found?;
-            let expressed = basis.express(point.prime(), &result.terminals, &found)?;
+        .map(|(pieces, point)| {
+            let pieces = pieces?;
+            let expressed = basis.express(point.prime(), &pieces.sweep.terminals, &pieces.found)?;
             Ok(SweepValue {
                 expressed,
-                sweep: result,
-                relations,
+                sweep: pieces.sweep,
+                relations: pieces.relations,
             })
         })
         .collect())
@@ -546,9 +650,7 @@ impl PrimeBlackBox for SweepFunctionAtPrime {
                     }
                     Ok(value.expressed.coefficients.concat())
                 }
-                Some(Err(SolverError::Certification(message)))
-                    if message.starts_with("replay refused") =>
-                {
+                Some(Err(SolverError::Certification(message))) if message.starts_with(REFUSED) => {
                     Err(ProbeFailure("replay refused"))
                 }
                 Some(Err(error)) => {

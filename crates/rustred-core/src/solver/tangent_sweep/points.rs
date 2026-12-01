@@ -50,6 +50,15 @@ struct Header {
     outputs: usize,
 }
 
+impl Header {
+    /// Whether the points are of this plan, in a known version.
+    fn holds(&self, plan: &str, outputs: usize) -> bool {
+        [SCHEMA, UNMARKED_SCHEMA].contains(&self.schema.as_str())
+            && self.plan == plan
+            && self.outputs == outputs
+    }
+}
+
 fn invalid(path: &Path, message: impl std::fmt::Display) -> SolverError {
     SolverError::InvalidInput(format!("{}: {message}", path.display()))
 }
@@ -78,10 +87,7 @@ pub(super) fn read_points(
     };
     let header: Header =
         serde_json::from_str(first).map_err(|error| invalid(path, format!("header: {error}")))?;
-    if ![SCHEMA, UNMARKED_SCHEMA].contains(&header.schema.as_str())
-        || header.plan != plan
-        || header.outputs != outputs
-    {
+    if !header.holds(plan, outputs) {
         return Err(invalid(path, "the points are of another plan"));
     }
     for (number, line) in lines {
@@ -228,6 +234,12 @@ impl PointStore {
             plan: self.plan.clone(),
             outputs: self.outputs,
         };
+        if first > 0 {
+            let known: Option<Header> = serde_json::from_slice(&old[..first]).ok();
+            if known.is_none_or(|known| !known.holds(&self.plan, self.outputs)) {
+                return Err(std::io::Error::other("the file has points of another plan"));
+            }
+        }
         let header = serde_json::to_string(&header).map_err(std::io::Error::other)? + "\n";
         let current = old[..first] == *header.as_bytes();
         if !current {
@@ -391,6 +403,18 @@ mod tests {
         assert!(text.starts_with(&format!("{{\"schema\":\"{SCHEMA}\"")));
         let read = read_points(&path, "plan", 2).unwrap();
         assert!(!read[&101][&5].certified && read[&101][&9].certified);
+        // Nothing is appended to the file of another plan, or to any other file.
+        for other in [
+            text.replace("\"plan\":\"plan\"", "\"plan\":\"other\""),
+            text.replace("\"outputs\":2", "\"outputs\":3"),
+            text.replace(SCHEMA, "rustred.tangent-sweep-points.v9"),
+            "some text\n".to_owned(),
+        ] {
+            assert_ne!(other, text);
+            std::fs::write(&path, &other).unwrap();
+            assert!(store.record(101, &[(11, Some(vec![1, 2]))]).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+        }
         std::fs::remove_file(&path).unwrap();
     }
 }

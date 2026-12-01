@@ -426,7 +426,14 @@ Modes (`--mode`):
   `points --prime-index I --first N --count M --points-file FILE` per job (a range
   of points of one prime, appended to the file; an interrupted range goes on), and
   `finish --points FILE ...` (merge and reconstruct). `finish` says which points
-  it needs next: first those of prime 0, then those of the next primes;
+  it needs next: first those of prime 0, then those of the next prime, one prime
+  at a time. `points` and `finish` use the plan of the work directory as it is: a
+  plan of version 1 made before all relations among the terminals were found
+  (fewer than 32 null rows per sector; its terminals can be dependent) is refused
+  there with "plan again", and `plan` or `exact` makes another one in its place.
+  Plans of version 2 are written; those of version 1 are read. Structures of
+  format 1 and 2 are read; format 2 is written (see
+  [tangent_sweep.md](tangent_sweep.md));
 - `estimate`: the rough cost, without any sweep. It was fitted to requests of three
   to five loops between 12 and 2,300 processor seconds, which it meets within a
   factor of 2.5 in both directions on the host of the measurement.
@@ -453,7 +460,8 @@ are relative to the spec's directory):
 | `demand` | required | the demand file |
 | `top` | required | lines of the top sector (slots) |
 | `cut` | `[]` | cut lines: integrals without one of them are dropped; needs `certificate_points` 0 |
-| `terminals` | `"automatic"` | an independent set chosen by the driver, or a list of powers |
+| `terminals` | `"automatic"` | an independent set chosen by the driver, a list of powers, or `{"avoiding": [powers, ..]}`: an independent set without these |
+| `raised` | `[]` | sets of terminals (lists of powers); each set is reduced again in a sweep of its own, in boxes with all dotted lines of the set, for more relations among the terminals (the plan adds the terminals of the other sets that the boxes of a set hold) |
 | `box_rules`, `relation_rules` | measured | overrides of the margins by number of lines: `{"rank_margin": {"13": 2}, "dot_margin": {"13": 1}}`; the second is for the sweep that finds the relations among the terminals |
 | `work` | required | directory of the plan, structures, fields and points |
 | `workers` | required | threads; 0 for all, 1 spawns none |
@@ -480,6 +488,42 @@ Report (schema `rustred.tangent-sweep-report.v1`, `label =
 the digest of the demand, the digest of the plan, `terminals`, `sums` with
 `[numerator, denominator]` per terminal, `missing`, `statistics`. The report of a
 finished reduction is also written to `result.json` next to the spec.
+
+`tangent-sweep-data` writes and checks a directory of stored sweep data
+(`rustred::propagator::sweep_data`, [tangent_sweep.md](tangent_sweep.md)):
+
+```bash
+rustred tangent-sweep-data seal --input basis.json --output DATA/<family>/basis.json
+rustred tangent-sweep-data masters --library LIBRARY --basis DATA/<family>/basis.json \
+        --output DATA/<family>/masters.json [--rows DIRECTORY] [--workers N] \
+        [--memory-gb N] [--trust-identity yes]
+rustred tangent-sweep-data add-result --data DATA --result package/result.json
+rustred tangent-sweep-data index --data DATA --library LIBRARY      # or --identity TEXT
+rustred tangent-sweep-data verify --data DATA [--library LIBRARY]
+rustred tangent-sweep-data digest --library LIBRARY --presentation FAMILY --demand demand.json
+```
+
+`seal` reads a basis or rows file, writes every coefficient in lowest terms and
+sets its digest; `masters` takes the terminals of a basis through the library's
+tables by the terminal step of the sweep (`PLibrary::sweep_terminals`, every
+terminal on its own, `--workers` at a time; with `--rows` the rows are kept in
+that directory as they are known, so a stopped run goes on and the rows a sweep
+kept in the same directory are not computed again; the file of the rows names
+the library and presentation; `--memory-gb` is the memory the terminals that run
+side by side may expect to need together, four fifths of what the host leaves by
+default; a package without a content digest, `p-content.json`, has only its
+identity to tell its tables from others, and `--rows` is refused for it unless
+`--trust-identity yes` says that its identity changes with its tables); `add-result` files a finished result
+under `<family>/results/<first 16 digits of its digest>.json` when its terminals
+are those of a basis, or else, written exactly through the relations of the
+basis with the fewest terminals that has or drops every terminal of the result
+(its statistics then name that basis, `expressed_onto`); `index` writes `INDEX.json`; `verify` opens the data and
+checks every file (with `--library`, the rows and families against it);
+`digest` prints the digest that the library gives the sums of a demand as keys
+of a presentation (`PLibrary::sweep_digest`, under which a stored result is
+found). Exit
+codes: 0 done; 4 invalid input; 8 engine failure; 2 usage; 3 and 7 input and
+output I/O.
 
 ## Inspect saved candidate programs
 

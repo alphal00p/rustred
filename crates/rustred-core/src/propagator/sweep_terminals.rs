@@ -1,17 +1,15 @@
 //! From the terminals of a sweep to the masters of a library.
 //!
-//! Every terminal is a request of its own: the memory is that of as many requests
-//! as there are threads, whatever the number of terminals. With a directory, the
-//! result of every terminal is kept there as soon as it is known, and is not
-//! computed again: not after an interruption, and not for another sweep of the
-//! same presentation.
+//! Every terminal is a request of its own. Requests run side by side as far as the
+//! memory that they are expected to need fits. With a directory, the result of every
+//! terminal is kept there as soon as it is known, and is not computed again: not
+//! after an interruption, and not for another sweep of the same presentation.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex};
 
 use serde::{Deserialize, Serialize};
 
@@ -33,6 +31,162 @@ use super::tag::GammaTag;
 use super::{PTerminalId, PresentationId};
 
 const SCHEMA: &str = "rustred.tangent-sweep-masters.v1";
+
+/// How to run [`PLibrary::sweep_terminals_with`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PTerminalOptions<'a> {
+    /// Keys in work at a time (0: as many as the caller's rayon pool has threads;
+    /// 1: on the calling thread).
+    pub workers: usize,
+    /// Directory of the finished results.
+    pub directory: Option<&'a Path>,
+    /// Memory for the requests that run side by side, in gigabytes; `None` for four
+    /// fifths of what the machine and the limits of the process leave. A request
+    /// that is expected to need more runs alone.
+    pub memory_gb: Option<f64>,
+    /// Keep the results of a package without a content digest in the directory.
+    /// They are then told from those of other tables by the identity of the library
+    /// alone: the caller answers for an identity that changes with the tables.
+    pub trust_identity: bool,
+}
+
+/// The memory that the tables are expected to need for a key, in gigabytes, beyond
+/// the library itself: measured on the terminals of a five-loop top without a
+/// triangle (one dot at 12 lines 20, at 13 lines more than 60; a numerator or two
+/// dots at 14 lines more than 80).
+fn expected_gb(loops: u8, powers: &[i64]) -> f64 {
+    let lines = powers.iter().filter(|&&power| power > 0).count();
+    let dots: i64 = powers.iter().map(|&power| (power - 1).max(0)).sum();
+    let rank: i64 = powers.iter().map(|&power| (-power).max(0)).sum();
+    if loops < 5 {
+        return 2.0;
+    }
+    let missing = (3 * usize::from(loops) - 1).saturating_sub(lines);
+    match (missing, dots + 2 * rank) {
+        (0, 2..) => 150.0,
+        (1, 1..) => 100.0,
+        (2, 1..) => 20.0,
+        (0 | 1, _) => 10.0,
+        _ => 5.0,
+    }
+}
+
+/// Four fifths of the memory that the machine, and the control groups of the
+/// process, leave, in gigabytes.
+fn free_gb() -> Option<f64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text
+        .lines()
+        .find(|line| line.starts_with("MemAvailable:"))?;
+    let kilobytes: f64 = line.split_whitespace().nth(1)?.parse().ok()?;
+    let mut free = kilobytes * 1024.0;
+    let own = std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+    let own = own.lines().find_map(|line| line.strip_prefix("0::"));
+    let mut group = own.map(|own| PathBuf::from(format!("/sys/fs/cgroup{own}")));
+    while let Some(path) = group {
+        let number = |name: &str| -> Option<f64> {
+            let text = std::fs::read_to_string(path.join(name)).ok()?;
+            text.trim().parse().ok()
+        };
+        if let (Some(most), Some(used)) = (number("memory.max"), number("memory.current")) {
+            free = free.min(most - used);
+        }
+        group = path
+            .parent()
+            .filter(|parent| parent.starts_with("/sys/fs/cgroup"))
+            .map(Path::to_path_buf);
+    }
+    Some(0.8 * free.max(0.0) / 1e9)
+}
+
+/// The tasks that are left and those that run.
+struct Queue {
+    pending: Vec<usize>,
+    running: usize,
+    gigabytes: f64,
+    stop: bool,
+}
+
+/// A task that runs; a task that panics stops the others like one that fails.
+struct Running<'a> {
+    queue: &'a Mutex<Queue>,
+    changed: &'a Condvar,
+    gigabytes: f64,
+    good: bool,
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let mut state = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.running -= 1;
+        state.gigabytes -= self.gigabytes;
+        state.stop |= !self.good;
+        drop(state);
+        self.changed.notify_all();
+    }
+}
+
+/// Run the tasks `0 .. count` on some threads (the calling one when it is one). A
+/// task starts when the sum of the expected memory of those that run stays within
+/// the limit, or when none runs; the first in the order that fits is the next.
+/// After a task that returns `false` no other starts.
+fn side_by_side(
+    count: usize,
+    workers: usize,
+    limit: f64,
+    expected: impl Fn(usize) -> f64 + Sync,
+    task: impl Fn(usize) -> bool + Sync,
+) {
+    let queue = Mutex::new(Queue {
+        pending: (0..count).collect(),
+        running: 0,
+        gigabytes: 0.0,
+        stop: false,
+    });
+    let changed = Condvar::new();
+    let next = || -> Option<usize> {
+        let mut state = queue.lock().expect("queue");
+        loop {
+            if state.stop || state.pending.is_empty() {
+                return None;
+            }
+            let fits = state.pending.iter().position(|&index| {
+                state.running == 0 || state.gigabytes + expected(index) <= limit
+            });
+            if let Some(position) = fits {
+                let index = state.pending.remove(position);
+                state.running += 1;
+                state.gigabytes += expected(index);
+                return Some(index);
+            }
+            state = changed.wait(state).expect("queue");
+        }
+    };
+    let work = || {
+        while let Some(index) = next() {
+            let mut running = Running {
+                queue: &queue,
+                changed: &changed,
+                gigabytes: expected(index),
+                good: false,
+            };
+            running.good = task(index);
+        }
+        changed.notify_all();
+    };
+    if workers <= 1 {
+        work();
+        return;
+    }
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(work);
+        }
+    });
+}
 
 /// What the rows of a file are of; another library has another file.
 #[derive(Serialize)]
@@ -274,7 +428,8 @@ impl PLibrary {
     /// `onto_masters`; terminals in the sectors of a node that is not closed stay
     /// residual. `workers` keys are in work at a time (0: as many as the caller's
     /// rayon pool has threads; 1: on the calling thread), those with the most
-    /// lines first. With a directory, every result is kept there when it is known.
+    /// lines first. With a directory, every result is kept there when it is known
+    /// (see [`PTerminalOptions`] for packages without a content digest).
     pub fn sweep_terminals(
         &self,
         presentation: PresentationId,
@@ -282,23 +437,36 @@ impl PLibrary {
         workers: usize,
         directory: Option<&Path>,
     ) -> Result<Vec<PReduction>, PError> {
+        let options = PTerminalOptions {
+            workers,
+            directory,
+            ..PTerminalOptions::default()
+        };
+        self.sweep_terminals_with(presentation, keys, &options)
+    }
+
+    /// [`Self::sweep_terminals`] with a limit of the memory, and for packages
+    /// without a content digest.
+    pub fn sweep_terminals_with(
+        &self,
+        presentation: PresentationId,
+        keys: &[IntegralKey],
+        options: &PTerminalOptions<'_>,
+    ) -> Result<Vec<PReduction>, PError> {
         let context = Context(self.sweep_presentation(presentation)?);
-        let support = keys
-            .iter()
-            .flat_map(|key| key.powers().iter().enumerate())
-            .filter(|(_, power)| **power > 0)
-            .fold(0u64, |mask, (slot, _)| mask | 1 << slot);
-        self.sweep_owners(
-            presentation,
-            Some(support),
-            crate::compiled_runtime_arities(),
-        )?;
+        self.sweep_supports_keys(presentation, keys)?;
         let names = Names {
             library: self,
             known: Mutex::default(),
         };
-        let (store, known) = match directory {
+        let (store, known) = match options.directory {
             None => (None, HashMap::new()),
+            Some(directory) if self.content_digest().is_none() && !options.trust_identity => {
+                return Err(context.files(
+                    directory,
+                    "the package has no content digest, so rows in a directory cannot be told from those of other tables (PTerminalOptions::trust_identity)",
+                ));
+            }
             Some(directory) => {
                 let (store, known) = Store::open(&names, presentation, directory)
                     .map_err(|error| context.files(directory, error))?;
@@ -320,20 +488,24 @@ impl PLibrary {
             (std::cmp::Reverse((lines, size)), powers.to_vec())
         });
         missing.dedup();
-        let workers = match workers {
+        let workers = match options.workers {
             0 => rayon::current_num_threads(),
             workers => workers,
         }
         .clamp(1, missing.len().max(1));
-        let next = AtomicUsize::new(0);
-        let stop = AtomicBool::new(false);
+        let limit = match options.memory_gb {
+            Some(limit) => limit,
+            None => free_gb().unwrap_or(f64::INFINITY),
+        };
+        let loops = self.presentation(presentation).loops;
         let results: Mutex<Vec<(usize, Result<PReduction, PError>)>> = Mutex::default();
-        let work = || {
-            while !stop.load(Ordering::Relaxed) {
-                let index = next.fetch_add(1, Ordering::Relaxed);
-                let Some(key) = missing.get(index) else {
-                    break;
-                };
+        side_by_side(
+            missing.len(),
+            workers,
+            limit,
+            |index| expected_gb(loops, missing[index].powers()),
+            |index| {
+                let key = missing[index];
                 let mut result = self.sweep_terminal(presentation, key);
                 if let (Ok(reduction), Some(store)) = (&result, &store)
                     && let Some(row) = Row::of(&names, key.powers(), reduction)
@@ -341,21 +513,11 @@ impl PLibrary {
                 {
                     result = Err(context.files(&store.path, error));
                 }
-                if result.is_err() {
-                    stop.store(true, Ordering::Relaxed);
-                }
+                let good = result.is_ok();
                 results.lock().expect("results").push((index, result));
-            }
-        };
-        if workers == 1 {
-            work();
-        } else {
-            std::thread::scope(|scope| {
-                for _ in 0..workers {
-                    scope.spawn(work);
-                }
-            });
-        }
+                good
+            },
+        );
         let mut results = results.into_inner().expect("results");
         results.sort_by_key(|(index, _)| *index);
         for (index, result) in results {
@@ -396,5 +558,101 @@ impl PLibrary {
             limits: ReductionLimits::default(),
             inspector: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heavy_keys_are_expected_to_need_more() {
+        let five = |dots: &[(usize, i64)]| {
+            let mut powers = vec![1i64; 14];
+            powers.extend([0; 6]);
+            for &(slot, power) in dots {
+                powers[slot] = power;
+            }
+            expected_gb(5, &powers)
+        };
+        assert!(five(&[]) == five(&[(3, 2)]));
+        assert!(five(&[(16, -1)]) > five(&[(3, 2)]));
+        assert!(five(&[(3, 2), (4, 2)]) == five(&[(16, -1)]));
+        assert!(five(&[(0, 0), (3, 2)]) > five(&[(0, 0), (1, 0), (3, 2)]));
+        assert!(five(&[(0, 0), (1, 0), (3, 2)]) > five(&[(0, 0), (1, 0), (2, 0), (3, 2)]));
+        assert!(expected_gb(3, &[2, 2, 1, 1, 1, 1, 1, 1, -3]) <= 2.0);
+        assert!(free_gb().is_some_and(|free| free > 0.0));
+    }
+
+    /// The tasks that run together, as `(number, gigabytes)`, after every start.
+    fn record(count: usize, workers: usize, limit: f64, weights: &[f64]) -> Vec<(usize, f64)> {
+        let state: Mutex<(usize, f64, Vec<(usize, f64)>)> = Mutex::new((0, 0.0, Vec::new()));
+        side_by_side(
+            count,
+            workers,
+            limit,
+            |index| weights[index],
+            |index| {
+                {
+                    let mut state = state.lock().unwrap();
+                    state.0 += 1;
+                    state.1 += weights[index];
+                    let seen = (state.0, state.1);
+                    state.2.push(seen);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let mut state = state.lock().unwrap();
+                state.0 -= 1;
+                state.1 -= weights[index];
+                true
+            },
+        );
+        state.into_inner().unwrap().2
+    }
+
+    #[test]
+    fn tasks_run_side_by_side_within_the_limit() {
+        let weights = [100.0, 60.0, 60.0, 5.0, 5.0, 5.0, 5.0, 5.0, 5.0];
+        let seen = record(9, 4, 70.0, &weights);
+        assert_eq!(seen.len(), 9);
+        for &(running, gigabytes) in &seen {
+            assert!(gigabytes <= 70.0 || running == 1, "{seen:?}");
+        }
+        // Light tasks go along with a heavy one.
+        assert!(seen.iter().any(|&(running, _)| running > 1));
+        // The calling thread alone, in the order of the list.
+        let order = Mutex::new(Vec::new());
+        let here = std::thread::current().id();
+        side_by_side(
+            4,
+            1,
+            0.0,
+            |_| 1.0,
+            |index| {
+                assert_eq!(std::thread::current().id(), here);
+                order.lock().unwrap().push(index);
+                index < 2
+            },
+        );
+        assert_eq!(*order.lock().unwrap(), [0, 1, 2]);
+        // Nothing to do.
+        side_by_side(0, 3, 1.0, |_| 1.0, |_| true);
+    }
+
+    #[test]
+    fn a_panic_does_not_leave_the_others_waiting() {
+        let result = std::panic::catch_unwind(|| {
+            side_by_side(
+                6,
+                3,
+                1.0,
+                |_| 1.0,
+                |index| {
+                    assert!(index != 1, "the task fails");
+                    true
+                },
+            );
+        });
+        assert!(result.is_err());
     }
 }

@@ -21,6 +21,30 @@ pub(super) struct DotGroup {
 }
 
 impl DotGroup {
+    /// The dotted lines of all integrals, with the largest powers.
+    pub(super) fn of(integrals: &[Vec<i16>]) -> Self {
+        let mut largest: BTreeMap<usize, usize> = BTreeMap::new();
+        for integral in integrals {
+            for line in dotted(integral) {
+                let entry = largest.entry(line).or_insert(1);
+                *entry = (*entry).max(integral[line] as usize);
+            }
+        }
+        Self {
+            dots: largest.into_iter().collect(),
+        }
+    }
+
+    /// Whether an integral has no larger powers than the group.
+    pub(super) fn covers(&self, integral: &[i16]) -> bool {
+        dotted(integral).iter().all(|line| {
+            let power = integral[*line] as usize;
+            self.dots
+                .iter()
+                .any(|&(own, most)| own == *line && power <= most)
+        })
+    }
+
     /// Whether the dotted lines of an integral are lines of the group.
     pub(super) fn holds(&self, integral: &[i16]) -> bool {
         dotted(integral)

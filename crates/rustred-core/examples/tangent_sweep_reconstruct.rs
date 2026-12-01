@@ -367,6 +367,8 @@ impl Job {
             },
             again: self.again.clone(),
             groups: Vec::new(),
+            raised: Vec::new(),
+            raised_nulls: 0,
             rules: Self::rules(
                 self.args
                     .relation_dot_margin
@@ -380,6 +382,7 @@ impl Job {
     fn cache(&self) -> SweepCacheOptions {
         SweepCacheOptions {
             structures: Some(self.args.structures.clone()),
+            more_structures: Vec::new(),
             fields: self.args.fields.clone(),
             keep_fields: self.args.keep,
         }

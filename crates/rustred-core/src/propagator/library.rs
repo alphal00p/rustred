@@ -1217,6 +1217,14 @@ impl PLibrary {
         }
     }
 
+    /// The nonvanishing sectors of a presentation with the fewest lines.
+    pub(super) fn smallest_sectors(
+        &self,
+        presentation: PresentationId,
+    ) -> Result<Vec<u64>, PError> {
+        self.started_engine()?.smallest_sectors(presentation)
+    }
+
     /// The arities of the owner programs that reductions of keys with the lines
     /// `support` of a presentation (`None`: all its lines) can need
     /// ([`PEngine::needed_arities`]).

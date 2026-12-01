@@ -1274,6 +1274,7 @@ fn cache(
             family,
             SweepCacheOptions {
                 structures,
+                more_structures: Vec::new(),
                 fields,
                 keep_fields: true,
             },
@@ -1799,6 +1800,116 @@ fn a_replay_keeps_the_margin_of_a_fresh_run() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Structure files of format 2: the boxes of several ranks of a sector are kept side
+/// by side and the smallest that holds a demand is replayed; a record whose fields
+/// are in another order replays; a record of another family or of other fields is an
+/// error where nothing is learned, and is learned again and replaced where learning
+/// is allowed.
+#[test]
+fn structures_of_several_boxes_side_by_side_and_refused_ones() {
+    let dir = scratch("boxes");
+    let native = LA.family();
+    let point = point(&native);
+    let top: Vec<usize> = (0..8).collect();
+    let run_in = |dir: &std::path::Path, rank: i16, learn: bool| {
+        let demand: Vec<WeightedIntegral> = vec![(vec![1, 1, 1, 1, 1, 1, 1, 1, -rank], 1)];
+        let options = SweepOptions {
+            top: top.clone(),
+            workers: 2,
+            cache: Some(cache(&native, Some(dir.to_path_buf()), None)),
+            learn,
+            ..SweepOptions::default()
+        };
+        sweep(&native, &point, &[demand], &options)
+    };
+    let run = |rank: i16, learn: bool| run_in(&dir, rank, learn);
+    let of_top = |result: &SweepResult| {
+        let sector = result.sectors.iter().find(|sector| sector.lines == top);
+        sector.expect("the top sector").clone()
+    };
+    let low = run(1, true).unwrap();
+    let small = of_top(&low).rank;
+    let high = run(small as i16 + 1, true).unwrap();
+    let large = of_top(&high).rank;
+    assert!(small < large);
+    let file = |rank: usize| dir.join(format!("sector-ff.r{rank}.structure"));
+    assert!(file(small).exists() && file(large).exists());
+    // The record says how its box was chosen.
+    let original = std::fs::read(file(small)).unwrap();
+    let chosen = SectorStructure::from_bytes(&original).unwrap().chosen;
+    assert!(
+        chosen.start > 0 && chosen.start as usize <= small,
+        "{chosen:?}"
+    );
+    // The smaller box is replayed for the smaller demand; nothing is learned.
+    let replayed = |what: &str| {
+        let again = run(1, false).unwrap_or_else(|error| panic!("{what}: {error}"));
+        assert_eq!(of_top(&again).rank, small, "{what}");
+        assert!(!of_top(&again).larger, "{what}");
+        assert!(again.sectors.iter().all(|sector| sector.replayed), "{what}");
+        assert_eq!(again.terminals, low.terminals, "{what}");
+    };
+    replayed("both boxes stored");
+    let edit = |change: &dyn Fn(&mut SectorStructure)| {
+        let mut structure = SectorStructure::from_bytes(&original).unwrap();
+        change(&mut structure);
+        std::fs::write(file(small), structure.to_bytes().unwrap()).unwrap();
+    };
+    // The same record with its fields in the reverse order.
+    edit(&|structure: &mut SectorStructure| {
+        let count = structure.field_ids.len() as u32;
+        assert!(count > 1);
+        let turn = |field: &mut u32| *field = count - 1 - *field;
+        structure.field_ids.reverse();
+        structure.field_sizes.reverse();
+        for level in &mut structure.levels {
+            level
+                .blocks
+                .iter_mut()
+                .for_each(|b| b.fields.iter_mut().for_each(turn));
+            level.front.iter_mut().for_each(|row| turn(&mut row.field));
+            level.late.iter_mut().for_each(|late| turn(&mut late.field));
+        }
+    });
+    replayed("fields in another order");
+    type Change<'a> = (&'a str, &'a dyn Fn(&mut SectorStructure));
+    let refused: [Change<'_>; 2] = [
+        ("another family", &|structure: &mut SectorStructure| {
+            structure.family ^= 1;
+        }),
+        ("other fields", &|structure: &mut SectorStructure| {
+            structure.field_ids.iter_mut().for_each(|id| *id ^= 1);
+        }),
+    ];
+    for (reason, change) in refused {
+        edit(change);
+        let error = run(1, false).expect_err("refused without learning");
+        assert!(error.to_string().contains(reason), "{reason}: {error}");
+        let learned = run(1, true).unwrap();
+        assert!(!of_top(&learned).replayed, "{reason}");
+        assert_eq!(learned.terminals, low.terminals, "{reason}");
+        // The record was replaced: it replays again.
+        replayed(reason);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+    // Only the larger boxes are stored: a sweep that does not learn replays them and
+    // says so; one that learns learns the smaller boxes beside them.
+    let only_large = scratch("boxes-large");
+    run_in(&only_large, small as i16 + 1, true).unwrap();
+    let replayed_large = run_in(&only_large, 1, false).unwrap();
+    assert_eq!(of_top(&replayed_large).rank, large);
+    assert!(of_top(&replayed_large).larger);
+    assert!(replayed_large.sectors.iter().all(|sector| sector.replayed));
+    let learned = run_in(&only_large, 1, true).unwrap();
+    assert!(!of_top(&learned).replayed);
+    assert_eq!(of_top(&learned).rank, small);
+    let again = run_in(&only_large, 1, false).unwrap();
+    assert!(again.sectors.iter().all(|sector| sector.replayed));
+    assert_eq!((of_top(&again).rank, of_top(&again).larger), (small, false));
+    assert_eq!(again.terminals, low.terminals);
+    std::fs::remove_dir_all(&only_large).unwrap();
+}
+
 /// The relations among the terminals eliminate them, and the eliminated result
 /// still is the same element.
 #[test]
@@ -2209,6 +2320,195 @@ fn exact_reductions_in_one_call_and_in_pieces() {
     let estimate = estimate_exact(&request).unwrap();
     assert!(estimate.core_hours > 0.0 && estimate.sectors > 10 && estimate.values > 10);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A terminal that the result must not have is eliminated with the relations of a
+/// raised set: here by the reduction of the same integral with a dot, which takes
+/// its place.
+#[test]
+fn raised_sets_replace_terminals() {
+    use rustred::family::IntegralKey;
+    use rustred::solver::tangent_sweep::{
+        ExactOptions, ExactRequest, TerminalChoice, reduce_exact,
+    };
+    let native = KITE.family();
+    let context = native.coefficient_context();
+    let key = |powers: &[i64]| IntegralKey::try_new(powers.iter().copied()).unwrap();
+    let sum = vec![
+        (key(&[1, 1, 1, 1, 1]), context.integer(3)),
+        (key(&[1, 2, 1, 1, -1]), context.integer(5)),
+    ];
+    let request = ExactRequest::new(native.clone(), top_lines(&KITE), vec![sum.clone()]);
+    let options = ExactOptions {
+        workers: 4,
+        ..ExactOptions::default()
+    };
+    let plain = reduce_exact(&request, &options).unwrap();
+    let old = plain.terminals[0].clone();
+    let mut powers = old.powers().to_vec();
+    let line = powers.iter().position(|&power| power == 1).unwrap();
+    powers[line] = 2;
+    let new = key(&powers);
+    let avoiding = ExactRequest {
+        terminals: TerminalChoice::Avoiding(vec![old.clone()]),
+        ..request.clone()
+    };
+    // Without the relation there is nothing to eliminate it with.
+    assert!(reduce_exact(&avoiding, &options).is_err());
+    let raised = ExactRequest {
+        raised: vec![vec![new.clone()]],
+        ..avoiding
+    };
+    let result = reduce_exact(&raised, &options).unwrap();
+    assert_eq!(result.digest, plain.digest);
+    assert!(result.terminals.contains(&new) && !result.terminals.contains(&old));
+    let values = |reduction: &rustred::solver::tangent_sweep::ExactReduction| -> Vec<u64> {
+        let list: Vec<WeightedIntegral> = reduction
+            .terminals
+            .iter()
+            .zip(&reduction.coefficients[0])
+            .map(|(key, coefficient)| {
+                let powers = key.powers().iter().map(|&p| p as i16).collect();
+                (powers, at_point(coefficient))
+            })
+            .collect();
+        let mut all: Vec<[i16; 5]> = plain
+            .terminals
+            .iter()
+            .chain(&result.terminals)
+            .map(|key| std::array::from_fn(|slot| key.powers()[slot] as i16))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        let (masters, table) = closed_engine(native.clone(), &all);
+        on_masters(&list, &table, masters.len())
+    };
+    assert_eq!(values(&plain), values(&result));
+    assert!(values(&plain).iter().any(|&value| value != 0));
+    // A plan of other raised sets is refused.
+    let dir = scratch("raised");
+    let kept = ExactOptions {
+        directory: Some(dir.clone()),
+        ..options
+    };
+    reduce_exact(&raised, &kept).unwrap();
+    let other = ExactRequest {
+        raised: vec![vec![new, old]],
+        ..raised
+    };
+    assert!(reduce_exact(&other, &kept).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The denominators of a five-loop top without triangles (momenta over `k1 .. k5, q`).
+const FIVE_LOOP: [[i64; 6]; 20] = [
+    [0, -1, 0, 0, 0, 0],
+    [0, 0, 0, -1, 0, 0],
+    [0, 0, 0, 0, -1, 0],
+    [1, 1, -1, -1, 1, -1],
+    [0, 1, -1, -1, 1, 0],
+    [0, -1, 1, 1, -1, 1],
+    [-1, -1, 0, 1, -1, 1],
+    [1, 1, 0, -1, 1, 0],
+    [0, 0, 1, 1, 0, 0],
+    [1, 1, 0, 0, 0, 0],
+    [0, 1, -1, -1, 0, 0],
+    [-1, 0, 0, 0, 0, 0],
+    [0, 0, -1, 0, 0, 0],
+    [-1, -1, 0, 1, 0, 0],
+    [1, 0, -1, 0, 0, 0],
+    [1, 0, 0, -1, 0, 0],
+    [1, 0, 0, 0, -1, 0],
+    [0, 1, 0, 0, -1, 0],
+    [0, 1, 0, 0, 0, -1],
+    [0, 0, 0, 1, 0, -1],
+];
+
+/// A sector that receives a low degree has a small box, and an integral at its edge
+/// stays as a terminal although a larger box reduces it. Such a relation among the
+/// terminals must be found at any number of lines: without it the coefficients are
+/// valid, not unique, and of a huge degree (one request of this top: at most 55 points
+/// with the relations, more than 780 without them).
+#[test]
+#[ignore = "long: the plan of a request of a five-loop sector of twelve lines"]
+fn terminals_at_the_edge_of_small_boxes_are_eliminated() {
+    use rustred::family::IntegralKey;
+    use rustred::solver::tangent_sweep::{ExactOptions, ExactRequest, TerminalChoice, plan_exact};
+    let native = five_loop("p70", &FIVE_LOOP);
+    let context = native.coefficient_context();
+    let top = [0usize, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 13];
+    let corner = |without: &[usize]| {
+        let mut powers = [0i64; 20];
+        for line in top {
+            powers[line] = i64::from(!without.contains(&line));
+        }
+        powers
+    };
+    // The integral of degree two that the smallest box of a sector of ten lines leaves.
+    let mut edge = corner(&[5, 7]);
+    edge[15] = -2;
+    let key = |powers: [i64; 20]| IntegralKey::try_new(powers).unwrap();
+    let sum = vec![
+        (key(edge), context.integer(3)),
+        (key(corner(&[])), context.integer(5)),
+    ];
+    // Nothing else eliminates it, so without its relation this is an error.
+    let request = ExactRequest {
+        terminals: TerminalChoice::Avoiding(vec![key(edge)]),
+        ..ExactRequest::new(native.clone(), top.to_vec(), vec![sum])
+    };
+    let options = ExactOptions {
+        workers: 8,
+        ..ExactOptions::default()
+    };
+    let plan = plan_exact(&request, &options).unwrap();
+    assert!(!plan.terminals().contains(&key(edge)));
+    assert!(plan.terminals().contains(&key(corner(&[]))));
+    // The sector has one master.
+    let own: Vec<&IntegralKey> = plan
+        .terminals()
+        .iter()
+        .filter(|terminal| {
+            let powers = terminal.powers();
+            powers.iter().filter(|&&power| power > 0).count() == 10
+                && (0..20).all(|slot| powers[slot] <= 0 || edge[slot] > 0)
+        })
+        .collect();
+    assert_eq!(own, [&key(corner(&[5, 7]))]);
+}
+
+/// The null rows take the same relations at every point: another prime finds as many
+/// relations among the terminals.
+#[test]
+fn null_rows_are_the_same_relations_at_every_prime() {
+    let native = LA.family();
+    let top = top_lines(&LA);
+    let demand = family_demand(&LA, &top, 12, 2, 0x51);
+    let ranks: Vec<usize> = [PRIME, (1 << 61) - 31, (1 << 62) - 57]
+        .into_iter()
+        .map(|prime| {
+            let point = SweepPoint::new(&native, prime, &[("d", 123_456_789_123)]).unwrap();
+            let options = SweepOptions {
+                top: top.clone(),
+                workers: 4,
+                // Few sparse rows: a relation that few of them give must be found by
+                // the same ones.
+                nulls: NullRows {
+                    rows: 1,
+                    ..NullRows::of_demands(5)
+                },
+                ..SweepOptions::default()
+            };
+            let result = sweep(&native, &point, std::slice::from_ref(&demand), &options).unwrap();
+            let zero: Vec<bool> = result.terminals[1..]
+                .iter()
+                .map(|sum| sum.is_empty())
+                .collect();
+            println!("{prime}: {zero:?}");
+            result.eliminate(prime, 1).unwrap().relations
+        })
+        .collect();
+    assert!(ranks.windows(2).all(|pair| pair[0] == pair[1]), "{ranks:?}");
 }
 
 /// Unused here: keeps the box rules visible in one place.

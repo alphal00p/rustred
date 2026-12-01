@@ -455,6 +455,9 @@ enum Sector<'e> {
     },
 }
 
+/// Per sector: the arities of the owners that its reductions can need.
+type NeededArities = FastMap<(PresentationId, u64), Arc<BTreeSet<usize>>>;
+
 /// Scheduling tables of one library and its lazily compiled routes; pure
 /// functions of the library, built on its first reduction.
 /// A lazily searched and authenticated automorphism group (M5 R0 A2).
@@ -542,7 +545,7 @@ pub(crate) struct PEngine {
     /// [`route_staged_requested`].
     stage: Option<StageTables>,
     /// [`Self::needed_arities`] of the sectors that were asked for.
-    arities: RwLock<FastMap<(PresentationId, u64), Arc<BTreeSet<usize>>>>,
+    arities: RwLock<NeededArities>,
 }
 
 /// eng-stage: one term of one power of a source numerator slot's affine
@@ -974,6 +977,39 @@ impl PEngine {
     /// The lines of a presentation.
     pub(crate) fn lines(&self, presentation: PresentationId) -> Result<u64, PError> {
         Ok(self.shape(presentation)?.lines)
+    }
+
+    /// The nonvanishing sectors of a presentation with the fewest lines. (A
+    /// presentation has some thousand subsets of lines, the census millions of
+    /// sectors.)
+    pub(crate) fn smallest_sectors(
+        &self,
+        presentation: PresentationId,
+    ) -> Result<Vec<u64>, PError> {
+        let lines = self.shape(presentation)?.lines;
+        let mut sectors: Vec<u64> = Vec::new();
+        let mut support = lines;
+        loop {
+            let sector = (presentation, support);
+            let fewer = sectors
+                .first()
+                .is_none_or(|known| support.count_ones() <= known.count_ones());
+            let known = self.owner_sectors.contains_key(&sector)
+                || matches!(self.fates.get(&sector), Some(Some(_)));
+            if fewer && known {
+                if sectors
+                    .first()
+                    .is_some_and(|known| support.count_ones() < known.count_ones())
+                {
+                    sectors.clear();
+                }
+                sectors.push(support);
+            }
+            if support == 0 {
+                return Ok(sectors);
+            }
+            support = (support - 1) & lines;
+        }
     }
 
     /// The arities of the owners with a payload that reductions of keys with the

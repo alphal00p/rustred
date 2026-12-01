@@ -58,7 +58,27 @@ impl TerminalBasis {
         sums: &[Terminals],
         relations: &[Terminals],
     ) -> Result<Self, SolverError> {
+        Self::choose_avoiding(prime, sums, relations, &BTreeSet::new())
+    }
+
+    /// As [`Self::choose`], without the terminals `avoid`: they are eliminated
+    /// first, whatever terminals only the relations have. The set holds the
+    /// terminals that the sums then need. An avoided terminal that the relations
+    /// do not eliminate is an error.
+    pub fn choose_avoiding(
+        prime: u64,
+        sums: &[Terminals],
+        relations: &[Terminals],
+        avoid: &BTreeSet<Vec<i16>>,
+    ) -> Result<Self, SolverError> {
         let wanted: BTreeSet<&Vec<i16>> = sums.iter().flat_map(|sum| sum.keys()).collect();
+        let class = |terminal: &Vec<i16>| {
+            if avoid.is_empty() {
+                wanted.contains(terminal)
+            } else {
+                !avoid.contains(terminal)
+            }
+        };
         let complexity = |terminal: &[i16]| {
             let lines = terminal.iter().filter(|&&power| power > 0).count();
             let degree: i32 = terminal.iter().map(|&p| i32::from(-p.min(0))).sum();
@@ -73,8 +93,8 @@ impl TerminalBasis {
             .into_iter()
             .collect();
         columns.sort_by(|a, b| {
-            (wanted.contains(*a), std::cmp::Reverse(complexity(a)))
-                .cmp(&(wanted.contains(*b), std::cmp::Reverse(complexity(b))))
+            (class(a), std::cmp::Reverse(complexity(a)))
+                .cmp(&(class(b), std::cmp::Reverse(complexity(b))))
                 .then_with(|| b.cmp(a))
         });
         let column: HashMap<&Vec<i16>, usize> = columns
@@ -114,12 +134,31 @@ impl TerminalBasis {
             done += 1;
             *eliminated = true;
         }
+        let kept: Vec<Vec<i16>> = columns
+            .iter()
+            .zip(eliminated)
+            .filter(|(terminal, eliminated)| {
+                !eliminated && (!avoid.is_empty() || wanted.contains(*terminal))
+            })
+            .map(|(terminal, _)| (*terminal).clone())
+            .collect();
+        if avoid.is_empty() {
+            return Self::new(kept);
+        }
+        if let Some(left) = kept.iter().find(|terminal| avoid.contains(*terminal)) {
+            return Err(SolverError::Certification(format!(
+                "no relation eliminates the avoided terminal {left:?}"
+            )));
+        }
+        // Those that the sums need.
+        let all = Self::new(kept)?;
+        let needed = all.express(prime, sums, relations)?;
         Self::new(
-            columns
+            all.kept
                 .iter()
-                .zip(eliminated)
-                .filter(|(terminal, eliminated)| !eliminated && wanted.contains(*terminal))
-                .map(|(terminal, _)| (*terminal).clone())
+                .enumerate()
+                .filter(|(index, _)| needed.coefficients.iter().any(|row| row[*index] != 0))
+                .map(|(_, terminal)| terminal.clone())
                 .collect(),
         )
     }

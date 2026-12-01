@@ -9,11 +9,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rand::{Rng, SeedableRng};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::algebra::reconstruct::{
@@ -25,19 +26,29 @@ use crate::family::{IntegralFamily, IntegralKey};
 
 use super::super::SolverError;
 use super::super::sector_box::coefficient_of;
-use super::basis::{Expressed, TerminalBasis};
-use super::boxes::{BoxRules, MAX_POWER, SectorBox};
+use super::basis::{TerminalBasis, independent};
+use super::boxes::{BoxRules, MAX_DOTTED, MAX_POWER, SectorBox};
 use super::cache::{SweepCache, SweepCacheOptions, write_atomic};
 use super::certificate::CertificateOptions;
-use super::groups::dot_groups;
+use super::groups::{DotGroup, dot_groups};
 use super::point::SweepPoint;
 use super::points::{CertifiedPoints, PointStore, ProbeRecord, read_points};
-use super::sweep::{Demand, NullRows, SweepOptions, Terminals, sectors};
+use super::sweep::{
+    Demand, MAX_MASTER_RANK, NullRows, SweepOptions, Terminals, sectors, sweep_points,
+};
 use super::threads::with_threads;
-use super::value::{RelationOptions, SweepFunction, group_relations, one, sweep_in_groups, value};
+use super::value::{
+    GroupRelations, RelationOptions, SweepFunction, group_relations, one, pieces, raised_relations,
+    sweep_in_groups, value, with_nulls,
+};
 
-/// Version of the plans.
-pub const EXACT_PLAN_VERSION: u32 = 1;
+/// Version of the plans that are made; those of version 1 are read as well when they
+/// were made with all relations among the terminals ([`COMPLETE_ROWS`]).
+pub const EXACT_PLAN_VERSION: u32 = 2;
+
+/// Plans of version 1 whose null rows have fewer relations per sector can have
+/// dependent terminals.
+const COMPLETE_ROWS: usize = 32;
 
 /// One right-hand side: integrals with coefficients in the family's context.
 pub type ExactSum = Vec<(IntegralKey, Coefficient)>;
@@ -51,6 +62,9 @@ pub enum TerminalChoice {
     /// These terminals, in this order; a result that needs another one is an
     /// error.
     Fixed(Vec<IntegralKey>),
+    /// An independent set without these terminals
+    /// ([`TerminalBasis::choose_avoiding`]).
+    Avoiding(Vec<IntegralKey>),
 }
 
 /// What to reduce.
@@ -69,6 +83,10 @@ pub struct ExactRequest {
     /// Boxes of the sweep of low degree that finds the relations among the
     /// terminals.
     pub relation_rules: BoxRules,
+    /// Sets of terminals that are reduced again in larger boxes
+    /// ([`RelationOptions::raised`]). The plan adds to every set the terminals of
+    /// the others that its boxes hold, as far as they bring relations.
+    pub raised: Vec<Vec<IntegralKey>>,
 }
 
 impl ExactRequest {
@@ -89,6 +107,7 @@ impl ExactRequest {
             terminals: TerminalChoice::Automatic,
             rules: BoxRules::measured(),
             relation_rules,
+            raised: Vec::new(),
         }
     }
 
@@ -141,6 +160,14 @@ impl ExactRequest {
             .collect()
     }
 
+    fn raised(&self) -> Result<Vec<Vec<Vec<i16>>>, SolverError> {
+        let slots = self.family.denominator_count();
+        self.raised
+            .iter()
+            .map(|set| set.iter().map(|key| powers_of(key, slots)).collect())
+            .collect()
+    }
+
     /// The only parameter of the family.
     fn variable(&self) -> Result<String, SolverError> {
         let context = self.family.coefficient_context();
@@ -178,6 +205,17 @@ pub struct ExactOptions {
     /// Plan, structures, fields and points; resumed when they are of this
     /// request. Without it everything is made in a temporary directory.
     pub directory: Option<PathBuf>,
+    /// The structures in another directory than `directory/structures`: a
+    /// lasting one of the family, shared by its requests (the replay refuses a
+    /// structure of another box).
+    pub structures: Option<PathBuf>,
+    /// The fields in another directory than `directory/fields` (they depend on
+    /// the prime and are large: a caller that keeps the directory may put them
+    /// where it removes them).
+    pub fields: Option<PathBuf>,
+    /// Further directories from which structures are read
+    /// ([`SweepCacheOptions::more_structures`]).
+    pub more_structures: Vec<PathBuf>,
     pub max_primes: usize,
     pub seed: u64,
 }
@@ -189,6 +227,9 @@ impl Default for ExactOptions {
             batch: 8,
             certificate: Some(CertificateOptions::default()),
             directory: None,
+            structures: None,
+            fields: None,
+            more_structures: Vec::new(),
             max_primes: 16,
             seed: 7,
         }
@@ -214,6 +255,9 @@ pub struct ExactReport {
     /// Values, computed or read, whose sweeps were certified: all of them when it
     /// is [`Self::values`]. The files of points carry the mark.
     pub certified: usize,
+    /// As [`PointReport::larger_boxes`], for the values computed by this call.
+    #[serde(default)]
+    pub larger_boxes: usize,
     /// Sector seconds of the values computed by this call.
     pub core_seconds: f64,
     pub wall_seconds: f64,
@@ -241,6 +285,23 @@ pub struct ExactPlan {
     sums: usize,
     rules: BoxRules,
     relation_rules: BoxRules,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    raised: Vec<Vec<Vec<i16>>>,
+    /// Terminals that the plan adds to the raised sets.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    added: Vec<Vec<Vec<i16>>>,
+    /// Null rows in the sweep of the demands, and in those of the raised sets.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    main_nulls: usize,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    raised_nulls: usize,
+    /// Lines that are dotted in the boxes of the demands
+    /// ([`SweepOptions::box_dots`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    box_dots: Vec<(usize, usize)>,
+    /// Points of the certificate of the plan's own sweeps.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    certificate_points: usize,
     terminals: Vec<Vec<i16>>,
     /// Terminals that the relation sweep reduces again.
     again: Vec<Vec<i16>>,
@@ -256,22 +317,82 @@ pub struct ExactPlan {
     keys: Vec<IntegralKey>,
 }
 
+/// The digest of a plan, with the fields that a later version adds: of all but the
+/// digest and the seconds, with the names in order.
+fn digest_of(plan: &serde_json::Value) -> String {
+    fn write(value: &serde_json::Value, out: &mut String) {
+        match value {
+            serde_json::Value::Object(map) => {
+                let sorted: BTreeMap<&String, &serde_json::Value> = map.iter().collect();
+                out.push('{');
+                for (name, value) in sorted {
+                    out.push_str(&serde_json::Value::from(name.as_str()).to_string());
+                    out.push(':');
+                    write(value, out);
+                    out.push(',');
+                }
+                out.push('}');
+            }
+            serde_json::Value::Array(list) => {
+                out.push('[');
+                for value in list {
+                    write(value, out);
+                    out.push(',');
+                }
+                out.push(']');
+            }
+            value => out.push_str(&value.to_string()),
+        }
+    }
+    let mut plan = plan.clone();
+    if let Some(map) = plan.as_object_mut() {
+        map.remove("digest");
+        map.remove("seconds");
+    }
+    let mut text = String::new();
+    write(&plan, &mut text);
+    blake3::hash(text.as_bytes()).to_hex().to_string()
+}
+
+fn is_zero(number: &usize) -> bool {
+    *number == 0
+}
+
 impl ExactPlan {
-    /// The plan of a directory, if there is one.
+    /// The plan of a directory, if there is one. A plan of version 1 whose terminals
+    /// can be dependent is an error; [`plan_exact`] makes another one in its place.
     pub fn read(directory: &Path) -> Result<Option<Self>, SolverError> {
+        let plan = Self::read_any(directory)?;
+        if plan.as_ref().is_some_and(Self::is_outdated) {
+            return Err(input(format!(
+                "{}: an earlier version made this plan, and its terminals can be dependent: plan again",
+                directory.join(PLAN_FILE).display()
+            )));
+        }
+        Ok(plan)
+    }
+
+    fn is_outdated(&self) -> bool {
+        self.version == 1 && self.nulls.rows < COMPLETE_ROWS
+    }
+
+    fn read_any(directory: &Path) -> Result<Option<Self>, SolverError> {
         let path = directory.join(PLAN_FILE);
         let bytes = match std::fs::read(&path) {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(input(format!("{}: {error}", path.display()))),
         };
-        let mut plan: Self = serde_json::from_slice(&bytes)
-            .map_err(|error| input(format!("{}: {error}", path.display())))?;
-        if plan.version != EXACT_PLAN_VERSION || plan.digest != plan.own_digest()? {
-            return Err(input(format!(
-                "{}: a plan of another version, or a changed one",
-                path.display()
-            )));
+        let bad = |error: &dyn std::fmt::Display| input(format!("{}: {error}", path.display()));
+        let raw: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| bad(&e))?;
+        let mut plan: Self = serde_json::from_value(raw.clone()).map_err(|e| bad(&e))?;
+        let digest = match plan.version {
+            1 => plan.digest_1()?,
+            EXACT_PLAN_VERSION => digest_of(&raw),
+            version => return Err(bad(&format!("a plan of version {version}"))),
+        };
+        if plan.digest != digest {
+            return Err(bad(&"a changed plan"));
         }
         plan.keys = plan
             .terminals
@@ -301,6 +422,13 @@ impl ExactPlan {
     }
 
     fn own_digest(&self) -> Result<String, SolverError> {
+        serde_json::to_value(self)
+            .map(|value| digest_of(&value))
+            .map_err(|error| input(error.to_string()))
+    }
+
+    /// The digest of a plan of version 1: of its serialisation.
+    fn digest_1(&self) -> Result<String, SolverError> {
         let bare = Self {
             digest: String::new(),
             seconds: 0.0,
@@ -314,25 +442,35 @@ impl ExactPlan {
         self.sums * self.terminals.len()
     }
 
+    /// The raised sets of a value.
+    fn sets(&self) -> Vec<Vec<Vec<i16>>> {
+        joined(&self.raised, &self.added)
+    }
+
     /// Refuse a plan of another request.
     fn check(&self, request: &ExactRequest) -> Result<(), SolverError> {
         if self.request != request.digest()?
             || self.rules != request.rules
             || self.relation_rules != request.relation_rules
+            || self.raised != request.raised()?
         {
             return Err(input(
-                "the plan is of another request, or of other box rules".into(),
+                "the plan is of another request, or of other box rules or raised terminals".into(),
             ));
         }
-        if let TerminalChoice::Fixed(terminals) = &request.terminals {
-            let slots = request.family.denominator_count();
-            let own: Vec<Vec<i16>> = terminals
+        let slots = request.family.denominator_count();
+        let powers = |terminals: &[IntegralKey]| -> Result<Vec<Vec<i16>>, SolverError> {
+            terminals.iter().map(|key| powers_of(key, slots)).collect()
+        };
+        let other = match &request.terminals {
+            TerminalChoice::Automatic => false,
+            TerminalChoice::Fixed(terminals) => powers(terminals)? != self.terminals,
+            TerminalChoice::Avoiding(terminals) => powers(terminals)?
                 .iter()
-                .map(|key| powers_of(key, slots))
-                .collect::<Result<_, _>>()?;
-            if own != self.terminals {
-                return Err(input("the plan is of other terminals".into()));
-            }
+                .any(|terminal| self.terminals.contains(terminal)),
+        };
+        if other {
+            return Err(input("the plan is of other terminals".into()));
         }
         Ok(())
     }
@@ -358,6 +496,11 @@ pub struct PointReport {
     pub certified: usize,
     /// Points that are poles or that a replay refused.
     pub failed: usize,
+    /// Sectors of a value that replayed a stored box whose learn started from a
+    /// larger rank than the plan's demand needs (values do not learn; a plan learns
+    /// the smaller box).
+    #[serde(default)]
+    pub larger_boxes: usize,
     pub core_seconds: f64,
     pub wall_seconds: f64,
 }
@@ -461,10 +604,21 @@ impl Drop for Directory {
     }
 }
 
-fn cache_options(directory: &Path) -> SweepCacheOptions {
+fn cache_options(directory: &Path, options: &ExactOptions) -> SweepCacheOptions {
     SweepCacheOptions {
-        structures: Some(directory.join("structures")),
-        fields: Some(directory.join("fields")),
+        structures: Some(
+            options
+                .structures
+                .clone()
+                .unwrap_or_else(|| directory.join("structures")),
+        ),
+        more_structures: options.more_structures.clone(),
+        fields: Some(
+            options
+                .fields
+                .clone()
+                .unwrap_or_else(|| directory.join("fields")),
+        ),
         keep_fields: false,
     }
 }
@@ -490,11 +644,15 @@ fn relation_options(
     nulls: &NullRows,
     again: &[Vec<i16>],
     groups: &[Vec<(usize, usize)>],
+    raised: &[Vec<Vec<i16>>],
+    raised_nulls: usize,
 ) -> RelationOptions {
     RelationOptions {
         nulls: nulls.clone(),
         again: again.to_vec(),
         groups: groups.to_vec(),
+        raised: raised.to_vec(),
+        raised_nulls,
         rules: request.relation_rules.clone(),
         certificate: options.certificate,
     }
@@ -540,9 +698,19 @@ fn plan_in(
     options: &ExactOptions,
     directory: &Path,
 ) -> Result<ExactPlan, SolverError> {
-    if let Some(plan) = ExactPlan::read(directory)? {
-        plan.check(request)?;
-        return Ok(plan);
+    if let Some(plan) = ExactPlan::read_any(directory)? {
+        if !plan.is_outdated() {
+            plan.check(request)?;
+            return Ok(plan);
+        }
+        // The values of a plan that is made again are of other terminals: its point
+        // files are set aside, where they are not read.
+        let points = directory.join("points");
+        if points.is_dir() {
+            let aside = directory.join(format!("points-outdated-{}", plan.digest()));
+            std::fs::rename(&points, &aside)
+                .map_err(|error| input(format!("{}: {error}", points.display())))?;
+        }
     }
     let started = Instant::now();
     let variable = request.variable()?;
@@ -565,108 +733,193 @@ fn plan_in(
         ))
     };
     let (point, demands) = draw(primes[0])?;
-    let cache = Arc::new(SweepCache::new(&request.family, cache_options(directory))?);
+    let cache = Arc::new(SweepCache::new(
+        &request.family,
+        cache_options(directory, options),
+    )?);
     let learn = SweepOptions {
         cache: Some(cache.clone()),
         ..sweep_options(request, options, true)
     };
     let groups = request.groups()?;
-    let main = one(sweep_in_groups(
-        &request.family,
-        std::slice::from_ref(&point),
-        &[demands],
-        &learn,
-    )?)?;
+    let sweep_main = |learn: &SweepOptions| {
+        one(sweep_in_groups(
+            &request.family,
+            std::slice::from_ref(&point),
+            std::slice::from_ref(&demands),
+            learn,
+        )?)
+    };
+    let mut learn = learn;
+    let mut main = sweep_main(&learn)?;
+    // Terminals of a high degree: boxes with a dotted line reduce what boxes of any
+    // degree without one leave.
+    let dotted = groups.iter().map(Vec::len).max().unwrap_or(0);
+    while learn.box_dots.len() < MAX_BOX_DOTS && dotted + learn.box_dots.len() < MAX_DOTTED {
+        let open: BTreeSet<&Vec<i16>> = main
+            .terminals
+            .iter()
+            .flat_map(|sum| sum.keys())
+            .filter(|terminal| rank_of(terminal) > MAX_MASTER_RANK)
+            .collect();
+        let Some(line) = closing_line(request, options, directory, &point, &learn, &open)? else {
+            break;
+        };
+        learn.box_dots.push((line, 2));
+        main = sweep_main(&learn)?;
+    }
+    let learn = learn;
     let raw: BTreeSet<&Vec<i16>> = main.terminals.iter().flat_map(|sum| sum.keys()).collect();
-    let lines = |terminal: &[i16]| terminal.iter().filter(|&&power| power > 0).count();
-    let most = raw
-        .iter()
-        .map(|terminal| lines(terminal))
-        .max()
-        .unwrap_or(0);
-    let mut again: BTreeSet<Vec<i16>> = raw
-        .iter()
-        .filter(|terminal| lines(terminal) + 1 >= most)
-        .map(|terminal| (*terminal).clone())
-        .collect();
     let mut nulls = NullRows {
         count: 16,
         everywhere: true,
         ..NullRows::default()
     };
-    let wanted = match &request.terminals {
-        TerminalChoice::Automatic => None,
-        TerminalChoice::Fixed(terminals) => Some(
-            terminals
-                .iter()
-                .map(|key| powers_of(key, request.family.denominator_count()))
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
+    let slots = request.family.denominator_count();
+    let named = |terminals: &[IntegralKey]| -> Result<Vec<Vec<i16>>, SolverError> {
+        terminals.iter().map(|key| powers_of(key, slots)).collect()
     };
+    let wanted = match &request.terminals {
+        TerminalChoice::Fixed(terminals) => Some(named(terminals)?),
+        _ => None,
+    };
+    let avoid: BTreeSet<Vec<i16>> = match &request.terminals {
+        TerminalChoice::Avoiding(terminals) => named(terminals)?.into_iter().collect(),
+        _ => BTreeSet::new(),
+    };
+    let mut again = reduced_again(&raw, wanted.is_some());
+    let raised = request.raised()?;
+    let given: Vec<usize> = raised.iter().map(Vec::len).collect();
     // Sums of integrals that all vanish: nothing to choose.
     let empty = raw.is_empty() && wanted.is_none();
-    let (basis, expressed) = loop {
-        if empty {
-            let basis = TerminalBasis::new(Vec::new())?;
-            break (
-                (basis, Vec::new()),
-                Expressed {
-                    coefficients: Vec::new(),
-                    relations: 0,
-                    checks: 0,
-                },
-            );
-        }
-        let list: Vec<Vec<i16>> = again.iter().cloned().collect();
-        let by_group = one(group_relations(
+    let at = std::slice::from_ref(&point);
+    let bare = NullRows::default();
+    let sweep_sets = |sets: &[Vec<Vec<i16>>], count: usize| {
+        let relations = relation_options(request, options, &bare, &[], &groups, sets, count);
+        one(raised_relations(&request.family, at, &learn, &relations)?)
+    };
+    // Null rows of the boxes of the demands.
+    let sweep_main_nulls = |count: usize| -> Result<Vec<Terminals>, SolverError> {
+        let options = with_nulls(learn.clone(), count);
+        let mut sweep = one(sweep_in_groups(
             &request.family,
-            std::slice::from_ref(&point),
-            &learn,
-            &relation_options(request, options, &nulls, &list, &groups),
+            at,
+            std::slice::from_ref(&demands),
+            &options,
         )?)?;
-        let found: Vec<Terminals> = by_group
-            .iter()
-            .flat_map(|group| group.relations.iter().cloned())
-            .collect();
-        let basis = match &wanted {
-            None => TerminalBasis::choose(point.prime(), &main.terminals, &found)?,
-            Some(terminals) => TerminalBasis::new(terminals.clone())?,
+        Ok(sweep.terminals.split_off(demands.len()))
+    };
+    let mut sets = raised.clone();
+    let mut found = FoundRelations::default();
+    if !empty {
+        found.sets = sweep_sets(&sets, 0)?;
+    }
+    while add_terminals(&raised, &mut sets, &found.sets) {
+        found.sets = sweep_sets(&sets, 0)?;
+    }
+    let (mut set_nulls, mut main_nulls) = (0, 0);
+    let mut added: Vec<Vec<Vec<i16>>> = Vec::new();
+    let mut useful: Vec<Vec<i16>> = Vec::new();
+    let mut relations: Vec<Terminals> = Vec::new();
+    let mut sums_there = main.terminals.clone();
+    if !empty {
+        let mut counts = (NULL_START, NULL_START);
+        found.main_nulls = sweep_main_nulls(counts.1)?;
+        if !raised.is_empty() {
+            found.set_nulls = found.null_rows_of(sweep_sets(&sets, counts.0)?);
+        }
+        let needed = loop {
+            if found.groups.is_empty() {
+                let list: Vec<Vec<i16>> = again.iter().cloned().collect();
+                let relations = relation_options(request, options, &nulls, &list, &groups, &[], 0);
+                found.groups = one(group_relations(&request.family, at, &learn, &relations)?)?;
+            }
+            // Terminals that only the relations have (those of the raised sets
+            // apart): the terminals of their sectors are reduced again as well.
+            let outside: BTreeSet<Vec<bool>> = found
+                .groups
+                .iter()
+                .flat_map(|group| &group.relations)
+                .flat_map(|sum| sum.keys())
+                .filter(|terminal| !raw.contains(terminal))
+                .map(|terminal| support(terminal))
+                .collect();
+            let more: Vec<Vec<i16>> = raw
+                .iter()
+                .filter(|terminal| {
+                    outside.contains(&support(terminal)) && !again.contains(**terminal)
+                })
+                .map(|terminal| (*terminal).clone())
+                .collect();
+            if !more.is_empty() {
+                again.extend(more);
+                found.groups.clear();
+                continue;
+            }
+            if found
+                .groups
+                .iter()
+                .any(|group| group.surplus(point.prime()) < NULL_SURPLUS)
+            {
+                nulls.count *= 2;
+                found.groups.clear();
+                continue;
+            }
+            let needed = found.needed(point.prime(), &given);
+            if needed.set_surplus < NULL_SURPLUS {
+                counts.0 *= 2;
+                found.set_nulls = found.null_rows_of(sweep_sets(&sets, counts.0)?);
+                continue;
+            }
+            if needed.main_surplus < NULL_SURPLUS {
+                counts.1 *= 2;
+                found.main_nulls = sweep_main_nulls(counts.1)?;
+                continue;
+            }
+            break needed;
         };
-        // Terminals that only the relations have: the terminals of their
-        // sectors are reduced again as well.
-        let outside: BTreeSet<Vec<bool>> = found
-            .iter()
-            .flat_map(|sum| sum.keys())
-            .filter(|terminal| !raw.contains(terminal))
-            .map(|terminal| support(terminal))
-            .collect();
-        let more: Vec<Vec<i16>> = raw
-            .iter()
-            .filter(|terminal| outside.contains(&support(terminal)) && !again.contains(**terminal))
-            .map(|terminal| (*terminal).clone())
-            .collect();
-        if !more.is_empty() {
-            again.extend(more);
-            continue;
+        // A value needs the null rows that brought a relation, and a few that check
+        // them.
+        nulls.count = nulls.count.min(needed.nulls + NULL_CHECKS);
+        let checked = |count: usize| if count == 0 { 0 } else { count + NULL_CHECKS };
+        set_nulls = checked(needed.set_nulls);
+        main_nulls = checked(needed.main_nulls);
+        if needed.added.iter().any(|set| !set.is_empty()) {
+            added = needed.added;
         }
-        if by_group
-            .iter()
-            .any(|group| group.surplus(point.prime()) < NULL_SURPLUS)
-        {
-            nulls.count *= 2;
-            continue;
-        }
-        let expressed = basis.express(point.prime(), &main.terminals, &found)?;
         // Only the terminals with a reduction of their own are needed.
-        let useful: Vec<Vec<i16>> = by_group
+        useful = found
+            .groups
             .iter()
             .flat_map(|group| group.again.iter().zip(&group.relations))
             .filter(|(_, relation)| !relation.is_empty())
             .map(|(terminal, _)| terminal.clone())
             .collect();
-        break ((basis, useful), expressed);
+        relations = found.all();
+        if set_nulls + main_nulls > 0 {
+            // The boxes can be larger with null rows: the terminals of the values.
+            let sets = joined(&raised, &added);
+            let options_there = with_nulls(learn.clone(), main_nulls);
+            let relations_there =
+                relation_options(request, options, &nulls, &useful, &groups, &sets, set_nulls);
+            let there = one(pieces(
+                &request.family,
+                at,
+                std::slice::from_ref(&demands),
+                &options_there,
+                &relations_there,
+            )?)?;
+            (sums_there, relations) = (there.sweep.terminals, there.found);
+        }
+    }
+    let basis = match (&wanted, empty) {
+        (_, true) => TerminalBasis::new(Vec::new())?,
+        (None, _) => {
+            TerminalBasis::choose_avoiding(point.prime(), &sums_there, &relations, &avoid)?
+        }
+        (Some(terminals), _) => TerminalBasis::new(terminals.clone())?,
     };
-    let (basis, again) = basis;
+    let expressed = basis.express(point.prime(), &sums_there, &relations)?;
     let mut plan = ExactPlan {
         version: EXACT_PLAN_VERSION,
         digest: String::new(),
@@ -676,8 +929,14 @@ fn plan_in(
         sums: sums.len(),
         rules: request.rules.clone(),
         relation_rules: request.relation_rules.clone(),
+        raised,
+        added,
+        main_nulls,
+        raised_nulls: set_nulls,
+        box_dots: learn.box_dots.clone(),
+        certificate_points: options.certificate.map_or(0, |own| own.points),
         terminals: basis.terminals().to_vec(),
-        again,
+        again: useful,
         nulls,
         raw_terminals: raw.len(),
         relations: expressed.relations,
@@ -701,8 +960,16 @@ fn plan_in(
         &second,
         &demands,
         &basis,
-        &learn,
-        &relation_options(request, options, &plan.nulls, &plan.again, &groups),
+        &with_nulls(learn.clone(), plan.main_nulls),
+        &relation_options(
+            request,
+            options,
+            &plan.nulls,
+            &plan.again,
+            &groups,
+            &plan.sets(),
+            plan.raised_nulls,
+        ),
     )?;
     if check.expressed.relations > plan.relations {
         return Err(SolverError::Certification(format!(
@@ -720,6 +987,263 @@ fn plan_in(
 /// Null rows without a new relation before the null rows are taken to have found
 /// all relations of a group.
 const NULL_SURPLUS: usize = 6;
+
+/// Null rows of a value beyond those that find all relations.
+const NULL_CHECKS: usize = 2;
+
+/// Null rows of the boxes of the demands at first.
+const NULL_START: usize = NULL_SURPLUS + NULL_CHECKS;
+
+/// The given terminals of the raised sets and the added ones.
+fn joined(given: &[Vec<Vec<i16>>], added: &[Vec<Vec<i16>>]) -> Vec<Vec<Vec<i16>>> {
+    let mut sets = given.to_vec();
+    for (set, added) in sets.iter_mut().zip(added) {
+        set.extend(added.iter().cloned());
+    }
+    sets
+}
+
+/// Add to every set the terminals of the relations of all sets that the boxes of
+/// its given members hold. (A corner without numerators is not reduced again.) The
+/// sets leave different terminals of a sector, each those of its own dotted lines;
+/// a terminal of one set in the box of another one relates them.
+fn add_terminals(
+    given: &[Vec<Vec<i16>>],
+    sets: &mut [Vec<Vec<i16>>],
+    found: &[GroupRelations],
+) -> bool {
+    let terminals: BTreeSet<&Vec<i16>> = found
+        .iter()
+        .flat_map(|set| &set.relations)
+        .flat_map(|relation| relation.keys())
+        .filter(|terminal| terminal.iter().any(|&power| !(0..=1).contains(&power)))
+        .collect();
+    let mut grown = false;
+    for (set, given) in sets.iter_mut().zip(given) {
+        let group = DotGroup::of(given);
+        let own: BTreeSet<Vec<i16>> = set.iter().cloned().collect();
+        let more = terminals
+            .iter()
+            .filter(|terminal| group.covers(terminal) && !own.contains(**terminal));
+        set.extend(more.map(|terminal| (*terminal).clone()));
+        grown |= set.len() > own.len();
+    }
+    grown
+}
+
+/// Dotted lines that a plan adds to the boxes of the demands at most.
+const MAX_BOX_DOTS: usize = 2;
+
+/// The degree of the numerator.
+fn rank_of(powers: &[i16]) -> usize {
+    powers.iter().map(|&power| (-power.min(0)) as usize).sum()
+}
+
+/// The line with whose dot the boxes leave the fewest of the open terminals, if one
+/// leaves fewer: tried for every sector by itself, with the sector's lines cut.
+fn closing_line(
+    request: &ExactRequest,
+    options: &ExactOptions,
+    directory: &Path,
+    point: &SweepPoint,
+    learn: &SweepOptions,
+    open: &BTreeSet<&Vec<i16>>,
+) -> Result<Option<usize>, SolverError> {
+    let mut sectors: BTreeMap<Vec<usize>, Vec<Demand>> = BTreeMap::new();
+    for terminal in open {
+        let lines = (0..terminal.len()).filter(|&slot| terminal[slot] > 0);
+        sectors
+            .entry(lines.collect())
+            .or_default()
+            .push(vec![((*terminal).clone(), 1)]);
+    }
+    let cache = Arc::new(SweepCache::new(
+        &request.family,
+        SweepCacheOptions {
+            structures: None,
+            ..cache_options(directory, options)
+        },
+    )?);
+    let taken: BTreeSet<usize> = learn.box_dots.iter().map(|&(line, _)| line).collect();
+    let trials: Vec<(usize, &Vec<usize>, &Vec<Demand>)> = sectors
+        .iter()
+        .flat_map(|(lines, demands)| {
+            let free = lines.iter().filter(|&line| !taken.contains(line));
+            free.map(move |&line| (line, lines, demands))
+        })
+        .collect();
+    // What every trial leaves: integrals of a high degree, integrals.
+    let left: Vec<(usize, &Vec<usize>, (usize, usize))> = with_threads(options.workers, || {
+        trials
+            .into_par_iter()
+            .map(|(line, lines, demands)| {
+                let mut box_dots = learn.box_dots.clone();
+                box_dots.push((line, 2));
+                let cut: BTreeSet<usize> = lines.iter().chain(&request.cut).copied().collect();
+                let trial = SweepOptions {
+                    top: lines.clone(),
+                    min_lines: lines.len(),
+                    cut: cut.into_iter().collect(),
+                    box_dots,
+                    workers: 0,
+                    cache: Some(cache.clone()),
+                    certificate: None,
+                    ..learn.clone()
+                };
+                let result = one(sweep_points(
+                    &request.family,
+                    std::slice::from_ref(point),
+                    std::slice::from_ref(demands),
+                    &trial,
+                )?)?;
+                let there: BTreeSet<&Vec<i16>> =
+                    result.terminals.iter().flat_map(|sum| sum.keys()).collect();
+                let high = there.iter().filter(|t| rank_of(t) > MAX_MASTER_RANK);
+                Ok((line, lines, (high.count(), there.len())))
+            })
+            .collect::<Result<_, SolverError>>()
+    })?;
+    // A sector without the line stays as it is.
+    let mut scores: BTreeMap<usize, (usize, usize)> = BTreeMap::new();
+    for &(line, lines, (high, all)) in &left {
+        let score = scores.entry(line).or_insert((open.len(), open.len()));
+        score.0 = score.0 - sectors[lines].len() + high;
+        score.1 = score.1 - sectors[lines].len() + all;
+    }
+    Ok(scores
+        .into_iter()
+        .filter(|(_, (high, _))| *high < open.len())
+        .min_by_key(|&(line, score)| (score, line))
+        .map(|(line, _)| line))
+}
+
+/// The terminals that are reduced again, in boxes of at least the degree of one seed:
+/// a terminal at the edge of its box can be one of a larger box. All that have a dot or
+/// a numerator (a sector that receives a low degree has a small box at any number of
+/// lines), and those of the sectors with the most lines; when the terminals are
+/// given, only the latter: a relation among the given ones is an error.
+fn reduced_again(raw: &BTreeSet<&Vec<i16>>, given: bool) -> BTreeSet<Vec<i16>> {
+    let lines = |terminal: &[i16]| terminal.iter().filter(|&&power| power > 0).count();
+    let corner = |terminal: &[i16]| terminal.iter().all(|power| (0..=1).contains(power));
+    let most = raw.iter().map(|terminal| lines(terminal)).max();
+    raw.iter()
+        .filter(|terminal| {
+            most.is_some_and(|most| lines(terminal) + 1 >= most) || (!given && !corner(terminal))
+        })
+        .map(|terminal| (*terminal).clone())
+        .collect()
+}
+
+/// The relations among the terminals that a plan finds at its first point.
+#[derive(Default)]
+struct FoundRelations {
+    /// Of the relation sweeps of the groups of dotted lines.
+    groups: Vec<GroupRelations>,
+    /// Of the terminals of the raised sets, and of their null rows.
+    sets: Vec<GroupRelations>,
+    set_nulls: Vec<Vec<Terminals>>,
+    /// Of the null rows in the boxes of the demands.
+    main_nulls: Vec<Terminals>,
+}
+
+/// What a value needs of them.
+struct NeededRelations {
+    /// Per raised set: of the terminals beyond the given ones, those that brought a
+    /// relation.
+    added: Vec<Vec<Vec<i16>>>,
+    /// The null rows up to the last one that brought a relation: of the groups, the
+    /// sets, the demands.
+    nulls: usize,
+    set_nulls: usize,
+    main_nulls: usize,
+    /// Null rows that brought nothing new, of the sets (the fewest of one) and of
+    /// the demands.
+    set_surplus: usize,
+    main_surplus: usize,
+}
+
+impl FoundRelations {
+    /// The null rows of sweeps of the raised sets.
+    fn null_rows_of(&self, sets: Vec<GroupRelations>) -> Vec<Vec<Terminals>> {
+        sets.into_iter()
+            .map(|mut set| set.relations.split_off(set.again.len()))
+            .collect()
+    }
+
+    fn all(&self) -> Vec<Terminals> {
+        self.groups
+            .iter()
+            .chain(&self.sets)
+            .flat_map(|group| &group.relations)
+            .chain(self.set_nulls.iter().flatten())
+            .chain(&self.main_nulls)
+            .cloned()
+            .collect()
+    }
+
+    /// In this order: the given terminals of the sets, the terminals that the
+    /// groups reduce again, the other terminals of the sets, the null rows of the
+    /// groups, the sets and the demands.
+    fn needed(&self, prime: u64, given: &[usize]) -> NeededRelations {
+        let mut all: Vec<Terminals> = Vec::new();
+        for (set, &given) in self.sets.iter().zip(given) {
+            all.extend_from_slice(&set.relations[..given]);
+        }
+        for group in &self.groups {
+            all.extend_from_slice(&group.relations[..group.again.len()]);
+        }
+        let known = all.len();
+        for (set, &given) in self.sets.iter().zip(given) {
+            all.extend_from_slice(&set.relations[given..]);
+        }
+        for group in &self.groups {
+            all.extend_from_slice(&group.relations[group.again.len()..]);
+        }
+        for rows in self.set_nulls.iter().chain([&self.main_nulls]) {
+            all.extend_from_slice(rows);
+        }
+        let new = independent(prime, &all);
+        let mut new = new[known..].iter().copied();
+        let added = self
+            .sets
+            .iter()
+            .zip(given)
+            .map(|(set, &given)| {
+                let mut kept = set.again[given..].to_vec();
+                kept.retain(|_| new.next() == Some(true));
+                kept
+            })
+            .collect();
+        // Rows up to the last new one, and those that are not new.
+        let mut rows = |count: usize| -> (usize, usize) {
+            let own: Vec<bool> = new.by_ref().take(count).collect();
+            let last = own.iter().rposition(|&new| new);
+            (
+                last.map_or(0, |last| last + 1),
+                own.iter().filter(|&&new| !new).count(),
+            )
+        };
+        let mut nulls = 0;
+        for group in &self.groups {
+            nulls = nulls.max(rows(group.relations.len() - group.again.len()).0);
+        }
+        let (mut set_nulls, mut set_surplus) = (0, usize::MAX);
+        for set in &self.set_nulls {
+            let (count, surplus) = rows(set.len());
+            set_nulls = set_nulls.max(count);
+            set_surplus = set_surplus.min(surplus);
+        }
+        let (main_nulls, main_surplus) = rows(self.main_nulls.len());
+        NeededRelations {
+            added,
+            nulls,
+            set_nulls,
+            main_nulls,
+            set_surplus,
+            main_surplus,
+        }
+    }
+}
 
 fn support(terminal: &[i16]) -> Vec<bool> {
     terminal.iter().map(|&power| power > 0).collect()
@@ -756,15 +1280,23 @@ fn function(
         Arc::new(move |point: &SweepPoint| demands_at(&sums, point)),
         plan.sums,
         TerminalBasis::new(plan.terminals.clone())?,
-        sweep_options(request, options, false),
+        with_nulls(
+            SweepOptions {
+                box_dots: plan.box_dots.clone(),
+                ..sweep_options(request, options, false)
+            },
+            plan.main_nulls,
+        ),
         relation_options(
             request,
             options,
             &plan.nulls,
             &plan.again,
             &request.groups()?,
+            &plan.sets(),
+            plan.raised_nulls,
         ),
-        cache_options(directory),
+        cache_options(directory, options),
     )?
     .with_hook(Arc::new(move |prime, x, value, _| {
         tally.add(
@@ -772,6 +1304,9 @@ fn function(
             value.sweep.processor_seconds + value.relations.processor_seconds,
             certified && value.sweep.telescoped,
         );
+        let sectors = value.sweep.sectors.iter().chain(&value.relations.sectors);
+        let larger = sectors.filter(|sector| sector.larger).count();
+        tally.larger.fetch_max(larger, Ordering::Relaxed);
     })))
 }
 
@@ -783,6 +1318,9 @@ struct Tally {
     milliseconds: AtomicU64,
     /// The points of the certified values.
     points: CertifiedPoints,
+    /// Sectors of a value that replayed a box learned for a larger demand (the
+    /// largest number over the values).
+    larger: AtomicUsize,
 }
 
 impl Tally {
@@ -922,6 +1460,7 @@ fn reduction(
             relations: plan.relations,
             raw_terminals: plan.raw_terminals,
             certified: known.1 + tally.certified.load(Ordering::Relaxed) as usize,
+            larger_boxes: tally.larger.load(Ordering::Relaxed),
             core_seconds: tally.seconds(),
             wall_seconds: started.elapsed().as_secs_f64(),
         },
@@ -1015,6 +1554,7 @@ pub fn compute_points(
             .map_err(|error| input(format!("{}: {error}", file.display())))?;
     }
     report.certified = store.certified(prime, &points);
+    report.larger_boxes = tally.larger.load(Ordering::Relaxed);
     report.core_seconds = tally.seconds();
     report.wall_seconds = started.elapsed().as_secs_f64();
     Ok(report)
@@ -1155,7 +1695,10 @@ fn missing_ranges(
         return Vec::new();
     };
     let need = have[first] + asked(first);
-    (first..primes.min(first + 4))
+    // The second prime says how many points a prime needs; three more than that are
+    // needed by nearly every result, later ones one at a time.
+    let ahead = if first == 1 { 4 } else { 1 };
+    (first..primes.min(first + ahead))
         .filter(|&index| have[index] < need)
         .map(|index| PointRange {
             prime_index: index,
@@ -1255,7 +1798,128 @@ fn monomials(variables: usize, degree: usize) -> f64 {
 
 #[cfg(test)]
 mod tests {
+    use super::super::sweep::SweepResult;
     use super::*;
+
+    fn relations(again: &[&[i16]], sums: &[&[(&[i16], u64)]]) -> GroupRelations {
+        GroupRelations {
+            again: again.iter().map(|terminal| terminal.to_vec()).collect(),
+            relations: sums
+                .iter()
+                .map(|sum| {
+                    sum.iter()
+                        .map(|(key, value)| (key.to_vec(), *value))
+                        .collect()
+                })
+                .collect(),
+            sweep: SweepResult {
+                terminals: Vec::new(),
+                sectors: Vec::new(),
+                seconds: 0.0,
+                processor_seconds: 0.0,
+                dropped: 0,
+                telescoped: false,
+            },
+        }
+    }
+
+    #[test]
+    fn raised_sets_take_the_terminals_that_their_boxes_hold() {
+        let given = vec![
+            vec![vec![2, 1, 2, 0]],
+            vec![vec![1, 3, 1, 0], vec![2, 1, 1, 0]],
+        ];
+        let found = [
+            relations(
+                &[&[2, 1, 2, 0]],
+                &[&[(&[2, 1, 1, 0], 1), (&[1, 1, 1, 0], 2), (&[1, 1, 2, 0], 3)]],
+            ),
+            relations(
+                &[&[1, 3, 1, 0], &[2, 1, 1, 0]],
+                &[&[(&[1, 2, 0, 0], 1), (&[0, 1, 1, -1], 2)], &[]],
+            ),
+        ];
+        let mut sets = given.clone();
+        assert!(add_terminals(&given, &mut sets, &found));
+        // Dots on lines 0 and 2; on lines 0 and 1; numerators everywhere; no corners.
+        assert_eq!(
+            sets,
+            [
+                vec![
+                    vec![2, 1, 2, 0],
+                    vec![0, 1, 1, -1],
+                    vec![1, 1, 2, 0],
+                    vec![2, 1, 1, 0]
+                ],
+                vec![
+                    vec![1, 3, 1, 0],
+                    vec![2, 1, 1, 0],
+                    vec![0, 1, 1, -1],
+                    vec![1, 2, 0, 0]
+                ],
+            ]
+        );
+        assert!(!add_terminals(&given, &mut sets, &found));
+    }
+
+    #[test]
+    fn terminals_that_a_larger_box_could_reduce_are_reduced_again() {
+        let terminals: [Vec<i16>; 6] = [
+            vec![1, 1, 1, 1, 1, 0],
+            vec![1, 1, 1, 1, 0, 0],
+            vec![1, 1, 1, 0, 0, 0],
+            vec![1, 1, 1, 0, 0, -2],
+            vec![1, 2, 0, 0, 0, 0],
+            vec![1, 1, 0, 0, 0, 0],
+        ];
+        let raw: BTreeSet<&Vec<i16>> = terminals.iter().collect();
+        let of = |list: &[usize]| list.iter().map(|&i| terminals[i].clone()).collect();
+        assert_eq!(reduced_again(&raw, false), of(&[0, 1, 3, 4]));
+        assert_eq!(reduced_again(&raw, true), of(&[0, 1]));
+        assert!(reduced_again(&BTreeSet::new(), false).is_empty());
+    }
+
+    #[test]
+    fn a_value_takes_the_relations_that_count() {
+        let (a, b, c, e): (&[i16], &[i16], &[i16], &[i16]) = (&[2, 1], &[1, 2], &[1, 1], &[0, 1]);
+        let set = relations(
+            &[a, b, c],
+            &[&[(a, 1), (c, 5)], &[(a, 2), (c, 10)], &[(b, 1), (c, 1)]],
+        );
+        let group = relations(
+            &[e],
+            &[
+                &[(e, 1), (c, 1)],
+                &[(a, 1), (b, 1), (c, 6)],
+                &[(c, 4)],
+                &[(c, 8), (e, 0)],
+            ],
+        );
+        let row = |sum: &[(&[i16], u64)]| -> Terminals {
+            sum.iter()
+                .map(|(key, value)| (key.to_vec(), *value))
+                .collect()
+        };
+        let f: &[i16] = &[0, 2];
+        let found = FoundRelations {
+            groups: vec![group],
+            sets: vec![set],
+            set_nulls: vec![vec![row(&[(c, 2)]), row(&[(a, 3), (b, 1)])]],
+            main_nulls: vec![row(&[(e, 1)]), row(&[(f, 1), (a, 1)]), row(&[(f, 2)])],
+        };
+        let needed = found.needed(1_000_003, &[1]);
+        // The second terminal brings nothing, the third one does; the first null row
+        // is then a relation that is known, the second one is new.
+        assert_eq!(needed.added, [vec![c.to_vec()]]);
+        assert_eq!(needed.nulls, 2);
+        // Those of the set are known then, and one of the main sweep is new.
+        assert_eq!((needed.set_nulls, needed.set_surplus), (0, 2));
+        assert_eq!((needed.main_nulls, needed.main_surplus), (2, 2));
+        assert_eq!(found.all().len(), 3 + 4 + 2 + 3);
+        // Without raised sets there is nothing to wait for.
+        let plain = FoundRelations::default().needed(1_000_003, &[]);
+        assert_eq!((plain.set_surplus, plain.main_surplus), (usize::MAX, 0));
+    }
 
     #[test]
     fn temporary_directories_are_new_and_removed() {

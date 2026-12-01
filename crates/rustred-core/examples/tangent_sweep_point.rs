@@ -239,6 +239,7 @@ fn run() -> Result<(), String> {
                 &family,
                 SweepCacheOptions {
                     structures: args.structures.clone(),
+                    more_structures: Vec::new(),
                     fields: args.fields.clone(),
                     keep_fields: false,
                 },
