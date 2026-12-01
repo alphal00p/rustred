@@ -20,7 +20,10 @@
 use serde_json::Value;
 
 /// The ONE reading of `domain_bounds`, shared with rr_proof (dependency-free source compiled into both crates).
-#[path = "../../../rustred-proof/src/bounds_rule.rs"]
+/// `bounds_rule.rs` here is a byte-identical COPY of `rustred-proof/src/bounds_rule.rs`: a `#[path]` into the sibling crate
+/// made this crate unbuildable wherever each package is vendored into its own directory (Nix builds of a consumer).
+/// The test `tests/bounds_rule_copy.rs` fails when the two files differ: change both together.
+#[path = "bounds_rule.rs"]
 #[allow(dead_code)]
 mod shared;
 

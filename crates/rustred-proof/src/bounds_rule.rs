@@ -1,6 +1,8 @@
 //! THE reading of a rule record's `domain_bounds` (lane engine-line, 2026-11-15): one dependency-free function used by
-//! BOTH rr_proof (rustred-proof core.rs) and rr_node (rustred-core node/bounds.rs, included with `#[path]`), so the two
-//! cannot read the field differently.
+//! BOTH rr_proof (rustred-proof core.rs) and rr_node (rustred-core node/bounds.rs), so the two cannot read the field
+//! differently. This file exists twice, byte for byte: `rustred-proof/src/bounds_rule.rs` and
+//! `rustred-core/src/node/bounds_rule.rs` (each crate must build from its own directory); the test
+//! `rustred-core/tests/bounds_rule_copy.rs` fails when they differ.
 //!
 //! `"domain_bounds": {"min": [int|null; n], "max": [int|null; n]}` bounds the CASE VARIABLES `n_i` inclusively. The
 //! target pattern's slot `i` is `n_i + s_i` (shift `s_i`, 0 for a canonical target) or a constant. Inside the chart the
