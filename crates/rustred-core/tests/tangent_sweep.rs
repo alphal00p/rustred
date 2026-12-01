@@ -2211,6 +2211,84 @@ fn exact_reductions_in_one_call_and_in_pieces() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// A terminal that the result must not have is eliminated with the relations of a
+/// raised set: here by the reduction of the same integral with a dot, which takes
+/// its place.
+#[test]
+fn raised_sets_replace_terminals() {
+    use rustred::family::IntegralKey;
+    use rustred::solver::tangent_sweep::{
+        ExactOptions, ExactRequest, TerminalChoice, reduce_exact,
+    };
+    let native = KITE.family();
+    let context = native.coefficient_context();
+    let key = |powers: &[i64]| IntegralKey::try_new(powers.iter().copied()).unwrap();
+    let sum = vec![
+        (key(&[1, 1, 1, 1, 1]), context.integer(3)),
+        (key(&[1, 2, 1, 1, -1]), context.integer(5)),
+    ];
+    let request = ExactRequest::new(native.clone(), top_lines(&KITE), vec![sum.clone()]);
+    let options = ExactOptions {
+        workers: 4,
+        ..ExactOptions::default()
+    };
+    let plain = reduce_exact(&request, &options).unwrap();
+    let old = plain.terminals[0].clone();
+    let mut powers = old.powers().to_vec();
+    let line = powers.iter().position(|&power| power == 1).unwrap();
+    powers[line] = 2;
+    let new = key(&powers);
+    let avoiding = ExactRequest {
+        terminals: TerminalChoice::Avoiding(vec![old.clone()]),
+        ..request.clone()
+    };
+    // Without the relation there is nothing to eliminate it with.
+    assert!(reduce_exact(&avoiding, &options).is_err());
+    let raised = ExactRequest {
+        raised: vec![vec![new.clone()]],
+        ..avoiding
+    };
+    let result = reduce_exact(&raised, &options).unwrap();
+    assert_eq!(result.digest, plain.digest);
+    assert!(result.terminals.contains(&new) && !result.terminals.contains(&old));
+    let values = |reduction: &rustred::solver::tangent_sweep::ExactReduction| -> Vec<u64> {
+        let list: Vec<WeightedIntegral> = reduction
+            .terminals
+            .iter()
+            .zip(&reduction.coefficients[0])
+            .map(|(key, coefficient)| {
+                let powers = key.powers().iter().map(|&p| p as i16).collect();
+                (powers, at_point(coefficient))
+            })
+            .collect();
+        let mut all: Vec<[i16; 5]> = plain
+            .terminals
+            .iter()
+            .chain(&result.terminals)
+            .map(|key| std::array::from_fn(|slot| key.powers()[slot] as i16))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        let (masters, table) = closed_engine(native.clone(), &all);
+        on_masters(&list, &table, masters.len())
+    };
+    assert_eq!(values(&plain), values(&result));
+    assert!(values(&plain).iter().any(|&value| value != 0));
+    // A plan of other raised sets is refused.
+    let dir = scratch("raised");
+    let kept = ExactOptions {
+        directory: Some(dir.clone()),
+        ..options
+    };
+    reduce_exact(&raised, &kept).unwrap();
+    let other = ExactRequest {
+        raised: vec![vec![new, old]],
+        ..raised
+    };
+    assert!(reduce_exact(&other, &kept).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// Unused here: keeps the box rules visible in one place.
 #[test]
 fn box_rules_size_the_box() {

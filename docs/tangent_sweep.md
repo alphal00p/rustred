@@ -160,6 +160,13 @@ at the edge of its box is one of a larger box (a dotted line whose margin was
 missing): `RelationOptions::again` lists terminals that are reduced again with
 the rules of the relation sweep; a terminal minus its reduction is a relation.
 
+`RelationOptions::raised` holds sets of terminals that are reduced again together, one
+sweep per set with the rules of the main sweep: the box of a set has all dotted lines
+of its members, so a member with a dot on one more line opens the box of the others.
+A box has at most four dotted lines; relations that need more come from several sets.
+With `TerminalChoice::Avoiding` the exact driver eliminates given terminals with them
+(terminals that are expensive to take to the masters, for example).
+
 `SweepResult::eliminate` finds an independent set (the hardest terminals are
 eliminated; its `count` is the number of right-hand sides that are not zero, a
 smaller one takes demands for relations); `TerminalBasis::express` writes sums on a fixed one: a terminal

@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rustred::family::IntegralFamily;
 use rustred::propagator::sweep::{
     RESULT_FILE, SweepDemand, SweepFamilySpec, SweepReportFile, SweepSpec,
-    TANGENT_SWEEP_SPEC_SCHEMA,
+    TANGENT_SWEEP_SPEC_SCHEMA, keys_of,
 };
 use rustred::solver::SolverError;
 use rustred::solver::tangent_sweep::{
@@ -237,6 +237,12 @@ fn prepare(path: &Path) -> Result<Prepared, AppError> {
         .terminals
         .choice()
         .map_err(|message| AppError::input(format!("terminals: {message}")))?;
+    request.raised = spec
+        .raised
+        .iter()
+        .map(|set| keys_of(set))
+        .collect::<Result<_, _>>()
+        .map_err(|message| AppError::input(format!("raised: {message}")))?;
     let rules = |message| AppError::input(format!("box rules: {message}"));
     if let Some(overrides) = &spec.box_rules {
         request.rules = overrides.apply(request.rules).map_err(rules)?;

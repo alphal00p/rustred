@@ -252,6 +252,10 @@ pub enum SweepTerminalsSpec {
     #[serde(with = "automatic")]
     Automatic,
     Fixed(Vec<Vec<i64>>),
+    /// An independent set without these.
+    Avoiding {
+        avoiding: Vec<Vec<i64>>,
+    },
 }
 
 /// The word `automatic`.
@@ -316,6 +320,9 @@ pub struct SweepSpec {
     pub box_rules: Option<SweepRulesSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relation_rules: Option<SweepRulesSpec>,
+    /// Sets of terminals that are reduced again in larger boxes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raised: Vec<Vec<Vec<i64>>>,
     /// Plan, structures, fields and points.
     pub work: PathBuf,
     pub workers: usize,
@@ -926,6 +933,7 @@ impl PLibrary {
             terminals: SweepTerminalsSpec::Automatic,
             box_rules: None,
             relation_rules: None,
+            raised: Vec::new(),
             work: "work".into(),
             workers: request.options.workers,
             batch: ExactOptions::default().batch,
@@ -1031,18 +1039,22 @@ impl BasisOrder {
     }
 }
 
+/// Keys of a spec.
+pub fn keys_of(list: &[Vec<i64>]) -> Result<Vec<IntegralKey>, String> {
+    list.iter()
+        .map(|powers| {
+            IntegralKey::try_new(powers.iter().copied()).map_err(|error| error.to_string())
+        })
+        .collect()
+}
+
 /// The terminals of a spec.
 impl SweepTerminalsSpec {
     pub fn choice(&self) -> Result<TerminalChoice, String> {
         match self {
             Self::Automatic => Ok(TerminalChoice::Automatic),
-            Self::Fixed(list) => list
-                .iter()
-                .map(|powers| {
-                    IntegralKey::try_new(powers.iter().copied()).map_err(|error| error.to_string())
-                })
-                .collect::<Result<_, _>>()
-                .map(TerminalChoice::Fixed),
+            Self::Fixed(list) => keys_of(list).map(TerminalChoice::Fixed),
+            Self::Avoiding { avoiding } => keys_of(avoiding).map(TerminalChoice::Avoiding),
         }
     }
 }
@@ -1051,6 +1063,30 @@ impl SweepTerminalsSpec {
 mod tests {
     use super::*;
     use crate::propagator::testing::boxed_kite_library;
+
+    /// The terminals of a spec, in the forms of a spec file.
+    #[test]
+    fn the_terminals_of_a_spec_have_three_forms() {
+        let read = |text: &str| -> TerminalChoice {
+            let spec: SweepTerminalsSpec = serde_json::from_str(text).unwrap();
+            let again: SweepTerminalsSpec =
+                serde_json::from_str(&serde_json::to_string(&spec).unwrap()).unwrap();
+            assert_eq!(spec, again);
+            spec.choice().unwrap()
+        };
+        assert!(matches!(read("\"automatic\""), TerminalChoice::Automatic));
+        match read("[[1, 2], [1, -1]]") {
+            TerminalChoice::Fixed(keys) => assert_eq!(keys[1].powers(), [1, -1]),
+            other => panic!("{other:?}"),
+        }
+        match read("{\"avoiding\": [[1, 1]]}") {
+            TerminalChoice::Avoiding(keys) => assert_eq!(keys[0].powers(), [1, 1]),
+            other => panic!("{other:?}"),
+        }
+        for bad in ["\"some\"", "{\"avoid\": [[1, 1]]}"] {
+            assert!(serde_json::from_str::<SweepTerminalsSpec>(bad).is_err());
+        }
+    }
 
     /// The owner of the two-loop top has five slots: a build without that arity
     /// refuses before the sweep.

@@ -51,6 +51,9 @@ pub enum TerminalChoice {
     /// These terminals, in this order; a result that needs another one is an
     /// error.
     Fixed(Vec<IntegralKey>),
+    /// An independent set without these terminals
+    /// ([`TerminalBasis::choose_avoiding`]).
+    Avoiding(Vec<IntegralKey>),
 }
 
 /// What to reduce.
@@ -69,6 +72,9 @@ pub struct ExactRequest {
     /// Boxes of the sweep of low degree that finds the relations among the
     /// terminals.
     pub relation_rules: BoxRules,
+    /// Sets of terminals that are reduced again in larger boxes
+    /// ([`RelationOptions::raised`]).
+    pub raised: Vec<Vec<IntegralKey>>,
 }
 
 impl ExactRequest {
@@ -89,6 +95,7 @@ impl ExactRequest {
             terminals: TerminalChoice::Automatic,
             rules: BoxRules::measured(),
             relation_rules,
+            raised: Vec::new(),
         }
     }
 
@@ -138,6 +145,14 @@ impl ExactRequest {
                 merged.retain(|_, coefficient| !coefficient.is_zero());
                 Ok(merged)
             })
+            .collect()
+    }
+
+    fn raised(&self) -> Result<Vec<Vec<Vec<i16>>>, SolverError> {
+        let slots = self.family.denominator_count();
+        self.raised
+            .iter()
+            .map(|set| set.iter().map(|key| powers_of(key, slots)).collect())
             .collect()
     }
 
@@ -241,6 +256,8 @@ pub struct ExactPlan {
     sums: usize,
     rules: BoxRules,
     relation_rules: BoxRules,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    raised: Vec<Vec<Vec<i16>>>,
     terminals: Vec<Vec<i16>>,
     /// Terminals that the relation sweep reduces again.
     again: Vec<Vec<i16>>,
@@ -319,20 +336,25 @@ impl ExactPlan {
         if self.request != request.digest()?
             || self.rules != request.rules
             || self.relation_rules != request.relation_rules
+            || self.raised != request.raised()?
         {
             return Err(input(
-                "the plan is of another request, or of other box rules".into(),
+                "the plan is of another request, or of other box rules or raised terminals".into(),
             ));
         }
-        if let TerminalChoice::Fixed(terminals) = &request.terminals {
-            let slots = request.family.denominator_count();
-            let own: Vec<Vec<i16>> = terminals
+        let slots = request.family.denominator_count();
+        let powers = |terminals: &[IntegralKey]| -> Result<Vec<Vec<i16>>, SolverError> {
+            terminals.iter().map(|key| powers_of(key, slots)).collect()
+        };
+        let other = match &request.terminals {
+            TerminalChoice::Automatic => false,
+            TerminalChoice::Fixed(terminals) => powers(terminals)? != self.terminals,
+            TerminalChoice::Avoiding(terminals) => powers(terminals)?
                 .iter()
-                .map(|key| powers_of(key, slots))
-                .collect::<Result<_, _>>()?;
-            if own != self.terminals {
-                return Err(input("the plan is of other terminals".into()));
-            }
+                .any(|terminal| self.terminals.contains(terminal)),
+        };
+        if other {
+            return Err(input("the plan is of other terminals".into()));
         }
         Ok(())
     }
@@ -490,11 +512,13 @@ fn relation_options(
     nulls: &NullRows,
     again: &[Vec<i16>],
     groups: &[Vec<(usize, usize)>],
+    raised: &[Vec<Vec<i16>>],
 ) -> RelationOptions {
     RelationOptions {
         nulls: nulls.clone(),
         again: again.to_vec(),
         groups: groups.to_vec(),
+        raised: raised.to_vec(),
         rules: request.relation_rules.clone(),
         certificate: options.certificate,
     }
@@ -594,15 +618,19 @@ fn plan_in(
         everywhere: true,
         ..NullRows::default()
     };
-    let wanted = match &request.terminals {
-        TerminalChoice::Automatic => None,
-        TerminalChoice::Fixed(terminals) => Some(
-            terminals
-                .iter()
-                .map(|key| powers_of(key, request.family.denominator_count()))
-                .collect::<Result<Vec<_>, _>>()?,
-        ),
+    let slots = request.family.denominator_count();
+    let named = |terminals: &[IntegralKey]| -> Result<Vec<Vec<i16>>, SolverError> {
+        terminals.iter().map(|key| powers_of(key, slots)).collect()
     };
+    let wanted = match &request.terminals {
+        TerminalChoice::Fixed(terminals) => Some(named(terminals)?),
+        _ => None,
+    };
+    let avoid: BTreeSet<Vec<i16>> = match &request.terminals {
+        TerminalChoice::Avoiding(terminals) => named(terminals)?.into_iter().collect(),
+        _ => BTreeSet::new(),
+    };
+    let raised = request.raised()?;
     // Sums of integrals that all vanish: nothing to choose.
     let empty = raw.is_empty() && wanted.is_none();
     let (basis, expressed) = loop {
@@ -622,20 +650,21 @@ fn plan_in(
             &request.family,
             std::slice::from_ref(&point),
             &learn,
-            &relation_options(request, options, &nulls, &list, &groups),
+            &relation_options(request, options, &nulls, &list, &groups, &raised),
         )?)?;
         let found: Vec<Terminals> = by_group
             .iter()
             .flat_map(|group| group.relations.iter().cloned())
             .collect();
         let basis = match &wanted {
-            None => TerminalBasis::choose(point.prime(), &main.terminals, &found)?,
+            None => TerminalBasis::choose_avoiding(point.prime(), &main.terminals, &found, &avoid)?,
             Some(terminals) => TerminalBasis::new(terminals.clone())?,
         };
-        // Terminals that only the relations have: the terminals of their
-        // sectors are reduced again as well.
-        let outside: BTreeSet<Vec<bool>> = found
+        // Terminals that only the relations have (those of the raised sets
+        // apart): the terminals of their sectors are reduced again as well.
+        let outside: BTreeSet<Vec<bool>> = by_group[..groups.len()]
             .iter()
+            .flat_map(|group| &group.relations)
             .flat_map(|sum| sum.keys())
             .filter(|terminal| !raw.contains(terminal))
             .map(|terminal| support(terminal))
@@ -658,7 +687,7 @@ fn plan_in(
         }
         let expressed = basis.express(point.prime(), &main.terminals, &found)?;
         // Only the terminals with a reduction of their own are needed.
-        let useful: Vec<Vec<i16>> = by_group
+        let useful: Vec<Vec<i16>> = by_group[..groups.len()]
             .iter()
             .flat_map(|group| group.again.iter().zip(&group.relations))
             .filter(|(_, relation)| !relation.is_empty())
@@ -676,6 +705,7 @@ fn plan_in(
         sums: sums.len(),
         rules: request.rules.clone(),
         relation_rules: request.relation_rules.clone(),
+        raised,
         terminals: basis.terminals().to_vec(),
         again,
         nulls,
@@ -702,7 +732,14 @@ fn plan_in(
         &demands,
         &basis,
         &learn,
-        &relation_options(request, options, &plan.nulls, &plan.again, &groups),
+        &relation_options(
+            request,
+            options,
+            &plan.nulls,
+            &plan.again,
+            &groups,
+            &plan.raised,
+        ),
     )?;
     if check.expressed.relations > plan.relations {
         return Err(SolverError::Certification(format!(
@@ -763,6 +800,7 @@ fn function(
             &plan.nulls,
             &plan.again,
             &request.groups()?,
+            &plan.raised,
         ),
         cache_options(directory),
     )?
