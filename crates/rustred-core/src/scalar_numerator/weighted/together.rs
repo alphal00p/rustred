@@ -663,6 +663,13 @@ impl<'a> VariableWalk<'a> {
                     },
                     _ => return None,
                 };
+                // a negative power of an expression that holds a negative
+                // power keeps Symbolica's together: the expansion of a sum
+                // would turn 1/(1+1/0) into 0 where together reports the zero
+                // denominator
+                if negative && holds_negative_power(base) {
+                    return None;
+                }
                 self.visit(base)?;
                 if negative && self.inverted.insert(base) {
                     self.negative_bases.push((base, self.atoms.len()));
