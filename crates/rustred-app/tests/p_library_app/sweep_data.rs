@@ -383,6 +383,54 @@ fn keys_outside_the_box_of_a_basis_take_the_drivers_choice() {
     );
 }
 
+/// Of two bases whose box holds a request, the one with fewer terminals is
+/// used (a later basis that writes a terminal through a relation supersedes
+/// the earlier one); the result stays on the basis it names.
+#[test]
+fn the_basis_with_the_fewest_terminals_is_used() {
+    let made = made();
+    let directory = scratch("two-bases");
+    copy_tree(&made.directory, &directory);
+    let first: SweepBasisFile = read(&directory.join(&made.family).join("basis.json"));
+    let mut terminals = first.terminals.clone();
+    let dropped = terminals.pop().unwrap();
+    let smaller = SweepBasisFile::new(
+        first.family.clone(),
+        first.top.clone(),
+        first.bounds.clone(),
+        terminals,
+        first
+            .relations
+            .iter()
+            .cloned()
+            .chain([SweepRelation {
+                dropped,
+                terms: vec![(0, "1".into(), "1".into())],
+            }])
+            .collect(),
+    )
+    .unwrap();
+    write_json(&directory.join(&made.family).join("basis-2.json"), &smaller).unwrap();
+    let index = SweepDataIndex::build(&directory, &library().identity()).unwrap();
+    write_json(&directory.join(SWEEP_DATA_INDEX), &index).unwrap();
+    let data = PSweepData::open(&directory).unwrap();
+    assert_eq!(data.bases(library(), made.presentation).unwrap().len(), 2);
+    let p = library().presentation(made.presentation);
+    let (lines, _) = lines_and_isp(made.presentation);
+    let inside = ExactRequest::new(p.family.clone(), lines, new_sums(made.presentation));
+    assert_eq!(
+        data.fixed_terminals(library(), made.presentation, &inside)
+            .unwrap(),
+        Some(made.terminals[..made.terminals.len() - 1].to_vec())
+    );
+    // The stored result is still found, on the first basis.
+    let (terminals, _) = data
+        .result(library(), made.presentation, &made.digest)
+        .unwrap()
+        .unwrap();
+    assert_eq!(terminals, made.terminals);
+}
+
 #[test]
 fn rows_of_another_library_are_not_used() {
     let made = made();

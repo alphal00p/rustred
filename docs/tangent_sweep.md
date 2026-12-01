@@ -281,6 +281,12 @@ identity and holds, per family (a presentation's family name):
 - results (`rustred.tangent-sweep-report.v1`, as the command writes them),
   keyed by the digest of their demand.
 
+A family may list several bases (`basis*.json`): a request uses the one with
+the fewest terminals among those whose top and box hold it, so a later basis
+that writes more terminals through relations (found, for example, in larger
+boxes) supersedes an earlier one for new sweeps, and needs no rows for the
+terminals it drops; a result stays on the basis it names.
+
 A basis or rows file carries the blake3 digest of its own JSON text with an
 empty `digest`; it is recomputed when the file is read, as are the library
 identity, the family's slots and the references between the files. Versions are

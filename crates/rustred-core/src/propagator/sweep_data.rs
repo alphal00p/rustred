@@ -1085,23 +1085,31 @@ impl PSweepData {
             .collect()
     }
 
-    /// The terminals of the first basis of the presentation whose top holds the
-    /// request's and whose box holds every key of it.
+    /// The terminals of the basis of the presentation whose top holds the
+    /// request's and whose box holds every key of it; of several, the one with
+    /// the fewest terminals (the first listed of those). A later basis that
+    /// writes more terminals through relations (found, for example, in larger
+    /// boxes) so supersedes an earlier one for new sweeps, while results stay
+    /// on the basis they name.
     pub fn fixed_terminals(
         &self,
         library: &PLibrary,
         presentation: PresentationId,
         request: &ExactRequest,
     ) -> Result<Option<Vec<IntegralKey>>, PError> {
-        for basis in self.bases(library, presentation)? {
-            if request.top.iter().all(|line| basis.top.contains(line))
-                && basis.holds(request.sums.iter().flatten().map(|(key, _)| key))
-            {
-                self.fixed.fetch_add(1, Ordering::Relaxed);
-                return basis.keys().map(Some).map_err(|e| self.error(e));
-            }
-        }
-        Ok(None)
+        let chosen = self
+            .bases(library, presentation)?
+            .into_iter()
+            .filter(|basis| {
+                request.top.iter().all(|line| basis.top.contains(line))
+                    && basis.holds(request.sums.iter().flatten().map(|(key, _)| key))
+            })
+            .min_by_key(|basis| basis.terminals.len());
+        let Some(basis) = chosen else {
+            return Ok(None);
+        };
+        self.fixed.fetch_add(1, Ordering::Relaxed);
+        basis.keys().map(Some).map_err(|e| self.error(e))
     }
 
     /// The stored result of the demand `digest` of a presentation, on its
