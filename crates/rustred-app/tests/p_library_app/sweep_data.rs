@@ -508,6 +508,40 @@ fn a_result_is_written_onto_a_basis_that_drops_its_terminals() {
     }
 }
 
+/// The digest does not see the order of the sums: a stored result whose sums
+/// are not labelled in the order of the demand is refused, by the reader and
+/// by `add-result`.
+#[test]
+fn a_stored_result_with_its_sums_out_of_order_is_refused() {
+    let made = made();
+    let directory = scratch("sum-order");
+    copy_tree(&made.directory, &directory);
+    let results = directory.join(&made.family).join("results");
+    let path = std::fs::read_dir(&results)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut report: SweepReportFile = read(&path);
+    assert!(report.sums.len() > 1, "the stored result needs two sums");
+    report.sums.reverse();
+    write_json(&path, &report).unwrap();
+    let data = PSweepData::open(&directory).unwrap();
+    let error = data
+        .result(library(), made.presentation, &made.digest)
+        .unwrap_err();
+    assert!(error.to_string().contains("not in the order"), "{error}");
+    let output = Command::new(env!("CARGO_BIN_EXE_rustred"))
+        .args(["tangent-sweep-data", "add-result", "--data"])
+        .arg(&directory)
+        .arg("--result")
+        .arg(&path)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(4), "{output:?}");
+}
+
 #[test]
 fn rows_of_another_library_are_not_used() {
     let made = made();

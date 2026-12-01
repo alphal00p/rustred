@@ -48,7 +48,7 @@ use crate::solver::tangent_sweep::{
 use super::basis::parse_coefficient;
 use super::error::PError;
 use super::library::{PBasis, PLibrary, POutsideKey, PReduction, PStatistics, PTerm};
-use super::sweep::{SweepReportFile, SweepSlots};
+use super::sweep::{SweepReportFile, SweepSlots, sum_labels};
 use super::tag::GammaTag;
 use super::{PTerminalId, PresentationId};
 
@@ -1138,6 +1138,14 @@ impl PSweepData {
         let report: SweepReportFile = read_json(&path).map_err(|e| self.error(e))?;
         if report.digest != digest || report.sums.len() != entry.sums {
             return Err(self.error(format!("{}: not the result the index names", entry.file)));
+        }
+        // The digest does not see the order of the sums in the result.
+        let labels: Vec<String> = report.sums.iter().map(|sum| sum.label.clone()).collect();
+        if labels != sum_labels(report.sums.len()) {
+            return Err(self.error(format!(
+                "{}: the sums are labelled {labels:?}, not in the order of the demand",
+                entry.file
+            )));
         }
         let basis = family
             .bases

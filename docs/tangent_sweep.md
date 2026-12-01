@@ -279,7 +279,9 @@ identity and holds, per family (a presentation's family name):
   terminal alone (onto the masters, a residual named by its id and by its node
   and key), the rows the terminal step keeps;
 - results (`rustred.tangent-sweep-report.v1`, as the command writes them),
-  keyed by the digest of their demand.
+  keyed by the digest of their demand; as `sweep_read`, the reader refuses a
+  result whose sums are not labelled in the order of the demand (the digest
+  does not see that order).
 
 A family may list several bases (`basis*.json`): a request uses the one with
 the fewest terminals among those whose top and box hold it, so a later basis

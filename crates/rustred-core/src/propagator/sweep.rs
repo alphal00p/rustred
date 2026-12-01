@@ -1174,7 +1174,7 @@ impl PLibrary {
 }
 
 /// The labels of the sums of a request in its files: their numbers.
-fn sum_labels(sums: usize) -> Vec<String> {
+pub fn sum_labels(sums: usize) -> Vec<String> {
     (0..sums).map(|index| index.to_string()).collect()
 }
 

@@ -26,7 +26,7 @@ use std::sync::Arc;
 
 use rustred::propagator::PresentationId;
 use rustred::propagator::library::PLibrary;
-use rustred::propagator::sweep::SweepReportFile;
+use rustred::propagator::sweep::{SweepReportFile, sum_labels};
 use rustred::propagator::sweep_data::{
     PSweepData, RESULTS_DIRECTORY, SWEEP_BASIS_SCHEMA, SWEEP_DATA_INDEX, SealedFile,
     SweepBasisFile, SweepDataIndex, SweepMastersFile, TERMINAL_MASTERS_SCHEMA,
@@ -265,6 +265,13 @@ fn add_result(options: &Options) -> Result<String, CliError> {
     if report.status != "ok" || report.sums.is_empty() {
         return Err(input(format!(
             "{}: not a finished reduction",
+            path.display()
+        )));
+    }
+    let labels: Vec<String> = report.sums.iter().map(|sum| sum.label.clone()).collect();
+    if labels != sum_labels(report.sums.len()) {
+        return Err(input(format!(
+            "{}: the sums are labelled {labels:?}, not in the order of the demand",
             path.display()
         )));
     }
