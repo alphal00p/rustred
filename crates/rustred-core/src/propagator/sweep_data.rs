@@ -1394,8 +1394,7 @@ impl PSweepCacheLayout {
                     continue;
                 };
                 let own = self.masters.join(name);
-                if path.is_file() && !own.exists() {
-                    copy_file(&path, &own)?;
+                if path.is_file() && !own.exists() && copy_file(&path, &own)? {
                     copied += 1;
                 }
             }
@@ -1450,15 +1449,37 @@ impl PSweepCacheLayout {
     }
 }
 
-/// Copy a file under a temporary name, then rename it (its directory is made).
-fn copy_file(from: &Path, to: &Path) -> Result<(), String> {
+/// Copy a file under a temporary name, then link it to its place (its directory is
+/// made). A file that another process put there meanwhile, and may be appending to,
+/// is kept: the copy is then dropped. Returns whether the copy was placed.
+fn copy_file(from: &Path, to: &Path) -> Result<bool, String> {
     let fail = |error: std::io::Error| format!("{} -> {}: {error}", from.display(), to.display());
     if let Some(parent) = to.parent() {
         std::fs::create_dir_all(parent).map_err(fail)?;
     }
     let temporary = to.with_extension(format!("copy{}", std::process::id()));
     std::fs::copy(from, &temporary).map_err(fail)?;
-    std::fs::rename(&temporary, to).map_err(fail)
+    let placed = match std::fs::hard_link(&temporary, to) {
+        // A file system without hard links: created only if it is not there.
+        Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(to)
+            {
+                Ok(mut file) => std::fs::read(&temporary)
+                    .and_then(|bytes| std::io::Write::write_all(&mut file, &bytes)),
+                Err(error) => Err(error),
+            }
+        }
+        placed => placed,
+    };
+    let _ = std::fs::remove_file(&temporary);
+    match placed {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(error) => Err(fail(error)),
+    }
 }
 
 /// A directory removed when dropped (the fields of one call).
@@ -1478,5 +1499,31 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An adopted file is placed only where there is none: a file that another process
+    /// made meanwhile, and may be appending to, is kept as it is.
+    #[test]
+    fn copies_never_replace_a_file() {
+        let dir = std::env::temp_dir().join(format!("sweep-data-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let from = dir.join("earlier.jsonl");
+        std::fs::write(&from, "earlier rows\n").unwrap();
+        let to = dir.join("own").join("rows.jsonl");
+        assert!(copy_file(&from, &to).unwrap());
+        assert_eq!(std::fs::read_to_string(&to).unwrap(), "earlier rows\n");
+        std::fs::write(&to, "rows appended by another process\n").unwrap();
+        assert!(!copy_file(&from, &to).unwrap());
+        let kept = std::fs::read_to_string(&to).unwrap();
+        assert_eq!(kept, "rows appended by another process\n");
+        // No temporary copy is left.
+        assert_eq!(std::fs::read_dir(dir.join("own")).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
