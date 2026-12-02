@@ -461,17 +461,17 @@ Modes (`--mode`):
   of the verification fails and another round runs.
   That value is never written to a points file, so every `finish` that reaches the
   reconstruction, and every rerun of `exact`, computes it again, also when all
-  points are present. A points file must be written by
-  one process at a time: give every job its own `--points-file`. An append cuts
-  the file to its last complete line and appends, without a lock between
-  processes. Two processes that append to the same file can cut off each other's
-  lines: two `points` jobs with one `--points-file`, two `exact` runs on one work
-  directory (both append to `<work>/points/exact.points`), or a `points` job whose
-  `--points-file` is that file. `finish` writes no points file. The lines can then
-  be lost without an error, or a line can be left damaged. A damaged line stops
-  every later `points`, `exact` or `finish` that reads the file with
-  `<file>: line N is damaged` (exit 4) until that line is removed. No value becomes
-  wrong: every line has a checksum. `points` and `finish` use the plan of the work directory as it is: a
+  points are present. An append cuts the file to its last complete line and appends,
+  holding an exclusive lock (`flock`) on `<file>.lock` beside it, so several `points`
+  jobs with one `--points-file`, two `exact` runs on one work directory (both append
+  to `<work>/points/exact.points`), or a `points` job whose `--points-file` is that
+  file, take turns on one host. On a network file system the lock may not hold
+  between hosts: give jobs on several hosts their own `--points-file`. `finish`
+  writes no points file. A damaged line (an interrupted write) stops every later
+  `points`, `exact` or `finish` that reads the file with `<file>: line N is damaged`
+  (exit 4) until that line is removed. No value becomes wrong: every line has a
+  checksum. The values of a plan use the seed the plan records, not the spec's
+  `seed`. `points` and `finish` use the plan of the work directory as it is: a
   plan of version 1 made before all relations among the terminals were found
   (fewer than 32 null rows per sector; its terminals can be dependent) is refused
   there with "plan again", and `plan` or `exact` makes another one in its place.
@@ -570,9 +570,9 @@ the digest of the demand, the digest of the plan, `terminals`, `sums` with
 `[numerator, denominator]` per terminal, `missing`, `statistics`. The report of a
 finished reduction is also written to `result.json` next to the spec. The label is
 fixed and does not change with the certificate: a result is certified when
-`statistics.certified` equals `statistics.values`. The certificate does not cover
-the null rows, which give the relations among the terminals: a wrong null row
-gives a wrong value that is still counted as certified (see
+`statistics.certified` equals `statistics.values`. With the certificate on, the
+null rows, which give the relations among the terminals, are checked as well: a
+wrong null row stops the value with a certificate failure (see
 [tangent_sweep.md](tangent_sweep.md), "What the certificate covers").
 
 `tangent-sweep-data` writes and checks a directory of stored sweep data

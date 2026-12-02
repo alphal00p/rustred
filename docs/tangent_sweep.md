@@ -191,21 +191,19 @@ were certified. The label does not change with the certificate. The certificate
 is counted per value: a result is certified when `statistics.certified` equals
 `statistics.values`. A value is marked certified when the integrand certificate
 was on and the telescoped check of its main sweep passed: every sector of the
-main sweep was checked against the integrand identity at random points. The
-sectors of the relation sweep, which give the null rows, are not part of the
-mark. A wrong identity
-survives one point with a probability of about 1/p.
+main sweep was checked against the integrand identity at random points. A wrong
+identity survives one point with a probability of about 1/p.
+
+The null rows (see "Relations among the terminals") are checked as well, whenever
+the certificate is on: every null right-hand side that a sector makes, in the main
+sweep, the sweeps of the raised sets and the relation sweep, is checked against the
+integrand identity like a reduction, with the relations it is made of (field, seed,
+weight) and no masters or pushes. A wrong null row is an error of that value (a
+certificate failure), never a wrong relation among the terminals that is counted as
+certified. With the certificate off, nothing of this is checked.
 
 The certificate does not check the following:
 
-- the null rows (see "Relations among the terminals"). These are the right-hand
-  sides that are zero. They and the relations among the terminals that come from
-  them enter every value through the plan. The certificate of a sector checks the
-  reduction of what arrives in the sector, but not the null right-hand side that
-  arrives there. The telescoped check sums over the demands only, never over the
-  null rows. So a wrong null row, or a wrong row that only null rows use, gives a
-  wrong relation among the terminals. The value is then wrong and is still counted
-  as certified;
 - that the terminals are independent;
 - the demand itself.
 
@@ -378,15 +376,17 @@ The range that `finish_exact` asks for next starts at the number of points held 
 that prime, failed points included. A gap between the ranges in the files is
 therefore not asked for again: compute contiguous ranges.
 
-Limit at this commit: a file of points must be written by one process at a time.
 An append reads the file, cuts it to its last complete line and appends the new
-lines. There is no lock between processes. Two processes that append to the same
-file, or two `reduce_exact` runs on one work directory (both append to
-`points/exact.points`), can cut off each other's lines; `finish_exact` writes no
-file of points. The lines can then be lost without an error, or the file can be
-left with a damaged line, which stops every later run that reads it ("line N is
-damaged"). No value becomes wrong: every line has a checksum. Give every job its
-own file of points.
+lines, holding an exclusive lock (`flock`) on the file `<file>.lock` beside it from
+the read to the end of the write. So several processes, or two `reduce_exact` runs
+on one work directory (both append to `points/exact.points`), may append to one file
+of points on one host. Limit: on a network file system the lock may not hold
+between processes on different hosts; jobs on several hosts should each have their
+own file of points. The `.lock` files stay; they are never read as points. No value
+becomes wrong in any case: every line has a checksum.
+
+The values of a plan use the seed that the plan records (for their null rows),
+whatever seed the options of the call say.
 
 With `workers = 1` everything runs on the calling
 thread and no thread is spawned (a caller that is itself a thread of a rayon pool
@@ -468,8 +468,13 @@ the schema strings.
 
 A result has no digest of its own content: its `digest` is the digest of its
 demand. A coefficient that was edited in a result file is therefore used as it is.
-A stored result is used whatever its statistics: its certification is not looked
-at by the reader, by `add-result`, by `index` or by `verify`. Opening a data
+A stored result is used only when its statistics record every value as certified
+(`SweepReportFile::uncertified`: the field `uncertified`, else `values` minus
+`certified`, is zero; a result that records neither counts as not certified); else
+`sweep_reduce` stops with an error ("not every value certified ... set
+accept_uncertified to use it"), not with a sweep in its place, unless the request
+sets `PSweepOptions::accept_uncertified`. `add-result`, `index` and `verify` check
+integrity, not certification. Opening a data
 directory, and `verify`, accept an `INDEX.json` that lists two results of one
 demand digest (in different files); the first one listed is used. Only `index`
 refuses two results of one digest.
@@ -506,10 +511,15 @@ stored basis was tried first and the driver's own choice follows, that run uses
 directory is `<directory>/<first 16 digits>[-automatic]`, with no `requests/`
 level. The fallback to the driver's own choice happens only
 for an error that names the basis. A plan records the terminals it was made with.
-So when the request's directory already holds a plan that was made without stored
-data (the driver's choice, under `<first 16 digits>`), a later run with a basis
-that covers the request stops with "the plan is of other terminals". This is an
-error, with no fallback. Remove or rename that request directory to use the basis.
+So when the request's directory already holds a plan made on other terminals than a
+basis that covers the request (made without stored data, or on an earlier basis), a
+later run with that basis keeps that plan and its points in the same directory: the
+result is on the plan's terminals, stored rows serve those it shares with the basis,
+and it counts as a fallback (`PSweepDataStatistics::fallbacks`). Nothing in the
+directory is moved. While that directory exists, the request does not use the new
+basis: remove or rename the request directory to plan on it. `compute_points` and
+`finish_exact` still refuse a plan of other terminals ("the plan is of other
+terminals", with that remedy in the message).
 The other direction is not refused: a plan made with the terminals of a basis
 under `<first 16 digits>` is used by a later run without stored data, since a plan
 is checked against the driver's own choice only for its request and rules.
@@ -524,13 +534,12 @@ before `v10`; not by age). A rows file is copied from the first of them that has
 it, and a request (plan and points files) from the first whose request directory
 has `plan.json`.
 
-Limit at this commit: the copies from an earlier layout are not protected against
-other processes. A file is copied only when its target does not exist: to a
-temporary name, then renamed over the target. A process that creates the same rows
-file and appends to it during the copy loses those lines. A process that finds the
-request directory before `plan.json` is copied into it plans again. Run the first
-use of a cache directory that adopts an earlier layout as a single process, or run
-it after the copies are made.
+A file is copied only when its target does not exist: to a temporary name, then
+linked to the target, which fails when a file appeared there meanwhile; that file
+(another process may be appending to it) is kept and the copy dropped. On a file
+system without hard links the target is created only if it is absent. Limit: a
+process that finds the request directory before `plan.json` is linked into it plans
+again (no value is wrong; the work is done twice).
 
 ## Checks
 
@@ -556,10 +565,6 @@ Not checked: that the fields are a complete set of relations. A free column can
 be reducible by relations that raise a denominator power, and the coefficients on
 such a column depend on the column order. It is eliminated in the caller's
 terminal convention, not here.
-
-Not checked either: the null rows against the integrand (see "What the
-certificate covers"). A wrong null row gives a wrong value that is counted as
-certified.
 
 ## Limits
 
