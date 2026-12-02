@@ -415,8 +415,21 @@ terminal is an integral of low rank that the sweep leaves; a library's tables
 take it to its masters (`rustred::propagator::sweep`).
 
 ```bash
-rustred tangent-sweep --spec spec.json --output report.json
+rustred tangent-sweep --spec SPEC [--mode exact|plan|points|finish|estimate]
+        [--prime-index I --first N --count M --points-file FILE] [--points FILE]...
+        [--workers N] [--output FILE|-] [--force]
 ```
+
+Without `--output` (or with `--output -`) the report goes to standard output. An
+existing output file is replaced only with `--force`; without it the command stops
+before any work (exit 7). So a rerun of a points job with the same `--output` needs
+`--force`. `--force` concerns only `--output`: `result.json` next to the spec is
+replaced by every finished `exact` or `finish`. The options of points mode are
+refused with another mode, and `--points` outside finish mode. These refusals, an
+unknown option, a missing `--spec` and a points mode without all four of its
+options exit with 4. The paths of `--points-file` and `--points` are taken as
+given (a relative one from the current directory); the paths in the spec are
+relative to the spec's directory.
 
 Modes (`--mode`):
 - `exact` (the default): learn the sectors, choose the terminals, compute the
@@ -425,12 +438,50 @@ Modes (`--mode`):
 - for a batch system the same in pieces: `plan` (learn and choose), then
   `points --prime-index I --first N --count M --points-file FILE` per job (a range
   of points of one prime, appended to the file; an interrupted range goes on), and
-  `finish --points FILE ...` (merge and reconstruct). `finish` says which points
-  it needs next: first those of prime 0, then those of the next prime, one prime
-  at a time. `points` and `finish` use the plan of the work directory as it is: a
+  `finish [--points FILE]...` (merge and reconstruct; one `--points` per extra
+  file; the `*.points` files in `<work>/points/` are always read). `finish` also reads every
+  `*.points` file in `<work>/points/` by itself; `exact` appends its points to
+  `<work>/points/exact.points`. `finish` says which points
+  it needs next (`missing`). Prime 0 comes first. While the degrees are not known,
+  `finish` asks for max(32, have/4) more points of prime 0, where `have` is the
+  number of points of prime 0 that it holds; the range starts at point `have`.
+  Once prime 1 says how many points a prime needs, `finish` asks at once for
+  primes 1 to 4 (fewer when `max_primes` is smaller), each up to that number.
+  After that it asks for the later primes one at a time. `have` counts every point
+  of that prime in the files, failed ones included, and the next range starts
+  there: a gap in the files (points 0-31 and 64-95, say) is not asked for again,
+  so submit contiguous ranges. A point that cannot be used (a refused replay or a
+  pole of the demand) is written as `failed`. A later `points` job with the same
+  `--points-file` skips it, and `finish` counts it, so it is not computed again
+  from that file. In `exact`, the points whose value hit another error are also
+  written to `<work>/points/exact.points` as `failed` before the run stops, and
+  they are not computed again after the cause is removed. `finish` computes the
+  value of the verification itself, at fresh points of a fresh prime: usually one
+  value, more when a fresh point fails (it is replaced by another) or when a round
+  of the verification fails and another round runs.
+  That value is never written to a points file, so every `finish` that reaches the
+  reconstruction, and every rerun of `exact`, computes it again, also when all
+  points are present. A points file must be written by
+  one process at a time: give every job its own `--points-file`. An append cuts
+  the file to its last complete line and appends, without a lock between
+  processes. Two processes that append to the same file can cut off each other's
+  lines: two `points` jobs with one `--points-file`, two `exact` runs on one work
+  directory (both append to `<work>/points/exact.points`), or a `points` job whose
+  `--points-file` is that file. `finish` writes no points file. The lines can then
+  be lost without an error, or a line can be left damaged. A damaged line stops
+  every later `points`, `exact` or `finish` that reads the file with
+  `<file>: line N is damaged` (exit 4) until that line is removed. No value becomes
+  wrong: every line has a checksum. `points` and `finish` use the plan of the work directory as it is: a
   plan of version 1 made before all relations among the terminals were found
   (fewer than 32 null rows per sector; its terminals can be dependent) is refused
   there with "plan again", and `plan` or `exact` makes another one in its place.
+  That run renames the work directory's `points/` directory to
+  `points-outdated-<digest of the old plan>`, which is no longer read (a non-empty
+  directory of that name makes the rename fail, and the run stops with exit 4).
+  Points files kept elsewhere are not moved: a file of the old plan, given to
+  `finish` or reused as the `--points-file` of a `points` job, is refused with
+  "the points are of another plan" (exit 4), so jobs of the new plan need new
+  files.
   Plans of version 2 are written; those of version 1 are read. Structures of
   format 1 and 2 are read; format 2 is written (see
   [tangent_sweep.md](tangent_sweep.md));
@@ -450,6 +501,36 @@ still written); 4 invalid request; 8 engine or execution failure; 9 points are
 missing (`finish`; `missing` lists the ranges); 2 usage; 3 the spec cannot be
 opened (a file that the spec names and that is missing is an invalid request, 4);
 7 output I/O.
+
+A points file that is damaged or of another plan is an invalid request (exit 4,
+no report).
+
+Stored structures that do not fit are reported as follows. `points`, `finish` and
+the value phase of `exact` compute values without learning. There, a refused
+replay at a point (a structure of other rule numbers, of another family or of
+other fields, or a failed check of the replay) does not stop the run: `points` and
+`exact` record the point as failed, and the verification of `finish` tries
+another fresh point. Any other error of a value stops the run with status
+`certificate-failed` (`points`) or `verification-failed` (`finish`, `exact`) and
+exit 1. The message is `a value failed: <error>`, or, in `points`, the error as it
+is (`prime P: <error>`) when the fields of the prime could not be prepared.
+This includes a structure file that cannot be read (damaged, cut off, of an
+unknown version, or with an unknown section that must be understood; the message
+names the file) and a missing structure (`no structure of degree N for
+<sector>`). In `points`, the batch of points that hit the error is not written (batches
+recorded before it stay in the file). In the value phase of
+`exact`, the run does not stop at once: points probed at a prime of the
+reconstruction whose bunch hit the error are written to
+`<work>/points/exact.points` as `failed` (a prime whose fields cannot be
+prepared is skipped, and failed points of the fresh-prime verification are not
+written). The reconstruction goes on, and only then does the run stop with
+`verification-failed`, `a value failed: <error>` and exit 1. Those points are not
+computed again from that file, so after fixing the cause (for example, removing
+the unreadable structure file), also remove `<work>/points/exact.points` before
+running `exact` or `finish` again. In the learning phase of `plan` and `exact`, a structure file that
+cannot be read is an invalid request (exit 4, no report); it is not learned
+again, so remove the file. See [tangent_sweep.md](tangent_sweep.md),
+"Structure files".
 
 Spec (schema `rustred.tangent-sweep-spec.v1`; unknown fields are refused; paths
 are relative to the spec's directory):
@@ -487,7 +568,12 @@ Report (schema `rustred.tangent-sweep-report.v1`, `label =
 `verification-failed`, `certificate-failed`, `plan-only`, `points`, `estimate`),
 the digest of the demand, the digest of the plan, `terminals`, `sums` with
 `[numerator, denominator]` per terminal, `missing`, `statistics`. The report of a
-finished reduction is also written to `result.json` next to the spec.
+finished reduction is also written to `result.json` next to the spec. The label is
+fixed and does not change with the certificate: a result is certified when
+`statistics.certified` equals `statistics.values`. The certificate does not cover
+the null rows, which give the relations among the terminals: a wrong null row
+gives a wrong value that is still counted as certified (see
+[tangent_sweep.md](tangent_sweep.md), "What the certificate covers").
 
 `tangent-sweep-data` writes and checks a directory of stored sweep data
 (`rustred::propagator::sweep_data`, [tangent_sweep.md](tangent_sweep.md)):

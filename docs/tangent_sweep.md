@@ -110,15 +110,45 @@ must understand it, the length, the content and a checksum of the content:
   of the same orbit that it stands for) and `CERT` (what was certified with it) are
   reserved.
 
-A section that a reader does not know is skipped when it is a note and refused
-when it must be understood; a damaged one is refused. A record of other rule
-numbers, of another family, or whose fields are not among the generator's is a
-refused replay (`ReplayRefusal::Mismatch`): a sweep that learns learns that sector
-again and replaces the record, one that does not learn (the points of a plan)
-stops with an error that names the file and the reason. Nothing else makes a record
-unusable, and a change makes only the records that depend on it unusable. Records of
-format 1 are read as they are: their fields by position, their family unchecked
-(their directory is of one family).
+A section that a reader does not know is skipped when it is a note.
+
+The field rule: a record whose content ids equal the generator's ids in the same
+order is used as it is. Otherwise the generator's ids must be distinct, the counts
+must be equal, and every id of the record must be among the generator's; the
+fields are then mapped by id, and anything else is a refused replay. A record
+whose field sizes, after the mapping, differ from the generator's is refused in
+the replay as well. A record without content ids (format 1) is used with the
+generator's positions; its number of fields and their sizes are compared in the
+replay.
+
+Two kinds of problems with a record are handled differently.
+
+- A refused replay (`ReplayRefusal::Mismatch`): a record of other rule numbers, of
+  another family, or of other fields (the field rule above). A failed check of the
+  replay (the list in "Replay at other points") is a refused replay as well. A
+  sweep that learns learns that sector again and replaces the record. It costs time,
+  not a value. In a sweep that does not learn, the point fails with the error
+  `replay refused (<kind>): <detail>`. Only the error of a record of another
+  family names the file. In the values of a plan (`SweepFunction`, which
+  `compute_points`, `finish_exact` and `reduce_exact` use) such a point fails and
+  the run goes on. `compute_points` and `reduce_exact` record it as failed in
+  their file of points; it is not computed again from that file. In
+  `finish_exact` (the verification) another fresh point is tried instead.
+- A structure file that cannot be read: a damaged section (its checksum does not
+  match), a file that is cut off, a section that must be understood and is
+  unknown, a section that is there twice, or a version other than 1 or 2. This is
+  an input error (`SolverError::InvalidInput`) that names the file. It is not a
+  refused replay, so a sweep that learns does not learn the sector again: it fails
+  as well. This holds also when the file lies in a directory that is only read
+  (`more_structures`, an earlier layout). In the values of a plan the error is kept
+  (`SweepFunction::error`), and the run stops with `a value failed: <error>`. The
+  error comes back until the file is removed.
+
+A missing structure in a sweep that does not learn is the input error
+`no structure of degree N for <sector>`; in the values of a plan it is kept like
+the error of an unreadable file. A change makes only the records that
+depend on it unusable. Records of format 1 are read as they are: their fields by
+position, their family unchecked (their directory is of one family).
 
 The file of a sector and its dotted lines is
 `<class>sector-<lines as a hexadecimal mask>[_<line>x<power>..].r<rank>.structure`:
@@ -152,6 +182,32 @@ by the chain rule, not from the rows that the solver used. This is the only chec
 that sees a wrong sign in a field of a sector without local masters, where the
 solver's own checks compare nothing. It needs a reduction learned without a
 cut.
+
+### What the certificate covers
+
+Every result carries the fixed label `uncertified-tangent-sweep`
+(`rustred::propagator::sweep::TANGENT_SWEEP_LABEL`), whether or not its values
+were certified. The label does not change with the certificate. The certificate
+is counted per value: a result is certified when `statistics.certified` equals
+`statistics.values`. A value is marked certified when the integrand certificate
+was on and the telescoped check of its main sweep passed: every sector of the
+main sweep was checked against the integrand identity at random points. The
+sectors of the relation sweep, which give the null rows, are not part of the
+mark. A wrong identity
+survives one point with a probability of about 1/p.
+
+The certificate does not check the following:
+
+- the null rows (see "Relations among the terminals"). These are the right-hand
+  sides that are zero. They and the relations among the terminals that come from
+  them enter every value through the plan. The certificate of a sector checks the
+  reduction of what arrives in the sector, but not the null right-hand side that
+  arrives there. The telescoped check sums over the demands only, never over the
+  null rows. So a wrong null row, or a wrong row that only null rows use, gives a
+  wrong relation among the terminals. The value is then wrong and is still counted
+  as certified;
+- that the terminals are independent;
+- the demand itself.
 
 ## Sweep over sectors
 
@@ -295,12 +351,44 @@ read with the digest of its version; one with fewer than 32 null rows per sector
 was made before all relations among the terminals were found, and its terminals
 can be dependent: `plan_exact` makes another one in its place, and
 `ExactPlan::read`, with it `compute_points` and `finish_exact`, refuses it ("plan
-again"). `compute_points` and
+again"). When `plan_exact` (plan or exact mode) makes such a plan again, it renames
+the `points/` directory of the request to `points-outdated-<digest of the old
+plan>`. That directory is no longer read; a non-empty directory of that name makes
+the rename fail with an input error. Files of points elsewhere are not moved:
+those given to `finish_exact` by path, and the file of a `compute_points` job, must
+then be of the new plan; a file of the old plan is an error. `reduce_exact` appends
+its points to `points/exact.points` of the request's directory, and
+`finish_exact` reads every `*.points` file in `points/` besides the files it is
+given. `compute_points` and
 `finish_exact` do the same in pieces: the files of points carry the digest of the
 plan, and a file of another plan, a damaged line, or two files that contradict each
 other at a point, are errors. Every value in such a file carries whether its sweeps
 were certified, and `ExactReport::certified` counts over all values of the result,
-computed or read. With `workers = 1` everything runs on the calling
+computed or read.
+
+`finish_exact` computes the value of the verification itself, at fresh points of a
+fresh prime. This value is never written to a file of points. So every run of
+`finish_exact` that reaches the reconstruction, and every rerun of `reduce_exact`,
+computes it again, also when all points are present. Usually this is one value; a
+fresh point that fails is replaced by another (at most 64 attempts per wanted
+point), and a failed round of the verification is followed by another round, up to
+the reconstruction's limit of rounds.
+
+The range that `finish_exact` asks for next starts at the number of points held for
+that prime, failed points included. A gap between the ranges in the files is
+therefore not asked for again: compute contiguous ranges.
+
+Limit at this commit: a file of points must be written by one process at a time.
+An append reads the file, cuts it to its last complete line and appends the new
+lines. There is no lock between processes. Two processes that append to the same
+file, or two `reduce_exact` runs on one work directory (both append to
+`points/exact.points`), can cut off each other's lines; `finish_exact` writes no
+file of points. The lines can then be lost without an error, or the file can be
+left with a damaged line, which stops every later run that reads it ("line N is
+damaged"). No value becomes wrong: every line has a checksum. Give every job its
+own file of points.
+
+With `workers = 1` everything runs on the calling
 thread and no thread is spawned (a caller that is itself a thread of a rayon pool
 runs the work in that pool).
 
@@ -339,7 +427,11 @@ arity that is not in `RUSTRED_RUNTIME_ARITIES`). Larger sectors may need more ow
 that chooses between the sweep and the tables asks it per key. `sweep_refusal`
 gives the refusal that the
 tables are certain to give for a key without any table work, `sweep_estimate` the
-rough cost, and a request above its `core_hour_limit` is refused. `sweep_write`
+rough cost, and a request above its `core_hour_limit` is refused. The limit is
+compared with the estimate before any sweep. A request above the limit is refused
+even when the lasting cache or the directory already holds its plan and all its
+points. Only a stored result of its digest (`PSweepOptions::data`) skips the limit.
+`sweep_write`
 writes the same request as a package for `rustred tangent-sweep`, which needs no
 library; `sweep_read` reads its result and refuses one of another demand or with the
 sums in another order (by their labels).
@@ -374,6 +466,14 @@ empty `digest`; it is recomputed when the file is read, as are the library
 identity, the family's slots and the references between the files. Versions are
 the schema strings.
 
+A result has no digest of its own content: its `digest` is the digest of its
+demand. A coefficient that was edited in a result file is therefore used as it is.
+A stored result is used whatever its statistics: its certification is not looked
+at by the reader, by `add-result`, by `index` or by `verify`. Opening a data
+directory, and `verify`, accept an `INDEX.json` that lists two results of one
+demand digest (in different files); the first one listed is used. Only `index`
+refuses two results of one digest.
+
 With `PSweepOptions::data`, `sweep_reduce` uses a result of the request's
 digest instead of a sweep, reduces a request whose keys lie in the box of a
 basis onto exactly its terminals (`TerminalChoice::Fixed`; when the sum needs a
@@ -400,6 +500,38 @@ to a directory that is removed after it. `ExactOptions::structures` and `ExactOp
 the two outside the request's directory. The command
 `rustred tangent-sweep-data` ([CLI.md](CLI.md)) writes and checks the files.
 
+The directory of a request is `requests/<first 16 digits of its digest>`. When a
+stored basis was tried first and the driver's own choice follows, that run uses
+`requests/<first 16 digits>-automatic`. Under `PSweepOptions::directory` the
+directory is `<directory>/<first 16 digits>[-automatic]`, with no `requests/`
+level. The fallback to the driver's own choice happens only
+for an error that names the basis. A plan records the terminals it was made with.
+So when the request's directory already holds a plan that was made without stored
+data (the driver's choice, under `<first 16 digits>`), a later run with a basis
+that covers the request stops with "the plan is of other terminals". This is an
+error, with no fallback. Remove or rename that request directory to use the basis.
+The other direction is not refused: a plan made with the terminals of a basis
+under `<first 16 digits>` is used by a later run without stored data, since a plan
+is checked against the driver's own choice only for its request and rules.
+
+Every directory under the root whose name starts with `v`, or with `f` and is not
+`f2`, and that holds the family's directory, counts as an earlier layout. This
+includes the directory of a later format. Structure files of a later format cannot
+be read and stop the sweep (see "Structure files"), so a cache root must not be
+shared with a program that writes a later format. The earlier layouts are taken in
+descending order of the name as a string (`v*` before `f*`, then by name, so `v9`
+before `v10`; not by age). A rows file is copied from the first of them that has
+it, and a request (plan and points files) from the first whose request directory
+has `plan.json`.
+
+Limit at this commit: the copies from an earlier layout are not protected against
+other processes. A file is copied only when its target does not exist: to a
+temporary name, then renamed over the target. A process that creates the same rows
+file and appends to it during the copy loses those lines. A process that finds the
+request directory before `plan.json` is copied into it plans again. Run the first
+use of a cache directory that adopts an earlier layout as a single process, or run
+it after the copies are made.
+
 ## Checks
 
 - Every field is applied to every line of the sector and refused when it is not
@@ -424,6 +556,10 @@ Not checked: that the fields are a complete set of relations. A free column can
 be reducible by relations that raise a denominator power, and the coefficients on
 such a column depend on the column order. It is eliminated in the caller's
 terminal convention, not here.
+
+Not checked either: the null rows against the integrand (see "What the
+certificate covers"). A wrong null row gives a wrong value that is counted as
+certified.
 
 ## Limits
 

@@ -142,9 +142,36 @@ sequential order per destination; a destination receiving a large share of a
 window is merged by exact prefix sums on several threads when weight sums are
 canonical (exact weights). A serial scan then replays, in pop order, every
 accounting, counter, condition, observation and error of the sequential
-scheduler from the recorded outcome of each merge. Recorded modular weights keep
-their sequential trace journal: their merges stay sequential and only their steps
-are computed ahead by the workers, so the recorded trace is identical.
+scheduler from the recorded outcome of each merge.
+
+Recorded arithmetics (`modular_polynomial`, `modular_sampled`, `tadic`) on more
+than one thread with the pre-staged (p) tuning run a journaled forward pass by
+default. The frontier is split into hash shards. A window of pending keys is
+closed under same-phase descent and its steps are computed by the workers. A
+serial pass decides which window keys are popped. The shards then merge their
+contributions concurrently, each shard in the sequential order. A last serial
+pass replays the events in the sequential order: the recorder's operations, slots
+and interning, the step cache, guards, counters, observations and the first error.
+The trace, the coefficient tables, the cache records and the counters are those of
+the sequential scheduler, for every thread count and window size. The journaled
+pass is not used with a cross-checked arithmetic, the adjoint tail, pending
+channel replay, a resume directory, diagnostic limits, or
+`RUSTRED_ORDERED_FRONTIER_MEMSTATS` set. It needs the pipelined, pre-staged,
+hollow step source with the fx-hash packed frontier of that tuning (not the
+classic frontier), and a kernel whose steps can be computed detached, so
+`RUSTRED_ORDERED_PIPELINE=off` turns it off as well. One thread keeps the
+sequential scheduler. With `RUSTRED_ORDERED_LAYERED=on` (default off) a request
+that the layered pass accepts runs the layered pass instead, at every thread
+count. Three
+environment variables control it, and no result depends on them:
+
+- `RUSTRED_ORDERED_JOURNAL=on|off` (also `1`/`0`, `true`/`false`; default on).
+  `off` keeps the pipelined path, which records the same trace.
+- `RUSTRED_ORDERED_JOURNAL_WINDOW=n`: the keys per window; default four times the
+  scheduler's `window_keys`.
+- `RUSTRED_ORDERED_JOURNAL_SHARDS=n`: the shard count, rounded up to a power of
+  two, at most 4096; default the power of two at or above 4 x threads, within 16
+  to 256.
 
 A window holds at most `window_keys` popped weights plus the steps of its keys;
 products are formed by the merging thread, so the frontier at every window
