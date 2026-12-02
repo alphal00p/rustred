@@ -807,7 +807,9 @@ impl PLibrary {
 
     /// Reduce the sums: one result per right-hand side, as
     /// [`PLibrary::reduce`] returns it with `onto_masters` (same normalisation,
-    /// terms sorted by basis and tag).
+    /// terms sorted by basis and tag). A request already planned in its directory on
+    /// other terminals than a stored basis asks for keeps that plan and its points; its
+    /// result is on the plan's terminals (counted as a fallback).
     pub fn sweep_reduce(&self, request: &PSweepRequest<'_>) -> Result<Vec<PReduction>, PError> {
         let exact = self.sweep_exact_request(request)?;
         self.sweep_request_owners(request, &exact)?;
@@ -865,11 +867,11 @@ impl PLibrary {
             Some(data) => data.fixed_terminals(self, request.presentation, &exact)?,
             None => None,
         };
-        let stored_basis = fixed.is_some();
-        let run = |choice: TerminalChoice| {
-            // The driver's own choice after a stored basis has its own directory:
-            // a plan records the terminals it was made with.
-            let automatic = stored_basis && matches!(choice, TerminalChoice::Automatic);
+        let run = |choice: TerminalChoice, apart: bool| {
+            // apart: the driver's own choice after a stored basis that does not cover
+            // the request has its own directory (a plan records the terminals it was
+            // made with).
+            let automatic = apart;
             let name = if automatic {
                 format!("{}-automatic", &digest[..16])
             } else {
@@ -908,7 +910,7 @@ impl PLibrary {
             reduce_exact(&exact, &options)
         };
         let reduction = match fixed {
-            Some(terminals) => match run(TerminalChoice::Fixed(terminals)) {
+            Some(terminals) => match run(TerminalChoice::Fixed(terminals), false) {
                 Ok(reduction) => reduction,
                 // Terminals that the stored basis does not cover: the driver's
                 // own choice (it costs time, never a value).
@@ -916,11 +918,21 @@ impl PLibrary {
                     if let Some(data) = &request.options.data {
                         data.count_fallback();
                     }
-                    run(TerminalChoice::Automatic).map_err(|error| context.solver(error))?
+                    run(TerminalChoice::Automatic, true).map_err(|error| context.solver(error))?
+                }
+                // A plan of other terminals in the request's own directory (made before
+                // stored data with this basis arrived, or on an earlier basis): that plan
+                // and its points, on its own terminals; stored rows serve those it shares
+                // with the basis.
+                Err(error) if error.to_string().contains("the plan is of other terminals") => {
+                    if let Some(data) = &request.options.data {
+                        data.count_fallback();
+                    }
+                    run(TerminalChoice::Automatic, false).map_err(|error| context.solver(error))?
                 }
                 Err(error) => return Err(context.solver(error)),
             },
-            None => run(TerminalChoice::Automatic).map_err(|error| context.solver(error))?,
+            None => run(TerminalChoice::Automatic, false).map_err(|error| context.solver(error))?,
         };
         self.sweep_masters(
             request,

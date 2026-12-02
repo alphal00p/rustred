@@ -470,7 +470,7 @@ impl ExactPlan {
                 .any(|terminal| self.terminals.contains(terminal)),
         };
         if other {
-            return Err(input("the plan is of other terminals".into()));
+            return Err(input("the plan is of other terminals: set the work directory's plan.json and points aside (or use another work directory) to plan for these terminals".into()));
         }
         Ok(())
     }
