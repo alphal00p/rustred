@@ -581,6 +581,7 @@ fn terminals_are_reduced_one_by_one_and_kept() {
             // Room for one request at a time.
             memory_gb: Some(1.0),
             trust_identity: true,
+            threads: 1,
         };
         library()
             .sweep_terminals_with(presentation, &keys, &options)

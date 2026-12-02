@@ -48,6 +48,11 @@ pub struct PTerminalOptions<'a> {
     /// They are then told from those of other tables by the identity of the library
     /// alone: the caller answers for an identity that changes with the tables.
     pub trust_identity: bool,
+    /// Threads of each key's request: its forward walk (from 2 on the journaled
+    /// pass) and its replay modulo primes. 0 and 1 (the default): one thread.
+    /// Results are the same for every value; the memory of the requests that run
+    /// side by side is budgeted as for one thread.
+    pub threads: usize,
 }
 
 /// The memory that the tables are expected to need for a key, in gigabytes, beyond
@@ -506,7 +511,7 @@ impl PLibrary {
             |index| expected_gb(loops, missing[index].powers()),
             |index| {
                 let key = missing[index];
-                let mut result = self.sweep_terminal(presentation, key);
+                let mut result = self.sweep_terminal(presentation, key, options.threads);
                 if let (Ok(reduction), Some(store)) = (&result, &store)
                     && let Some(row) = Row::of(&names, key.powers(), reduction)
                     && let Err(error) = store.keep(&row)
@@ -539,19 +544,24 @@ impl PLibrary {
         &self,
         presentation: PresentationId,
         key: &IntegralKey,
+        threads: usize,
     ) -> Result<PReduction, PError> {
+        let threads = threads.max(1);
         self.reduce(PReductionRequest {
             inputs: vec![(presentation, key.clone(), self.coefficient_context().one())],
             // One recording, replayed modulo primes: exact frontier weights cost
             // up to ten times as much.
             arithmetic: OrderedWeightArithmetic::ModularPolynomial(
                 ModularCommon {
-                    threads: 1,
+                    threads,
                     ..ModularCommon::default()
                 },
                 PolynomialOptions::default(),
             ),
-            scheduler: OrderedSchedulerOptions::default(),
+            scheduler: OrderedSchedulerOptions {
+                threads,
+                ..OrderedSchedulerOptions::default()
+            },
             step_cache: None,
             uncovered: PUncoveredPolicy::Retain,
             onto_masters: true,

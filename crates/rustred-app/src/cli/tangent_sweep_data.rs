@@ -7,9 +7,10 @@
 //! masters    --library DIR --basis FILE --output FILE       the terminals of a basis through the library's tables
 //!            [--rows DIR] [--workers N]                     (the sweep's terminal step, `PLibrary::sweep_terminals`:
 //!            [--memory-gb N] [--trust-identity yes]         with DIR its rows are kept there and a stopped run
-//!                                                           goes on; the rows of a sweep's directory are reused;
+//!            [--threads N]                                  goes on; the rows of a sweep's directory are reused;
 //!                                                           a package without a content digest needs
-//!                                                           --trust-identity for DIR)
+//!                                                           --trust-identity for DIR; N threads per terminal,
+//!                                                           default 1)
 //! add-result --data DIR --result FILE                       a result.json into <family>/results/<digest16>.json
 //!                                                           (on a basis with its terminals, else written through
 //!                                                           the relations of the smallest basis that drops them)
@@ -99,6 +100,7 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
                 "--workers",
                 "--memory-gb",
                 "--trust-identity",
+                "--threads",
             ],
         )?)?,
         "add-result" => add_result(&Options::parse(rest, &["--data", "--result"])?)?,
@@ -252,6 +254,14 @@ fn masters(options: &Options) -> Result<String, CliError> {
         ),
         None => None,
     };
+    let threads = match options.values.get("--threads") {
+        Some(text) => text
+            .parse::<usize>()
+            .ok()
+            .filter(|&threads| threads > 0)
+            .ok_or_else(|| input("--threads needs a positive number"))?,
+        None => 1,
+    };
     let id = presentation(&library, &basis.family.name)?;
     let keys = basis.keys().map_err(input)?;
     let reductions = library
@@ -266,6 +276,7 @@ fn masters(options: &Options) -> Result<String, CliError> {
                     .values
                     .get("--trust-identity")
                     .is_some_and(|v| v == "yes"),
+                threads,
             },
         )
         .map_err(engine)?;

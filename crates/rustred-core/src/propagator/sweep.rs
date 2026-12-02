@@ -64,6 +64,9 @@ pub struct PSweepOptions {
     /// Memory of the step from the terminals to the masters
     /// ([`PTerminalOptions::memory_gb`]).
     pub terminal_memory_gb: Option<f64>,
+    /// Threads of each terminal's request in that step
+    /// ([`PTerminalOptions::threads`]; 1, the default: one thread).
+    pub terminal_threads: usize,
     /// Keep the terminals' results in the directory although the package has no
     /// content digest ([`PTerminalOptions::trust_identity`]). Otherwise they are
     /// computed again then.
@@ -89,6 +92,7 @@ impl Default for PSweepOptions {
             directory: None,
             core_hour_limit: None,
             terminal_memory_gb: None,
+            terminal_threads: 1,
             trust_identity: false,
             data: None,
             accept_uncertified: false,
@@ -986,6 +990,7 @@ impl PLibrary {
                     directory: directory.filter(|_| kept),
                     memory_gb: request.options.terminal_memory_gb,
                     trust_identity: request.options.trust_identity,
+                    threads: request.options.terminal_threads,
                 },
             )?
         }

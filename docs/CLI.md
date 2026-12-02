@@ -582,7 +582,7 @@ wrong null row stops the value with a certificate failure (see
 rustred tangent-sweep-data seal --input basis.json --output DATA/<family>/basis.json
 rustred tangent-sweep-data masters --library LIBRARY --basis DATA/<family>/basis.json \
         --output DATA/<family>/masters.json [--rows DIRECTORY] [--workers N] \
-        [--memory-gb N] [--trust-identity yes]
+        [--memory-gb N] [--trust-identity yes] [--threads N]
 rustred tangent-sweep-data add-result --data DATA --result package/result.json
 rustred tangent-sweep-data index --data DATA --library LIBRARY      # or --identity TEXT
 rustred tangent-sweep-data verify --data DATA [--library LIBRARY]
@@ -597,7 +597,9 @@ that directory as they are known, so a stopped run goes on and the rows a sweep
 kept in the same directory are not computed again; the file of the rows names
 the library and presentation; `--memory-gb` is the memory the terminals that run
 side by side may expect to need together, four fifths of what the host leaves by
-default; a package without a content digest, `p-content.json`, has only its
+default; `--threads` is the threads of each terminal's request, its forward walk
+and its replay modulo primes (1 by default; the rows are the same for every
+value, `PTerminalOptions::threads`); a package without a content digest, `p-content.json`, has only its
 identity to tell its tables from others, and `--rows` is refused for it unless
 `--trust-identity yes` says that its identity changes with its tables); `add-result` files a finished result
 under `<family>/results/<first 16 digits of its digest>.json` when its terminals
