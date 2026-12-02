@@ -2604,14 +2604,15 @@ impl LearnedSector {
     }
 
     /// All terms of one random relation of the box, as a demand that is zero:
-    /// the in-sector terms and the pinched ones. The seed has a numerator of
-    /// at most `degree` and at most the power `largest[slot]` of every line.
+    /// the in-sector terms and the pinched ones, with the relation (field and seed,
+    /// weight one) that makes them, for the certificate. The seed has a numerator
+    /// of at most `degree` and at most the power `largest[slot]` of every line.
     pub(super) fn random_relation(
         &self,
         random: &mut impl Rng,
         degree: usize,
         largest: &[i16],
-    ) -> Vec<WeightedIntegral> {
+    ) -> (Vec<WeightedIntegral>, Multiplier) {
         let field = random.random_range(0..self.rows.fields.len() as u32);
         let degree = match self.columns.numerators {
             0 => 0,
@@ -2647,7 +2648,7 @@ impl LearnedSector {
             let entry = terms.entry(key).or_insert(arith.zero());
             *entry = arith.add(*entry, value);
         });
-        terms
+        let terms = terms
             .into_iter()
             .filter(|(_, value)| !arith.is_zero(*value))
             .map(|(key, value)| {
@@ -2656,7 +2657,16 @@ impl LearnedSector {
                     arith.to_u64(value),
                 )
             })
-            .collect()
+            .collect();
+        let multiplier = Multiplier {
+            field,
+            seed: powers_i16(
+                &bx_powers(&self.bx, seed.state, self.monomial(seed)),
+                self.bx.slots(),
+            ),
+            weight: 1,
+        };
+        (terms, multiplier)
     }
 }
 

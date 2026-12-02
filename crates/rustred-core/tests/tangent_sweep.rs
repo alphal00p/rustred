@@ -2809,6 +2809,81 @@ fn a_cut_sweep_is_the_uncut_one_above_the_cut() {
 /// with rows in every sector and with rows limited to the demand's degree;
 /// they change neither the boxes nor the terminals of the demand.
 #[test]
+fn null_rows_are_certified_at_the_level_of_the_integrand() {
+    use rustred::solver::tangent_sweep::SweepFault;
+    let native = LA.family();
+    let point = point(&native);
+    let top = top_lines(&LA);
+    let demand: Vec<WeightedIntegral> = vec![
+        (vec![1, 1, 1, 2, 1, 1, 1, 1, -1], 3),
+        (vec![0, 1, 1, 1, 1, 1, 1, 1, -2], 5),
+    ];
+    let run = |fault: Option<SweepFault>| {
+        sweep(
+            &native,
+            &point,
+            std::slice::from_ref(&demand),
+            &SweepOptions {
+                top: top.clone(),
+                workers: 2,
+                nulls: NullRows {
+                    count: 4,
+                    everywhere: true,
+                    dots: vec![(top[0], 2)],
+                    ..NullRows::default()
+                },
+                fault,
+                ..SweepOptions::default()
+            },
+        )
+    };
+    assert!(run(None).is_ok());
+    // A null row that is not a sum of relations: refused by the certificate.
+    let error = run(Some(SweepFault::ChangedNullRow)).expect_err("a wrong null row is not seen");
+    assert!(error.to_string().contains("integrand identity"), "{error}");
+}
+
+/// Lines dotted in the boxes of the demands (the plan's closure of open boxes) change
+/// the boxes, not the value: demand and terminals are the same element.
+#[test]
+fn dotted_box_lines_keep_the_value() {
+    let native = LA.family();
+    let point = point(&native);
+    let top = top_lines(&LA);
+    let demand = family_demand(&LA, &top, 10, 2, 0x31);
+    for box_dots in [vec![(top[1], 2)], vec![(top[1], 2), (top[2], 2)]] {
+        let options = SweepOptions {
+            top: top.clone(),
+            workers: 2,
+            box_dots: box_dots.clone(),
+            ..SweepOptions::default()
+        };
+        let result = sweep(&native, &point, std::slice::from_ref(&demand), &options).unwrap();
+        assert!(result.telescoped);
+        let terminals: Vec<WeightedIntegral> = result.terminals[0]
+            .iter()
+            .map(|(powers, value)| (powers.clone(), *value))
+            .collect();
+        let mut all: Vec<[i16; 9]> = demand
+            .iter()
+            .chain(&terminals)
+            .map(|(powers, _)| powers.as_slice().try_into().unwrap())
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        let (masters, values) = closed_engine(native.clone(), &all);
+        assert_eq!(
+            on_masters(&demand, &values, masters.len()),
+            on_masters(&terminals, &values, masters.len()),
+            "{box_dots:?}"
+        );
+        // The dotted lines are in the boxes of the sectors that hold them.
+        let top_sector = result.sectors.iter().find(|s| s.lines == top).unwrap();
+        assert!(top_sector.states > 1, "{box_dots:?}");
+    }
+}
+
+#[test]
 fn null_rows_are_relations_and_do_not_enlarge_the_boxes_of_a_demand() {
     let native = LA.family();
     let point = point(&native);
