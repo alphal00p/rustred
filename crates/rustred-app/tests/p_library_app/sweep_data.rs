@@ -707,7 +707,14 @@ fn the_cache_keeps_structures_and_plans() {
     let earlier_request = earlier.join("requests").join(&digest[..16]);
     let plan = |dir: &Path| std::fs::read(dir.join("plan.json")).unwrap();
     assert_eq!(plan(&moved.request(&digest, false)), plan(&earlier_request));
-    let points = |dir: &Path| count(&dir.join("points"));
+    // (Files of points only: a writer leaves the lock file beside its file.)
+    let points = |dir: &Path| {
+        let entries = std::fs::read_dir(dir.join("points")).unwrap();
+        let paths = entries.filter_map(|entry| Some(entry.ok()?.path()));
+        paths
+            .filter(|path| path.extension().is_some_and(|ext| ext == "points"))
+            .count()
+    };
     assert!(points(&earlier_request) > 0);
     assert_eq!(
         points(&moved.request(&digest, false)),

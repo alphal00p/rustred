@@ -213,8 +213,30 @@ impl PointStore {
     }
 
     /// Append records to the file: the header when it is new, and after a torn
-    /// line a new one. A file of another schema version is written anew.
+    /// line a new one. A file of another schema version is written anew. One writer
+    /// at a time, also across processes: every writer holds the lock of the file
+    /// `<file>.lock` beside it (whose inode stays when the file is written anew)
+    /// from reading the file to the end of the write.
     fn append(&self, path: &Path, prime: u64, records: &[ProbeRecord]) -> std::io::Result<()> {
+        let mut name = path.as_os_str().to_owned();
+        name.push(".lock");
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(PathBuf::from(name))?;
+        lock.lock()?;
+        let appended = self.append_locked(path, prime, records);
+        lock.unlock()?;
+        appended
+    }
+
+    fn append_locked(
+        &self,
+        path: &Path,
+        prime: u64,
+        records: &[ProbeRecord],
+    ) -> std::io::Result<()> {
         let mut text = String::new();
         let old = match std::fs::read(path) {
             Ok(bytes) => bytes,
@@ -376,6 +398,35 @@ mod tests {
         assert_eq!((store.counts(), store.at_prime(103)), ((3, 1), 2));
         assert_eq!(store.certified(101, &[5, 6, 7]), 1);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Writers of one file in parallel (as several processes of one plan are): every
+    /// point is kept.
+    #[test]
+    fn parallel_appends_keep_every_point() {
+        let path = scratch("parallel");
+        for round in 0..5 {
+            let _ = std::fs::remove_file(&path);
+            std::thread::scope(|scope| {
+                for writer in 0..4u64 {
+                    let path = path.clone();
+                    scope.spawn(move || {
+                        let mut own = store(&path, &[]);
+                        for x in 0..50u64 {
+                            // Values are residues of the prime 101.
+                            let point = 1000 * writer + x;
+                            own.record(101, &[(point, Some(vec![writer, x]))]).unwrap();
+                        }
+                    });
+                }
+            });
+            let read = read_points(&path, "plan", 2).unwrap();
+            assert_eq!(read[&101].len(), 200, "round {round}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        let mut lock = path.into_os_string();
+        lock.push(".lock");
+        std::fs::remove_file(lock).unwrap();
     }
 
     #[test]
