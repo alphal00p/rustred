@@ -2265,6 +2265,17 @@ fn exact_reductions_in_one_call_and_in_pieces() {
                 for range in ranges {
                     let file = dir.join(format!("part{}.points", files.len()));
                     let first = compute_points(&request, &plan, &pieces, range, &file).unwrap();
+                    if files.is_empty() {
+                        // Options with another seed: the values are made with the plan's.
+                        let other_seed = ExactOptions {
+                            seed: pieces.seed + 1,
+                            ..pieces.clone()
+                        };
+                        let other = dir.join("other-seed.points");
+                        compute_points(&request, &plan, &other_seed, range, &other).unwrap();
+                        let read = |path: &std::path::Path| std::fs::read(path).unwrap();
+                        assert_eq!(read(&other), read(&file));
+                    }
                     assert_eq!(first.computed, range.count);
                     assert_eq!(first.certified + first.failed, range.count);
                     // The same range once more: nothing to do.
