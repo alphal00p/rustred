@@ -73,6 +73,9 @@ pub struct PSweepOptions {
     /// box holds the keys are the terminals of the reduction, and stored rows
     /// take terminals to the masters before the tables do.
     pub data: Option<Arc<PSweepData>>,
+    /// Use a stored result of [`Self::data`] that does not record every value as
+    /// certified ([`SweepReportFile::uncertified`]); false, the default, refuses it.
+    pub accept_uncertified: bool,
     /// A lasting directory of learned structures and plans
     /// ([`PSweepCacheLayout`]); the fields of a call are removed after it.
     pub cache: Option<PathBuf>,
@@ -88,6 +91,7 @@ impl Default for PSweepOptions {
             terminal_memory_gb: None,
             trust_identity: false,
             data: None,
+            accept_uncertified: false,
             cache: None,
         }
     }
@@ -495,6 +499,23 @@ impl SweepReportFile {
             .collect::<Result<Vec<_>, _>>()?;
         Ok((terminals, coefficients))
     }
+
+    /// Values of the result whose sweeps were not certified, from its statistics:
+    /// `uncertified`, else `values` minus `certified`; `None` when it records neither
+    /// (not certified).
+    pub fn uncertified(&self) -> Option<usize> {
+        let count = |name: &str| {
+            self.statistics
+                .get(name)
+                .and_then(serde_json::Value::as_u64)
+                .map(|count| count as usize)
+        };
+        match (count("uncertified"), count("values"), count("certified")) {
+            (Some(uncertified), _, _) => Some(uncertified),
+            (None, Some(values), Some(certified)) => Some(values.saturating_sub(certified)),
+            _ => None,
+        }
+    }
 }
 
 /// The numbers of an exact reduction.
@@ -813,8 +834,12 @@ impl PLibrary {
             .or_else(|| layout.as_ref().map(|layout| layout.masters.clone()));
         // A stored result of this demand needs no sweep, whatever the limit.
         if let Some(data) = &request.options.data
-            && let Some((terminals, coefficients)) =
-                data.result(self, request.presentation, &digest)?
+            && let Some((terminals, coefficients)) = data.result(
+                self,
+                request.presentation,
+                &digest,
+                request.options.accept_uncertified,
+            )?
         {
             if coefficients.len() != request.rhs.len() {
                 return Err(context.failure(
@@ -1245,6 +1270,27 @@ impl SweepTerminalsSpec {
 mod tests {
     use super::*;
     use crate::propagator::testing::boxed_kite_library;
+
+    /// The values of a result that were not certified, from its statistics.
+    #[test]
+    fn uncertified_values_are_read_from_the_statistics() {
+        let with = |statistics: serde_json::Value| SweepReportFile {
+            statistics,
+            ..SweepReportFile::new("ok", "digest", "demand")
+        };
+        use serde_json::json;
+        assert_eq!(
+            with(json!({"values": 5, "certified": 5})).uncertified(),
+            Some(0)
+        );
+        assert_eq!(
+            with(json!({"values": 5, "certified": 4})).uncertified(),
+            Some(1)
+        );
+        assert_eq!(with(json!({"uncertified": 0})).uncertified(), Some(0));
+        assert_eq!(with(serde_json::Value::Null).uncertified(), None);
+        assert_eq!(with(json!({"values": 5})).uncertified(), None);
+    }
 
     /// The terminals of a spec, in the forms of a spec file.
     #[test]

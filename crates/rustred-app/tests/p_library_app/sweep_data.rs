@@ -249,6 +249,8 @@ fn made() -> &'static Made {
         write_json(&own.join("masters.json"), &masters).unwrap();
         let labels: Vec<String> = (0..sums.len()).map(|index| index.to_string()).collect();
         let report = SweepReportFile::done(&reduction, "stored", &labels);
+        // Every value of the fixture's result is certified.
+        assert_eq!(report.uncertified(), Some(0));
         write_json(
             &own.join("results").join(format!("{}.json", &digest[..16])),
             &report,
@@ -425,7 +427,7 @@ fn the_basis_with_the_fewest_terminals_is_used() {
     );
     // The stored result is still found, on the first basis.
     let (terminals, _) = data
-        .result(library(), made.presentation, &made.digest)
+        .result(library(), made.presentation, &made.digest, false)
         .unwrap()
         .unwrap();
     assert_eq!(terminals, made.terminals);
@@ -533,7 +535,7 @@ fn a_stored_result_with_its_sums_out_of_order_is_refused() {
     write_json(&path, &report).unwrap();
     let data = PSweepData::open(&directory).unwrap();
     let error = data
-        .result(library(), made.presentation, &made.digest)
+        .result(library(), made.presentation, &made.digest, false)
         .unwrap_err();
     assert!(error.to_string().contains("not in the order"), "{error}");
     let output = Command::new(env!("CARGO_BIN_EXE_rustred"))
@@ -544,6 +546,75 @@ fn a_stored_result_with_its_sums_out_of_order_is_refused() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(4), "{output:?}");
+}
+
+/// A stored result that does not record every value as certified is refused (an error,
+/// not a sweep in its place) unless the request accepts it; `verify` and the command,
+/// which check integrity, not policy, are unchanged.
+#[test]
+fn an_uncertified_stored_result_is_refused_unless_accepted() {
+    let made = made();
+    let directory = scratch("uncertified");
+    copy_tree(&made.directory, &directory);
+    let results = directory.join(&made.family).join("results");
+    let path = std::fs::read_dir(&results)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut report: SweepReportFile = read(&path);
+    report.statistics["certified"] = 0.into();
+    write_json(&path, &report).unwrap();
+    let data = Arc::new(PSweepData::open(&directory).unwrap());
+    let sums = stored_sums(made.presentation);
+    let cache = scratch("uncertified-cache");
+    let request = |options: PSweepOptions| PSweepRequest {
+        presentation: made.presentation,
+        rhs: &sums,
+        options: PSweepOptions {
+            cache: Some(cache.clone()),
+            ..options
+        },
+    };
+    let refused = library().sweep_reduce(&request(with_data(&data)));
+    let error = refused.expect_err("an uncertified result is refused");
+    assert!(
+        error.to_string().contains("not every value certified"),
+        "{error}"
+    );
+    // Refused, not swept: no request directory was made.
+    let requests = walk(&cache)
+        .into_iter()
+        .filter(|path| path.ends_with("requests"));
+    assert_eq!(requests.count(), 0);
+    let accepted = PSweepOptions {
+        accept_uncertified: true,
+        ..with_data(&data)
+    };
+    let used = library().sweep_reduce(&request(accepted)).unwrap();
+    assert_eq!(terms(&used), terms(&made.inline));
+    // Unchanged: verify and the command.
+    assert!(data.verify(Some(library())).is_ok());
+    let output = Command::new(env!("CARGO_BIN_EXE_rustred"))
+        .args(["tangent-sweep-data", "verify", "--data"])
+        .arg(&directory)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// Every path below a directory.
+fn walk(directory: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            paths.extend(walk(&path));
+        }
+        paths.push(path);
+    }
+    paths
 }
 
 #[test]
@@ -615,7 +686,7 @@ fn damaged_files_are_refused() {
     write_json(&result, &report).unwrap();
     let data = PSweepData::open(&directory).unwrap();
     assert!(
-        data.result(library(), made.presentation, &made.digest)
+        data.result(library(), made.presentation, &made.digest, false)
             .is_err()
     );
     // A file the index lists is missing.

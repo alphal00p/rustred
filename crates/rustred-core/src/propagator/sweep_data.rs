@@ -18,7 +18,9 @@
 //! Every file carries a `digest`: for a basis and a masters file the blake3
 //! hex of its JSON text with an empty `digest` (recomputed on reading), for a
 //! result the digest of its demand ([`ExactRequest::digest`]). A result is
-//! used only for a request whose own digest is its key, a basis only for a
+//! used only for a request whose own digest is its key, and only when its
+//! statistics record every value as certified, unless the request accepts
+//! uncertified results ([`super::sweep::PSweepOptions::accept_uncertified`]); a basis only for a
 //! presentation with the same family name and slots, and a masters file only
 //! with the library whose identity it records; a library residual is named by
 //! its id and by its node and key, and both must agree. Versions are the
@@ -1112,13 +1114,16 @@ impl PSweepData {
     }
 
     /// The stored result of the demand `digest` of a presentation, on its
-    /// terminals, in the library's context; `None` when there is none.
+    /// terminals, in the library's context; `None` when there is none. A result that
+    /// does not record every value as certified is an error unless
+    /// `accept_uncertified`.
     #[allow(clippy::type_complexity)]
     pub fn result(
         &self,
         library: &PLibrary,
         presentation: PresentationId,
         digest: &str,
+        accept_uncertified: bool,
     ) -> Result<Option<(Vec<IntegralKey>, Vec<Vec<Coefficient>>)>, PError> {
         let Some(entry) = self
             .index
@@ -1138,6 +1143,13 @@ impl PSweepData {
         let report: SweepReportFile = read_json(&path).map_err(|e| self.error(e))?;
         if report.digest != digest || report.sums.len() != entry.sums {
             return Err(self.error(format!("{}: not the result the index names", entry.file)));
+        }
+        if !accept_uncertified && report.uncertified() != Some(0) {
+            return Err(self.error(format!(
+                "{}: not every value certified ({:?} uncertified); set accept_uncertified to use it",
+                entry.file,
+                report.uncertified()
+            )));
         }
         // The digest does not see the order of the sums in the result.
         let labels: Vec<String> = report.sums.iter().map(|sum| sum.label.clone()).collect();
