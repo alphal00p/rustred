@@ -249,6 +249,8 @@ fn made() -> &'static Made {
         write_json(&own.join("masters.json"), &masters).unwrap();
         let labels: Vec<String> = (0..sums.len()).map(|index| index.to_string()).collect();
         let report = SweepReportFile::done(&reduction, "stored", &labels);
+        // Every value of the fixture's result is certified.
+        assert_eq!(report.uncertified(), Some(0));
         write_json(
             &own.join("results").join(format!("{}.json", &digest[..16])),
             &report,
@@ -425,7 +427,7 @@ fn the_basis_with_the_fewest_terminals_is_used() {
     );
     // The stored result is still found, on the first basis.
     let (terminals, _) = data
-        .result(library(), made.presentation, &made.digest)
+        .result(library(), made.presentation, &made.digest, false)
         .unwrap()
         .unwrap();
     assert_eq!(terminals, made.terminals);
@@ -533,7 +535,7 @@ fn a_stored_result_with_its_sums_out_of_order_is_refused() {
     write_json(&path, &report).unwrap();
     let data = PSweepData::open(&directory).unwrap();
     let error = data
-        .result(library(), made.presentation, &made.digest)
+        .result(library(), made.presentation, &made.digest, false)
         .unwrap_err();
     assert!(error.to_string().contains("not in the order"), "{error}");
     let output = Command::new(env!("CARGO_BIN_EXE_rustred"))
@@ -544,6 +546,75 @@ fn a_stored_result_with_its_sums_out_of_order_is_refused() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(4), "{output:?}");
+}
+
+/// A stored result that does not record every value as certified is refused (an error,
+/// not a sweep in its place) unless the request accepts it; `verify` and the command,
+/// which check integrity, not policy, are unchanged.
+#[test]
+fn an_uncertified_stored_result_is_refused_unless_accepted() {
+    let made = made();
+    let directory = scratch("uncertified");
+    copy_tree(&made.directory, &directory);
+    let results = directory.join(&made.family).join("results");
+    let path = std::fs::read_dir(&results)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let mut report: SweepReportFile = read(&path);
+    report.statistics["certified"] = 0.into();
+    write_json(&path, &report).unwrap();
+    let data = Arc::new(PSweepData::open(&directory).unwrap());
+    let sums = stored_sums(made.presentation);
+    let cache = scratch("uncertified-cache");
+    let request = |options: PSweepOptions| PSweepRequest {
+        presentation: made.presentation,
+        rhs: &sums,
+        options: PSweepOptions {
+            cache: Some(cache.clone()),
+            ..options
+        },
+    };
+    let refused = library().sweep_reduce(&request(with_data(&data)));
+    let error = refused.expect_err("an uncertified result is refused");
+    assert!(
+        error.to_string().contains("not every value certified"),
+        "{error}"
+    );
+    // Refused, not swept: no request directory was made.
+    let requests = walk(&cache)
+        .into_iter()
+        .filter(|path| path.ends_with("requests"));
+    assert_eq!(requests.count(), 0);
+    let accepted = PSweepOptions {
+        accept_uncertified: true,
+        ..with_data(&data)
+    };
+    let used = library().sweep_reduce(&request(accepted)).unwrap();
+    assert_eq!(terms(&used), terms(&made.inline));
+    // Unchanged: verify and the command.
+    assert!(data.verify(Some(library())).is_ok());
+    let output = Command::new(env!("CARGO_BIN_EXE_rustred"))
+        .args(["tangent-sweep-data", "verify", "--data"])
+        .arg(&directory)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// Every path below a directory.
+fn walk(directory: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            paths.extend(walk(&path));
+        }
+        paths.push(path);
+    }
+    paths
 }
 
 #[test]
@@ -615,7 +686,7 @@ fn damaged_files_are_refused() {
     write_json(&result, &report).unwrap();
     let data = PSweepData::open(&directory).unwrap();
     assert!(
-        data.result(library(), made.presentation, &made.digest)
+        data.result(library(), made.presentation, &made.digest, false)
             .is_err()
     );
     // A file the index lists is missing.
@@ -707,7 +778,14 @@ fn the_cache_keeps_structures_and_plans() {
     let earlier_request = earlier.join("requests").join(&digest[..16]);
     let plan = |dir: &Path| std::fs::read(dir.join("plan.json")).unwrap();
     assert_eq!(plan(&moved.request(&digest, false)), plan(&earlier_request));
-    let points = |dir: &Path| count(&dir.join("points"));
+    // (Files of points only: a writer leaves the lock file beside its file.)
+    let points = |dir: &Path| {
+        let entries = std::fs::read_dir(dir.join("points")).unwrap();
+        let paths = entries.filter_map(|entry| Some(entry.ok()?.path()));
+        paths
+            .filter(|path| path.extension().is_some_and(|ext| ext == "points"))
+            .count()
+    };
     assert!(points(&earlier_request) > 0);
     assert_eq!(
         points(&moved.request(&digest, false)),
@@ -874,6 +952,180 @@ fn the_command_writes_and_checks_the_files() {
         foreign.to_str().unwrap(),
     ]);
     assert_eq!(code, Some(4));
+}
+
+/// A data directory of the fixture without its stored result, the basis in its order or
+/// reversed.
+fn data_with_basis(name: &str, reversed: bool) -> Arc<PSweepData> {
+    let made = made();
+    let directory = scratch(name);
+    copy_tree(&made.directory, &directory);
+    let own = directory.join(&made.family);
+    std::fs::remove_dir_all(own.join("results")).unwrap();
+    if reversed {
+        let first: SweepBasisFile = read(&own.join("basis.json"));
+        let mut terminals = first.terminals.clone();
+        assert!(terminals.len() > 1, "the basis needs two terminals");
+        terminals.reverse();
+        let basis = SweepBasisFile::new(
+            first.family.clone(),
+            first.top.clone(),
+            first.bounds.clone(),
+            terminals,
+            first.relations.clone(),
+        )
+        .unwrap();
+        write_json(&own.join("basis.json"), &basis).unwrap();
+    }
+    let index = SweepDataIndex::build(&directory, &library().identity()).unwrap();
+    write_json(&directory.join(SWEEP_DATA_INDEX), &index).unwrap();
+    Arc::new(PSweepData::open(&directory).unwrap())
+}
+
+/// The plan and the names in the directory of a request.
+fn request_state(directory: &Path) -> (Vec<u8>, Vec<String>) {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    (std::fs::read(directory.join("plan.json")).unwrap(), names)
+}
+
+/// A request already planned in its directory on other terminals than a stored basis
+/// asks for (planned before the data arrived, or on an earlier basis) keeps that plan
+/// and its points, counted as a fallback, instead of being refused; nothing in the
+/// directory is moved. Limit: the fixture changes only the ORDER of the terminals; a
+/// production case has another SET (the same code path: the plan's check compares the
+/// lists of powers).
+#[test]
+fn a_request_planned_on_other_terminals_keeps_its_plan() {
+    let made = made();
+    let sums = stored_sums(made.presentation);
+    let slots = SweepSlots::of(library().presentation(made.presentation));
+    let reduce = |options: PSweepOptions| {
+        library().sweep_reduce(&PSweepRequest {
+            presentation: made.presentation,
+            rhs: &sums,
+            options,
+        })
+    };
+    let plain = |where_: PSweepOptions| {
+        reduce(PSweepOptions {
+            workers: 4,
+            ..where_
+        })
+        .unwrap()
+    };
+    // T1, through the lasting cache: planned without data, then a basis in another order.
+    let root = scratch("other-terminals-cache");
+    let cache = |options: PSweepOptions| PSweepOptions {
+        cache: Some(root.clone()),
+        ..options
+    };
+    let first = plain(cache(PSweepOptions::default()));
+    let layout = PSweepCacheLayout::new(&root, &slots).unwrap();
+    let own = layout.request(&made.digest, false);
+    let before = request_state(&own);
+    let reversed = data_with_basis("other-terminals-reversed", true);
+    let kept = reduce(cache(with_data(&reversed))).unwrap();
+    assert_eq!(terms(&kept), terms(&first));
+    let statistics = reversed.statistics();
+    assert_eq!(
+        (statistics.results, statistics.bases, statistics.fallbacks),
+        (0, 1, 1)
+    );
+    assert_eq!(request_state(&own), before);
+    assert!(!layout.request(&made.digest, true).exists());
+    // T1-dir, the same in a directory of the request instead of the cache.
+    let work = scratch("other-terminals-dir");
+    let in_dir = |options: PSweepOptions| PSweepOptions {
+        directory: Some(work.clone()),
+        ..options
+    };
+    let first = plain(in_dir(PSweepOptions::default()));
+    let own = work.join(&made.digest[..16]);
+    let before = request_state(&own);
+    let reversed = data_with_basis("other-terminals-reversed-dir", true);
+    let kept = reduce(in_dir(with_data(&reversed))).unwrap();
+    assert_eq!(terms(&kept), terms(&first));
+    assert_eq!(reversed.statistics().fallbacks, 1);
+    assert_eq!(request_state(&own), before);
+    // T2, basis A, then basis B, on one cache.
+    let root = scratch("other-terminals-two-bases");
+    let cache = |options: PSweepOptions| PSweepOptions {
+        cache: Some(root.clone()),
+        ..options
+    };
+    let in_order = data_with_basis("other-terminals-a", false);
+    let first = reduce(cache(with_data(&in_order))).unwrap();
+    assert_eq!(in_order.statistics().fallbacks, 0);
+    let layout = PSweepCacheLayout::new(&root, &slots).unwrap();
+    let own = layout.request(&made.digest, false);
+    let before = request_state(&own);
+    let reversed = data_with_basis("other-terminals-b", true);
+    let kept = reduce(cache(with_data(&reversed))).unwrap();
+    assert_eq!(terms(&kept), terms(&first));
+    assert_eq!(reversed.statistics().fallbacks, 1);
+    assert_eq!(request_state(&own), before);
+}
+
+/// REGRESSION ONLY (it holds without the fix as well): a request without data twice, and
+/// on the matching basis twice, takes the same path: no fallback, the same plan and files.
+#[test]
+fn requests_on_their_own_terminals_are_unchanged() {
+    let made = made();
+    let sums = stored_sums(made.presentation);
+    let slots = SweepSlots::of(library().presentation(made.presentation));
+    let root = scratch("own-terminals");
+    let run = |data: Option<&Arc<PSweepData>>| {
+        let options = match data {
+            Some(data) => with_data(data),
+            None => PSweepOptions {
+                workers: 4,
+                ..PSweepOptions::default()
+            },
+        };
+        library()
+            .sweep_reduce(&PSweepRequest {
+                presentation: made.presentation,
+                rhs: &sums,
+                options: PSweepOptions {
+                    cache: Some(root.clone()),
+                    ..options
+                },
+            })
+            .unwrap()
+    };
+    let own = PSweepCacheLayout::new(&root, &slots)
+        .unwrap()
+        .request(&made.digest, false);
+    let first = run(None);
+    let state = request_state(&own);
+    assert_eq!(terms(&run(None)), terms(&first));
+    assert_eq!(request_state(&own), state);
+    let root_basis = scratch("own-terminals-basis");
+    let in_order = data_with_basis("own-terminals-a", false);
+    let on_basis = |data: &Arc<PSweepData>| {
+        library()
+            .sweep_reduce(&PSweepRequest {
+                presentation: made.presentation,
+                rhs: &sums,
+                options: PSweepOptions {
+                    cache: Some(root_basis.clone()),
+                    ..with_data(data)
+                },
+            })
+            .unwrap()
+    };
+    let first = on_basis(&in_order);
+    let own = PSweepCacheLayout::new(&root_basis, &slots)
+        .unwrap()
+        .request(&made.digest, false);
+    let state = request_state(&own);
+    assert_eq!(terms(&on_basis(&in_order)), terms(&first));
+    assert_eq!(in_order.statistics().fallbacks, 0);
+    assert_eq!(request_state(&own), state);
 }
 
 fn read<T: for<'de> serde::Deserialize<'de>>(path: &Path) -> T {

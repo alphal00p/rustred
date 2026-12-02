@@ -73,6 +73,9 @@ pub struct PSweepOptions {
     /// box holds the keys are the terminals of the reduction, and stored rows
     /// take terminals to the masters before the tables do.
     pub data: Option<Arc<PSweepData>>,
+    /// Use a stored result of [`Self::data`] that does not record every value as
+    /// certified ([`SweepReportFile::uncertified`]); false, the default, refuses it.
+    pub accept_uncertified: bool,
     /// A lasting directory of learned structures and plans
     /// ([`PSweepCacheLayout`]); the fields of a call are removed after it.
     pub cache: Option<PathBuf>,
@@ -88,6 +91,7 @@ impl Default for PSweepOptions {
             terminal_memory_gb: None,
             trust_identity: false,
             data: None,
+            accept_uncertified: false,
             cache: None,
         }
     }
@@ -495,6 +499,23 @@ impl SweepReportFile {
             .collect::<Result<Vec<_>, _>>()?;
         Ok((terminals, coefficients))
     }
+
+    /// Values of the result whose sweeps were not certified, from its statistics:
+    /// `uncertified`, else `values` minus `certified`; `None` when it records neither
+    /// (not certified).
+    pub fn uncertified(&self) -> Option<usize> {
+        let count = |name: &str| {
+            self.statistics
+                .get(name)
+                .and_then(serde_json::Value::as_u64)
+                .map(|count| count as usize)
+        };
+        match (count("uncertified"), count("values"), count("certified")) {
+            (Some(uncertified), _, _) => Some(uncertified),
+            (None, Some(values), Some(certified)) => Some(values.saturating_sub(certified)),
+            _ => None,
+        }
+    }
 }
 
 /// The numbers of an exact reduction.
@@ -786,7 +807,9 @@ impl PLibrary {
 
     /// Reduce the sums: one result per right-hand side, as
     /// [`PLibrary::reduce`] returns it with `onto_masters` (same normalisation,
-    /// terms sorted by basis and tag).
+    /// terms sorted by basis and tag). A request already planned in its directory on
+    /// other terminals than a stored basis asks for keeps that plan and its points; its
+    /// result is on the plan's terminals (counted as a fallback).
     pub fn sweep_reduce(&self, request: &PSweepRequest<'_>) -> Result<Vec<PReduction>, PError> {
         let exact = self.sweep_exact_request(request)?;
         self.sweep_request_owners(request, &exact)?;
@@ -813,8 +836,12 @@ impl PLibrary {
             .or_else(|| layout.as_ref().map(|layout| layout.masters.clone()));
         // A stored result of this demand needs no sweep, whatever the limit.
         if let Some(data) = &request.options.data
-            && let Some((terminals, coefficients)) =
-                data.result(self, request.presentation, &digest)?
+            && let Some((terminals, coefficients)) = data.result(
+                self,
+                request.presentation,
+                &digest,
+                request.options.accept_uncertified,
+            )?
         {
             if coefficients.len() != request.rhs.len() {
                 return Err(context.failure(
@@ -840,11 +867,11 @@ impl PLibrary {
             Some(data) => data.fixed_terminals(self, request.presentation, &exact)?,
             None => None,
         };
-        let stored_basis = fixed.is_some();
-        let run = |choice: TerminalChoice| {
-            // The driver's own choice after a stored basis has its own directory:
-            // a plan records the terminals it was made with.
-            let automatic = stored_basis && matches!(choice, TerminalChoice::Automatic);
+        let run = |choice: TerminalChoice, apart: bool| {
+            // apart: the driver's own choice after a stored basis that does not cover
+            // the request has its own directory (a plan records the terminals it was
+            // made with).
+            let automatic = apart;
             let name = if automatic {
                 format!("{}-automatic", &digest[..16])
             } else {
@@ -883,7 +910,7 @@ impl PLibrary {
             reduce_exact(&exact, &options)
         };
         let reduction = match fixed {
-            Some(terminals) => match run(TerminalChoice::Fixed(terminals)) {
+            Some(terminals) => match run(TerminalChoice::Fixed(terminals), false) {
                 Ok(reduction) => reduction,
                 // Terminals that the stored basis does not cover: the driver's
                 // own choice (it costs time, never a value).
@@ -891,11 +918,21 @@ impl PLibrary {
                     if let Some(data) = &request.options.data {
                         data.count_fallback();
                     }
-                    run(TerminalChoice::Automatic).map_err(|error| context.solver(error))?
+                    run(TerminalChoice::Automatic, true).map_err(|error| context.solver(error))?
+                }
+                // A plan of other terminals in the request's own directory (made before
+                // stored data with this basis arrived, or on an earlier basis): that plan
+                // and its points, on its own terminals; stored rows serve those it shares
+                // with the basis.
+                Err(error) if error.to_string().contains("the plan is of other terminals") => {
+                    if let Some(data) = &request.options.data {
+                        data.count_fallback();
+                    }
+                    run(TerminalChoice::Automatic, false).map_err(|error| context.solver(error))?
                 }
                 Err(error) => return Err(context.solver(error)),
             },
-            None => run(TerminalChoice::Automatic).map_err(|error| context.solver(error))?,
+            None => run(TerminalChoice::Automatic, false).map_err(|error| context.solver(error))?,
         };
         self.sweep_masters(
             request,
@@ -1245,6 +1282,27 @@ impl SweepTerminalsSpec {
 mod tests {
     use super::*;
     use crate::propagator::testing::boxed_kite_library;
+
+    /// The values of a result that were not certified, from its statistics.
+    #[test]
+    fn uncertified_values_are_read_from_the_statistics() {
+        let with = |statistics: serde_json::Value| SweepReportFile {
+            statistics,
+            ..SweepReportFile::new("ok", "digest", "demand")
+        };
+        use serde_json::json;
+        assert_eq!(
+            with(json!({"values": 5, "certified": 5})).uncertified(),
+            Some(0)
+        );
+        assert_eq!(
+            with(json!({"values": 5, "certified": 4})).uncertified(),
+            Some(1)
+        );
+        assert_eq!(with(json!({"uncertified": 0})).uncertified(), Some(0));
+        assert_eq!(with(serde_json::Value::Null).uncertified(), None);
+        assert_eq!(with(json!({"values": 5})).uncertified(), None);
+    }
 
     /// The terminals of a spec, in the forms of a spec file.
     #[test]

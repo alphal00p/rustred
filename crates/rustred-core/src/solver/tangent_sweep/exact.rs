@@ -470,7 +470,7 @@ impl ExactPlan {
                 .any(|terminal| self.terminals.contains(terminal)),
         };
         if other {
-            return Err(input("the plan is of other terminals".into()));
+            return Err(input("the plan is of other terminals: set the work directory's plan.json and points aside (or use another work directory) to plan for these terminals".into()));
         }
         Ok(())
     }
@@ -1271,6 +1271,12 @@ fn function(
     directory: &Path,
     tally: &Arc<Tally>,
 ) -> Result<SweepFunction, SolverError> {
+    // The values of a plan draw their null rows with the plan's own seed, whatever the
+    // options say now: all values of a plan are made in the same way.
+    let options = &ExactOptions {
+        seed: plan.seed,
+        ..options.clone()
+    };
     let sums = request.merged()?;
     let tally = tally.clone();
     let certified = options.certificate.is_some();

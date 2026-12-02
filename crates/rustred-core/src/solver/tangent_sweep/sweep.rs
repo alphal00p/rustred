@@ -157,7 +157,8 @@ impl Default for NullRows {
     }
 }
 
-/// A fault that a test puts into a sweep; the telescoped check must see it.
+/// A fault that a test puts into a sweep; the telescoped check (pushes) or the
+/// certificate (null rows) must see it.
 #[doc(hidden)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SweepFault {
@@ -167,6 +168,9 @@ pub enum SweepFault {
     DoubledPush,
     /// One pushed coefficient is wrong by one.
     ChangedPush,
+    /// One coefficient of the first null right-hand side of every sector is wrong
+    /// by one.
+    ChangedNullRow,
 }
 
 impl Default for SweepOptions {
@@ -1630,6 +1634,8 @@ fn put_fault(point: &SweepPoint, fault: SweepFault, reductions: &mut [FlatReduct
             SweepFault::LostPush => arith.zero(),
             SweepFault::DoubledPush => arith.add(*value, *value),
             SweepFault::ChangedPush => arith.add(*value, arith.one()),
+            // Put into the null rows where they are made.
+            SweepFault::ChangedNullRow => *value,
         };
     }
 }
@@ -1841,16 +1847,42 @@ fn process(
         .collect();
     if let Some(seed_degree) = seeds {
         let mut random = rand::rngs::StdRng::seed_from_u64(options.seed ^ mask.rotate_left(17));
+        // Every null row with the relations it is made of: checked at the level of the
+        // integrand like a reduction (no masters, no pushes).
+        let mut null_rows: Vec<(Demand, SectorReduction)> = Vec::new();
         for (index, array) in own.iter_mut().enumerate().skip(base) {
             let mut sum: BTreeMap<Vec<i16>, Fe> = BTreeMap::new();
+            let mut multipliers = Vec::with_capacity(nulls.rows);
             for _ in 0..nulls.rows {
                 // One number whatever the prime is: the relations that follow are the
                 // same at every point.
                 let weight = arith.from_u64(1 + random.random::<u64>() % (point.prime() - 1));
-                for (integral, value) in sector.random_relation(&mut random, seed_degree, maxima) {
+                let (terms, mut multiplier) =
+                    sector.random_relation(&mut random, seed_degree, maxima);
+                for (integral, value) in terms {
                     let entry = sum.entry(integral).or_insert_with(|| arith.zero());
                     *entry = arith.add_mul(*entry, arith.from_u64(value), weight);
                 }
+                multiplier.weight = arith.to_u64(weight);
+                multipliers.push(multiplier);
+            }
+            if options.fault == Some(SweepFault::ChangedNullRow)
+                && index == base
+                && let Some(entry) = sum.values_mut().next()
+            {
+                *entry = arith.add(*entry, arith.one());
+            }
+            if context.is_some() {
+                let row: Demand = sum
+                    .iter()
+                    .filter(|(_, value)| !arith.is_zero(**value))
+                    .map(|(integral, value)| (integral.clone(), arith.to_u64(*value)))
+                    .collect();
+                let relations = SectorReduction {
+                    multipliers,
+                    ..SectorReduction::default()
+                };
+                null_rows.push((row, relations));
             }
             let mut here = array.to_mut().clone();
             for (integral, value) in sum {
@@ -1865,6 +1897,15 @@ fn process(
                 }
             }
             *array = Cow::Owned(here);
+        }
+        if let Some(context) = context
+            && !null_rows.is_empty()
+        {
+            let pairs: Vec<(&[WeightedIntegral], &SectorReduction)> = null_rows
+                .iter()
+                .map(|(row, relations)| (row.as_slice(), relations))
+                .collect();
+            context.check(point, fields, &pairs)?;
         }
     }
     // Reductions, each certified.
