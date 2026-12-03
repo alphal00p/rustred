@@ -1309,8 +1309,9 @@ impl PEngine {
         // The same process-wide snapshot appends the pruning marker to the
         // library's step identity, so persistent pruned/unpruned records cannot
         // be attached or reopened across modes.
-        let zero_pruning =
-            super::library::prune_zero_children_enabled().then(ZeroPruningCounters::default);
+        let zero_pruning = super::library::prune_zero_children_enabled().then(|| {
+            ZeroPruningCounters::new(super::library::prune_zero_children_reported())
+        });
         if let Some(refusal) = library.orbit_requirement_refusal() {
             return Err(refusal);
         }
@@ -2244,12 +2245,46 @@ pub(crate) fn routed_sectors(
 }
 
 /// The shared, read-only part of the adapter: pure positions and steps.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct ZeroPruningCounters {
     // These are canonical candidates BEFORE per-parent merging, not the
     // coalesced emitted children counted by PCensusAgg::ch_zero.
     canonical_candidates: AtomicU64,
     known_zero: AtomicU64,
+    /// Whether to count at all: only when the counters are reported
+    /// (`RUSTRED_P_PRUNE_ZERO_CHILDREN=1`, their only reader). The two
+    /// atomics are shared by every worker of the request, and an add per
+    /// child moved their cache line between cores at every step (19.6 % of
+    /// the workers' CPU on a 4e9-op walk at 32 threads).
+    counting: bool,
+}
+
+impl Default for ZeroPruningCounters {
+    /// Counting (the unit tests read the counters).
+    fn default() -> Self {
+        Self::new(true)
+    }
+}
+
+impl ZeroPruningCounters {
+    fn new(counting: bool) -> Self {
+        Self {
+            canonical_candidates: AtomicU64::new(0),
+            known_zero: AtomicU64::new(0),
+            counting,
+        }
+    }
+
+    /// One canonical candidate (`zero`: pruned as known zero).
+    fn candidate(&self, zero: bool) {
+        if self.counting {
+            self.canonical_candidates
+                .fetch_add(1, AtomicOrdering::Relaxed);
+            if zero {
+                self.known_zero.fetch_add(1, AtomicOrdering::Relaxed);
+            }
+        }
+    }
 }
 
 /// The shared, read-only part of the adapter: pure positions and steps.
@@ -3919,10 +3954,7 @@ impl<'l> PStepper<'l> {
         {
             return false;
         }
-        counters
-            .canonical_candidates
-            .fetch_add(1, AtomicOrdering::Relaxed);
-        counters.known_zero.fetch_add(1, AtomicOrdering::Relaxed);
+        counters.candidate(true);
         true
     }
 
@@ -3932,10 +3964,8 @@ impl<'l> PStepper<'l> {
         child: &PKey,
         counters: &ZeroPruningCounters,
     ) -> Result<bool, PError> {
-        counters
-            .canonical_candidates
-            .fetch_add(1, AtomicOrdering::Relaxed);
         let PKey::Route { presentation, view } = child else {
+            counters.candidate(false);
             return Ok(true);
         };
         let mut slots = ViewSlots::new();
@@ -3948,9 +3978,10 @@ impl<'l> PStepper<'l> {
             self.engine.sector(self.library, *presentation, support)?,
             Sector::Zero
         ) {
-            counters.known_zero.fetch_add(1, AtomicOrdering::Relaxed);
+            counters.candidate(true);
             return Ok(false);
         }
+        counters.candidate(false);
         Ok(true)
     }
 
@@ -5429,8 +5460,26 @@ mod tests {
             terminals: vec![(PTerminalId(0), tag.clone(), one.clone())],
             conditions: vec![one.clone()],
         };
+        // A request that does not report the counters prunes alike and
+        // touches no counter.
+        let quiet_counters = ZeroPruningCounters::new(false);
+        let quiet = PStepper {
+            zero_pruning: Some(&quiet_counters),
+            ..off
+        };
+        let quietly = quiet.ordered_step(output.clone()).unwrap();
         let old = off.ordered_step(output.clone()).unwrap();
         let pruned = on.ordered_step(output).unwrap();
+        assert_eq!(quietly.terms, pruned.terms);
+        assert_eq!(quietly.terminals, pruned.terminals);
+        assert_eq!(quietly.nonzero_conditions, pruned.nonzero_conditions);
+        assert_eq!(
+            quiet_counters
+                .canonical_candidates
+                .load(AtomicOrdering::Relaxed),
+            0
+        );
+        assert_eq!(quiet_counters.known_zero.load(AtomicOrdering::Relaxed), 0);
         let zero = engine.route_key(BUBBLE, &[1, 0], &tag).unwrap();
         let first = engine.route_key(BUBBLE, &[1, 1], &tag).unwrap();
         let second = engine.route_key(BUBBLE, &[1, 1], &other_tag).unwrap();
