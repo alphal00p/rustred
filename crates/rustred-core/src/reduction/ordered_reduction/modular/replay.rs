@@ -158,14 +158,16 @@ struct TableSeconds {
     coefficients: usize,
 }
 
-/// memlow3: bytes that one point of a replay batch holds at most: the frontier
-/// weights and the terminal accumulators (`replay`), and the coefficient table
-/// with its denominators (`evaluate_table`, both alive while the table is
-/// filled; the allocator may keep the second one while the ops run). Keep it in
-/// step with the allocations of the two functions: the replay's bound on the
-/// points in flight (`ModularCommon::replay_memory_mb`) divides by it.
+/// memlow3: bytes that one point of a replay batch holds: the frontier weights
+/// and the terminal accumulators (`replay`) and the coefficient table
+/// (`evaluate_table`). The denominators are inverted per chunk of
+/// `INVERT_CHUNK_ELEMENTS` (memlow1), a per-batch constant, not a per-point
+/// cost (before that chunking they were a second table of the size of the
+/// first: + polynomials x 8 bytes per point). Keep it in step with the
+/// allocations of the two functions: the replay's bound on the points in
+/// flight (`ModularCommon::replay_memory_mb`) divides by it.
 pub(super) fn point_bytes(trace: &Trace) -> usize {
-    (trace.slots + trace.terminal_slots + 2 * trace.polynomials.len()) * std::mem::size_of::<Fe>()
+    (trace.slots + trace.terminal_slots + trace.polynomials.len()) * std::mem::size_of::<Fe>()
 }
 
 /// sampled-replay: a progress line of a replay every

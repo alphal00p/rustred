@@ -602,7 +602,7 @@ default; `--threads` is the threads of each terminal's request, its forward walk
 and its replay modulo primes (1 by default; the rows are the same for every
 value, `PTerminalOptions::threads`); `--replay-memory-gb G` and `--replay-points P`
 bound what the replay batches that run at the same time hold: at most `G` GiB
-of per-point arrays (one point costs (peak slots + terminal slots + 2 x
+of per-point arrays (one point costs (peak slots + terminal slots +
 polynomials) x 8 bytes of the key's trace; the trace and the rest of the
 request come on top) and at most `P` points, whatever `--threads` is: the
 rounds take fewer primes, the batches are cut narrower (down to 4 points, 8 where the
