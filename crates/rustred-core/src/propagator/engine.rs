@@ -6303,7 +6303,13 @@ mod tests {
     /// tasks may outlive the forward pass and resolve light handles through
     /// the memo, it stays counted until its end. Both give the one-thread
     /// terminals.
+    ///
+    /// Ignored by default: its two-thread request makes the process-wide
+    /// shared memo active, which other tests running at the same time do not
+    /// expect (an uncounted stepper then meets a shared light handle). Run it
+    /// alone: `cargo test -p rustred --lib only_a_joined -- --ignored`.
     #[test]
+    #[ignore]
     #[allow(clippy::mutable_key_type)]
     fn only_a_joined_forward_pass_releases_the_shared_step_memo_early() {
         if !super::super::step_memo::shared_enabled_by_default() {
