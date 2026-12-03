@@ -64,9 +64,21 @@ pub(super) fn horner(field: &Zp64, coefficients: &[Fe], x: Fe) -> Fe {
 
 /// Replace every nonzero element by its inverse with one field inversion.
 /// Zero entries are left untouched and reported through `on_zero`.
-pub(super) fn batch_invert(field: &Zp64, values: &mut [Fe], mut on_zero: impl FnMut(usize)) {
+pub(super) fn batch_invert(field: &Zp64, values: &mut [Fe], on_zero: impl FnMut(usize)) {
+    batch_invert_with(field, values, &mut Vec::new(), on_zero);
+}
+
+/// [`batch_invert`] with a caller's scratch vector for the prefix products
+/// (memlow2: the windowed table inverts many small chunks per batch).
+pub(super) fn batch_invert_with(
+    field: &Zp64,
+    values: &mut [Fe],
+    prefix: &mut Vec<Fe>,
+    mut on_zero: impl FnMut(usize),
+) {
     let one = field.one();
-    let mut prefix = Vec::with_capacity(values.len());
+    prefix.clear();
+    prefix.reserve(values.len());
     let mut accumulator = one;
     for (index, value) in values.iter().enumerate() {
         prefix.push(accumulator);

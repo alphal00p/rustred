@@ -145,6 +145,7 @@ impl Program {
             slots: self.weights.len(),
             terminal_slots: self.terminals.len(),
             phase_starts: Vec::new(),
+            window: Default::default(),
         };
         (trace, self.builder.finish(), self.terminals)
     }

@@ -1547,6 +1547,7 @@ mod tests {
             slots: 3,
             terminal_slots: 1,
             phase_starts: vec![],
+            window: Default::default(),
         }
     }
 

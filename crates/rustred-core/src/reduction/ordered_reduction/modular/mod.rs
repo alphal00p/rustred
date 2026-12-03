@@ -42,6 +42,7 @@ mod sampled;
 mod simd;
 mod spill;
 pub(super) mod tadic;
+mod window;
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
@@ -419,6 +420,33 @@ pub(super) struct Trace {
     /// `(phase, index of its first op)` at every phase start, in order
     /// (diagnostics only; not part of the digest).
     phase_starts: Vec<(usize, usize)>,
+    /// memlow2 (A): the rows of the sampled replay's windowed coefficient
+    /// table, planned at its first replay (not part of the digest). The ops
+    /// are not changed after that: the t-adic arithmetic re-points only the
+    /// Init ops, from one constant to another (`tadic.rs`).
+    window: std::sync::OnceLock<window::Window>,
+}
+
+impl Trace {
+    /// memlow2 (A): the windowed coefficient table's plan (made once).
+    fn window(&self) -> &window::Window {
+        self.window.get_or_init(|| {
+            let started = Instant::now();
+            let window = window::Window::plan(self);
+            if replay::progress_enabled() {
+                eprintln!(
+                    "rustred replay: coefficient window: {} polynomials ({} referenced), {} rows \
+                     (chunks of {}), planned in {:.1} s",
+                    self.polynomials.len(),
+                    window.referenced(),
+                    window.row_count(),
+                    window::CHUNK,
+                    started.elapsed().as_secs_f64()
+                );
+            }
+            window
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1670,6 +1698,7 @@ impl ModularRecorder {
             slots: self.next_slot as usize,
             terminal_slots: self.terminal_slots as usize,
             phase_starts: self.phase_starts,
+            window: Default::default(),
         };
         #[cfg(test)]
         RECORDED_TRACES.with(|traces| {
