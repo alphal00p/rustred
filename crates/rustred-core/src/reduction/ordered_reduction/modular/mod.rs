@@ -1498,6 +1498,13 @@ impl ModularRecorder {
         // caller drops its own handle on the table before the replay too.
         self.shared = None;
         self.shared_refs = Vec::new();
+        // memlow1: the forward pass's own lookup tables (the probe values of
+        // every distinct coefficient, the free slots, the light handles) are
+        // not read by the replay or the lift either.
+        self.polynomial_probe = Vec::new();
+        self.constant_probe = Vec::new();
+        self.free_slots = Vec::new();
+        self.handles = Default::default();
         // Resumable sampled replay: the request's resume directory (taken
         // before the trace store is), when its final state is there.
         let point_store_dir = self
