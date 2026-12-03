@@ -825,6 +825,12 @@ pub(crate) fn release_front() {
     });
 }
 
+/// memlow1: a new dictionary entry, its own copy or the workers' entry.
+enum NewEntry<'a> {
+    Owned(&'a Coefficient),
+    Shared(std::sync::Arc<InternEntry>),
+}
+
 #[derive(Default)]
 struct InternShard {
     table: HashTable<u32>,
@@ -1349,7 +1355,7 @@ impl ModularRecorder {
             .as_ref()
             .ok_or_else(|| error("a shared coefficient id without its table"))?
             .entry(id);
-        let reference = self.intern_entry(&entry)?;
+        let reference = self.intern_entry(entry)?;
         let refs = &mut self.shared_refs[shard];
         if refs.len() <= index {
             refs.resize(index + 1, UNREACHED);
@@ -1359,8 +1365,12 @@ impl ModularRecorder {
     }
 
     /// `intern_hashed` of an entry whose validation and probe were computed
-    /// by a worker.
-    fn intern_entry(&mut self, entry: &InternEntry) -> Result<CoefRef, ReductionError> {
+    /// by a worker; a new value is stored as that entry itself (memlow1: one
+    /// exact copy per coefficient in a threaded walk).
+    fn intern_entry(
+        &mut self,
+        entry: std::sync::Arc<InternEntry>,
+    ) -> Result<CoefRef, ReductionError> {
         self.lookups += 1;
         let entries = &self.entries;
         let cache = std::cell::Cell::new(None);
@@ -1371,13 +1381,14 @@ impl ModularRecorder {
         }
         crate::prof!(InternNew);
         let (constant, values) = entry.probe.clone()?;
-        self.push_new(&entry.coefficient, entry.hash, constant, values)
+        let hash = entry.hash;
+        self.push_new(NewEntry::Shared(entry), hash, constant, values)
     }
 
     /// Store a new distinct coefficient (validated, with its probe values).
     fn push_new(
         &mut self,
-        coefficient: &Coefficient,
+        coefficient: NewEntry<'_>,
         hash: u64,
         constant: bool,
         values: [Fe; PROBES],
@@ -1401,7 +1412,10 @@ impl ModularRecorder {
         };
         let index = u32::try_from(self.entries.len())
             .map_err(|_| error("too many distinct coefficients"))?;
-        self.entries.push(coefficient)?;
+        match coefficient {
+            NewEntry::Owned(coefficient) => self.entries.push(coefficient)?,
+            NewEntry::Shared(entry) => self.entries.push_shared(entry),
+        }
         self.entry_refs.push(reference);
         self.entry_hashes.push(hash);
         let hashes = &self.entry_hashes;
@@ -1437,7 +1451,12 @@ impl ModularRecorder {
             .map_err(ReductionError::from)?;
         let dense = DenseRational::from_coefficient(coefficient);
         let values = self.evaluate_probe(&dense)?;
-        self.push_new(coefficient, hash, dense.is_constant(), values)
+        self.push_new(
+            NewEntry::Owned(coefficient),
+            hash,
+            dense.is_constant(),
+            values,
+        )
     }
 
     /// The probe values of an exact coefficient: its value at the probe
