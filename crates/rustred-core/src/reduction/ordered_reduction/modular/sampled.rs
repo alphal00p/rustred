@@ -277,19 +277,26 @@ struct Job<'p> {
 /// whole-trace batch is 7.6-9.3 ns at 16-64 points, 9.7-10.5 at 8, 10.8-13.9
 /// at 4 and 13.7-16.6 at 2: 4 points cost about an eighth more than 8 for
 /// twice the threads under the same points; 2 points cost half as much
-/// again. `RUSTRED_SAMPLED_MIN_WIDTH=<points>` overrides it (measurement).
+/// again. Where the vector kernels run (AVX-512), a batch narrower than
+/// their 8-point packet takes the scalar path, so the narrowest batch is the
+/// packet there (`simd::packet_points`). `RUSTRED_SAMPLED_MIN_WIDTH=<points>`
+/// overrides both (measurement).
 const MIN_BATCH_POINTS: usize = 4;
 
-/// Narrowest batch the scheduler cuts (see [`MIN_BATCH_POINTS`]).
-fn min_width(options: &SampledOptions) -> usize {
+/// The narrowest batch on this machine (see [`MIN_BATCH_POINTS`]).
+fn min_width_floor() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    let floor = *N.get_or_init(|| {
+    *N.get_or_init(|| {
         std::env::var("RUSTRED_SAMPLED_MIN_WIDTH")
             .ok()
             .and_then(|v| v.parse().ok())
             .filter(|&n: &usize| n > 0)
-            .unwrap_or(MIN_BATCH_POINTS)
-    });
+            .unwrap_or_else(|| MIN_BATCH_POINTS.max(super::simd::packet_points()))
+    })
+}
+
+/// Narrowest batch the scheduler cuts for `floor` (see [`MIN_BATCH_POINTS`]).
+fn min_width(options: &SampledOptions, floor: usize) -> usize {
     floor.min(options.batch_points).max(1)
 }
 
@@ -330,12 +337,33 @@ struct Schedule {
     bound: Option<usize>,
     narrowest: usize,
     widest: usize,
+    /// `batch_points`, and the points of one vector instruction (1: scalar).
+    largest: usize,
+    packet: usize,
 }
 
 impl Schedule {
     fn new(options: &SampledOptions, threads: usize, bound: Option<usize>) -> Self {
+        Self::with_floor(
+            options,
+            threads,
+            bound,
+            min_width_floor(),
+            super::simd::packet_points(),
+        )
+    }
+
+    /// The schedule with `floor` as the narrowest batch and `packet` points
+    /// per vector instruction (tests: independent of the machine).
+    fn with_floor(
+        options: &SampledOptions,
+        threads: usize,
+        bound: Option<usize>,
+        floor: usize,
+        packet: usize,
+    ) -> Self {
         let threads = threads.max(1);
-        let mut narrowest = min_width(options);
+        let mut narrowest = min_width(options, floor);
         let mut widest = options.batch_points.max(1);
         if let Some(bound) = bound {
             let bound = bound.max(1);
@@ -350,7 +378,26 @@ impl Schedule {
             bound,
             narrowest,
             widest,
+            largest: options.batch_points.max(1),
+            packet: packet.max(1),
         }
+    }
+
+    /// Width of the batches that cut `points` into `batches`: with vector
+    /// kernels rounded up to whole packets (a batch of 9-15 points pays a
+    /// scalar tail; measured on an EPYC 9654: 2.3-3.0 ns per op and point at
+    /// 8-32 points against 10.9-13.4 scalar), within `batch_points` and the
+    /// bound (fewer batches may then run at once).
+    fn width(&self, points: usize, batches: usize) -> usize {
+        let width = points.div_ceil(batches.max(1)).max(1);
+        if self.packet <= 1 || width <= self.packet || width % self.packet == 0 {
+            return width;
+        }
+        let rounded = width.next_multiple_of(self.packet);
+        let cap = self
+            .bound
+            .map_or(self.largest, |bound| bound.min(self.largest));
+        if rounded <= cap { rounded } else { width }
     }
 
     /// Batches that can run together: the threads, or fewer under the bound.
@@ -809,10 +856,8 @@ impl<'a> SampledSource<'a> {
             }
             self.points_budget(&samples[owner], count)?;
             let mut points = samples[owner].fresh_points(count);
-            let batches = self
-                .schedule(executor.threads())
-                .batches(count, requests.len());
-            let width = count.div_ceil(batches);
+            let schedule = self.schedule(executor.threads());
+            let width = schedule.width(count, schedule.batches(count, requests.len()));
             while !points.is_empty() {
                 let rest = points.split_off(width.min(points.len()));
                 jobs.push(Job {
@@ -1415,7 +1460,7 @@ mod tests {
     fn batches_fill_whole_waves_within_the_width_bounds() {
         let options = SampledOptions::default();
         let batches = |points, primes, threads| {
-            Schedule::new(&options, threads, None).batches(points, primes)
+            Schedule::with_floor(&options, threads, None, 4, 1).batches(points, primes)
         };
         // 5L zero momentum: 906 points per prime, one wave when possible.
         assert_eq!(batches(906, 1, 1), 8);
@@ -1446,17 +1491,17 @@ mod tests {
         let options = SampledOptions::default();
         // The heavy class (155 points per prime) at 16 threads within 176
         // points: 16 batches of 10 points, all running.
-        let schedule = Schedule::new(&options, 16, Some(176));
+        let schedule = Schedule::with_floor(&options, 16, Some(176), 4, 1);
         assert_eq!((schedule.lanes(), schedule.widest), (16, 11));
         assert_eq!(schedule.batches(155, 1), 16);
         assert_eq!(schedule.running(155usize.div_ceil(16)), 16);
         // At 48 threads the bound leaves 44 lanes of 4 points.
-        let schedule = Schedule::new(&options, 48, Some(176));
+        let schedule = Schedule::with_floor(&options, 48, Some(176), 4, 1);
         assert_eq!((schedule.lanes(), schedule.widest), (44, 4));
         assert_eq!(schedule.batches(155, 1), 39);
         assert_eq!(schedule.running(4), 44);
         // A bound of 5 points: one batch of at most 5 points at a time.
-        let schedule = Schedule::new(&options, 8, Some(5));
+        let schedule = Schedule::with_floor(&options, 8, Some(5), 4, 1);
         assert_eq!(
             (schedule.lanes(), schedule.narrowest, schedule.widest),
             (1, 4, 5)
@@ -1464,7 +1509,7 @@ mod tests {
         assert_eq!(schedule.batches(64, 1), 13);
         assert_eq!(schedule.running(5), 1);
         // A bound below the narrowest batch narrows it.
-        let schedule = Schedule::new(&options, 8, Some(3));
+        let schedule = Schedule::with_floor(&options, 8, Some(3), 4, 1);
         assert_eq!(
             (schedule.lanes(), schedule.narrowest, schedule.widest),
             (1, 3, 3)
@@ -1472,23 +1517,48 @@ mod tests {
         assert_eq!(schedule.batches(64, 1), 22);
         // A bound that does not bind changes nothing.
         assert_eq!(
-            Schedule::new(&options, 8, Some(1 << 20)).batches(155, 1),
-            Schedule::new(&options, 8, None).batches(155, 1)
+            Schedule::with_floor(&options, 8, Some(1 << 20), 4, 1).batches(155, 1),
+            Schedule::with_floor(&options, 8, None, 4, 1).batches(155, 1)
         );
         // Every cut keeps its batches within the bound, whatever the threads.
         for threads in [1, 2, 3, 8, 16, 33, 48, 128] {
             for bound in [1, 2, 7, 8, 9, 16, 64, 100, 155, 176, 310, 1000] {
-                let schedule = Schedule::new(&options, threads, Some(bound));
-                for points in [1, 2, 16, 20, 25, 31, 43, 64, 123, 155, 160, 906] {
-                    for primes in [1, 2, 3, 4] {
-                        let batches = schedule.batches(points, primes);
-                        let width = points.div_ceil(batches);
-                        assert!(batches >= 1 && width <= bound.max(1));
-                        assert!(schedule.running(width) * width <= bound.max(1));
-                        assert!(schedule.running(width) <= threads);
+                for floor in [4, 8] {
+                    let schedule =
+                        Schedule::with_floor(&options, threads, Some(bound), floor, floor);
+                    for points in [1, 2, 16, 20, 25, 31, 43, 64, 123, 155, 160, 906] {
+                        for primes in [1, 2, 3, 4] {
+                            let batches = schedule.batches(points, primes);
+                            let width = schedule.width(points, batches);
+                            assert!(batches >= 1 && width <= bound.max(1));
+                            assert!(schedule.running(width) * width <= bound.max(1));
+                            assert!(schedule.running(width) <= threads);
+                        }
                     }
                 }
             }
         }
+        // On a machine with the 8-point vector packet the narrowest batch is
+        // the packet: a 16-point growth round runs as 2 batches at 8 threads.
+        let packet = Schedule::with_floor(&options, 8, None, 8, 8);
+        assert_eq!((packet.narrowest, packet.batches(16, 1)), (8, 2));
+        // ... and widths are whole packets where the bound and batch_points
+        // allow: 155 points over 16 batches are 10 batches of 16, not 16 of 10.
+        let packet = Schedule::with_floor(&options, 16, None, 8, 8);
+        assert_eq!(packet.batches(155, 1), 16);
+        assert_eq!(packet.width(155, 16), 16);
+        assert_eq!(packet.width(123, 16), 8);
+        assert_eq!(
+            Schedule::with_floor(&options, 16, Some(12), 8, 8).width(155, 16),
+            10
+        );
+        assert_eq!(
+            Schedule::with_floor(&options, 16, None, 4, 1).width(155, 16),
+            10
+        );
+        assert_eq!(
+            min_width_floor(),
+            MIN_BATCH_POINTS.max(super::super::simd::packet_points())
+        );
     }
 }

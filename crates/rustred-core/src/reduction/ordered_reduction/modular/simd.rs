@@ -45,6 +45,14 @@ fn enabled() -> bool {
     *ON
 }
 
+/// memlow3: points of one vector instruction when the vector kernels run
+/// (AVX-512 F and DQ detected, not switched off), else 1. A batch narrower
+/// than this takes the scalar path (`Kernel::apply`).
+pub(super) fn packet_points() -> usize {
+    let layout = std::mem::size_of::<Fe>() == 8 && std::mem::align_of::<Fe>() == 8;
+    if enabled() && layout { 8 } else { 1 }
+}
+
 impl Kernel {
     pub(super) fn new(field: &Zp64) -> Self {
         let p = field.get_prime();
