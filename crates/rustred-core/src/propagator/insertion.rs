@@ -373,7 +373,9 @@ impl InsertionStep {
                     )?;
                     match memo {
                         // fwd-opt light step: children by (memo index) handle.
-                        Some(memo) if mode == MemoMode::On && super::engine::light::enabled() => {
+                        step_memo::InsertionLookup::Held(memo)
+                            if mode == MemoMode::On && super::engine::light::enabled() =>
+                        {
                             let local = matches!(memo, step_memo::Held::Local(..));
                             let children = keys.light_children(&memo.table, &memo.weights, local);
                             super::engine::light::put_pending((
@@ -382,11 +384,20 @@ impl InsertionStep {
                                 children,
                             ));
                         }
-                        Some(memo) => step_memo::coefficients_of(&memo, |values| {
-                            keys.emit_weights(&memo.table, &memo.weights, values, &mut output);
-                        })?,
-                        // The memo is full: compute directly.
-                        None => direct_fast(&mut output)?,
+                        step_memo::InsertionLookup::Held(memo) => {
+                            step_memo::coefficients_of(&memo, |values| {
+                                keys.emit_weights(&memo.table, &memo.weights, values, &mut output);
+                            })?
+                        }
+                        // Computed on this miss but not stored (the memo is
+                        // full, or a budget refused the entry): the weights
+                        // `direct_fast` would compute, emitted as it emits them
+                        // (no light handles: no memo index names them).
+                        step_memo::InsertionLookup::Computed(table, weights) => {
+                            keys.emit_owned(&table, weights, &mut output)
+                        }
+                        // The per-thread memo is full: compute directly.
+                        step_memo::InsertionLookup::Direct => direct_fast(&mut output)?,
                     }
                     if mode == MemoMode::Check {
                         let mut reference = PStepOut::default();

@@ -1347,6 +1347,7 @@ mod tests {
                 let held =
                     step_memo::insertion(&[owner, t as i64], limits, || Ok((table, vec![None; 4])))
                         .unwrap()
+                        .held()
                         .unwrap();
                 drop(held);
             }
@@ -1475,6 +1476,59 @@ mod tests {
         set_rearm_floor(None);
         assert!(stale_boundaries < 5000, "re-armed within one key window");
         assert!(memo.len() < 8, "the released slots were evicted");
+    }
+
+    /// An Insertion entry the budget refuses is not stored, and the weights
+    /// computed for it are handed back (`InsertionLookup::Computed`) exactly as
+    /// `compute` returned them: `compute` runs once per lookup (before, the
+    /// caller was told "not memoised" and computed the same weights again).
+    #[test]
+    fn a_refused_insertion_entry_hands_its_computed_weights_back() {
+        use std::cell::Cell;
+
+        use crate::propagator::step_memo::{self, InsertionLookup};
+        let _serial = tick_serial();
+        // A fifth of 5 B: every entry with weights is refused.
+        let _budget = TestBudget::set(5);
+        let counted = step_memo::begin(1);
+        let context = CoefficientContext::try_new(["d"]).unwrap();
+        let mut rng = Rng(0x0005_eed1_a0a0);
+        let weights: Vec<Option<Coefficient>> = vec![
+            Some(coefficient(&context, &mut rng, 3, 2)),
+            None,
+            Some(coefficient(&context, &mut rng, 2, 1)),
+            None,
+        ];
+        let table = Arc::new(NumeratorTable::for_test(
+            (0..4_u32)
+                .map(|r| (vec![r; 4], vec![(0, Rational::from(i64::from(r) + 1))]))
+                .collect(),
+        ));
+        let limits = ExactAlgebraLimits::default();
+        let owner = step_memo::next_uid() as i64;
+        let calls = Cell::new(0_u32);
+        let compute = || {
+            calls.set(calls.get() + 1);
+            Ok((Arc::clone(&table), weights.clone()))
+        };
+        match step_memo::insertion(&[owner, 0], limits, compute).unwrap() {
+            InsertionLookup::Computed(handed, handed_weights) => {
+                assert!(Arc::ptr_eq(&handed, &table));
+                assert_eq!(handed_weights, weights);
+            }
+            InsertionLookup::Held(_) => panic!("a refused entry is not stored"),
+            InsertionLookup::Direct => panic!("the computed weights are handed back"),
+        }
+        assert_eq!(calls.get(), 1, "computed once");
+        // Nothing was stored: the same key is computed (once) again.
+        let again = step_memo::insertion(&[owner, 0], limits, || {
+            calls.set(calls.get() + 1);
+            Ok((Arc::clone(&table), weights.clone()))
+        })
+        .unwrap();
+        assert!(matches!(again, InsertionLookup::Computed(..)));
+        assert_eq!(calls.get(), 2);
+        step_memo::end(counted);
     }
 
     /// `Size::map` follows the table layout of `std::collections::HashMap`.

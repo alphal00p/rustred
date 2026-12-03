@@ -608,6 +608,39 @@ pub(crate) fn with_home_context<R>(
     })
 }
 
+/// The outcome of an Insertion memo lookup ([`insertion`]).
+///
+/// Weights computed on a miss that cannot be stored (the shared memo's
+/// coefficient table is full, or a cache budget refuses the entry) are handed
+/// back (`Computed`): the caller emits them as its direct path emits the
+/// weights it computes, instead of computing the same weights a second time.
+pub(crate) enum InsertionLookup {
+    /// A memo holds the weights (a hit, or computed now and stored).
+    Held(Held<InsertionWeights>),
+    /// Computed on this miss but not stored (the shared memo's coefficient
+    /// table is full, or a cache budget refused the entry): the numerator
+    /// table and the weight of each of its monomials, exactly as `compute`
+    /// returned them; the caller emits them.
+    Computed(
+        std::sync::Arc<super::kernel::NumeratorTable>,
+        Vec<Option<Coefficient>>,
+    ),
+    /// Not memoised (the per-thread memo is full before computing): the
+    /// caller computes directly.
+    Direct,
+}
+
+#[cfg(test)]
+impl InsertionLookup {
+    /// The memo's value, if a memo holds the weights (tests).
+    pub(crate) fn held(self) -> Option<Held<InsertionWeights>> {
+        match self {
+            InsertionLookup::Held(held) => Some(held),
+            InsertionLookup::Computed(..) | InsertionLookup::Direct => None,
+        }
+    }
+}
+
 /// The Insertion weights of `key`, from this thread's memo or `compute`
 /// (the numerator table and the weight of each of its monomials).
 #[allow(clippy::type_complexity)]
@@ -621,14 +654,17 @@ pub(crate) fn insertion(
         ),
         PError,
     >,
-) -> Result<Option<Held<InsertionWeights>>, PError> {
+) -> Result<InsertionLookup, PError> {
     if shared_enabled() {
         return with_shared(|memo| {
             if let Some(value) = memo.get(key, true, limits, |shard| &shard.insertion) {
-                return Ok(Some(Held::Shared(value, std::sync::Arc::clone(memo))));
+                return Ok(InsertionLookup::Held(Held::Shared(
+                    value,
+                    std::sync::Arc::clone(memo),
+                )));
             }
             let (table, weights) = compute()?;
-            let Some(weights) = weights
+            let Some(indices) = weights
                 .iter()
                 .map(|weight| match weight {
                     None => Some(None),
@@ -636,9 +672,14 @@ pub(crate) fn insertion(
                 })
                 .collect::<Option<Vec<_>>>()
             else {
-                return Ok(None);
+                // The coefficient table is full: nothing is stored; the
+                // computed weights go back to the caller.
+                return Ok(InsertionLookup::Computed(table, weights));
             };
-            let value = std::sync::Arc::new(InsertionWeights { table, weights });
+            let value = std::sync::Arc::new(InsertionWeights {
+                table,
+                weights: indices,
+            });
             memo.put(
                 key,
                 limits,
@@ -646,7 +687,10 @@ pub(crate) fn insertion(
                 &value,
                 insertion_size(&value),
             );
-            Ok(Some(Held::Shared(value, std::sync::Arc::clone(memo))))
+            Ok(InsertionLookup::Held(Held::Shared(
+                value,
+                std::sync::Arc::clone(memo),
+            )))
         });
     }
     STATE.with(|state| {
@@ -655,25 +699,25 @@ pub(crate) fn insertion(
             let room = state.admit(limits);
             if let Some(value) = state.insertion.entries.get(key).cloned() {
                 state.insertion.hits += 1;
-                return Ok(Some(Held::Local(value, generation())));
+                return Ok(InsertionLookup::Held(Held::Local(value, generation())));
             }
             state.insertion.misses += 1;
             if !room {
-                // Full: compute directly (the caller's `None` path).
-                return Ok(None);
+                // Full: compute directly (the caller's direct path).
+                return Ok(InsertionLookup::Direct);
             }
         }
         // Computed outside the borrow (a panic in it must not poison the cell).
         let (table, weights) = compute()?;
         // lane bytebound admission (budget set): an entry of more than a fifth
-        // of the budget is not kept; the caller computes directly.
+        // of the budget is not kept; the caller uses the computed weights.
         if super::cache_budget::active() {
             let mut size = Size::vec::<Option<u32>>(weights.len());
             for weight in weights.iter().flatten() {
                 size += coefficient_heap(weight) + coefficient_heap(weight);
             }
             if !super::cache_budget::admits(size.charge()) {
-                return Ok(None);
+                return Ok(InsertionLookup::Computed(table, weights));
             }
         }
         let mut state = state.borrow_mut();
@@ -684,7 +728,7 @@ pub(crate) fn insertion(
         let value = Rc::new(InsertionWeights { table, weights });
         let delta = state.insertion.put(key, Rc::clone(&value), insertion_size);
         state.charge(delta);
-        Ok(Some(Held::Local(value, generation())))
+        Ok(InsertionLookup::Held(Held::Local(value, generation())))
     })
 }
 
