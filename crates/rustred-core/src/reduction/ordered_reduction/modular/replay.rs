@@ -21,6 +21,11 @@ pub(super) enum ReplayError {
 /// which the checkpoint is a negligible share.
 const CHECKPOINT_ELEMENTS: usize = 1 << 16;
 
+/// memlow1: field elements of one chunk of denominators inverted together
+/// in [`evaluate_table`] (512 KB, and as much for the prefix products of the
+/// batch inversion; one field inversion per chunk).
+const INVERT_CHUNK_ELEMENTS: usize = 1 << 16;
+
 /// Trace operations of a batch of `width` points between two checkpoints.
 pub(super) fn checkpoint_interval(width: usize) -> usize {
     (CHECKPOINT_ELEMENTS / width.max(1)).max(1)
@@ -64,31 +69,46 @@ fn evaluate_table(
         .zip(&denominators)
         .map(|(n, d)| field.mul(n, d))
         .collect();
-    let mut values = vec![field.zero(); trace.polynomials.len() * width];
-    let mut inverses = vec![field.zero(); trace.polynomials.len() * width];
+    let total = trace.polynomials.len();
+    let mut values = vec![field.zero(); total * width];
+    // memlow1: the denominators are inverted per chunk of rows (Montgomery's
+    // trick inside a chunk, one field inversion per chunk) instead of over a
+    // second table of the size of `values` (whose batch inversion added a
+    // third one for its prefix products): every batch of a round evaluates
+    // its table at the same time, so these two transients took twice the
+    // table's memory per point in flight. Inverses in a field are unique:
+    // the same values, the same bad points.
+    let chunk_rows = (INVERT_CHUNK_ELEMENTS / width.max(1)).max(1);
+    let mut inverses: Vec<Fe> = Vec::with_capacity(chunk_rows.min(total) * width);
     let mut reduced = Vec::new();
     let interval = checkpoint_interval(width);
-    for (index, rational) in trace.polynomials.iter().enumerate() {
-        if index % interval == 0 {
-            resources::checkpoint().map_err(ReplayError::Stopped)?;
+    let mut start = 0;
+    while start < total {
+        let end = (start + chunk_rows).min(total);
+        inverses.clear();
+        for (index, rational) in trace.polynomials[start..end].iter().enumerate() {
+            let index = start + index;
+            if index % interval == 0 {
+                resources::checkpoint().map_err(ReplayError::Stopped)?;
+            }
+            let row = index * width;
+            reduced.clear();
+            reduced.extend(rational.numerator.iter().map(|c| reduce(field, c)));
+            for (j, x) in points.iter().enumerate() {
+                values[row + j] = horner(field, &reduced, *x);
+            }
+            reduced.clear();
+            reduced.extend(rational.denominator.iter().map(|c| reduce(field, c)));
+            inverses.extend(points.iter().map(|x| horner(field, &reduced, *x)));
         }
-        let row = index * width;
-        reduced.clear();
-        reduced.extend(rational.numerator.iter().map(|c| reduce(field, c)));
-        for (j, x) in points.iter().enumerate() {
-            values[row + j] = horner(field, &reduced, *x);
+        // A chunk starts on a row: its position modulo the width is the point.
+        batch_invert(field, &mut inverses, |position| {
+            good[position % width] = false
+        });
+        for (value, inverse) in values[start * width..end * width].iter_mut().zip(&inverses) {
+            *value = field.mul(&*value, inverse);
         }
-        reduced.clear();
-        reduced.extend(rational.denominator.iter().map(|c| reduce(field, c)));
-        for (j, x) in points.iter().enumerate() {
-            inverses[row + j] = horner(field, &reduced, *x);
-        }
-    }
-    batch_invert(field, &mut inverses, |position| {
-        good[position % width] = false
-    });
-    for (value, inverse) in values.iter_mut().zip(&inverses) {
-        *value = field.mul(&*value, inverse);
+        start = end;
     }
     Ok(Table {
         constants,
@@ -320,6 +340,56 @@ mod tests {
             slots: 1,
             terminal_slots: 1,
             phase_starts: vec![],
+        }
+    }
+
+    /// memlow1: the coefficient table with its denominators inverted per
+    /// chunk holds the direct quotients over several chunks, and a
+    /// denominator vanishing in the last chunk marks exactly its point bad
+    /// (its entry stays zero).
+    #[test]
+    fn the_chunked_inversion_gives_the_direct_quotients_and_the_bad_point() {
+        use super::super::field::DenseRational;
+        use symbolica::domains::Field;
+        let field = Zp64::new(1_000_000_007);
+        let width = 16;
+        // three chunks; row k is (k + x) / (k + 1 - x)
+        let rows = 2 * INVERT_CHUNK_ELEMENTS / width + 3;
+        let polynomials = (0..rows as u64)
+            .map(|k| DenseRational {
+                numerator: vec![Integer::from(k), Integer::one()],
+                denominator: vec![Integer::from(k + 1), Integer::from(-1i64)],
+            })
+            .collect();
+        let trace = Trace {
+            ops: Vec::new().into(),
+            constants: vec![],
+            polynomials,
+            slots: 0,
+            terminal_slots: 0,
+            phase_starts: vec![],
+        };
+        // the last point is a pole of the last row only
+        let mut xs: Vec<u64> = (0..width as u64 - 1).map(|j| 10_000_000 + j).collect();
+        xs.push(rows as u64);
+        let points: Vec<Fe> = xs.iter().map(|&x| field.to_element(x)).collect();
+        let mut good = vec![true; width];
+        let Ok(table) = evaluate_table(&trace, &field, &points, &mut good) else {
+            panic!("evaluation failed");
+        };
+        assert_eq!(good.iter().filter(|good| !**good).count(), 1);
+        assert!(!good[width - 1]);
+        for k in 0..rows {
+            for (j, &x) in xs.iter().enumerate() {
+                let numerator = field.to_element(k as u64 + x);
+                let denominator = field.sub(&field.to_element(k as u64 + 1), &field.to_element(x));
+                let expected = if field.is_zero(&denominator) {
+                    field.zero()
+                } else {
+                    field.mul(&numerator, &field.inv(&denominator))
+                };
+                assert_eq!(table.polynomials[k * width + j], expected, "row {k} point {j}");
+            }
         }
     }
 
