@@ -1386,6 +1386,18 @@ impl ModularRecorder {
             let mut copy = self.compact_for_channel(ops, &patched, &entry_of)?;
             copy.next_slot = sliced.slots;
             copy.terminal_slots = sliced.terminal_slots;
+            // opcount1 grouped rows: with a trace spill directory, the
+            // channel's sliced trace goes to a spill file too and the replay
+            // maps it, as a single request's trace (no in-memory copy of a
+            // channel's trace during its replay).
+            if guards.is_some()
+                && let Some(dir) = spill::spill_dir()
+            {
+                let mut channel_spill = spill::Spill::create(dir)?;
+                channel_spill.flush(&mut copy.ops)?;
+                copy.ops = Vec::new();
+                copy.spill = Some(std::sync::Arc::new(std::sync::Mutex::new(channel_spill)));
+            }
             let channel_terms: BTreeMap<IntegralKey, ModularWeight> = terms
                 .iter()
                 .filter_map(|(key, weight)| {
