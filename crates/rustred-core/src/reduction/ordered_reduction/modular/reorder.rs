@@ -22,8 +22,9 @@
 //!    order is kept; into a temporary spill file beside a mapped trace);
 //! 3. order the steps (Kahn's algorithm with the policy's priority) and
 //!    count the live slots; keep the best;
-//! 4. emit the steps in that order with fresh slots (a free list: taken at
-//!    an instance's first write, given back at its `Pop` or `Cancel`), the
+//! 4. emit the steps in that order with fresh slots (the lowest free one:
+//!    taken at an instance's first write, given back at its `Pop` or
+//!    `Cancel`), the
 //!    first write of every instance and of every terminal as `New` /
 //!    `TermNew` and the others as `Add` / `TermAdd`, a `Cancel` right after
 //!    the cancelled instance's last write and the `TermCancel`s at the end;
@@ -384,18 +385,29 @@ impl Output {
     }
 }
 
-/// Fresh slots: the most recently freed first.
+/// Fresh slots: the lowest free one first, which keeps the live rows in
+/// the low part of the table (micro-benchmark on p55's b012 program, 20
+/// points: 2.65-2.69 ns per op per point, against 2.91-2.95 for the most
+/// recently freed slot first and 2.15 for the recorded program). The peak
+/// does not depend on which free slot is taken.
 struct Slots {
-    free: Vec<u32>,
+    free: BinaryHeap<Reverse<u32>>,
     next: u32,
 }
 
 impl Slots {
     fn take(&mut self) -> u32 {
-        self.free.pop().unwrap_or_else(|| {
-            self.next += 1;
-            self.next - 1
-        })
+        match self.free.pop() {
+            Some(Reverse(slot)) => slot,
+            None => {
+                self.next += 1;
+                self.next - 1
+            }
+        }
+    }
+
+    fn give(&mut self, slot: u32) {
+        self.free.push(Reverse(slot));
     }
 }
 
@@ -411,7 +423,7 @@ fn emit(
     let mut remaining = program.writes.clone();
     let mut slot_of = vec![NONE; program.writes.len()];
     let mut slots = Slots {
-        free: Vec::new(),
+        free: BinaryHeap::new(),
         next: 0,
     };
     let mut terminal_written = vec![false; trace.terminal_slots];
@@ -449,7 +461,7 @@ fn emit(
         let instance = op.slot();
         if remaining[instance] == 0 && program.ends[instance] == CANCELLED {
             out.push(cancel(slot_of[instance]))?;
-            slots.free.push(slot_of[instance]);
+            slots.give(slot_of[instance]);
         }
     }
     for &step in steps {
@@ -458,7 +470,7 @@ fn emit(
         out.push(Op::new(OpTag::Pop, slot, CoefRef(CONSTANT_FLAG)))?;
         // The popped weight is copied into the active one: its slot is free
         // for the step's own children.
-        slots.free.push(slot);
+        slots.give(slot);
         for op in body(ops, &program.pops, step as usize) {
             match op.tag() {
                 OpTag::New | OpTag::Add => {
@@ -474,7 +486,7 @@ fn emit(
                     remaining[child] -= 1;
                     if remaining[child] == 0 && program.ends[child] == CANCELLED {
                         out.push(cancel(slot_of[child]))?;
-                        slots.free.push(slot_of[child]);
+                        slots.give(slot_of[child]);
                     }
                 }
                 OpTag::TermNew | OpTag::TermAdd => {
