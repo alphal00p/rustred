@@ -3779,6 +3779,92 @@ mod tests {
         }
     }
 
+    /// memlow3: a bound on the replay's points in flight changes the schedule
+    /// only: the same terms and the same consumed images for every thread
+    /// count, batch width and bound (with discovery growth rounds: batches of
+    /// 8 and 16 points start from 4 and 8), and the batches running together
+    /// never held more points than the bound.
+    #[test]
+    fn modular_sampled_results_do_not_depend_on_a_points_bound() {
+        let (mut kernel, initial, conditions) = ladder();
+        let exact = run(
+            &mut kernel,
+            &mut ReductionRequest::default(),
+            initial,
+            conditions,
+        )
+        .unwrap();
+        let consumed = |s: &modular::ModularStatistics| {
+            (
+                s.primes,
+                s.verification_primes,
+                s.unusable_primes,
+                s.unlucky_images,
+                s.points_first_prime,
+                s.points_per_prime,
+                s.max_numerator_degree,
+                s.max_denominator_degree,
+                s.max_coefficient_bits,
+            )
+        };
+        for batch_points in [8, 16, 128] {
+            let (_, reference) = run_reported(sampled(1, batch_points));
+            assert!(reference.replay_point_bytes > 0);
+            assert_eq!(reference.replay_points_bound, 0);
+            for threads in [1, 3, 8] {
+                for bound in [0, 1, 3, 5, 12, 1000] {
+                    let arithmetic = OrderedWeightArithmetic::ModularSampled(
+                        ModularCommon {
+                            threads,
+                            replay_points: bound,
+                            ..Default::default()
+                        },
+                        SampledOptions {
+                            batch_points,
+                            ..Default::default()
+                        },
+                    );
+                    let (result, statistics) = run_reported(arithmetic);
+                    let case =
+                        format!("{batch_points} {threads} {bound}: {}", statistics.to_json());
+                    assert_eq!(result.terms, exact.terms, "{case}");
+                    assert_eq!(
+                        result.nonzero_conditions, exact.nonzero_conditions,
+                        "{case}"
+                    );
+                    assert_eq!(consumed(&statistics), consumed(&reference), "{case}");
+                    assert_eq!(statistics.replay_points_bound, bound, "{case}");
+                    assert!(statistics.replay_points_in_flight > 0, "{case}");
+                    if bound > 0 {
+                        assert!(statistics.replay_points_in_flight <= bound, "{case}");
+                    }
+                    if threads == 1 {
+                        assert!(statistics.replay_points_in_flight <= batch_points, "{case}");
+                    }
+                }
+            }
+        }
+        // The same bound given as memory: at most 1 MiB of per-point arrays.
+        let (_, reference) = run_reported(sampled(1, 16));
+        let arithmetic = OrderedWeightArithmetic::ModularSampled(
+            ModularCommon {
+                threads: 4,
+                replay_memory_mb: 1,
+                ..Default::default()
+            },
+            SampledOptions {
+                batch_points: 16,
+                ..Default::default()
+            },
+        );
+        let (result, statistics) = run_reported(arithmetic);
+        assert_eq!(result.terms, exact.terms);
+        assert_eq!(consumed(&statistics), consumed(&reference));
+        let bound = ((1usize << 20) / reference.replay_point_bytes).max(1);
+        assert_eq!(statistics.replay_points_bound, bound);
+        assert!(statistics.replay_points_in_flight <= bound);
+    }
+
     #[test]
     fn one_modular_thread_runs_inline_without_a_pool() {
         let pools = modular::pools_built_on_this_thread();

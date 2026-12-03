@@ -527,6 +527,12 @@ pub(crate) struct ModularStatistics {
     pub discarded_images: usize,
     pub points_first_prime: usize,
     pub points_per_prime: usize,
+    /// memlow3 (`ModularSampled`): bytes of one replay point
+    /// (`replay::point_bytes`), the bound on the points in flight (0: none)
+    /// and the most points the batches running together held.
+    pub replay_point_bytes: usize,
+    pub replay_points_bound: usize,
+    pub replay_points_in_flight: usize,
     pub max_numerator_degree: usize,
     pub max_denominator_degree: usize,
     pub max_coefficient_bits: usize,
@@ -613,6 +619,7 @@ impl ModularStatistics {
                 "\"rounds\":{},\"batches\":{},\"points_replayed\":{},\"primes\":{},",
                 "\"verification_primes\":{},\"unusable_primes\":{},\"discarded_images\":{},",
                 "\"points_first_prime\":{},\"points_per_prime\":{},",
+                "\"replay_point_bytes\":{},\"replay_points_bound\":{},\"replay_points_in_flight\":{},",
                 "\"max_numerator_degree\":{},\"max_denominator_degree\":{},",
                 "\"max_coefficient_bits\":{},\"unlucky_images\":{},\"bad_points\":{},",
                 "\"verification_failures\":{},\"cancel_checks\":{},",
@@ -655,6 +662,9 @@ impl ModularStatistics {
             self.discarded_images,
             self.points_first_prime,
             self.points_per_prime,
+            self.replay_point_bytes,
+            self.replay_points_bound,
+            self.replay_points_in_flight,
             self.max_numerator_degree,
             self.max_denominator_degree,
             self.max_coefficient_bits,
@@ -1821,6 +1831,31 @@ impl ModularRecorder {
                 statistics,
             ));
         }
+        // memlow3: the bound on the sampled replay's points in flight.
+        let replay_bound = match lifter {
+            Lifter::Sampled(_) => {
+                let point_bytes = replay::point_bytes(&trace);
+                let bound = self.common.replay_points_bound(point_bytes);
+                statistics.replay_point_bytes = point_bytes;
+                statistics.replay_points_bound = bound.unwrap_or(0);
+                if let Some(bound) = bound {
+                    eprintln!(
+                        "rustred replay: at most {bound} points in flight ({:.3} GiB per point: \
+                         {} slots, {} terminal slots, {} polynomials; replay_points {}, \
+                         replay_memory_mb {}), {} threads",
+                        point_bytes as f64 / f64::from(1u32 << 30),
+                        trace.slots,
+                        trace.terminal_slots,
+                        trace.polynomials.len(),
+                        self.common.replay_points,
+                        self.common.replay_memory_mb,
+                        self.common.threads,
+                    );
+                }
+                bound
+            }
+            _ => None,
+        };
         let executor = Executor::new(self.common.threads)?;
         let lift_with =
             |program: Option<&compose::Program>, statistics: &mut ModularStatistics| match lifter {
@@ -1847,6 +1882,7 @@ impl ModularRecorder {
                         self.common.seed,
                         program,
                         store,
+                        replay_bound,
                     );
                     let lifted = lift::lift(
                         &mut source,

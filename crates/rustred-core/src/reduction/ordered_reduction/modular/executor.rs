@@ -133,6 +133,73 @@ impl Executor {
         }
     }
 
+    /// [`Self::map`] with at most `limit` jobs running at the same time
+    /// (memlow3: the replay's bound on points in flight). Below the pool's
+    /// thread count, `limit` lanes take the jobs in input order from one
+    /// queue (no barrier between them); otherwise this is [`Self::map`].
+    /// Order-preserving; a refused checkpoint stops every lane before its
+    /// next job and is the map's error.
+    pub fn map_bounded<T, R, F>(
+        &self,
+        items: Vec<T>,
+        limit: usize,
+        f: F,
+    ) -> Result<Vec<R>, ResourceLimitError>
+    where
+        T: Send,
+        R: Send,
+        F: Fn(T) -> R + Sync + Send,
+    {
+        let limit = limit.max(1);
+        let Some(pool) = &self.pool else {
+            return self.map(items, f);
+        };
+        if limit >= pool.current_num_threads() || limit >= items.len() {
+            return self.map(items, f);
+        }
+        let count = items.len();
+        let queue = Mutex::new(items.into_iter().enumerate());
+        let slots: Vec<Mutex<Option<Result<R, ResourceLimitError>>>> =
+            (0..count).map(|_| Mutex::new(None)).collect();
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let lane = || {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let next = queue.lock().unwrap_or_else(|e| e.into_inner()).next();
+                let Some((index, item)) = next else {
+                    break;
+                };
+                let outcome = self.budget.run_captured(|| {
+                    resources::checkpoint()?;
+                    self.note();
+                    Ok(f(item))
+                });
+                if outcome.is_err() {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                }
+                *slots[index].lock().unwrap_or_else(|e| e.into_inner()) = Some(outcome);
+            }
+        };
+        pool.scope(|scope| {
+            for _ in 0..limit {
+                scope.spawn(|_| lane());
+            }
+        });
+        let mut results = Vec::with_capacity(count);
+        let mut skipped = false;
+        for slot in slots {
+            match slot.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                Some(Ok(result)) => results.push(result),
+                Some(Err(error)) => return Err(error),
+                None => skipped = true,
+            }
+        }
+        // Lanes take jobs in input order and stop only after a refused
+        // checkpoint, so every skipped job follows that job's error, which
+        // was returned above.
+        assert!(!skipped, "a bounded map skipped a job without an error");
+        Ok(results)
+    }
+
     /// Order-preserving map over mutable items with their index (see the
     /// module docs for the resource checkpoints). A refused budget leaves
     /// the items of the skipped jobs unchanged.
@@ -169,6 +236,47 @@ mod tests {
 
     fn stopped(error: &ResourceLimitError) -> bool {
         matches!(error, ResourceLimitError::MonitorUnavailable { message, .. } if message == MESSAGE)
+    }
+
+    /// memlow3: a bounded map keeps the input order, never runs more than
+    /// `limit` jobs at once, uses up to `limit` threads, and stops at a
+    /// refused checkpoint with its error.
+    #[test]
+    fn bounded_maps_keep_the_order_and_the_bound() {
+        const JOBS: usize = 48;
+        for (threads, limit) in [(1, 1), (8, 1), (8, 3), (8, 8), (8, 20), (4, 0)] {
+            let executor = Executor::new(threads).unwrap();
+            let running = AtomicUsize::new(0);
+            let most = AtomicUsize::new(0);
+            let out = executor
+                .map_bounded((0..JOBS).collect(), limit, |i: usize| {
+                    let now = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    3 * i
+                })
+                .unwrap();
+            assert_eq!(out, (0..JOBS).map(|i| 3 * i).collect::<Vec<_>>());
+            let most = most.into_inner();
+            let bound = limit.max(1).min(threads);
+            assert!(most <= bound, "{threads} {limit}: {most} > {bound}");
+            if (2..threads).contains(&limit) {
+                assert!(most >= 2, "{threads} {limit}: lanes ran one at a time");
+            }
+        }
+        // A refused checkpoint is the bounded map's error, on the pool too.
+        for stop_at in [1, 2, 7] {
+            let stopping = Stopping::armed(Some(stop_at));
+            let error = stopping
+                .run(|| {
+                    Executor::new(8)
+                        .unwrap()
+                        .map_bounded((0..JOBS).collect(), 3, |i: usize| i)
+                })
+                .unwrap_err();
+            assert!(stopped(&error), "{error}");
+        }
     }
 
     /// Every job checks the caller's budgets first and runs inside them, on

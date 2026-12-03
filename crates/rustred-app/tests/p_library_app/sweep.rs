@@ -574,19 +574,26 @@ fn terminals_are_reduced_one_by_one_and_kept() {
         PSweepFailureKind::Files
     );
     assert!(!directory.exists());
-    let step = |workers: usize, directory: Option<&std::path::Path>| {
+    let step_with = |workers: usize,
+                     directory: Option<&std::path::Path>,
+                     threads: usize,
+                     replay_points: usize| {
         let options = PTerminalOptions {
             workers,
             directory,
             // Room for one request at a time.
             memory_gb: Some(1.0),
             trust_identity: true,
-            threads: 1,
+            threads,
+            replay_points,
+            replay_memory_gb: None,
         };
         library()
             .sweep_terminals_with(presentation, &keys, &options)
             .unwrap()
     };
+    let step =
+        |workers: usize, directory: Option<&std::path::Path>| step_with(workers, directory, 1, 0);
     let same = |found: &[PReduction]| {
         assert_eq!(found.len(), keys.len());
         for (key, row) in keys.iter().zip(found) {
@@ -599,6 +606,9 @@ fn terminals_are_reduced_one_by_one_and_kept() {
         }
     };
     same(&step(1, None));
+    // memlow3: threads and a bound on the replay's points in flight change the
+    // schedule only.
+    same(&step_with(1, None, 4, 3));
     same(&step(3, Some(&directory)));
     let file = std::fs::read_dir(&directory)
         .unwrap()

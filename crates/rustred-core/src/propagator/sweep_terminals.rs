@@ -53,6 +53,14 @@ pub struct PTerminalOptions<'a> {
     /// Results are the same for every value; the memory of the requests that run
     /// side by side is budgeted as for one thread.
     pub threads: usize,
+    /// memlow3: bound on the points that the replay batches of each key's request
+    /// hold at the same time (`ModularCommon::replay_points`; 0, the default: no
+    /// bound, the thread count decides). Schedule only: results are the same.
+    pub replay_points: usize,
+    /// memlow3: the same bound as memory of the replay's per-point arrays, in
+    /// gigabytes (GiB, `ModularCommon::replay_memory_mb`; `None`: no bound). The
+    /// trace and the rest of the request come on top. With both, the smaller.
+    pub replay_memory_gb: Option<f64>,
 }
 
 /// The memory that the tables are expected to need for a key, in gigabytes, beyond
@@ -511,7 +519,7 @@ impl PLibrary {
             |index| expected_gb(loops, missing[index].powers()),
             |index| {
                 let key = missing[index];
-                let mut result = self.sweep_terminal(presentation, key, options.threads);
+                let mut result = self.sweep_terminal(presentation, key, options);
                 if let (Ok(reduction), Some(store)) = (&result, &store)
                     && let Some(row) = Row::of(&names, key.powers(), reduction)
                     && let Err(error) = store.keep(&row)
@@ -544,9 +552,9 @@ impl PLibrary {
         &self,
         presentation: PresentationId,
         key: &IntegralKey,
-        threads: usize,
+        options: &PTerminalOptions<'_>,
     ) -> Result<PReduction, PError> {
-        let threads = threads.max(1);
+        let threads = options.threads.max(1);
         self.reduce(PReductionRequest {
             inputs: vec![(presentation, key.clone(), self.coefficient_context().one())],
             // One recording, replayed modulo primes: exact frontier weights cost
@@ -554,6 +562,11 @@ impl PLibrary {
             arithmetic: OrderedWeightArithmetic::ModularPolynomial(
                 ModularCommon {
                     threads,
+                    replay_points: options.replay_points,
+                    replay_memory_mb: options
+                        .replay_memory_gb
+                        .filter(|gb| gb.is_finite() && *gb > 0.0)
+                        .map_or(0, |gb| ((gb * 1024.0) as u64).max(1)),
                     ..ModularCommon::default()
                 },
                 PolynomialOptions::default(),

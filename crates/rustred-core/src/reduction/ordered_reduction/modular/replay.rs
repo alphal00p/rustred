@@ -158,6 +158,16 @@ struct TableSeconds {
     coefficients: usize,
 }
 
+/// memlow3: bytes that one point of a replay batch holds at most: the frontier
+/// weights and the terminal accumulators (`replay`), and the coefficient table
+/// with its denominators (`evaluate_table`, both alive while the table is
+/// filled; the allocator may keep the second one while the ops run). Keep it in
+/// step with the allocations of the two functions: the replay's bound on the
+/// points in flight (`ModularCommon::replay_memory_mb`) divides by it.
+pub(super) fn point_bytes(trace: &Trace) -> usize {
+    (trace.slots + trace.terminal_slots + 2 * trace.polynomials.len()) * std::mem::size_of::<Fe>()
+}
+
 /// sampled-replay: a progress line of a replay every
 /// `RUSTRED_REPLAY_PROGRESS` ops (default 2^28; 0 = silent): position / total,
 /// anonymous memory, elapsed seconds and the rate since the start.

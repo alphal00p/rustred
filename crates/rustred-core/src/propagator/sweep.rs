@@ -67,6 +67,11 @@ pub struct PSweepOptions {
     /// Threads of each terminal's request in that step
     /// ([`PTerminalOptions::threads`]; 1, the default: one thread).
     pub terminal_threads: usize,
+    /// Bounds on the points in flight of each terminal's replay in that step
+    /// ([`PTerminalOptions::replay_points`], [`PTerminalOptions::replay_memory_gb`];
+    /// the defaults: none).
+    pub terminal_replay_points: usize,
+    pub terminal_replay_memory_gb: Option<f64>,
     /// Keep the terminals' results in the directory although the package has no
     /// content digest ([`PTerminalOptions::trust_identity`]). Otherwise they are
     /// computed again then.
@@ -93,6 +98,8 @@ impl Default for PSweepOptions {
             core_hour_limit: None,
             terminal_memory_gb: None,
             terminal_threads: 1,
+            terminal_replay_points: 0,
+            terminal_replay_memory_gb: None,
             trust_identity: false,
             data: None,
             accept_uncertified: false,
@@ -991,6 +998,8 @@ impl PLibrary {
                     memory_gb: request.options.terminal_memory_gb,
                     trust_identity: request.options.trust_identity,
                     threads: request.options.terminal_threads,
+                    replay_points: request.options.terminal_replay_points,
+                    replay_memory_gb: request.options.terminal_replay_memory_gb,
                 },
             )?
         }

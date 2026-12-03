@@ -73,6 +73,20 @@ pub struct ModularCommon {
     /// zero-erasure decision and the final terminal map, and fail on any
     /// difference. Diagnostic only: costs the full exact run.
     pub cross_check_exact: bool,
+    /// Sampled replay (`ModularSampled`, and `ModularPolynomial` lifts that
+    /// switch to it): the most sample points that the replay batches running
+    /// at the same time may hold; 0 = no bound (the thread count decides).
+    /// The rounds take fewer primes and narrower batches, and no more batches
+    /// run together than the bound allows, whatever `threads` is. Schedule
+    /// only: results are bit-identical for every value.
+    pub replay_points: usize,
+    /// The same bound given as memory, in MiB, of the replay batches' per-point
+    /// arrays (0 = none): converted into points with the trace's cost of one
+    /// point, (peak slots + terminal slots + 2 x polynomials) x 8 bytes (the
+    /// weights, the coefficient table and its transient denominators). The
+    /// trace itself and the rest of the request are not counted. With both
+    /// bounds the smaller one applies.
+    pub replay_memory_mb: u64,
 }
 
 /// Parameters of [`OrderedWeightArithmetic::ModularSampled`].
@@ -186,6 +200,8 @@ impl Default for ModularCommon {
             verification_primes: 1,
             max_primes: 256,
             cross_check_exact: false,
+            replay_points: 0,
+            replay_memory_mb: 0,
         }
     }
 }
@@ -282,6 +298,21 @@ impl OrderedWeightArithmetic {
 }
 
 impl ModularCommon {
+    /// The bound on the sampled replay's points in flight
+    /// ([`Self::replay_points`], [`Self::replay_memory_mb`]) for a trace whose
+    /// one point costs `point_bytes`: `None` without a bound, else at least 1.
+    pub(crate) fn replay_points_bound(&self, point_bytes: usize) -> Option<usize> {
+        let by_points = (self.replay_points > 0).then_some(self.replay_points);
+        let by_memory = (self.replay_memory_mb > 0).then(|| {
+            let bytes = u128::from(self.replay_memory_mb) << 20;
+            usize::try_from(bytes / point_bytes.max(1) as u128).unwrap_or(usize::MAX)
+        });
+        match (by_points, by_memory) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(usize::MAX).min(b.unwrap_or(usize::MAX)).max(1)),
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<(), String> {
         if self.threads == 0 || self.threads > MAX_THREADS {
             return Err(format!("modular threads must be in 1..={MAX_THREADS}"));
@@ -345,7 +376,8 @@ impl PolynomialDenominators {
     }
 }
 
-const COMMON_KEYS: &str = "threads, seed, verification_primes, max_primes, cross_check_exact";
+const COMMON_KEYS: &str = "threads, seed, verification_primes, max_primes, cross_check_exact, \
+                           replay_points, replay_memory_mb";
 
 fn parse_count(key: &str, value: &str) -> Result<usize, String> {
     value
@@ -381,6 +413,12 @@ fn assign_common(common: &mut ModularCommon, key: &str, value: &str) -> Result<b
         "max_primes" => common.max_primes = parse_count(key, value)?,
         // `cross_check` is the historical spelling.
         "cross_check_exact" | "cross_check" => common.cross_check_exact = parse_flag(key, value)?,
+        "replay_points" => common.replay_points = parse_count(key, value)?,
+        "replay_memory_mb" => {
+            common.replay_memory_mb = value
+                .parse::<u64>()
+                .map_err(|e| format!("{key}={value}: {e}"))?
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -576,6 +614,16 @@ impl Items {
             common.cross_check_exact,
             defaults.cross_check_exact,
         );
+        // Schedule-only bounds: printed when set, also in the alternate form
+        // (whose full text predates them).
+        if common.replay_points != defaults.replay_points {
+            self.items
+                .push(format!("replay_points={}", common.replay_points));
+        }
+        if common.replay_memory_mb != defaults.replay_memory_mb {
+            self.items
+                .push(format!("replay_memory_mb={}", common.replay_memory_mb));
+        }
     }
 
     fn of(arithmetic: &OrderedWeightArithmetic, all: bool) -> Vec<String> {
@@ -700,7 +748,8 @@ mod tests {
         );
         let sampled = parse(
             "modular_sampled:threads=4,seed=0x2a,verification_primes=2,max_primes=40,\
-             cross_check_exact=true,batch_points=16,verification_points=3,max_points_per_prime=4096",
+             cross_check_exact=true,batch_points=16,verification_points=3,max_points_per_prime=4096,\
+             replay_points=96,replay_memory_mb=2048",
         );
         assert_eq!(
             sampled,
@@ -711,6 +760,8 @@ mod tests {
                     verification_primes: 2,
                     max_primes: 40,
                     cross_check_exact: true,
+                    replay_points: 96,
+                    replay_memory_mb: 2048,
                 },
                 SampledOptions {
                     batch_points: 16,
@@ -869,5 +920,40 @@ mod tests {
                 .to_string();
             assert!(error.contains(reason), "{text}: {error}");
         }
+    }
+
+    /// The replay's points-in-flight bound: none by default, the smaller of
+    /// the two when both are set, at least one point, and printed only when
+    /// set (the alternate form's full text is unchanged).
+    #[test]
+    fn replay_bounds_convert_memory_into_points() {
+        let common = ModularCommon::default();
+        assert_eq!(common.replay_points_bound(8), None);
+        let points = ModularCommon {
+            replay_points: 40,
+            ..common
+        };
+        assert_eq!(points.replay_points_bound(8), Some(40));
+        // 1 GiB at 4 MiB per point: 256 points.
+        let memory = ModularCommon {
+            replay_memory_mb: 1024,
+            ..common
+        };
+        assert_eq!(memory.replay_points_bound(4 << 20), Some(256));
+        assert_eq!(memory.replay_points_bound(3 << 30), Some(1));
+        let both = ModularCommon {
+            replay_points: 100,
+            replay_memory_mb: 1024,
+            ..common
+        };
+        assert_eq!(both.replay_points_bound(4 << 20), Some(100));
+        assert_eq!(both.replay_points_bound(16 << 20), Some(64));
+        let arithmetic = OrderedWeightArithmetic::ModularSampled(both, SampledOptions::default());
+        assert_eq!(
+            arithmetic.to_string(),
+            "modular_sampled:replay_points=100,replay_memory_mb=1024"
+        );
+        assert_eq!(parse(&format!("{arithmetic:#}")), arithmetic);
+        assert!(!format!("{:#}", OrderedWeightArithmetic::modular_sampled()).contains("replay_"));
     }
 }

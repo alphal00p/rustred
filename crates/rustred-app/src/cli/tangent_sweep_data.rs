@@ -8,9 +8,11 @@
 //!            [--rows DIR] [--workers N]                     (the sweep's terminal step, `PLibrary::sweep_terminals`:
 //!            [--memory-gb N] [--trust-identity yes]         with DIR its rows are kept there and a stopped run
 //!            [--threads N]                                  goes on; the rows of a sweep's directory are reused;
-//!                                                           a package without a content digest needs
+//!            [--replay-memory-gb G] [--replay-points P]     a package without a content digest needs
 //!                                                           --trust-identity for DIR; N threads per terminal,
-//!                                                           default 1)
+//!                                                           default 1; the replay's batches running together
+//!                                                           hold at most G GiB of per-point arrays and P
+//!                                                           points, whatever N: schedule only)
 //! add-result --data DIR --result FILE                       a result.json into <family>/results/<digest16>.json
 //!                                                           (on a basis with its terminals, else written through
 //!                                                           the relations of the smallest basis that drops them)
@@ -101,6 +103,8 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
                 "--memory-gb",
                 "--trust-identity",
                 "--threads",
+                "--replay-memory-gb",
+                "--replay-points",
             ],
         )?)?,
         "add-result" => add_result(&Options::parse(rest, &["--data", "--result"])?)?,
@@ -262,6 +266,23 @@ fn masters(options: &Options) -> Result<String, CliError> {
             .ok_or_else(|| input("--threads needs a positive number"))?,
         None => 1,
     };
+    let replay_memory_gb = match options.values.get("--replay-memory-gb") {
+        Some(text) => Some(
+            text.parse::<f64>()
+                .ok()
+                .filter(|gb| gb.is_finite() && *gb > 0.0)
+                .ok_or_else(|| input("--replay-memory-gb needs a positive number"))?,
+        ),
+        None => None,
+    };
+    let replay_points = match options.values.get("--replay-points") {
+        Some(text) => text
+            .parse::<usize>()
+            .ok()
+            .filter(|&points| points > 0)
+            .ok_or_else(|| input("--replay-points needs a positive number"))?,
+        None => 0,
+    };
     let id = presentation(&library, &basis.family.name)?;
     let keys = basis.keys().map_err(input)?;
     // memlow1 (review): a one-terminal basis is the process's whole run, so
@@ -283,6 +304,8 @@ fn masters(options: &Options) -> Result<String, CliError> {
                     .get("--trust-identity")
                     .is_some_and(|v| v == "yes"),
                 threads,
+                replay_points,
+                replay_memory_gb,
             },
         )
         .map_err(engine)?;

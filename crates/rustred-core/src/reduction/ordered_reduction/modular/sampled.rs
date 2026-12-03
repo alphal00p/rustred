@@ -14,9 +14,15 @@
 //!   nodes of any terminal plus the confirming points), topped up only when
 //!   an interpolation did not converge (poles, or a larger degree);
 //! - points are split into replay batches of at most `batch_points` (and at
-//!   least an eighth of that) so that the batches of a round fill whole waves
-//!   of the threads; several primes share a round only when one prime's
+//!   least `MIN_BATCH_POINTS`) so that the batches of a round fill whole
+//!   waves of the threads; several primes share a round only when one prime's
 //!   points cannot occupy the threads;
+//! - memlow3: with a bound on the points in flight (`ModularCommon::
+//!   replay_points` / `replay_memory_mb`), the batches running together
+//!   never hold more points than the bound: a round is cut into batches
+//!   narrow enough for the threads to share the bound, at most `bound /
+//!   width` of them run at once, and a round takes only the primes those
+//!   lanes can occupy;
 //! - a verification prime replays `verification_points` fresh points and
 //!   evaluates every candidate there.
 //!
@@ -262,15 +268,25 @@ struct Job<'p> {
     program: Option<Arc<PrimeProgram<'p>>>,
 }
 
-/// Narrowest batch worth replaying: per-operation overheads (one frontier
-/// row per trace operation) dominate below an eighth of `batch_points`.
+/// memlow3: the narrowest batch the scheduler cuts (unless `batch_points`
+/// or a points bound is smaller). It was an eighth of `batch_points` (16):
+/// narrower batches let more threads share a round's points (the discovery
+/// growth rounds of 16-31 points ran as one batch on one thread) and a
+/// bound on the points in flight, at a measured cost per point (WS notes
+/// memlow3). `RUSTRED_SAMPLED_MIN_WIDTH=<points>` overrides it (measurement).
+const MIN_BATCH_POINTS: usize = 8;
+
+/// Narrowest batch the scheduler cuts (see [`MIN_BATCH_POINTS`]).
 fn min_width(options: &SampledOptions) -> usize {
-    // Astra A/B (E): never below the 8-point SIMD packet (a width-8 pass
-    // costs about the wall of a width-2 pass), unless the batch itself is
-    // narrower.
-    (options.batch_points / 8)
-        .max(SIMD_POINTS.min(options.batch_points))
-        .max(1)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    let floor = *N.get_or_init(|| {
+        std::env::var("RUSTRED_SAMPLED_MIN_WIDTH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&n: &usize| n > 0)
+            .unwrap_or(MIN_BATCH_POINTS)
+    });
+    floor.min(options.batch_points).max(1)
 }
 
 /// `RUSTRED_SAMPLED_FIRST` (0 / unset: half of batch_points).
@@ -283,9 +299,6 @@ fn first_round() -> usize {
             .unwrap_or(0)
     })
 }
-
-/// The points one vector instruction of the replay kernel carries.
-const SIMD_POINTS: usize = 8;
 
 /// Astra A/B (E): `RUSTRED_SAMPLED_WIDE=<points>`: when the first round of the
 /// first prime does not converge, the next round draws at least this many
@@ -301,14 +314,75 @@ fn wide_floor() -> usize {
     })
 }
 
-/// Batches for `points` points of one prime when `primes` primes share a
-/// round: at most `batch_points` and at least `min_width` points each, filling
-/// whole waves of the threads when possible.
-fn batches(options: &SampledOptions, points: usize, primes: usize, threads: usize) -> usize {
-    let at_least = points.div_ceil(options.batch_points).max(1);
-    let at_most = (points / min_width(options)).max(at_least);
-    let waves = (at_least * primes).div_ceil(threads);
-    (waves * threads).div_ceil(primes).clamp(at_least, at_most)
+/// How the replay batches of a round are cut and run (memlow3): the
+/// threads, the bound on the points held by the batches running together,
+/// and the narrowest and widest batch. Without a bound it is the historical
+/// rule (batches between the narrowest width and `batch_points`, filling
+/// whole waves of the threads).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Schedule {
+    threads: usize,
+    /// Most points of the batches running at the same time.
+    bound: Option<usize>,
+    narrowest: usize,
+    widest: usize,
+}
+
+impl Schedule {
+    fn new(options: &SampledOptions, threads: usize, bound: Option<usize>) -> Self {
+        let threads = threads.max(1);
+        let mut narrowest = min_width(options);
+        let mut widest = options.batch_points.max(1);
+        if let Some(bound) = bound {
+            let bound = bound.max(1);
+            // A bound below the narrowest batch narrows the batches.
+            narrowest = narrowest.min(bound);
+            let lanes = threads.min(bound / narrowest).max(1);
+            // Batches narrow enough for the lanes to share the bound.
+            widest = widest.min((bound / lanes).max(narrowest));
+        }
+        Self {
+            threads,
+            bound,
+            narrowest,
+            widest,
+        }
+    }
+
+    /// Batches that can run together: the threads, or fewer under the bound.
+    fn lanes(&self) -> usize {
+        match self.bound {
+            None => self.threads,
+            Some(bound) => self.threads.min(bound / self.narrowest).max(1),
+        }
+    }
+
+    /// Batches for `points` points of one prime when `primes` primes share a
+    /// round: at most `widest` and at least `narrowest` points each, filling
+    /// whole waves of the lanes when possible.
+    fn batches(&self, points: usize, primes: usize) -> usize {
+        let lanes = self.lanes();
+        let at_least = points.div_ceil(self.widest).max(1);
+        let at_most = (points / self.narrowest).max(at_least);
+        let waves = (at_least * primes).div_ceil(lanes);
+        (waves * lanes).div_ceil(primes).clamp(at_least, at_most)
+    }
+
+    /// Batches allowed to run at once when the widest one holds `width`
+    /// points: the threads, or what the bound leaves room for (at least one).
+    fn running(&self, width: usize) -> usize {
+        match self.bound {
+            None => self.threads,
+            Some(bound) => self.threads.min(bound / width.max(1)).max(1),
+        }
+    }
+}
+
+/// memlow3: `RUSTRED_REPLAY_ROUND_LOG=1` writes one stderr line per replay
+/// round (batches, widths, points, how many run at once, the bound).
+fn round_log() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RUSTRED_REPLAY_ROUND_LOG").is_ok_and(|v| v == "1"))
 }
 
 /// Seed salt of the verification points.
@@ -563,6 +637,9 @@ pub(super) struct SampledSource<'a> {
     compose: Option<&'a Program>,
     /// `0..outputs`: the value rows of composed replay batches.
     identity: Vec<usize>,
+    /// memlow3: most points held by the replay batches running together
+    /// (`None`: no bound).
+    bound: Option<usize>,
 }
 
 impl<'a> SampledSource<'a> {
@@ -573,6 +650,7 @@ impl<'a> SampledSource<'a> {
         seed: u64,
         compose: Option<&'a Program>,
         store: Option<PointStore>,
+        bound: Option<usize>,
     ) -> Self {
         Self {
             store: store.map(std::sync::Mutex::new),
@@ -584,7 +662,13 @@ impl<'a> SampledSource<'a> {
             needed: None,
             compose,
             identity: compose.map_or(vec![], |program| (0..program.outputs()).collect()),
+            bound,
         }
+    }
+
+    /// The schedule of the replay batches on `threads` workers.
+    fn schedule(&self, threads: usize) -> Schedule {
+        Schedule::new(&self.options, threads, self.bound)
     }
 
     /// Interpolated outputs: the terminals, or the composed outputs.
@@ -614,10 +698,6 @@ impl<'a> SampledSource<'a> {
         self.options.verification_points
     }
 
-    fn min_width(&self) -> usize {
-        min_width(&self.options)
-    }
-
     fn points_budget(&self, samples: &PrimeSamples, count: usize) -> Result<(), ReductionError> {
         if samples.drawn + count > self.options.max_points_per_prime {
             return Err(error(format!(
@@ -640,9 +720,31 @@ impl<'a> SampledSource<'a> {
         let started = Instant::now();
         let trace = self.trace;
         let slots = self.slots;
-        let results = executor.map(jobs, |job| {
+        // memlow3: no more batches at once than the bound on the points in
+        // flight allows (all of them, up to the threads, without a bound).
+        let widest = jobs.iter().map(|job| job.points.len()).max().unwrap_or(1);
+        let running = self.schedule(executor.threads()).running(widest);
+        if round_log() {
+            eprintln!(
+                "rustred replay round: {} batches of {}-{} points ({} points), at most {} running, bound {}",
+                jobs.len(),
+                jobs.iter().map(|job| job.points.len()).min().unwrap_or(0),
+                widest,
+                jobs.iter().map(|job| job.points.len()).sum::<usize>(),
+                running.min(executor.threads()),
+                self.bound.map_or("none".to_owned(), |b| b.to_string()),
+            );
+        }
+        let in_flight = std::sync::atomic::AtomicUsize::new(0);
+        let most = std::sync::atomic::AtomicUsize::new(0);
+        let results = executor.map_bounded(jobs, running, |job| {
+            use std::sync::atomic::Ordering;
+            let width = job.points.len();
+            let now = in_flight.fetch_add(width, Ordering::SeqCst) + width;
+            most.fetch_max(now, Ordering::SeqCst);
             let begun = Instant::now();
             let mut result = replay(trace, &job.field, &job.points);
+            in_flight.fetch_sub(width, Ordering::SeqCst);
             let replayed = begun.elapsed().as_secs_f64();
             if let (Ok(batch), Some(program)) = (&mut result, &job.program) {
                 let width = job.points.len();
@@ -658,6 +760,8 @@ impl<'a> SampledSource<'a> {
             (job.owner, job.points, result, replayed, composed)
         })?;
         statistics.replay_seconds += started.elapsed().as_secs_f64();
+        statistics.replay_points_in_flight =
+            statistics.replay_points_in_flight.max(most.into_inner());
         let mut output = Vec::with_capacity(results.len());
         for (owner, points, result, cpu, composed) in results {
             statistics.replay_cpu_seconds += cpu;
@@ -701,7 +805,9 @@ impl<'a> SampledSource<'a> {
             }
             self.points_budget(&samples[owner], count)?;
             let mut points = samples[owner].fresh_points(count);
-            let batches = batches(&self.options, count, requests.len(), executor.threads());
+            let batches = self
+                .schedule(executor.threads())
+                .batches(count, requests.len());
             let width = count.div_ceil(batches);
             while !points.is_empty() {
                 let rest = points.split_off(width.min(points.len()));
@@ -821,6 +927,94 @@ impl<'a> SampledSource<'a> {
                 })
             })
             .collect()
+    }
+
+    /// memlow3 (b), a measurement hook (off by default):
+    /// `RUSTRED_REPLAY_WIDTH_BENCH=<w,w,...>` replays the whole trace, before
+    /// the first image, at every width `w` with `c` batches at once for each
+    /// `c` of `RUSTRED_REPLAY_WIDTH_BENCH_JOBS=<c,c,...>` (default 1; a pair
+    /// with `c x w` above `RUSTRED_REPLAY_WIDTH_BENCH_MAX_POINTS`, default 256,
+    /// is skipped), at fresh points of a prime of its own (the images are not
+    /// touched), and prints one line per pair: wall, seconds per batch, us per
+    /// op, ns per op and point, anon memory after the pair.
+    /// `RUSTRED_REPLAY_WIDTH_BENCH_EXIT=1` then stops the request (an error).
+    fn width_bench(&self, executor: &Executor) -> Result<(), ReductionError> {
+        let list = |name: &str, default: &str| -> Vec<usize> {
+            std::env::var(name)
+                .unwrap_or_else(|_| default.to_owned())
+                .split(',')
+                .filter_map(|item| item.trim().parse().ok())
+                .filter(|&n: &usize| n > 0)
+                .collect()
+        };
+        let Ok(text) = std::env::var("RUSTRED_REPLAY_WIDTH_BENCH") else {
+            return Ok(());
+        };
+        let widths = list("RUSTRED_REPLAY_WIDTH_BENCH", &text);
+        let jobs = list("RUSTRED_REPLAY_WIDTH_BENCH_JOBS", "1");
+        let most = list("RUSTRED_REPLAY_WIDTH_BENCH_MAX_POINTS", "256")
+            .first()
+            .copied()
+            .unwrap_or(256);
+        let prime = symbolica::domains::finite_field::PrimeIteratorU64::new((1 << 62) + (1 << 40))
+            .next()
+            .ok_or_else(|| error("no bench prime"))?;
+        let field = Zp64::new(prime);
+        let mut rng = StdRng::seed_from_u64(self.seed ^ 0x6265_6e63_68);
+        let ops = self.trace.ops.len().max(1) as f64;
+        for &c in &jobs {
+            for &w in &widths {
+                if c * w > most {
+                    eprintln!(
+                        "rustred replay bench: width {w}, jobs {c}: skipped ({} points > {most})",
+                        c * w
+                    );
+                    continue;
+                }
+                let batch: Vec<Job<'a>> = (0..c)
+                    .map(|_| Job {
+                        owner: 0,
+                        field: field.clone(),
+                        points: (0..w)
+                            .map(|_| field.to_element(rng.random_range(2..prime)))
+                            .collect(),
+                        program: None,
+                    })
+                    .collect();
+                let trace = self.trace;
+                let started = Instant::now();
+                let seconds = executor.map_bounded(batch, c, |job| {
+                    let begun = Instant::now();
+                    let ok = replay(trace, &job.field, &job.points).is_ok();
+                    (begun.elapsed().as_secs_f64(), ok)
+                })?;
+                let wall = started.elapsed().as_secs_f64();
+                let mean = seconds.iter().map(|(s, _)| s).sum::<f64>() / c as f64;
+                let anon = std::fs::read_to_string("/proc/self/status")
+                    .ok()
+                    .and_then(|s| {
+                        s.lines()
+                            .find(|l| l.starts_with("RssAnon:"))
+                            .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+                    })
+                    .unwrap_or(0);
+                eprintln!(
+                    "rustred replay bench: width {w}, jobs {c}, wall {wall:.3} s, per batch {mean:.3} s, \
+                     {:.4} us/op, {:.3} ns/(op point), ok {}, anon {:.2} GiB, ops {}",
+                    1e6 * mean / ops,
+                    1e9 * mean / ops / w as f64,
+                    seconds.iter().all(|(_, ok)| *ok),
+                    anon as f64 / 1048576.0,
+                    self.trace.ops.len()
+                );
+            }
+        }
+        if std::env::var("RUSTRED_REPLAY_WIDTH_BENCH_EXIT").is_ok_and(|v| v == "1") {
+            return Err(error(
+                "stopped after the replay width bench (RUSTRED_REPLAY_WIDTH_BENCH_EXIT)",
+            ));
+        }
+        Ok(())
     }
 
     /// Adaptive degree discovery on one prime.
@@ -955,6 +1149,9 @@ impl<'a> ImageSource for SampledSource<'a> {
     ) -> Result<Vec<Option<PrimeImages<()>>>, ReductionError> {
         let mut images = Vec::with_capacity(primes.len());
         let mut rest = primes;
+        if self.needed.is_none() {
+            self.width_bench(executor)?;
+        }
         while self.needed.is_none() {
             let Some((first, tail)) = rest.split_first() else {
                 break;
@@ -968,11 +1165,17 @@ impl<'a> ImageSource for SampledSource<'a> {
         Ok(images)
     }
 
-    /// One prime per round while its points can occupy every thread.
+    /// One prime per round while its points can occupy every lane (the
+    /// threads, or the batches the bound on the points in flight lets run).
     fn round_capacity(&self, threads: usize) -> usize {
         match self.needed {
             None => 1,
-            Some(needed) => threads.div_ceil((needed / self.min_width()).max(1)),
+            Some(needed) => {
+                let schedule = self.schedule(threads);
+                schedule
+                    .lanes()
+                    .div_ceil((needed / schedule.narrowest).max(1))
+            }
         }
     }
 
@@ -1207,16 +1410,73 @@ mod tests {
     #[test]
     fn batches_fill_whole_waves_within_the_width_bounds() {
         let options = SampledOptions::default();
+        let batches = |points, primes, threads| {
+            Schedule::new(&options, threads, None).batches(points, primes)
+        };
         // 5L zero momentum: 906 points per prime, one wave when possible.
-        assert_eq!(batches(&options, 906, 1, 1), 8);
-        assert_eq!(batches(&options, 906, 1, 4), 8);
-        assert_eq!(batches(&options, 906, 1, 10), 10);
-        assert_eq!(batches(&options, 906, 1, 12), 12);
-        assert_eq!(batches(&options, 906, 1, 16), 16);
-        assert_eq!(batches(&options, 906, 2, 64), 32);
-        // Small requests are never split below an eighth of batch_points.
-        assert_eq!(batches(&options, 33, 1, 10), 2);
-        assert_eq!(batches(&options, 10, 1, 10), 1);
-        assert_eq!(batches(&options, 64, 3, 4), 2);
+        assert_eq!(batches(906, 1, 1), 8);
+        assert_eq!(batches(906, 1, 4), 8);
+        assert_eq!(batches(906, 1, 10), 10);
+        assert_eq!(batches(906, 1, 12), 12);
+        assert_eq!(batches(906, 1, 16), 16);
+        assert_eq!(batches(906, 2, 64), 32);
+        // Small requests are never split below MIN_BATCH_POINTS (memlow3:
+        // was an eighth of batch_points, 16).
+        assert_eq!(batches(33, 1, 10), 4);
+        assert_eq!(batches(10, 1, 10), 1);
+        assert_eq!(batches(64, 3, 4), 2);
+        // memlow3 (c): the discovery growth rounds (16 / 20 / 25 / 31 points)
+        // run as several batches; one thread keeps one batch.
+        for (points, expected) in [(16, 2), (20, 2), (25, 3), (31, 3)] {
+            assert_eq!(batches(points, 1, 8), expected, "{points}");
+            assert_eq!(batches(points, 1, 1), 1, "{points}");
+        }
+    }
+
+    /// memlow3: under a bound on the points in flight the batches are cut so
+    /// that the lanes share the bound, and no more of them run at once than
+    /// it allows; without a bound the schedule is the thread rule.
+    #[test]
+    fn a_points_bound_narrows_the_batches_and_limits_the_running_ones() {
+        let options = SampledOptions::default();
+        // The heavy class (155 points per prime) at 16 threads within 176
+        // points: 16 batches of 10 points, all running.
+        let schedule = Schedule::new(&options, 16, Some(176));
+        assert_eq!((schedule.lanes(), schedule.widest), (16, 11));
+        assert_eq!(schedule.batches(155, 1), 16);
+        assert_eq!(schedule.running(155usize.div_ceil(16)), 16);
+        // At 48 threads the bound leaves 22 lanes of 8 points.
+        let schedule = Schedule::new(&options, 48, Some(176));
+        assert_eq!((schedule.lanes(), schedule.widest), (22, 8));
+        assert_eq!(schedule.batches(155, 1), 20);
+        assert_eq!(schedule.running(8), 22);
+        // A bound below the narrowest batch: one batch of at most 5 points.
+        let schedule = Schedule::new(&options, 8, Some(5));
+        assert_eq!(
+            (schedule.lanes(), schedule.narrowest, schedule.widest),
+            (1, 5, 5)
+        );
+        assert_eq!(schedule.batches(64, 1), 13);
+        assert_eq!(schedule.running(5), 1);
+        // A bound that does not bind changes nothing.
+        assert_eq!(
+            Schedule::new(&options, 8, Some(1 << 20)).batches(155, 1),
+            Schedule::new(&options, 8, None).batches(155, 1)
+        );
+        // Every cut keeps its batches within the bound, whatever the threads.
+        for threads in [1, 2, 3, 8, 16, 33, 48, 128] {
+            for bound in [1, 2, 7, 8, 9, 16, 64, 100, 155, 176, 310, 1000] {
+                let schedule = Schedule::new(&options, threads, Some(bound));
+                for points in [1, 2, 16, 20, 25, 31, 43, 64, 123, 155, 160, 906] {
+                    for primes in [1, 2, 3, 4] {
+                        let batches = schedule.batches(points, primes);
+                        let width = points.div_ceil(batches);
+                        assert!(batches >= 1 && width <= bound.max(1));
+                        assert!(schedule.running(width) * width <= bound.max(1));
+                        assert!(schedule.running(width) <= threads);
+                    }
+                }
+            }
+        }
     }
 }
