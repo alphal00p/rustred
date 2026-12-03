@@ -636,6 +636,15 @@ pub(crate) trait OrderedWeights {
 
     /// Admit one nonzero input weight.
     fn admit(&mut self, coefficient: Coefficient) -> Result<Self::Weight, ReductionError>;
+    /// opcount1 grouped rows: whether the arithmetic wants the indices (into
+    /// the request's merged nonzero conditions) of the guards of every popped
+    /// step ([`Self::note_step_guards`]); only a channel recording does.
+    fn logs_step_guards(&self) -> bool {
+        false
+    }
+    /// opcount1 grouped rows: the guard indices of the step whose
+    /// [`Self::begin_step`] comes next (called right before it, in pop order).
+    fn note_step_guards(&mut self, _guards: &[usize]) {}
     /// The popped key's weight becomes the active weight.
     fn begin_step(&mut self, weight: &Self::Weight) -> Result<(), ReductionError>;
     /// The popped key's children and terminals have all been merged.
@@ -1448,6 +1457,12 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
         if let Some((channels, lambdas)) = modular::channels::take::<K::Key>() {
             let mut weights = recorder;
             weights.set_multi();
+            // opcount1 grouped rows: each channel's own nonzero conditions.
+            let per_input = modular::channels::per_input_conditions();
+            if per_input {
+                weights.set_step_guard_log();
+            }
+            let initial_conditions = per_input.then(|| nonzero_conditions.clone());
             let order: Vec<K::Key> = initial
                 .iter()
                 .filter(|(_, coefficient)| !coefficient.is_zero())
@@ -1492,7 +1507,7 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
                         .collect()
                 })
                 .collect();
-            let finished = weights.finish_channels(output.terms, patches)?;
+            let (finished, channel_guards) = weights.finish_channels(output.terms, patches)?;
             let mut per_channel = Vec::with_capacity(finished.len());
             for (finished, statistics) in finished {
                 modular::report_statistics(&statistics);
@@ -1501,8 +1516,36 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
                 };
                 per_channel.push(terms);
             }
+            // opcount1 grouped rows: per channel, the request's initial
+            // conditions (merged first, as in any request), then the guards
+            // of the steps the channel expands, in pop order.
+            let conditions = match (channel_guards, initial_conditions) {
+                (Some(guards), Some(initial)) => {
+                    let merged = &output.nonzero_conditions;
+                    let mut lists = Vec::with_capacity(guards.len());
+                    for steps in guards {
+                        let mut seen = vec![false; merged.len()];
+                        let mut list = Vec::new();
+                        let first = initial
+                            .iter()
+                            .filter_map(|condition| merged.iter().position(|c| c == condition));
+                        for index in first.chain(steps.into_iter().map(|g| g as usize)) {
+                            let condition = merged.get(index).ok_or_else(|| {
+                                modular::error("a channel guard outside the merged conditions")
+                            })?;
+                            if !seen[index] {
+                                seen[index] = true;
+                                list.push(condition.clone());
+                            }
+                        }
+                        lists.push(list);
+                    }
+                    Some(lists)
+                }
+                _ => None,
+            };
             let first = per_channel.first().cloned().unwrap_or_default();
-            modular::channels::put_out(per_channel);
+            modular::channels::put_out(per_channel, conditions);
             return Ok(OrderedOutput {
                 terms: first,
                 composed: None,
@@ -2356,8 +2399,18 @@ fn run_inner<K: OrderedKernel, A: OrderedWeights, S: StepSource<K>>(
             if let Some(tail) = &mut tail {
                 tail.observe_step(&node, &checked, &context, limits.exact_algebra)?;
             }
-            for condition in &checked.nonzero_conditions {
-                guards.intern(nonzero_conditions, condition, |_| Ok(()))?;
+            if weights.logs_step_guards() {
+                // opcount1 grouped rows: the step's guard indices, for the
+                // per-channel conditions of a channel recording.
+                let mut indices = Vec::with_capacity(checked.nonzero_conditions.len());
+                for condition in &checked.nonzero_conditions {
+                    indices.push(guards.intern(nonzero_conditions, condition, |_| Ok(()))?);
+                }
+                weights.note_step_guards(&indices);
+            } else {
+                for condition in &checked.nonzero_conditions {
+                    guards.intern(nonzero_conditions, condition, |_| Ok(()))?;
+                }
             }
             weights.begin_step(&weight)?;
             // rr-par2: the merge of one term child (shared by the loop over
@@ -2880,6 +2933,18 @@ pub(crate) fn modular_channels_set<K: FrontierKey>(
 /// The per-channel terminals the last channel replay left on this thread.
 pub(crate) fn modular_channels_take_out() -> Option<Vec<BTreeMap<IntegralKey, Coefficient>>> {
     modular::channels::take_out()
+}
+
+/// opcount1 grouped rows: the next channel request on this thread derives
+/// each channel's own nonzero conditions (see `PLibrary::reduce_channels_per_input`).
+pub(crate) fn modular_channels_set_per_input(on: bool) {
+    modular::channels::set_per_input_conditions(on);
+}
+
+/// opcount1 grouped rows: the per-channel nonzero conditions of the last
+/// channel request on this thread, when derived.
+pub(crate) fn modular_channels_take_out_conditions() -> Option<Vec<Vec<Coefficient>>> {
+    modular::channels::take_out_conditions()
 }
 
 /// stale memory: `RUSTRED_PHASE_REFRESH=1` (see the phase loop).

@@ -61,6 +61,15 @@ pub struct PTerminalOptions<'a> {
     /// gigabytes (GiB, `ModularCommon::replay_memory_mb`; `None`: no bound). The
     /// trace and the rest of the request come on top. With both, the smaller.
     pub replay_memory_gb: Option<f64>,
+    /// opcount1 grouped rows: keys per request. 0 and 1 (the default): every
+    /// key is a request of its own. From 2 on, the keys left to reduce are
+    /// taken in their order (most lines first) in groups of this many, and
+    /// each group is ONE request through [`PLibrary::reduce_channels_per_input`]:
+    /// one forward walk over a random mix of the group's keys, one replay per
+    /// key; every key's result, and so its row, is that of its own request
+    /// (a group whose channel replay fails is reduced key by key). A group is
+    /// budgeted at the largest expected memory of its keys.
+    pub group: usize,
 }
 
 /// The memory that the tables are expected to need for a key, in gigabytes, beyond
@@ -501,11 +510,18 @@ impl PLibrary {
             (std::cmp::Reverse((lines, size)), powers.to_vec())
         });
         missing.dedup();
+        // opcount1 grouped rows: consecutive keys of the order above, `group`
+        // at a time (one key per task without grouping, as before).
+        let group = options.group.max(1);
+        let tasks: Vec<std::ops::Range<usize>> = (0..missing.len())
+            .step_by(group)
+            .map(|start| start..(start + group).min(missing.len()))
+            .collect();
         let workers = match options.workers {
             0 => rayon::current_num_threads(),
             workers => workers,
         }
-        .clamp(1, missing.len().max(1));
+        .clamp(1, tasks.len().max(1));
         let limit = match options.memory_gb {
             Some(limit) => limit,
             None => free_gb().unwrap_or(f64::INFINITY),
@@ -513,21 +529,47 @@ impl PLibrary {
         let loops = self.presentation(presentation).loops;
         let results: Mutex<Vec<(usize, Result<PReduction, PError>)>> = Mutex::default();
         side_by_side(
-            missing.len(),
+            tasks.len(),
             workers,
             limit,
-            |index| expected_gb(loops, missing[index].powers()),
-            |index| {
-                let key = missing[index];
-                let mut result = self.sweep_terminal(presentation, key, options);
-                if let (Ok(reduction), Some(store)) = (&result, &store)
-                    && let Some(row) = Row::of(&names, key.powers(), reduction)
-                    && let Err(error) = store.keep(&row)
-                {
-                    result = Err(context.files(&store.path, error));
+            |task| {
+                tasks[task]
+                    .clone()
+                    .map(|index| expected_gb(loops, missing[index].powers()))
+                    .fold(0.0, f64::max)
+            },
+            |task| {
+                let range = tasks[task].clone();
+                let outcomes: Vec<(usize, Result<PReduction, PError>)> = if range.len() == 1 {
+                    let key = missing[range.start];
+                    vec![(range.start, self.sweep_terminal(presentation, key, options))]
+                } else {
+                    match self.sweep_group(presentation, &missing[range.clone()], options) {
+                        Ok(reductions) if reductions.len() == range.len() => {
+                            range.clone().zip(reductions.into_iter().map(Ok)).collect()
+                        }
+                        Ok(_) => vec![(
+                            range.start,
+                            Err(context.failure(
+                                PSweepFailureKind::Unresolved,
+                                "internal: a group returned another number of results",
+                            )),
+                        )],
+                        Err(error) => vec![(range.start, Err(error))],
+                    }
+                };
+                let mut good = true;
+                for (index, mut result) in outcomes {
+                    let key = missing[index];
+                    if let (Ok(reduction), Some(store)) = (&result, &store)
+                        && let Some(row) = Row::of(&names, key.powers(), reduction)
+                        && let Err(error) = store.keep(&row)
+                    {
+                        result = Err(context.files(&store.path, error));
+                    }
+                    good &= result.is_ok();
+                    results.lock().expect("results").push((index, result));
                 }
-                let good = result.is_ok();
-                results.lock().expect("results").push((index, result));
                 good
             },
         );
@@ -546,6 +588,53 @@ impl PLibrary {
                 })
             })
             .collect()
+    }
+
+    /// opcount1 grouped rows: the keys of one group as one channel request
+    /// ([`PLibrary::reduce_channels_per_input`]) with the options of
+    /// [`Self::sweep_terminal`]; each result is that of the key's own request.
+    fn sweep_group(
+        &self,
+        presentation: PresentationId,
+        keys: &[&IntegralKey],
+        options: &PTerminalOptions<'_>,
+    ) -> Result<Vec<PReduction>, PError> {
+        let threads = options.threads.max(1);
+        let one = self.coefficient_context().one();
+        let channels = keys
+            .iter()
+            .map(|key| vec![(presentation, (*key).clone(), one.clone())])
+            .collect();
+        self.reduce_channels_per_input(
+            channels,
+            PReductionRequest {
+                inputs: Vec::new(),
+                arithmetic: OrderedWeightArithmetic::ModularPolynomial(
+                    ModularCommon {
+                        threads,
+                        // memint1: the replay bound of the options holds for
+                        // every channel's replay (each channel finishes as a
+                        // request of its own), as in `sweep_terminal`.
+                        replay_points: options.replay_points,
+                        replay_memory_mb: options
+                            .replay_memory_gb
+                            .filter(|gb| gb.is_finite() && *gb > 0.0)
+                            .map_or(0, |gb| ((gb * 1024.0) as u64).max(1)),
+                        ..ModularCommon::default()
+                    },
+                    PolynomialOptions::default(),
+                ),
+                scheduler: OrderedSchedulerOptions {
+                    threads,
+                    ..OrderedSchedulerOptions::default()
+                },
+                step_cache: None,
+                uncovered: PUncoveredPolicy::Retain,
+                onto_masters: true,
+                limits: ReductionLimits::default(),
+                inspector: None,
+            },
+        )
     }
 
     fn sweep_terminal(

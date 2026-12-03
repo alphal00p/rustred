@@ -1662,6 +1662,33 @@ impl PLibrary {
         channels: Vec<Vec<(PresentationId, IntegralKey, Coefficient)>>,
         template: PReductionRequest<'_>,
     ) -> Result<Vec<PReduction>, PError> {
+        self.reduce_channels_with(channels, template, false)
+    }
+
+    /// opcount1 grouped rows: [`Self::reduce_channels`] whose every result is
+    /// that of a reduction of its channel alone: its terms, and its OWN
+    /// nonzero conditions (the guards of the steps that reduction makes, in
+    /// its order; [`Self::reduce_channels`] gives every channel the guards of
+    /// the mixed walk), with terminals whose value is zero for the channel
+    /// left out. A request that meets keys outside a certified set, or whose
+    /// per-channel guards cannot be derived, falls back to one reduction per
+    /// channel, as any failure of the channel replay does.
+    #[allow(clippy::mutable_key_type)]
+    pub fn reduce_channels_per_input(
+        &self,
+        channels: Vec<Vec<(PresentationId, IntegralKey, Coefficient)>>,
+        template: PReductionRequest<'_>,
+    ) -> Result<Vec<PReduction>, PError> {
+        self.reduce_channels_with(channels, template, true)
+    }
+
+    #[allow(clippy::mutable_key_type)]
+    fn reduce_channels_with(
+        &self,
+        channels: Vec<Vec<(PresentationId, IntegralKey, Coefficient)>>,
+        template: PReductionRequest<'_>,
+        per_input: bool,
+    ) -> Result<Vec<PReduction>, PError> {
         let PReductionRequest {
             arithmetic,
             scheduler,
@@ -1702,6 +1729,7 @@ impl PLibrary {
             uncovered,
             onto_masters,
             limits,
+            per_input,
         ) {
             Ok(reductions) => Ok(reductions),
             Err(error) => {
@@ -1722,6 +1750,7 @@ impl PLibrary {
         uncovered: PUncoveredPolicy,
         onto_masters: bool,
         limits: ReductionLimits,
+        per_input: bool,
     ) -> Result<Vec<PReduction>, PError> {
         let retain = uncovered == PUncoveredPolicy::Retain;
         let union: Vec<_> = channels.iter().flatten().cloned().collect();
@@ -1756,6 +1785,7 @@ impl PLibrary {
             initials.push(initial);
         }
         crate::reduction::ordered_reduction::modular_channels_set(initials, lambdas);
+        crate::reduction::ordered_reduction::modular_channels_set_per_input(per_input);
         let cache_before = super::relation_entries::relation_cache_statistics();
         let mut outside = BTreeSet::new();
         let run = engine.run_reporting(
@@ -1772,6 +1802,8 @@ impl PLibrary {
             None,
             None,
         );
+        let per_channel_conditions =
+            crate::reduction::ordered_reduction::modular_channels_take_out_conditions();
         let per_channel = crate::reduction::ordered_reduction::modular_channels_take_out();
         let output = run.map_err(with_request)?;
         let per_channel = per_channel.ok_or_else(|| {
@@ -1785,11 +1817,33 @@ impl PLibrary {
         let relation_cache =
             super::relation_entries::relation_cache_statistics().since(&cache_before);
         let outside: Vec<_> = outside.into_iter().collect();
+        // opcount1 grouped rows: each channel's own conditions; keys outside a
+        // certified set cannot be told apart per channel here, so such a
+        // request falls back (the caller reduces the channels one by one).
+        let mut own_conditions = match (per_input, per_channel_conditions) {
+            (false, _) => None,
+            (true, Some(lists)) if lists.len() == per_channel.len() => {
+                if !outside.is_empty() {
+                    return Err(PError::Unsupported(
+                        "per-input channel replay: keys outside a certified set were met".to_owned(),
+                    ));
+                }
+                Some(lists.into_iter())
+            }
+            (true, _) => {
+                return Err(PError::MalformedLibrary(
+                    "per-input channel replay: no per-channel conditions".to_owned(),
+                ));
+            }
+        };
         let mut reductions = Vec::with_capacity(per_channel.len());
         for terms_c in per_channel {
             let mut terms = PTermSum::default();
             let raw = terms_c
                 .iter()
+                // A terminal zero for this channel (live only through other
+                // channels' inputs) is not a term of its own reduction.
+                .filter(|(_, coefficient)| !(per_input && coefficient.is_zero()))
                 .map(|(key, coefficient)| {
                     let (terminal, tag) = engine.decode_terminal(key, self.terminal_limit())?;
                     Ok((terminal, tag, coefficient.clone()))
@@ -1802,10 +1856,16 @@ impl PLibrary {
                     terms.add(self, Self::plain_basis(terminal), tag, coefficient, &limits)?;
                 }
             }
+            let nonzero_conditions = match own_conditions.as_mut() {
+                Some(lists) => lists.next().ok_or_else(|| {
+                    PError::MalformedLibrary("per-input channel replay: a channel without conditions".to_owned())
+                })?,
+                None => output.nonzero_conditions.clone(),
+            };
             reductions.push(PReduction {
                 dimension: i64::from(loops),
                 terms: terms.into_terms(),
-                nonzero_conditions: output.nonzero_conditions.clone(),
+                nonzero_conditions,
                 statistics: PStatistics {
                     work: output.work,
                     progress: output.progress,

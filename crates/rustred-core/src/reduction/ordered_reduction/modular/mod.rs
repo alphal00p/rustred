@@ -795,6 +795,13 @@ pub(crate) struct ModularRecorder {
     /// Channel replay: the probe values of the k-th admitted input
     /// (Σ λ_c · probe(input of channel c)), in admission order.
     multi_probes: std::collections::VecDeque<[Fe; PROBES]>,
+    /// opcount1 grouped rows: `Pop` ops recorded so far (the index of the
+    /// next popped step).
+    guard_pops: u64,
+    /// opcount1 grouped rows: `(pop index, guard index)` of every guard of
+    /// every popped step, in pop order (`None`: not logged; see
+    /// [`Self::set_step_guard_log`]).
+    guard_log: Option<Vec<(u32, u32)>>,
     /// helper-vh2 B3: seeds and weight vectors the t-adic replay of this
     /// one recording serves (`None`: the request's seed and weights).
     tadic_variants: Option<tadic::TadicVariants>,
@@ -1122,6 +1129,8 @@ impl ModularRecorder {
             handles: Default::default(),
             multi_inputs: None,
             multi_probes: Default::default(),
+            guard_pops: 0,
+            guard_log: None,
             spill: match spill::spill_dir() {
                 Some(dir) => Some(std::sync::Arc::new(std::sync::Mutex::new(
                     spill::Spill::create(dir)?,
@@ -1296,6 +1305,8 @@ impl ModularRecorder {
             handles: Default::default(),
             multi_inputs: None,
             multi_probes: Default::default(),
+            guard_pops: 0,
+            guard_log: None,
             spill: None,
             tadic_variants: None,
         }
@@ -1307,16 +1318,31 @@ impl ModularRecorder {
         self.multi_inputs = Some(Vec::new());
     }
 
+    /// opcount1 grouped rows: log the guard indices of every popped step,
+    /// so that [`Self::finish_channels`] can tell each channel the guards of
+    /// the steps it really expands (its own nonzero conditions).
+    pub(crate) fn set_step_guard_log(&mut self) {
+        self.guard_log = Some(Vec::new());
+    }
+
     /// vk5l-physrun channel replay: the trace recorded once replayed per
     /// channel, the admitted inputs replaced by `patches[c]` (same order as
     /// admitted). The trace is linear in its inputs; a zero decision of the
     /// recording that does not hold for a channel fails that channel's
     /// replay (`Cancel` checks), and the caller falls back.
+    ///
+    /// opcount1 grouped rows: with the step guard log on
+    /// ([`Self::set_step_guard_log`]) it also returns, per channel, the
+    /// indices of the guards (into the request's merged nonzero conditions)
+    /// of the steps that channel really expands, deduplicated in pop order:
+    /// exactly the conditions a reduction of the channel's inputs alone
+    /// merges (see [`Self::channel_guards`]).
+    #[allow(clippy::type_complexity)]
     pub(crate) fn finish_channels(
         mut self,
         terms: BTreeMap<IntegralKey, ModularWeight>,
         patches: Vec<Vec<Coefficient>>,
-    ) -> Result<Vec<(Finished, ModularStatistics)>, ReductionError> {
+    ) -> Result<(Vec<(Finished, ModularStatistics)>, Option<Vec<Vec<u32>>>), ReductionError> {
         let inputs = self
             .multi_inputs
             .take()
@@ -1328,6 +1354,10 @@ impl ModularRecorder {
             entry_of.insert(reference.0, index as u32);
         }
         let all = self.take_op_store()?;
+        let guards = match self.guard_log.take() {
+            Some(log) => Some(self.channel_guards(&all, &patches, &log)?),
+            None => None,
+        };
         let mut out = Vec::with_capacity(patches.len());
         for patch in patches {
             if patch.len() != inputs.len() {
@@ -1368,6 +1398,125 @@ impl ModularRecorder {
                 })
                 .collect();
             out.push(copy.finish(channel_terms, None, None)?);
+        }
+        Ok((out, guards))
+    }
+
+    /// opcount1 grouped rows: which popped steps each channel really expands,
+    /// and so which guards it merges. The recorded ops are run once at the
+    /// recorder's own probe points, modulo its probe prime, with one lane per
+    /// channel and point (the k-th `Init` takes the k-th input of the
+    /// channel's patch): the weight a channel has at a `Pop` is the weight a
+    /// reduction of its inputs alone has at that key, and that reduction
+    /// expands the key exactly when this weight is nonzero at the probe
+    /// points (the recorder's erasure rule: a weight that is zero there is
+    /// erased instead). Popped keys come in one order whatever the other
+    /// inputs, so the channel's steps are its own steps, in its own order,
+    /// and its guards, deduplicated in pop order, are the nonzero conditions
+    /// of its own reduction. A `Cancel` of the mix that does not hold for a
+    /// channel is refused here (the replay would refuse it too).
+    fn channel_guards(
+        &self,
+        ops: &[Op],
+        patches: &[Vec<Coefficient>],
+        log: &[(u32, u32)],
+    ) -> Result<Vec<Vec<u32>>, ReductionError> {
+        let channels = patches.len();
+        let lanes = channels * PROBES;
+        let field = &self.probe_field;
+        let zero = field.zero();
+        let mut inputs: Vec<Vec<[Fe; PROBES]>> = Vec::with_capacity(channels);
+        for patch in patches {
+            let mut values = Vec::with_capacity(patch.len());
+            for coefficient in patch {
+                values.push(if coefficient.is_zero() {
+                    [zero; PROBES]
+                } else {
+                    self.evaluate_probe(&DenseRational::from_coefficient(coefficient))?
+                });
+            }
+            inputs.push(values);
+        }
+        let pops = usize::try_from(self.guard_pops)
+            .ok()
+            .filter(|&pops| pops < u32::MAX as usize)
+            .ok_or_else(|| error("channel guards: too many popped steps"))?;
+        let words = pops.div_ceil(64).max(1);
+        let mut live = vec![0u64; channels * words];
+        let mut weights = vec![zero; (self.next_slot as usize).max(1) * lanes];
+        let mut active = vec![zero; lanes];
+        let (mut pop, mut init) = (0usize, 0usize);
+        for op in ops {
+            let slot = op.slot();
+            match op.tag() {
+                OpTag::Init => {
+                    for (channel, values) in inputs.iter().enumerate() {
+                        let value = values
+                            .get(init)
+                            .ok_or_else(|| error("channel guards: an Init beyond the inputs"))?;
+                        let at = slot * lanes + channel * PROBES;
+                        weights[at..at + PROBES].copy_from_slice(value);
+                    }
+                    init += 1;
+                }
+                OpTag::Pop => {
+                    if pop >= pops {
+                        return Err(error("channel guards: more Pop ops than popped steps"));
+                    }
+                    active.copy_from_slice(&weights[slot * lanes..(slot + 1) * lanes]);
+                    for channel in 0..channels {
+                        let values = &active[channel * PROBES..(channel + 1) * PROBES];
+                        if values.iter().any(|value| !field.is_zero(value)) {
+                            live[channel * words + pop / 64] |= 1 << (pop % 64);
+                        }
+                    }
+                    pop += 1;
+                }
+                OpTag::New | OpTag::Add => {
+                    let value = self.probe(op.coefficient);
+                    let assign = op.tag() == OpTag::New;
+                    let at = slot * lanes;
+                    for lane in 0..lanes {
+                        let term = field.mul(&active[lane], &value[lane % PROBES]);
+                        weights[at + lane] = if assign {
+                            term
+                        } else {
+                            field.add(&weights[at + lane], &term)
+                        };
+                    }
+                }
+                OpTag::Cancel => {
+                    if weights[slot * lanes..(slot + 1) * lanes]
+                        .iter()
+                        .any(|value| !field.is_zero(value))
+                    {
+                        return Err(error(
+                            "channel guards: an erasure of the mix does not hold for a channel",
+                        ));
+                    }
+                }
+                OpTag::TermNew | OpTag::TermAdd | OpTag::TermCancel => {}
+            }
+        }
+        if pop != pops {
+            return Err(error("channel guards: Pop ops and popped steps differ"));
+        }
+        let guards = log.iter().map(|&(_, guard)| guard as usize + 1).max().unwrap_or(0);
+        let mut out = Vec::with_capacity(channels);
+        for channel in 0..channels {
+            let mut seen = vec![false; guards];
+            let mut list = Vec::new();
+            for &(pop, guard) in log {
+                if pop == u32::MAX || guard == u32::MAX {
+                    return Err(error("channel guards: the guard log overflowed"));
+                }
+                let (pop, guard) = (pop as usize, guard as usize);
+                if live[channel * words + pop / 64] >> (pop % 64) & 1 == 1 && !seen[guard] {
+                    seen[guard] = true;
+                    list.push(guard as u32);
+                }
+            }
+            out.push(list);
         }
         Ok(out)
     }
@@ -2307,7 +2456,25 @@ impl OrderedWeights for ModularRecorder {
         }
         self.ops
             .push(Op::new(OpTag::Pop, weight.slot, CoefRef(CONSTANT_FLAG)));
+        self.guard_pops += 1;
         Ok(())
+    }
+
+    fn logs_step_guards(&self) -> bool {
+        self.guard_log.is_some()
+    }
+
+    fn note_step_guards(&mut self, guards: &[usize]) {
+        if let Some(log) = &mut self.guard_log {
+            for &guard in guards {
+                // A request of 2^32 pops or guards does not fit the log: it
+                // is refused at the channel's end (`finish_channels`).
+                log.push((
+                    u32::try_from(self.guard_pops).unwrap_or(u32::MAX),
+                    u32::try_from(guard).unwrap_or(u32::MAX),
+                ));
+            }
+        }
     }
 
     fn phase_started(&mut self, phase: usize) {
@@ -3039,11 +3206,33 @@ pub(crate) mod channels {
     thread_local! {
         static IN: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
         static OUT: RefCell<Option<Vec<BTreeMap<IntegralKey, Coefficient>>>> = const { RefCell::new(None) };
+        /// opcount1 grouped rows: the next channel request derives each
+        /// channel's own nonzero conditions ([`set_per_input_conditions`]).
+        static PER_INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        static OUT_CONDITIONS: RefCell<Option<Vec<Vec<Coefficient>>>> = const { RefCell::new(None) };
     }
 
     pub(crate) fn set<K: 'static>(channels: Vec<BTreeMap<K, Coefficient>>, lambdas: Vec<u64>) {
         IN.with(|cell| *cell.borrow_mut() = Some(Box::new((channels, lambdas))));
         OUT.with(|cell| *cell.borrow_mut() = None);
+        OUT_CONDITIONS.with(|cell| *cell.borrow_mut() = None);
+    }
+
+    /// opcount1 grouped rows: whether the next channel request on this thread
+    /// derives per-channel nonzero conditions (set before [`set`]; cleared by
+    /// [`take_out`]).
+    pub(crate) fn set_per_input_conditions(on: bool) {
+        PER_INPUT.with(|cell| cell.set(on));
+    }
+
+    pub(crate) fn per_input_conditions() -> bool {
+        PER_INPUT.with(std::cell::Cell::get)
+    }
+
+    /// opcount1 grouped rows: the per-channel nonzero conditions the last
+    /// channel request left (`None`: not derived).
+    pub(crate) fn take_out_conditions() -> Option<Vec<Vec<Coefficient>>> {
+        OUT_CONDITIONS.with(|cell| cell.borrow_mut().take())
     }
 
     /// par-merge: whether channels are set for the next request (not taken).
@@ -3062,12 +3251,17 @@ pub(crate) mod channels {
             .map(|boxed| *boxed)
     }
 
-    pub(crate) fn put_out(out: Vec<BTreeMap<IntegralKey, Coefficient>>) {
+    pub(crate) fn put_out(
+        out: Vec<BTreeMap<IntegralKey, Coefficient>>,
+        conditions: Option<Vec<Vec<Coefficient>>>,
+    ) {
         OUT.with(|cell| *cell.borrow_mut() = Some(out));
+        OUT_CONDITIONS.with(|cell| *cell.borrow_mut() = conditions);
     }
 
     pub(crate) fn take_out() -> Option<Vec<BTreeMap<IntegralKey, Coefficient>>> {
         IN.with(|cell| cell.borrow_mut().take());
+        PER_INPUT.with(|cell| cell.set(false));
         OUT.with(|cell| cell.borrow_mut().take())
     }
 }

@@ -1000,6 +1000,7 @@ impl PLibrary {
                     threads: request.options.terminal_threads,
                     replay_points: request.options.terminal_replay_points,
                     replay_memory_gb: request.options.terminal_replay_memory_gb,
+                    group: 1,
                 },
             )?
         }

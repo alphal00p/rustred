@@ -105,6 +105,7 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
                 "--threads",
                 "--replay-memory-gb",
                 "--replay-points",
+                "--group",
             ],
         )?)?,
         "add-result" => add_result(&Options::parse(rest, &["--data", "--result"])?)?,
@@ -283,6 +284,15 @@ fn masters(options: &Options) -> Result<String, CliError> {
             .ok_or_else(|| input("--replay-points needs a positive number"))?,
         None => 0,
     };
+    // opcount1 grouped rows: keys per request (1: every key its own request).
+    let group = match options.values.get("--group") {
+        Some(text) => text
+            .parse::<usize>()
+            .ok()
+            .filter(|&group| group > 0)
+            .ok_or_else(|| input("--group needs a positive number"))?,
+        None => 1,
+    };
     let id = presentation(&library, &basis.family.name)?;
     let keys = basis.keys().map_err(input)?;
     // memlow1 (review): a one-terminal basis is the process's whole run, so
@@ -306,6 +316,7 @@ fn masters(options: &Options) -> Result<String, CliError> {
                 threads,
                 replay_points,
                 replay_memory_gb,
+                group,
             },
         )
         .map_err(engine)?;

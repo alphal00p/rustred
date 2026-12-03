@@ -587,6 +587,7 @@ fn terminals_are_reduced_one_by_one_and_kept() {
             threads,
             replay_points,
             replay_memory_gb: None,
+            group: 1,
         };
         library()
             .sweep_terminals_with(presentation, &keys, &options)

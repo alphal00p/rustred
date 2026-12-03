@@ -582,7 +582,7 @@ wrong null row stops the value with a certificate failure (see
 rustred tangent-sweep-data seal --input basis.json --output DATA/<family>/basis.json
 rustred tangent-sweep-data masters --library LIBRARY --basis DATA/<family>/basis.json \
         --output DATA/<family>/masters.json [--rows DIRECTORY] [--workers N] \
-        [--memory-gb N] [--trust-identity yes] [--threads N] \
+        [--memory-gb N] [--trust-identity yes] [--threads N] [--group N] \
         [--replay-memory-gb G] [--replay-points P]
 rustred tangent-sweep-data add-result --data DATA --result package/result.json
 rustred tangent-sweep-data index --data DATA --library LIBRARY      # or --identity TEXT
@@ -610,7 +610,10 @@ rounds take fewer primes, the batches are cut narrower (down to 4 points, 8 wher
 AVX-512 replay kernels run, there in whole 8-point packets, or the bound) and no more run at once than the bound
 allows; schedule only, the
 rows are the same (`PTerminalOptions::replay_memory_gb`, `replay_points`;
-`ModularCommon::replay_memory_mb`, `replay_points`; no bound by default); a package without a content digest, `p-content.json`, has only its
+`ModularCommon::replay_memory_mb`, `replay_points`; no bound by default); `--group N` (from 2 on) reduces the terminals N at a time, each group
+as ONE request (one forward walk over a random mix of the group, one replay per terminal,
+`PLibrary::reduce_channels_per_input`) whose every result, and so every row, is that of the terminal's own
+request; a group whose channel replay fails is reduced terminal by terminal (`PTerminalOptions::group`); the replay bound holds for every terminal's replay of a group; a package without a content digest, `p-content.json`, has only its
 identity to tell its tables from others, and `--rows` is refused for it unless
 `--trust-identity yes` says that its identity changes with its tables); `add-result` files a finished result
 under `<family>/results/<first 16 digits of its digest>.json` when its terminals
