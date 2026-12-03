@@ -54,7 +54,7 @@ use symbolica::prelude::Integer;
 
 use self::executor::Executor;
 use self::field::{DenseRational, Fe, reduce};
-use self::polynomial::{BasisBuilder, PolynomialSource};
+use self::polynomial::{Basis, BasisBuilder, PolynomialSource};
 use self::sampled::SampledSource;
 use super::OrderedWeights;
 use super::arithmetic::{
@@ -1552,6 +1552,16 @@ impl ModularRecorder {
             lifter => lifter,
         };
         drop(factored);
+        // memlow1: only the polynomial replay reads the factor basis (a dense
+        // numerator, a content and the factor exponents of EVERY polynomial
+        // coefficient); a lift that replays sampled drops it here instead of
+        // holding it through the whole replay. Its sizes stay in the
+        // statistics.
+        let (basis_factors, basis_linear_factors) = (basis.factor_count(), basis.linear_count());
+        let basis = match lifter {
+            Lifter::Polynomial(_) => basis,
+            Lifter::Sampled(_) | Lifter::Tadic(_) => Basis::default(),
+        };
         // p5l-library-3: the exact interned coefficients are not needed by
         // the replay or the lift (their dense / factored forms are); a 5L
         // trace interns ~10^6 of them.
@@ -1595,8 +1605,8 @@ impl ModularRecorder {
             record_seconds,
             prepare_seconds: prepare.elapsed().as_secs_f64(),
             factor_seconds,
-            basis_factors: basis.factor_count(),
-            basis_linear_factors: basis.linear_count(),
+            basis_factors,
+            basis_linear_factors,
             threads: self.common.threads,
             jobs_on_caller_only: true,
             ..Default::default()
