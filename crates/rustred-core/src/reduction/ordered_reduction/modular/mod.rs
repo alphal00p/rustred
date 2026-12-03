@@ -1522,76 +1522,88 @@ impl ModularRecorder {
             };
             polynomial_total
         ];
-        // The polynomial arithmetic factors every polynomial coefficient's
-        // denominator over one basis, in reference order.
-        let mut factored: Vec<Option<std::borrow::Cow<'_, Coefficient>>> = vec![];
-        if matches!(self.lifter, Lifter::Polynomial(_)) {
-            factored = vec![None; polynomial_total];
-        }
-        for (index, reference) in self.entry_refs.iter().enumerate() {
-            let coefficient = self.entries.get(index)?;
+        // memlow1: the dictionary is converted entry by entry, each exact entry
+        // leaving the dictionary (RAM or spill file) as its constant or dense
+        // form is made, so that the exact and the dense dictionaries are never
+        // both whole at the end of the walk. A polynomial lift factors every
+        // polynomial coefficient's denominator over one basis, in reference
+        // order; it keeps the exact coefficients only until its factor count
+        // passes the sampled threshold (the count only grows: from there on the
+        // lift replays sampled whatever the rest adds, so factoring stops and
+        // every coefficient, earlier ones included, gets its dense form;
+        // `basis_factors` then reports the factors found up to the stop).
+        self.table = HashTable::new();
+        drop(std::mem::take(&mut self.entry_hashes));
+        let mut entries = std::mem::take(&mut self.entries);
+        let entry_refs = std::mem::take(&mut self.entry_refs);
+        let sampled_above = match self.lifter {
+            Lifter::Polynomial(_) => polynomial_sampled_above(),
+            Lifter::Sampled(_) | Lifter::Tadic(_) => None,
+        };
+        let mut builder = matches!(self.lifter, Lifter::Polynomial(_)).then(BasisBuilder::default);
+        // Polynomial lift, before the switch: (reference index, coefficient).
+        let mut kept: Vec<(usize, Coefficient)> = Vec::new();
+        let mut switched = false;
+        let mut factored_denominators = 0usize;
+        let mut factor_seconds = 0.0;
+        for (index, reference) in entry_refs.iter().enumerate() {
             if index % FINISH_CHECKPOINT_ENTRIES == 0 {
                 symbolica::utils::resources::checkpoint()?;
             }
+            let coefficient = entries.take(index)?;
             if reference.is_constant() {
                 constants[reference.index()] = (
                     coefficient.numerator.get_constant(),
                     coefficient.denominator.get_constant(),
                 );
-            } else if let Some(slot) = factored.get_mut(reference.index()) {
-                // p5l-library-3: the polynomial replay reads the factored
-                // basis only; no dense copy of the coefficient.
-                *slot = Some(coefficient);
-            } else {
-                polynomials[reference.index()] = DenseRational::from_coefficient(&coefficient);
+                continue;
             }
-        }
-        let factoring = Instant::now();
-        // memlow1: the factor count only grows, so once it passes the sampled
-        // threshold the lift replays sampled whatever the remaining
-        // denominators add: factoring stops there (the same switch, without
-        // the rest of the basis or its CAS calls; `basis_factors` then reports
-        // the factors found up to the stop).
-        let mut factored_denominators = 0usize;
-        let sampled_above = match self.lifter {
-            Lifter::Polynomial(_) => polynomial_sampled_above(),
-            Lifter::Sampled(_) | Lifter::Tadic(_) => None,
-        };
-        let basis = {
-            crate::prof!(FinFactor);
-            let mut builder = BasisBuilder::default();
-            for coefficient in factored.iter().flatten() {
-                // Factoring a denominator is a CAS call: one checkpoint each.
-                symbolica::utils::resources::checkpoint()?;
-                builder.push(coefficient)?;
-                factored_denominators += 1;
-                if sampled_above.is_some_and(|above| builder.factor_count() > above) {
-                    break;
-                }
-            }
-            builder.finish()
-        };
-        let factor_seconds = factoring.elapsed().as_secs_f64();
-        // prof-j11: over a large factor basis the polynomial replay costs more
-        // than sampling (one-thread p requests of the six-loop pipeline: 278
-        // factors, replay 146 s polynomial vs 52 s sampled; 4L top cells with
-        // 84-102 factors are faster polynomial): such a lift replays as
-        // `ModularSampled` with its default options, from the dense forms of
-        // the same coefficients. Both lifts return the same exact result.
-        let lifter = match self.lifter {
-            Lifter::Polynomial(_)
-                if polynomial_sampled_above().is_some_and(|above| basis.factor_count() > above) =>
-            {
-                for (index, coefficient) in factored.iter().enumerate() {
-                    if let Some(coefficient) = coefficient {
-                        polynomials[index] = DenseRational::from_coefficient(coefficient);
+            match &mut builder {
+                Some(builder) if !switched => {
+                    crate::prof!(FinFactor);
+                    let factoring = Instant::now();
+                    // Factoring a denominator is a CAS call: one checkpoint each.
+                    symbolica::utils::resources::checkpoint()?;
+                    builder.push(&coefficient)?;
+                    factored_denominators += 1;
+                    factor_seconds += factoring.elapsed().as_secs_f64();
+                    if sampled_above.is_some_and(|above| builder.factor_count() > above) {
+                        // prof-j11: over a large factor basis the polynomial
+                        // replay costs more than sampling (one-thread p
+                        // requests of the six-loop pipeline: 278 factors,
+                        // replay 146 s polynomial vs 52 s sampled; 4L top cells
+                        // with 84-102 factors are faster polynomial): such a
+                        // lift replays as `ModularSampled` with its default
+                        // options, from the dense forms of the same
+                        // coefficients. Both lifts return the same exact result.
+                        switched = true;
+                        for (kept_index, kept_coefficient) in kept.drain(..) {
+                            polynomials[kept_index] =
+                                DenseRational::from_coefficient(&kept_coefficient);
+                        }
+                        kept = Vec::new();
+                        polynomials[reference.index()] =
+                            DenseRational::from_coefficient(&coefficient);
+                    } else {
+                        // p5l-library-3: the polynomial replay reads the
+                        // factored basis only; no dense copy of the coefficient.
+                        kept.push((reference.index(), coefficient));
                     }
                 }
-                Lifter::Sampled(SampledOptions::default())
+                _ => {
+                    polynomials[reference.index()] = DenseRational::from_coefficient(&coefficient);
+                }
             }
-            lifter => lifter,
+        }
+        drop(kept);
+        drop(entries);
+        drop(entry_refs);
+        let basis = builder.map(BasisBuilder::finish).unwrap_or_default();
+        let lifter = if switched {
+            Lifter::Sampled(SampledOptions::default())
+        } else {
+            self.lifter
         };
-        drop(factored);
         // memlow1: only the polynomial replay reads the factor basis (a dense
         // numerator, a content and the factor exponents of EVERY polynomial
         // coefficient); a lift that replays sampled drops it here instead of
@@ -1603,12 +1615,8 @@ impl ModularRecorder {
             Lifter::Sampled(_) | Lifter::Tadic(_) => Basis::default(),
         };
         // p5l-library-3: the exact interned coefficients are not needed by
-        // the replay or the lift (their dense / factored forms are); a 5L
-        // trace interns ~10^6 of them.
-        self.table = HashTable::new();
-        drop(std::mem::take(&mut self.entries));
-        drop(std::mem::take(&mut self.entry_refs));
-        drop(std::mem::take(&mut self.entry_hashes));
+        // the replay or the lift (their dense / factored forms are): converted
+        // and dropped entry by entry above.
         let ops = self.take_op_store()?;
         #[allow(unused_mut)] // re-pointed by the t-adic weight vectors (helper-vh2 B3)
         let mut trace = Trace {

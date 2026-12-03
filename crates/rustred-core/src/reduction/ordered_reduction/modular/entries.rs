@@ -200,6 +200,19 @@ impl Entries {
             .map_err(|e| error(format!("dictionary spill decode: {e}")))
     }
 
+    /// memlow1: entry `index` moved out of the dictionary (its RAM slot is
+    /// left empty, so its memory is freed with the returned value) or read
+    /// back from the spill file. The dictionary is not looked up afterwards
+    /// ([`ModularRecorder::finish`] converts it entry by entry).
+    pub(super) fn take(&mut self, index: usize) -> Result<Coefficient, ReductionError> {
+        if let Some(slot) = self.mem.get_mut(index)
+            && let Some(coefficient) = slot.take()
+        {
+            return Ok(coefficient);
+        }
+        self.get(index).map(Cow::into_owned)
+    }
+
     /// Whether entry `index` equals `coefficient`; `cache` holds the digest
     /// of `coefficient` once computed (for a spilled entry only).
     pub(super) fn eq_at(

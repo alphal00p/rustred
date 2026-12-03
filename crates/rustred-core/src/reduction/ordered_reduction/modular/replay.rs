@@ -445,7 +445,11 @@ mod tests {
                 } else {
                     field.mul(&numerator, &field.inv(&denominator))
                 };
-                assert_eq!(table.polynomials[k * width + j], expected, "row {k} point {j}");
+                assert_eq!(
+                    table.polynomials[k * width + j],
+                    expected,
+                    "row {k} point {j}"
+                );
             }
         }
     }
