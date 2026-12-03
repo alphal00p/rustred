@@ -1861,9 +1861,10 @@ impl ModularRecorder {
                 statistics,
             ));
         }
-        // memlow2 (B): the sampled replay runs the steps in the order that
-        // needs the fewest live slots (same values); the trace digest above
-        // is the recorded program's.
+        // memlow2 (B), opt-in (RUSTRED_REPLAY_REORDER=on): the sampled
+        // replay runs the steps in the order that needs the fewest live
+        // slots (same values, less locality); the trace digest above is the
+        // recorded program's.
         if matches!(lifter, Lifter::Sampled(_))
             && let Some(found) = reorder::reorder_for_replay(&mut trace)?
         {

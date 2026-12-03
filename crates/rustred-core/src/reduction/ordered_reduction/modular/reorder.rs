@@ -32,7 +32,12 @@
 //!
 //! Every slot receives the same products, summed in another order (exact in
 //! Z_p, canonical residues): every replay value is the same field element.
-//! `RUSTRED_REPLAY_REORDER=off` keeps the recorded order.
+//! OPT-IN (`RUSTRED_REPLAY_REORDER=on`): the reordered program loses the
+//! recorded order's locality. Measured on two five-loop programs at one
+//! thread, against the windowed replay in the recorded order: p55 -45 % per
+//! point in flight for +39 % replay time (+161 s transform on a mapped
+//! trace), p46 -8.5 % for +27 % (+127 s). It pays where memory, not time,
+//! bounds the points in flight.
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::time::Instant;
@@ -52,9 +57,9 @@ const CANCELLED: u32 = u32::MAX - 1;
 const ADOPT_BELOW: f64 = 0.98;
 
 fn enabled() -> bool {
-    !matches!(
+    matches!(
         std::env::var("RUSTRED_REPLAY_REORDER").as_deref(),
-        Ok("off" | "0")
+        Ok("on" | "1")
     )
 }
 
@@ -522,6 +527,9 @@ fn emit(
 /// disabled or when the ops are not a program of key instances; otherwise
 /// what was found, with `chosen: None` when the recorded order is kept.
 pub(super) fn reorder_for_replay(trace: &mut Trace) -> Result<Option<Reordered>, ReductionError> {
+    if !enabled() {
+        return Ok(None);
+    }
     reorder_with(trace, &[Policy::FewestBirths, Policy::B012])
 }
 
@@ -529,7 +537,7 @@ fn reorder_with(
     trace: &mut Trace,
     policies: &[Policy],
 ) -> Result<Option<Reordered>, ReductionError> {
-    if !enabled() || trace.ops.is_empty() {
+    if trace.ops.is_empty() {
         return Ok(None);
     }
     let started = Instant::now();
@@ -752,7 +760,9 @@ mod tests {
         for seed in 0..10 {
             let original = recorded(seed, 300, 50);
             let mut trace = copy(&original);
-            let found = reorder_for_replay(&mut trace).unwrap().expect("a program");
+            let found = reorder_with(&mut trace, &[Policy::FewestBirths, Policy::B012])
+                .unwrap()
+                .expect("a program");
             let best = found
                 .candidates
                 .iter()
@@ -792,7 +802,11 @@ mod tests {
             .push(Op::new(OpTag::Add, free_slot, constant(0)));
         let before: Vec<(OpTag, usize)> =
             trace.ops.iter().map(|op| (op.tag(), op.slot())).collect();
-        assert!(reorder_for_replay(&mut trace).unwrap().is_none());
+        assert!(
+            reorder_with(&mut trace, &[Policy::FewestBirths, Policy::B012])
+                .unwrap()
+                .is_none()
+        );
         let after: Vec<(OpTag, usize)> = trace.ops.iter().map(|op| (op.tag(), op.slot())).collect();
         assert_eq!(before, after);
     }
