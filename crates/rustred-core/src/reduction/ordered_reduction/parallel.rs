@@ -312,6 +312,12 @@ pub(crate) trait OrderedStepper: Sync {
     /// it compute the very same value when they come first), so running it
     /// ahead of time changes no step.
     fn warm(&self, _index: usize) {}
+
+    /// memlow1: called once on every worker when the forward pass of the
+    /// request is over (no step of it follows, the replay reads none of it):
+    /// the adapter may drop what the calling worker thread holds for steps
+    /// (its caches, its handles on shared memos). Default: nothing.
+    fn release_worker(&self) {}
 }
 
 /// An adapter whose steps can be computed by worker threads.

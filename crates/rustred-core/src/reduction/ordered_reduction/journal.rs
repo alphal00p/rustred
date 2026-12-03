@@ -441,6 +441,13 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         output
     });
+    // memlow1: what the workers hold for the steps (caches, handles on the
+    // shared step memo, front caches of the shared table) is not read by the
+    // replay; each worker drops its part now.
+    workers.broadcast(|| {
+        stepper.release_worker();
+        super::modular::release_front();
+    });
     drop(stepper);
     // memlow1: the shared coefficient table serves the forward pass only;
     // the recorder drops its own handle when it finishes (before the replay).

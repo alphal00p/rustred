@@ -811,6 +811,17 @@ thread_local! {
         const { std::cell::RefCell::new((0, Vec::new())) };
 }
 
+/// memlow1: drop this thread's front cache of shared-table ids (a worker at
+/// the end of a forward pass): its entries hold exact coefficients of a table
+/// the replay never reads. The next lookup starts a fresh cache.
+pub(crate) fn release_front() {
+    FRONT.with(|cache| {
+        if let Ok(mut cache) = cache.try_borrow_mut() {
+            *cache = (0, Vec::new());
+        }
+    });
+}
+
 #[derive(Default)]
 struct InternShard {
     table: HashTable<u32>,

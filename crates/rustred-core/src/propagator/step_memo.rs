@@ -1191,6 +1191,47 @@ pub(crate) fn end(counted: bool) {
     clear();
 }
 
+/// memlow1: the counters of the shared memo released last at the end of a
+/// forward pass ([`forward_finished`]), for the diagnostics written after
+/// the request ([`report_counters`]).
+static RELEASED_COUNTERS: std::sync::Mutex<Option<[u64; 7]>> = std::sync::Mutex::new(None);
+
+/// memlow1: the forward pass of the request of [`begin`] is over (no step of
+/// it follows; the replay reads no memo). A counted request stops using the
+/// shared memo now instead of at its [`end`], so that the memo is dropped
+/// before the replay when no other request uses it (each worker drops its
+/// own handle with [`drop_shared_handle`]). Returns whether the request still
+/// counts for [`end`]: always `false`.
+pub(crate) fn forward_finished(counted: bool) -> bool {
+    if counted {
+        let counters = counters();
+        *RELEASED_COUNTERS.lock().unwrap_or_else(|e| e.into_inner()) = Some(counters);
+        end_shared();
+    }
+    false
+}
+
+/// memlow1: [`counters`], or (taken once) those of the shared memo that the
+/// last [`forward_finished`] released.
+pub(crate) fn report_counters() -> [u64; 7] {
+    RELEASED_COUNTERS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        .unwrap_or_else(counters)
+}
+
+/// memlow1: drop this thread's handle on the shared memo (a worker of a
+/// request whose forward pass is over), so that the memo can be freed; a
+/// later use takes a fresh handle.
+pub(crate) fn drop_shared_handle() {
+    SHARED_LOCAL.with(|local| {
+        if let Ok(mut local) = local.try_borrow_mut() {
+            *local = None;
+        }
+    });
+}
+
 fn end_shared() {
     // The decrement and the drop under one lock (see `begin`).
     let mut memo = SHARED_MEMO.lock().unwrap_or_else(|e| e.into_inner());

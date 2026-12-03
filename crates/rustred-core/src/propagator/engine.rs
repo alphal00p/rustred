@@ -1293,8 +1293,7 @@ impl PEngine {
             },
             None => PCensusMode::OFF,
         };
-        let shared_memo = super::step_memo::begin(scheduler.threads);
-        let counted = shared_memo;
+        let counted = super::step_memo::begin(scheduler.threads);
         // The same process-wide snapshot appends the pruning marker to the
         // library's step identity, so persistent pruned/unpruned records cannot
         // be attached or reopened across modes.
@@ -1358,7 +1357,7 @@ impl PEngine {
         // steps at one thread).
         if let Ok(path) = std::env::var("RUSTRED_P_STEP_MEMO_STATS") {
             use std::io::Write;
-            let [ih, im, ie, rh, rm, re, distinct] = super::step_memo::counters();
+            let [ih, im, ie, rh, rm, re, distinct] = super::step_memo::report_counters();
             if let Ok(mut file) = std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
@@ -1381,7 +1380,9 @@ impl PEngine {
                 output.is_ok(),
             );
         }
-        super::step_memo::end(shared_memo);
+        // memlow1: false when the forward pass already stopped using the
+        // shared memo (`forward_finished`).
+        super::step_memo::end(kernel.stepper.counted);
         canon_stats::flush();
         outside.append(&mut kernel.outside);
         output
@@ -4234,6 +4235,17 @@ impl OrderedStepper for PStepper<'_> {
     type Error = PError;
     type Account = PAccount;
 
+    /// memlow1: the worker's thread-local step caches (as
+    /// `release_step_caches` drops the calling thread's) and its handle on
+    /// the shared step memo.
+    fn release_worker(&self) {
+        super::step_memo::release_thread_pools();
+        super::step_memo::drop_shared_handle();
+        super::insertion::release_prepared();
+        canon_cache::release();
+        order_cache::release();
+    }
+
     fn position(&self, key: &PKey) -> Result<OrderedPosition<PPriority>, PError> {
         Ok(OrderedPosition {
             phase: self.phase(key)?,
@@ -4668,6 +4680,11 @@ impl OrderedKernel for PKernel<'_, '_> {
         // stale memory: no step follows the forward pass of this request; its
         // step caches go before the replay (T241: ~5 GiB at record end).
         self.release_step_caches();
+        // memlow1: a multi-thread request stops using the shared step memo
+        // here, not at its end (its workers dropped their handles with
+        // `release_worker`): the memo goes before the replay unless another
+        // request of the process still uses it.
+        self.stepper.counted = super::step_memo::forward_finished(self.stepper.counted);
     }
 
     fn release_step_caches(&mut self) -> usize {
