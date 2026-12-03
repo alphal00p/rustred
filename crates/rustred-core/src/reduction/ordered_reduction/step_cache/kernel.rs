@@ -560,6 +560,12 @@ impl<K: OrderedStepCacheKernel> OrderedKernel for CachedKernel<'_, '_, K> {
         self.inner.record_work(work);
     }
 
+    /// memlow1: the adapter's release at the end of the forward pass (its
+    /// step caches, programs and memos) also for cached requests.
+    fn forward_finished(&mut self) {
+        self.inner.forward_finished();
+    }
+
     fn key_view(key: &Self::Key) -> Option<(OrderedKeyStage<'_>, &IntegralKey)> {
         K::key_view(key)
     }
@@ -771,6 +777,10 @@ impl<'s, K: ConcurrentStepCacheKernel + 's> OrderedStepper for CachedStepper<'s,
     fn warm(&self, index: usize) {
         self.inner.warm(index);
     }
+
+    fn release_worker(&self) {
+        self.inner.release_worker();
+    }
 }
 
 /// rr-par: [`CachedStepper`] over the adapter's detached stepper, so that the
@@ -869,6 +879,10 @@ impl<'c, K: ConcurrentStepCacheKernel> OrderedStepper for DetachedCachedStepper<
 
     fn warm(&self, index: usize) {
         self.inner.warm(index);
+    }
+
+    fn release_worker(&self) {
+        self.inner.release_worker();
     }
 }
 
