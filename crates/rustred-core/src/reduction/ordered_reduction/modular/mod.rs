@@ -1833,9 +1833,14 @@ impl ModularRecorder {
         }
         // memlow3: the bound on the sampled replay's points in flight.
         let replay_bound = match lifter {
-            Lifter::Sampled(_) => {
+            Lifter::Sampled(options) => {
                 let point_bytes = replay::point_bytes(&trace);
-                let bound = self.common.replay_points_bound(point_bytes);
+                // A verification prime replays its points in one batch: the
+                // bound is at least that batch.
+                let bound = self
+                    .common
+                    .replay_points_bound(point_bytes)
+                    .map(|bound| bound.max(options.verification_points));
                 statistics.replay_point_bytes = point_bytes;
                 statistics.replay_points_bound = bound.unwrap_or(0);
                 if let Some(bound) = bound {

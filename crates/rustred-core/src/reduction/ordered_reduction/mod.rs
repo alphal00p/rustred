@@ -3827,6 +3827,13 @@ mod tests {
                     let (result, statistics) = run_reported(arithmetic);
                     let case =
                         format!("{batch_points} {threads} {bound}: {}", statistics.to_json());
+                    // A verification prime's points are one batch: the bound
+                    // is raised to them.
+                    let bound = if bound == 0 {
+                        0
+                    } else {
+                        bound.max(SampledOptions::default().verification_points)
+                    };
                     assert_eq!(result.terms, exact.terms, "{case}");
                     assert_eq!(
                         result.nonzero_conditions, exact.nonzero_conditions,

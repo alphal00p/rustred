@@ -77,7 +77,8 @@ pub struct ModularCommon {
     /// switch to it): the most sample points that the replay batches running
     /// at the same time may hold; 0 = no bound (the thread count decides).
     /// The rounds take fewer primes and narrower batches, and no more batches
-    /// run together than the bound allows, whatever `threads` is. Schedule
+    /// run together than the bound allows, whatever `threads` is; a bound
+    /// below the verification points (one batch) is raised to them. Schedule
     /// only: results are bit-identical for every value.
     pub replay_points: usize,
     /// The same bound given as memory, in MiB, of the replay batches' per-point
