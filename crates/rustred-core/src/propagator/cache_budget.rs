@@ -466,6 +466,42 @@ pub(crate) fn register(memo: Weak<dyn Sweep>) {
     memos.push(memo);
 }
 
+/// memlow1: `RUSTRED_P_RELEASE_KERNEL_MEMOS=1|on|true` (opt-in, default off):
+/// at the end of a forward pass every kernel memo slot that nothing else
+/// pins (numerator tables, bubble ratios, carpet weights) is evicted, budget
+/// or not ([`release_kernel_memos`]): the replay reads none of them. Their
+/// values are pure functions of their keys, so a later request of the same
+/// process recomputes what it uses: a cost in time only for processes that
+/// run several requests one after the other; a one-terminal process loses
+/// nothing.
+pub(crate) fn release_kernel_memos_requested() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("RUSTRED_P_RELEASE_KERNEL_MEMOS").as_deref(),
+            Ok("1" | "on" | "true")
+        )
+    })
+}
+
+/// memlow1: evict every evictable slot of every live kernel memo; returns the
+/// (entries, bytes) freed (the charged bytes of the slots and of the tables
+/// only they held).
+pub(crate) fn release_kernel_memos() -> (u64, u64) {
+    let memos: Vec<Arc<dyn Sweep>> = {
+        let mut memos = MEMOS.lock().unwrap_or_else(|e| e.into_inner());
+        memos.retain(|memo| memo.strong_count() > 0);
+        memos.iter().filter_map(Weak::upgrade).collect()
+    };
+    let mut freed = (0, 0);
+    for memo in &memos {
+        let (entries, bytes) = memo.evict(u64::MAX);
+        freed.0 += entries;
+        freed.1 += bytes;
+    }
+    freed
+}
+
 /// Evict kernel memo slots, least recently used first (whole ticks), until
 /// the covered total is at most 4/5 of `budget` or nothing evictable is
 /// left; then re-arm the pressure above the result. Returns the slots skipped

@@ -4685,6 +4685,15 @@ impl OrderedKernel for PKernel<'_, '_> {
         // `release_worker`): the memo goes before the replay unless another
         // request of the process still uses it.
         self.stepper.counted = super::step_memo::forward_finished(self.stepper.counted);
+        // memlow1 (opt-in): the kernel memos too, now that no step memo pins
+        // their tables.
+        if super::cache_budget::release_kernel_memos_requested() {
+            let (entries, bytes) = super::cache_budget::release_kernel_memos();
+            eprintln!(
+                "rustred kernel memos released at the end of the forward pass: {entries} entries, {:.3} GB",
+                bytes as f64 / 1e9
+            );
+        }
     }
 
     fn release_step_caches(&mut self) -> usize {
