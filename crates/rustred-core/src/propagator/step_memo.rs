@@ -880,6 +880,12 @@ pub(crate) fn single_thread() -> bool {
     SINGLE.with(std::cell::Cell::get)
 }
 
+/// Tests: whether multi-thread requests use the shared memo (the switches).
+#[cfg(test)]
+pub(crate) fn shared_enabled_by_default() -> bool {
+    shared_requested()
+}
+
 fn shared_requested() -> bool {
     static SHARED: OnceLock<bool> = OnceLock::new();
     *SHARED.get_or_init(|| {
@@ -1689,6 +1695,40 @@ mod tests {
         end2.send(()).unwrap();
         r2.join().unwrap();
         assert_eq!(got, c1, "a shared memo value resolved through another memo");
+    }
+
+    /// memlow1 review: a request that stops using the shared memo at its
+    /// forward end (`forward_finished`) while another counted request begins
+    /// leaves the memo to that request, which keeps it until its own end;
+    /// the early request's `end` decrements nothing more, and the memo goes
+    /// with the last request.
+    #[test]
+    fn memo_audit_an_early_release_leaves_the_memo_to_another_request() {
+        let _serial = memo_audit_serial();
+        if !shared_requested() {
+            return;
+        }
+        let active = || SHARED_ACTIVE.load(Ordering::Acquire);
+        let alive = || SHARED_MEMO.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let base = active();
+        let a = begin(2);
+        assert!(a);
+        let (_, c1) = sample();
+        let _ = with_shared(|memo| memo.counters());
+        assert!(alive());
+        let (end_b, b) = memo_audit_request(vec![c1]);
+        let a = forward_finished(a);
+        assert!(!a);
+        assert_eq!(active(), base + 1, "the other request still counts");
+        assert!(alive(), "the memo stays for the other request");
+        end(a);
+        assert_eq!(active(), base + 1, "an early release is not counted twice");
+        end_b.send(()).unwrap();
+        b.join().unwrap();
+        assert_eq!(active(), base);
+        if base == 0 {
+            assert!(!alive(), "the last request drops the memo");
+        }
     }
 
     /// Class A, panic case: resolved after its request ended, no other

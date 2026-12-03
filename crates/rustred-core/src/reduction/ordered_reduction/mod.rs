@@ -1529,6 +1529,13 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
     }
 }
 
+/// Tests: the journaled forward pass on (Some(true)), off (Some(false)) or as
+/// the environment says (None), on this thread.
+#[cfg(test)]
+pub(crate) fn test_set_journal(on: Option<bool>) {
+    journal::TEST.with(|test| test.set(on.map(|on| (on, 0, 0))));
+}
+
 /// helper-vh2: a t-adic request on an adapter that reads exact terms only is
 /// refused before any work (its exact terms would be empty: a silent zero).
 fn refuse_unaccepted_tadic<K: OrderedKernel>(

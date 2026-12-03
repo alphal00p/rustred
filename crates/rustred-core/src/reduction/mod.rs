@@ -14,6 +14,8 @@ pub(crate) mod guarded_cache;
 pub(crate) mod guarded_capture;
 mod model;
 pub(crate) mod ordered_reduction;
+#[cfg(test)]
+pub(crate) use ordered_reduction::test_set_journal;
 mod reducer;
 mod strategy;
 pub mod terminal_normalization;

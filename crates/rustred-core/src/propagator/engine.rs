@@ -1389,6 +1389,15 @@ impl PEngine {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// memlow1 review tests: (hook, whether the request still counts on the
+    /// shared step memo after it) for every forward-end hook of the p kernel
+    /// run on this thread.
+    static FORWARD_LOG: std::cell::RefCell<Vec<(&'static str, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// fwd-opt: light steps (worker threads of a layered request only, switched
 /// on per thread by `OrderedStepper::set_light`): a memoised route step hands
 /// its singly met children over as (key, handle) pairs, handle = shared memo
@@ -4685,6 +4694,8 @@ impl OrderedKernel for PKernel<'_, '_> {
         // `release_worker`): the memo goes before the replay unless another
         // request of the process still uses it.
         self.stepper.counted = super::step_memo::forward_finished(self.stepper.counted);
+        #[cfg(test)]
+        FORWARD_LOG.with(|log| log.borrow_mut().push(("finished", self.stepper.counted)));
         // memlow1 (opt-in): the kernel memos too, now that no step memo pins
         // their tables.
         if super::cache_budget::release_kernel_memos_requested() {
@@ -6246,6 +6257,64 @@ mod tests {
             ));
         }
         assert!(!light::is_stage(CACHE_HANDLE | 0xFFFF_FFFF));
+    }
+
+    /// One whole sampled reduction of [`staged_inputs`] (one-step transport)
+    /// on `threads` threads.
+    fn threaded_reduction(library: &PLibrary, threads: usize) -> OrderedOutput {
+        let engine = PEngine::with_staging(library, false).unwrap();
+        let limits = ReductionLimits::default();
+        let initial = engine
+            .initial(library, staged_inputs(library), &limits)
+            .unwrap();
+        engine
+            .run_reporting(
+                library,
+                initial,
+                OrderedWeightArithmetic::ModularSampled(Default::default(), Default::default()),
+                OrderedSchedulerOptions {
+                    threads,
+                    ..Default::default()
+                },
+                None,
+                limits,
+                None,
+                true,
+                &mut BTreeSet::new(),
+                None,
+                None,
+            )
+            .unwrap()
+    }
+
+    /// memlow1 review (fix 1): a request on several threads stops using the
+    /// shared step memo before its replay only where every step task of its
+    /// forward pass has joined (the journaled pass: "joined" turns its count
+    /// off); on the pipelined source (journal off), whose speculative step
+    /// tasks may outlive the forward pass and resolve light handles through
+    /// the memo, it stays counted until its end. Both give the one-thread
+    /// terminals.
+    #[test]
+    #[allow(clippy::mutable_key_type)]
+    fn only_a_joined_forward_pass_releases_the_shared_step_memo_early() {
+        if !super::super::step_memo::shared_enabled_by_default() {
+            return;
+        }
+        let (library, _) = staged_library();
+        let one = threaded_reduction(&library, 1);
+        assert!(!one.terms.is_empty());
+        for (journal, expected) in [
+            (false, vec![("finished", true)]),
+            (true, vec![("finished", true), ("joined", false)]),
+        ] {
+            crate::reduction::test_set_journal(Some(journal));
+            FORWARD_LOG.with(|log| log.borrow_mut().clear());
+            let two = threaded_reduction(&library, 2);
+            crate::reduction::test_set_journal(None);
+            let log = FORWARD_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()));
+            assert_eq!(two.terms, one.terms, "journal {journal}");
+            assert_eq!(log, expected, "journal {journal}");
+        }
     }
 
     /// With a step cache attached and light children on (modular arithmetic,
