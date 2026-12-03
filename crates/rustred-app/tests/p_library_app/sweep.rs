@@ -632,6 +632,68 @@ fn terminals_are_reduced_one_by_one_and_kept() {
     std::fs::remove_dir_all(&directory).unwrap();
 }
 
+/// opcount1 grouped rows: keys reduced in groups (one channel request per
+/// group) give every key the result of its own request (terms, dimension, its
+/// own nonzero conditions, outside keys), and the same rows file.
+#[test]
+fn grouped_terminals_equal_one_request_per_key() {
+    let (_, presentation) = tops().into_iter().next().unwrap();
+    let context = library().coefficient_context();
+    let keys: Vec<IntegralKey> = sums(presentation)
+        .into_iter()
+        .flatten()
+        .map(|(key, _)| key)
+        .collect();
+    assert!(keys.len() >= 2);
+    let step = |group: usize, directory: Option<&std::path::Path>| {
+        let options = PTerminalOptions {
+            workers: 1,
+            directory,
+            memory_gb: Some(1.0),
+            trust_identity: true,
+            threads: 1,
+            replay_points: 0,
+            replay_memory_gb: None,
+            group,
+        };
+        library()
+            .sweep_terminals_with(presentation, &keys, &options)
+            .unwrap()
+    };
+    let same = |found: &[PReduction]| {
+        assert_eq!(found.len(), keys.len());
+        for (key, row) in keys.iter().zip(found) {
+            let one = vec![(key.clone(), context.integer(1))];
+            let tables = by_tables(library(), presentation, &one).unwrap();
+            assert_eq!(row.terms, tables.terms);
+            assert_eq!(row.dimension, tables.dimension);
+            assert_eq!(row.nonzero_conditions, tables.nonzero_conditions);
+            assert_eq!(row.outside_certified, tables.outside_certified);
+        }
+    };
+    same(&step(2, None));
+    same(&step(keys.len(), None));
+    // The rows a grouped sweep keeps are those of a sweep key by key.
+    let rows = |group: usize| {
+        let directory = scratch(&format!("grouped-{group}"));
+        step(group, Some(&directory));
+        let file = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.extension().is_some_and(|text| text == "jsonl"))
+            .unwrap();
+        let mut lines: Vec<String> = std::fs::read_to_string(&file)
+            .unwrap()
+            .lines()
+            .map(str::to_owned)
+            .collect();
+        lines.sort();
+        std::fs::remove_dir_all(&directory).unwrap();
+        lines
+    };
+    assert_eq!(rows(1), rows(keys.len()));
+}
+
 /// The modes of the command enter the computer algebra from one thread only,
 /// whatever the number of workers: without a licence a second thread aborts the
 /// process. (Only one such process may run per user and machine: the test does
