@@ -566,6 +566,10 @@ impl<K: OrderedStepCacheKernel> OrderedKernel for CachedKernel<'_, '_, K> {
         self.inner.forward_finished();
     }
 
+    fn forward_joined(&mut self) {
+        self.inner.forward_joined();
+    }
+
     fn key_view(key: &Self::Key) -> Option<(OrderedKeyStage<'_>, &IntegralKey)> {
         K::key_view(key)
     }

@@ -1176,9 +1176,11 @@ pub(crate) fn begin(threads: usize) -> bool {
     if counted {
         // Under the memo lock, like the drop in `end_shared`: a request never
         // starts between another request's last decrement and its drop of the
-        // memo (Held::Shared values carry only indices since fwd-opt 93126217,
-        // so a memo replaced under a running request made them dangle:
-        // "an interned shared memo coefficient" with concurrent requests).
+        // memo (since fwd-opt 93126217 light handles name shared memo
+        // coefficients by index and resolve through the current memo, so a
+        // memo replaced under a running request made them dangle: "an
+        // interned shared memo coefficient" with concurrent requests;
+        // Held::Shared values carry their own memo's Arc since faf03f5a).
         let _memo = SHARED_MEMO.lock().unwrap_or_else(|e| e.into_inner());
         SHARED_ACTIVE.fetch_add(1, Ordering::AcqRel);
     }
@@ -1202,12 +1204,14 @@ pub(crate) fn end(counted: bool) {
 /// the request ([`report_counters`]).
 static RELEASED_COUNTERS: std::sync::Mutex<Option<[u64; 7]>> = std::sync::Mutex::new(None);
 
-/// memlow1: the forward pass of the request of [`begin`] is over (no step of
-/// it follows; the replay reads no memo). A counted request stops using the
-/// shared memo now instead of at its [`end`], so that the memo is dropped
-/// before the replay when no other request uses it (each worker drops its
-/// own handle with [`drop_shared_handle`]). Returns whether the request still
-/// counts for [`end`]: always `false`.
+/// memlow1: the forward pass of the request of [`begin`] is over and every
+/// step task of it has joined (called from the p kernel's `forward_joined`:
+/// the journaled pass only, or a one-thread request; never on the pipelined
+/// or prefetched sources, whose workers keep their handles). A counted
+/// request stops using the shared memo now instead of at its [`end`], so
+/// that the memo is dropped before the replay when no other request uses it
+/// (each worker drops its own handle with [`drop_shared_handle`]). Returns
+/// whether the request still counts for [`end`]: always `false`.
 pub(crate) fn forward_finished(counted: bool) -> bool {
     if counted {
         let counters = counters();
@@ -1709,7 +1713,12 @@ mod tests {
             return;
         }
         let active = || SHARED_ACTIVE.load(Ordering::Acquire);
-        let alive = || SHARED_MEMO.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let alive = || {
+            SHARED_MEMO
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_some()
+        };
         let base = active();
         let a = begin(2);
         assert!(a);

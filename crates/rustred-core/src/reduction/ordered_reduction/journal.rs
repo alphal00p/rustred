@@ -455,6 +455,9 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
     kernel.set_light(false);
     let output = output?;
     kernel.forward_finished();
+    // memlow1 (review fix 1): every step task of this pass has joined (the
+    // scope above has ended and the workers were released).
+    kernel.forward_joined();
     let targets = tadic_targets(&*kernel, &arithmetic, &output)?;
     recorder.set_tadic_variants(kernel.tadic_variants());
     modular_output(recorder, output, composer.as_deref(), targets).map_err(Into::into)

@@ -116,6 +116,14 @@ pub(crate) trait OrderedKernel {
     /// before the recorded trace is replayed (no step runs after it):
     /// adapters may release memory that only the steps use.
     fn forward_finished(&mut self) {}
+    /// memlow1 (review fix 1): called after [`Self::forward_finished`] only
+    /// where every step task of the forward pass has joined: the journaled
+    /// pass (its scope has ended), or a source whose steps ran on the calling
+    /// thread. Adapters may release here what an in-flight step could still
+    /// use (a shared memo that light handles index). The pipelined and
+    /// prefetched sources never call it: their speculative tasks may outlive
+    /// the forward pass, so such state stays until the request's end.
+    fn forward_joined(&mut self) {}
     /// Called at both boundaries of every frozen phase, never inside a step.
     /// Adapters without a caller inspector keep this no-op.
     fn inspect_phase(&mut self, _event: OrderedPhaseEvent<'_>) -> Result<(), Self::Error> {
@@ -1471,6 +1479,9 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
             kernel.set_light(false);
             let output = output?;
             kernel.forward_finished();
+            if source.on_this_thread() {
+                kernel.forward_joined();
+            }
             let zero = kernel.context().zero();
             let patches = channels
                 .iter()
@@ -1518,10 +1529,17 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
             tail,
         );
         source.detach_intern();
+        // memlow1 (review fix 1): only a source whose steps all ran on this
+        // thread has no step task left that could still use the adapter's
+        // shared state.
+        let joined = source.on_this_thread();
         // fwd-opt: light steps end with the request, whatever its outcome.
         kernel.set_light(false);
         output.and_then(|output| {
             kernel.forward_finished();
+            if joined {
+                kernel.forward_joined();
+            }
             let targets = tadic_targets(&*kernel, &arithmetic, &output)?;
             weights.set_tadic_variants(kernel.tadic_variants());
             modular_output(weights, output, composer.as_deref(), targets).map_err(Into::into)

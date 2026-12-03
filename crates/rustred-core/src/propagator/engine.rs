@@ -4689,15 +4689,24 @@ impl OrderedKernel for PKernel<'_, '_> {
         // stale memory: no step follows the forward pass of this request; its
         // step caches go before the replay (T241: ~5 GiB at record end).
         self.release_step_caches();
-        // memlow1: a multi-thread request stops using the shared step memo
-        // here, not at its end (its workers dropped their handles with
-        // `release_worker`): the memo goes before the replay unless another
-        // request of the process still uses it.
-        self.stepper.counted = super::step_memo::forward_finished(self.stepper.counted);
         #[cfg(test)]
         FORWARD_LOG.with(|log| log.borrow_mut().push(("finished", self.stepper.counted)));
+    }
+
+    /// memlow1 (review fix 1): every step task of the forward pass has joined
+    /// (journaled pass, or steps on the calling thread): a multi-thread request
+    /// stops using the shared step memo here, not at its end (its workers
+    /// dropped their handles with `release_worker`), so the memo goes before
+    /// the replay unless another request of the process still uses it. On the
+    /// pipelined and prefetched sources this is not called: speculative steps
+    /// may still resolve light handles through the memo, so the request counts
+    /// until `end`.
+    fn forward_joined(&mut self) {
+        self.stepper.counted = super::step_memo::forward_finished(self.stepper.counted);
+        #[cfg(test)]
+        FORWARD_LOG.with(|log| log.borrow_mut().push(("joined", self.stepper.counted)));
         // memlow1 (opt-in): the kernel memos too, now that no step memo pins
-        // their tables.
+        // their tables and no step runs.
         if super::cache_budget::release_kernel_memos_requested() {
             let (entries, bytes) = super::cache_budget::release_kernel_memos();
             eprintln!(
