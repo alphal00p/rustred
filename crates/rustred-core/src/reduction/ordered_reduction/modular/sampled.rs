@@ -272,9 +272,13 @@ struct Job<'p> {
 /// or a points bound is smaller). It was an eighth of `batch_points` (16):
 /// narrower batches let more threads share a round's points (the discovery
 /// growth rounds of 16-31 points ran as one batch on one thread) and a
-/// bound on the points in flight, at a measured cost per point (WS notes
-/// memlow3). `RUSTRED_SAMPLED_MIN_WIDTH=<points>` overrides it (measurement).
-const MIN_BATCH_POINTS: usize = 8;
+/// bound on the points in flight. Measured on a 7.1e8-op trace (EPYC 7742,
+/// scalar kernel, 1 to 32 batches at once), the cost per op and point of a
+/// whole-trace batch is 7.6-9.3 ns at 16-64 points, 9.7-10.5 at 8, 10.8-13.9
+/// at 4 and 13.7-16.6 at 2: 4 points cost about an eighth more than 8 for
+/// twice the threads under the same points; 2 points cost half as much
+/// again. `RUSTRED_SAMPLED_MIN_WIDTH=<points>` overrides it (measurement).
+const MIN_BATCH_POINTS: usize = 4;
 
 /// Narrowest batch the scheduler cuts (see [`MIN_BATCH_POINTS`]).
 fn min_width(options: &SampledOptions) -> usize {
@@ -1422,12 +1426,13 @@ mod tests {
         assert_eq!(batches(906, 2, 64), 32);
         // Small requests are never split below MIN_BATCH_POINTS (memlow3:
         // was an eighth of batch_points, 16).
-        assert_eq!(batches(33, 1, 10), 4);
-        assert_eq!(batches(10, 1, 10), 1);
+        assert_eq!(batches(33, 1, 10), 8);
+        assert_eq!(batches(10, 1, 10), 2);
+        assert_eq!(batches(7, 1, 10), 1);
         assert_eq!(batches(64, 3, 4), 2);
         // memlow3 (c): the discovery growth rounds (16 / 20 / 25 / 31 points)
         // run as several batches; one thread keeps one batch.
-        for (points, expected) in [(16, 2), (20, 2), (25, 3), (31, 3)] {
+        for (points, expected) in [(16, 4), (20, 5), (25, 6), (31, 7)] {
             assert_eq!(batches(points, 1, 8), expected, "{points}");
             assert_eq!(batches(points, 1, 1), 1, "{points}");
         }
@@ -1445,19 +1450,26 @@ mod tests {
         assert_eq!((schedule.lanes(), schedule.widest), (16, 11));
         assert_eq!(schedule.batches(155, 1), 16);
         assert_eq!(schedule.running(155usize.div_ceil(16)), 16);
-        // At 48 threads the bound leaves 22 lanes of 8 points.
+        // At 48 threads the bound leaves 44 lanes of 4 points.
         let schedule = Schedule::new(&options, 48, Some(176));
-        assert_eq!((schedule.lanes(), schedule.widest), (22, 8));
-        assert_eq!(schedule.batches(155, 1), 20);
-        assert_eq!(schedule.running(8), 22);
-        // A bound below the narrowest batch: one batch of at most 5 points.
+        assert_eq!((schedule.lanes(), schedule.widest), (44, 4));
+        assert_eq!(schedule.batches(155, 1), 39);
+        assert_eq!(schedule.running(4), 44);
+        // A bound of 5 points: one batch of at most 5 points at a time.
         let schedule = Schedule::new(&options, 8, Some(5));
         assert_eq!(
             (schedule.lanes(), schedule.narrowest, schedule.widest),
-            (1, 5, 5)
+            (1, 4, 5)
         );
         assert_eq!(schedule.batches(64, 1), 13);
         assert_eq!(schedule.running(5), 1);
+        // A bound below the narrowest batch narrows it.
+        let schedule = Schedule::new(&options, 8, Some(3));
+        assert_eq!(
+            (schedule.lanes(), schedule.narrowest, schedule.widest),
+            (1, 3, 3)
+        );
+        assert_eq!(schedule.batches(64, 1), 22);
         // A bound that does not bind changes nothing.
         assert_eq!(
             Schedule::new(&options, 8, Some(1 << 20)).batches(155, 1),

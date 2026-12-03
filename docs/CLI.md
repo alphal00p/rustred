@@ -605,7 +605,7 @@ bound what the replay batches that run at the same time hold: at most `G` GiB
 of per-point arrays (one point costs (peak slots + terminal slots + 2 x
 polynomials) x 8 bytes of the key's trace; the trace and the rest of the
 request come on top) and at most `P` points, whatever `--threads` is: the
-rounds take fewer primes, the batches are cut narrower (down to 8 points, or
+rounds take fewer primes, the batches are cut narrower (down to 4 points, or
 the bound) and no more run at once than the bound allows; schedule only, the
 rows are the same (`PTerminalOptions::replay_memory_gb`, `replay_points`;
 `ModularCommon::replay_memory_mb`, `replay_points`; no bound by default); a package without a content digest, `p-content.json`, has only its
