@@ -91,17 +91,14 @@ fn evaluate_table(
     let mut start = 0;
     while start < total {
         let end = (start + chunk_rows).min(total);
-        let rows = &trace.polynomials[start..end];
         let began = std::time::Instant::now();
         reduced.clear();
         ends.clear();
-        for (offset, rational) in rows.iter().enumerate() {
-            if (start + offset) % interval == 0 {
+        for index in start..end {
+            if index % interval == 0 {
                 resources::checkpoint().map_err(ReplayError::Stopped)?;
             }
-            reduced.extend(rational.numerator.iter().map(|c| reduce(field, c)));
-            let numerator_end = reduced.len();
-            reduced.extend(rational.denominator.iter().map(|c| reduce(field, c)));
+            let numerator_end = trace.polynomials.reduce_append(index, field, &mut reduced);
             ends.push((numerator_end, reduced.len()));
         }
         let reduced_at = std::time::Instant::now();
@@ -393,7 +390,7 @@ mod tests {
                 (Integer::from(3u64), Integer::one()),
                 (Integer::from(2u64), Integer::one()),
             ],
-            polynomials: vec![],
+            polynomials: Vec::new().into(),
             slots: 1,
             terminal_slots: 1,
             phase_starts: vec![],
@@ -417,7 +414,8 @@ mod tests {
                 numerator: vec![Integer::from(k), Integer::one()],
                 denominator: vec![Integer::from(k + 1), Integer::from(-1i64)],
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
         let trace = Trace {
             ops: Vec::new().into(),
             constants: vec![],

@@ -141,7 +141,7 @@ impl Program {
         let trace = Trace {
             ops: self.ops.into(),
             constants: self.constants,
-            polynomials: self.polynomials,
+            polynomials: self.polynomials.into(),
             slots: self.weights.len(),
             terminal_slots: self.terminals.len(),
             phase_starts: Vec::new(),

@@ -29,6 +29,7 @@
 //! All parallel work runs on the request's executor (`executor.rs`): inline
 //! for one thread, else a private pool.
 mod compose;
+mod dense_table;
 mod executor;
 #[cfg(test)]
 pub(crate) use executor::pools_built_on_this_thread;
@@ -52,6 +53,7 @@ use symbolica::domains::finite_field::{FiniteFieldCore, PrimeIteratorU64, Zp64};
 use symbolica::domains::{Field, Ring, RingOps};
 use symbolica::prelude::Integer;
 
+use self::dense_table::DenseTable;
 use self::executor::Executor;
 use self::field::{DenseRational, Fe, reduce};
 use self::polynomial::{Basis, BasisBuilder, PolynomialSource};
@@ -275,7 +277,8 @@ impl Trace {
             (op.word, op.coefficient.0).hash(&mut hasher);
         }
         self.constants.hash(&mut hasher);
-        for polynomial in &self.polynomials {
+        for index in 0..self.polynomials.len() {
+            let polynomial = self.polynomials.dense(index);
             (&polynomial.numerator, &polynomial.denominator).hash(&mut hasher);
         }
         (self.slots, self.terminal_slots).hash(&mut hasher);
@@ -408,7 +411,7 @@ pub(super) struct Trace {
     /// Rational constants `(numerator, denominator)`.
     constants: Vec<(Integer, Integer)>,
     /// Non-constant univariate rational functions.
-    polynomials: Vec<DenseRational>,
+    polynomials: DenseTable,
     /// Peak number of simultaneously live frontier slots.
     slots: usize,
     /// Terminal accumulators (including cancelled ones).
@@ -1515,13 +1518,10 @@ impl ModularRecorder {
         let constant_total = self.constant_count as usize;
         let polynomial_total = self.polynomial_count as usize;
         let mut constants = vec![(Integer::zero(), Integer::one()); constant_total];
-        let mut polynomials = vec![
-            DenseRational {
-                numerator: vec![],
-                denominator: vec![],
-            };
-            polynomial_total
-        ];
+        // memlow1 item (i): the dense forms go into one compact table, in
+        // reference order (polynomial references are numbered in interning
+        // order, which is the dictionary's order).
+        let mut polynomials = DenseTable::with_capacity(polynomial_total);
         // memlow1: the dictionary is converted entry by entry, each exact entry
         // leaving the dictionary (RAM or spill file) as its constant or dense
         // form is made, so that the exact and the dense dictionaries are never
@@ -1578,12 +1578,12 @@ impl ModularRecorder {
                         // coefficients. Both lifts return the same exact result.
                         switched = true;
                         for (kept_index, kept_coefficient) in kept.drain(..) {
-                            polynomials[kept_index] =
-                                DenseRational::from_coefficient(&kept_coefficient);
+                            in_order(&polynomials, kept_index)?;
+                            polynomials.push(&DenseRational::from_coefficient(&kept_coefficient));
                         }
                         kept = Vec::new();
-                        polynomials[reference.index()] =
-                            DenseRational::from_coefficient(&coefficient);
+                        in_order(&polynomials, reference.index())?;
+                        polynomials.push(&DenseRational::from_coefficient(&coefficient));
                     } else {
                         // p5l-library-3: the polynomial replay reads the
                         // factored basis only; no dense copy of the coefficient.
@@ -1591,9 +1591,23 @@ impl ModularRecorder {
                     }
                 }
                 _ => {
-                    polynomials[reference.index()] = DenseRational::from_coefficient(&coefficient);
+                    in_order(&polynomials, reference.index())?;
+                    polynomials.push(&DenseRational::from_coefficient(&coefficient));
                 }
             }
+        }
+        // A polynomial lift that never switched: no dense forms (it replays
+        // the factored basis), one empty entry per polynomial.
+        let empty = DenseRational {
+            numerator: vec![],
+            denominator: vec![],
+        };
+        for (kept_index, _) in &kept {
+            in_order(&polynomials, *kept_index)?;
+            polynomials.push(&empty);
+        }
+        if polynomials.len() != polynomial_total {
+            return Err(error("the dense table misses polynomial references"));
         }
         drop(kept);
         drop(entries);
@@ -2749,7 +2763,7 @@ fn json_escape(text: &str) -> String {
 /// basis: its factors and how many denominators were factored to find them
 /// (a lift that switched to sampled stops at the threshold).
 fn table_profile(
-    polynomials: &[DenseRational],
+    polynomials: &DenseTable,
     basis_factors: usize,
     factored_denominators: usize,
 ) -> String {
@@ -2765,7 +2779,8 @@ fn table_profile(
         512..=1023 => 4,
         _ => 5,
     };
-    for polynomial in polynomials {
+    for index in 0..polynomials.len() {
+        let polynomial = polynomials.dense(index);
         *numerator_degrees
             .entry(polynomial.numerator.len().saturating_sub(1))
             .or_default() += 1;
@@ -2792,16 +2807,29 @@ fn table_profile(
             .join(",")
     };
     format!(
-        "{{\"stage\":\"table\",\"polynomials\":{},\"numerator_degrees\":[{}],\
+        "{{\"stage\":\"table\",\"polynomials\":{},\"table_bytes\":{},\"numerator_degrees\":[{}],\
          \"denominator_degrees\":[{}],\"numerator_bits_classes\":[{}],\
          \"denominator_bits_classes\":[{}],\"bits_class_bounds\":[63,127,255,511,1023],\
          \"basis_factors\":{basis_factors},\"factored_denominators\":{factored_denominators}}}",
         polynomials.len(),
+        polynomials.bytes(),
         histogram(&numerator_degrees),
         histogram(&denominator_degrees),
         classes(&numerator_bits),
         classes(&denominator_bits),
     )
+}
+
+/// memlow1 item (i): polynomial references reach the dense table in order.
+fn in_order(table: &DenseTable, index: usize) -> Result<(), ReductionError> {
+    if index == table.len() {
+        Ok(())
+    } else {
+        Err(error(format!(
+            "the dense table expects polynomial {} next, not {index}",
+            table.len()
+        )))
+    }
 }
 
 pub(super) fn report_line(line: &str) {
@@ -2849,7 +2877,8 @@ impl Trace {
             out.extend_from_slice(format!("{numerator}/{denominator};").as_bytes());
         }
         out.extend_from_slice(b"|polynomials|");
-        for polynomial in &self.polynomials {
+        for index in 0..self.polynomials.len() {
+            let polynomial = self.polynomials.dense(index);
             out.extend_from_slice(
                 format!("{:?};", (&polynomial.numerator, &polynomial.denominator)).as_bytes(),
             );

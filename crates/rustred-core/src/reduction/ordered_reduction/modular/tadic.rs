@@ -174,11 +174,11 @@ impl Orders {
             .map(|(numerator, _)| !numerator.is_zero())
             .collect();
         let mut polynomials = Vec::with_capacity(trace.polynomials.len());
-        for (index, rational) in trace.polynomials.iter().enumerate() {
+        for index in 0..trace.polynomials.len() {
             if index % 1024 == 0 {
                 resources::checkpoint()?;
             }
-            polynomials.push(multiplicities(rational, &d0)?);
+            polynomials.push(multiplicities(&trace.polynomials.dense(index), &d0)?);
         }
         Ok(Self {
             constants,
@@ -538,7 +538,7 @@ impl<'t> Table<'t> {
                 return Ok(Lookup::Zero);
             };
             if self.polynomials[index].is_none() {
-                let rational = &self.trace.polynomials[index];
+                let rational = self.trace.polynomials.dense(index);
                 self.polynomials[index] = Some(
                     Expansion::new(
                         field,
@@ -1542,7 +1542,8 @@ mod tests {
                 dense(&[1], &[-4, 1]),
                 dense(&[-5, 1], &[-4, 1]),
                 dense(&[-2, 1], &[1]),
-            ],
+            ]
+            .into(),
             slots: 3,
             terminal_slots: 1,
             phase_starts: vec![],
@@ -1636,7 +1637,7 @@ mod tests {
         assert!(error.to_string().contains("erased"), "{error}");
         // Corrupt one coefficient: (d-5)/(d-4) -> (d-6)/(d-4).
         let mut trace = cancelling_trace();
-        trace.polynomials[1] = dense(&[-6, 1], &[-4, 1]);
+        trace.polynomials.replace(1, dense(&[-6, 1], &[-4, 1]));
         let images = images(
             &trace,
             &[(0, 1)],
