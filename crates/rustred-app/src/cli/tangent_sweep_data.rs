@@ -264,6 +264,12 @@ fn masters(options: &Options) -> Result<String, CliError> {
     };
     let id = presentation(&library, &basis.family.name)?;
     let keys = basis.keys().map_err(input)?;
+    // memlow1 (review): a one-terminal basis is the process's whole run, so
+    // the kernel memos go at the end of its forward pass (nothing later
+    // rebuilds them); RUSTRED_P_RELEASE_KERNEL_MEMOS=0 keeps them.
+    if keys.len() == 1 {
+        rustred::propagator::cache_budget::set_release_kernel_memos_default(true);
+    }
     let reductions = library
         .sweep_terminals_with(
             id,

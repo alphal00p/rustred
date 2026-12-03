@@ -466,22 +466,37 @@ pub(crate) fn register(memo: Weak<dyn Sweep>) {
     memos.push(memo);
 }
 
-/// memlow1: `RUSTRED_P_RELEASE_KERNEL_MEMOS=1|on|true` (opt-in, default off):
-/// at the end of a forward pass every kernel memo slot that nothing else
-/// pins (numerator tables, bubble ratios, carpet weights) is evicted, budget
-/// or not ([`release_kernel_memos`]): the replay reads none of them. Their
-/// values are pure functions of their keys, so a later request of the same
-/// process recomputes what it uses: a cost in time only for processes that
-/// run several requests one after the other; a one-terminal process loses
-/// nothing.
+/// memlow1: at the end of a forward pass (when every step task has joined)
+/// every kernel memo slot that nothing else pins (numerator tables, bubble
+/// ratios, carpet weights) is evicted, budget or not
+/// ([`release_kernel_memos`]): the replay reads none of them. Their values are
+/// pure functions of their keys, so a later request of the same process
+/// recomputes what it uses. `RUSTRED_P_RELEASE_KERNEL_MEMOS=1|on|true` forces
+/// it, `0|off|false` forbids it; unset, the process default decides
+/// ([`set_release_kernel_memos_default`], off unless the process's whole run
+/// is one terminal reduction).
 pub(crate) fn release_kernel_memos_requested() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(
-            std::env::var("RUSTRED_P_RELEASE_KERNEL_MEMOS").as_deref(),
-            Ok("1" | "on" | "true")
+    static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    FORCED
+        .get_or_init(
+            || match std::env::var("RUSTRED_P_RELEASE_KERNEL_MEMOS").as_deref() {
+                Ok("1" | "on" | "true") => Some(true),
+                Ok("0" | "off" | "false") => Some(false),
+                _ => None,
+            },
         )
-    })
+        .unwrap_or_else(|| RELEASE_KERNEL_MEMOS_DEFAULT.load(Relaxed))
+}
+
+static RELEASE_KERNEL_MEMOS_DEFAULT: AtomicBool = AtomicBool::new(false);
+
+/// memlow1 (review): the default of [`release_kernel_memos_requested`] for
+/// this process. Turn it on ONLY when the process's whole run is ONE terminal
+/// reduction (a one-terminal basis): a process that reduces several
+/// terminals, one after the other or side by side, or that serves later
+/// requests (vakint plans, grouped rows), would rebuild what was released.
+pub fn set_release_kernel_memos_default(on: bool) {
+    RELEASE_KERNEL_MEMOS_DEFAULT.store(on, Relaxed);
 }
 
 /// memlow1: evict every evictable slot of every live kernel memo; returns the
