@@ -1552,6 +1552,7 @@ impl ModularRecorder {
         // denominators add: factoring stops there (the same switch, without
         // the rest of the basis or its CAS calls; `basis_factors` then reports
         // the factors found up to the stop).
+        let mut factored_denominators = 0usize;
         let sampled_above = match self.lifter {
             Lifter::Polynomial(_) => polynomial_sampled_above(),
             Lifter::Sampled(_) | Lifter::Tadic(_) => None,
@@ -1563,6 +1564,7 @@ impl ModularRecorder {
                 // Factoring a denominator is a CAS call: one checkpoint each.
                 symbolica::utils::resources::checkpoint()?;
                 builder.push(coefficient)?;
+                factored_denominators += 1;
                 if sampled_above.is_some_and(|above| builder.factor_count() > above) {
                     break;
                 }
@@ -1663,6 +1665,13 @@ impl ModularRecorder {
                 statistics.constants,
                 statistics.polynomials,
                 statistics.record_seconds,
+            ));
+            // memlow1 (coordinator 2026-12-03): what the coefficient table of
+            // every replay batch evaluates.
+            report_line(&table_profile(
+                &trace.polynomials,
+                statistics.basis_factors,
+                factored_denominators,
             ));
         }
         let keys: Vec<IntegralKey> = terms.keys().cloned().collect();
@@ -2723,6 +2732,68 @@ fn json_escape(text: &str) -> String {
         }
     }
     out
+}
+
+/// memlow1 (coordinator 2026-12-03): one stats line on the dense polynomial
+/// coefficients a replay batch evaluates: the histograms of numerator and
+/// denominator degrees, the significant bits of their integer coefficients
+/// (classes up to 63, 127, 255, 511, 1023 bits and above), and the factor
+/// basis: its factors and how many denominators were factored to find them
+/// (a lift that switched to sampled stops at the threshold).
+fn table_profile(
+    polynomials: &[DenseRational],
+    basis_factors: usize,
+    factored_denominators: usize,
+) -> String {
+    let mut numerator_degrees: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut denominator_degrees: BTreeMap<usize, u64> = BTreeMap::new();
+    let mut numerator_bits = [0u64; 6];
+    let mut denominator_bits = [0u64; 6];
+    let class = |bits: u64| match bits {
+        0..=63 => 0,
+        64..=127 => 1,
+        128..=255 => 2,
+        256..=511 => 3,
+        512..=1023 => 4,
+        _ => 5,
+    };
+    for polynomial in polynomials {
+        *numerator_degrees
+            .entry(polynomial.numerator.len().saturating_sub(1))
+            .or_default() += 1;
+        *denominator_degrees
+            .entry(polynomial.denominator.len().saturating_sub(1))
+            .or_default() += 1;
+        for coefficient in &polynomial.numerator {
+            numerator_bits[class(coefficient.significant_bits())] += 1;
+        }
+        for coefficient in &polynomial.denominator {
+            denominator_bits[class(coefficient.significant_bits())] += 1;
+        }
+    }
+    let histogram = |map: &BTreeMap<usize, u64>| {
+        map.iter()
+            .map(|(degree, count)| format!("[{degree},{count}]"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let classes = |bits: &[u64; 6]| {
+        bits.iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    format!(
+        "{{\"stage\":\"table\",\"polynomials\":{},\"numerator_degrees\":[{}],\
+         \"denominator_degrees\":[{}],\"numerator_bits_classes\":[{}],\
+         \"denominator_bits_classes\":[{}],\"bits_class_bounds\":[63,127,255,511,1023],\
+         \"basis_factors\":{basis_factors},\"factored_denominators\":{factored_denominators}}}",
+        polynomials.len(),
+        histogram(&numerator_degrees),
+        histogram(&denominator_degrees),
+        classes(&numerator_bits),
+        classes(&denominator_bits),
+    )
 }
 
 pub(super) fn report_line(line: &str) {

@@ -51,7 +51,7 @@ fn evaluate_table(
     field: &Zp64,
     points: &[Fe],
     good: &mut [bool],
-) -> Result<Table, ReplayError> {
+) -> Result<(Table, TableSeconds), ReplayError> {
     let width = points.len();
     let mut numerators = Vec::with_capacity(trace.constants.len());
     let mut denominators = Vec::with_capacity(trace.constants.len());
@@ -80,27 +80,44 @@ fn evaluate_table(
     // the same values, the same bad points.
     let chunk_rows = (INVERT_CHUNK_ELEMENTS / width.max(1)).max(1);
     let mut inverses: Vec<Fe> = Vec::with_capacity(chunk_rows.min(total) * width);
-    let mut reduced = Vec::new();
+    // The coefficients of a chunk reduced modulo the prime, numerator then
+    // denominator of each row (`ends[r]`: where row r's numerator and
+    // denominator end), so that the three stages of a chunk (reduce, Horner,
+    // invert) are timed apart (`TableSeconds`, a few clock reads per chunk).
+    let mut reduced: Vec<Fe> = Vec::new();
+    let mut ends: Vec<(usize, usize)> = Vec::with_capacity(chunk_rows.min(total));
     let interval = checkpoint_interval(width);
+    let mut seconds = TableSeconds::default();
     let mut start = 0;
     while start < total {
         let end = (start + chunk_rows).min(total);
-        inverses.clear();
-        for (index, rational) in trace.polynomials[start..end].iter().enumerate() {
-            let index = start + index;
-            if index % interval == 0 {
+        let rows = &trace.polynomials[start..end];
+        let began = std::time::Instant::now();
+        reduced.clear();
+        ends.clear();
+        for (offset, rational) in rows.iter().enumerate() {
+            if (start + offset) % interval == 0 {
                 resources::checkpoint().map_err(ReplayError::Stopped)?;
             }
-            let row = index * width;
-            reduced.clear();
             reduced.extend(rational.numerator.iter().map(|c| reduce(field, c)));
-            for (j, x) in points.iter().enumerate() {
-                values[row + j] = horner(field, &reduced, *x);
-            }
-            reduced.clear();
+            let numerator_end = reduced.len();
             reduced.extend(rational.denominator.iter().map(|c| reduce(field, c)));
-            inverses.extend(points.iter().map(|x| horner(field, &reduced, *x)));
+            ends.push((numerator_end, reduced.len()));
         }
+        let reduced_at = std::time::Instant::now();
+        inverses.clear();
+        let mut from = 0;
+        for (offset, &(numerator_end, denominator_end)) in ends.iter().enumerate() {
+            let row = (start + offset) * width;
+            let numerator = &reduced[from..numerator_end];
+            let denominator = &reduced[numerator_end..denominator_end];
+            for (j, x) in points.iter().enumerate() {
+                values[row + j] = horner(field, numerator, *x);
+            }
+            inverses.extend(points.iter().map(|x| horner(field, denominator, *x)));
+            from = denominator_end;
+        }
+        let evaluated_at = std::time::Instant::now();
         // A chunk starts on a row: its position modulo the width is the point.
         batch_invert(field, &mut inverses, |position| {
             good[position % width] = false
@@ -108,12 +125,33 @@ fn evaluate_table(
         for (value, inverse) in values[start * width..end * width].iter_mut().zip(&inverses) {
             *value = field.mul(&*value, inverse);
         }
+        let inverted_at = std::time::Instant::now();
+        seconds.reduce += (reduced_at - began).as_secs_f64();
+        seconds.horner += (evaluated_at - reduced_at).as_secs_f64();
+        seconds.invert += (inverted_at - evaluated_at).as_secs_f64();
+        seconds.coefficients += reduced.len();
         start = end;
     }
-    Ok(Table {
-        constants,
-        polynomials: values,
-    })
+    Ok((
+        Table {
+            constants,
+            polynomials: values,
+        },
+        seconds,
+    ))
+}
+
+/// memlow1 (coordinator 2026-12-03): where the time of one batch's
+/// coefficient table goes: reducing the dense coefficients of every
+/// polynomial modulo the prime, the Horner evaluations at the batch's points,
+/// and the chunked inversion of the denominators (with the products); and the
+/// number of dense coefficients reduced.
+#[derive(Default)]
+struct TableSeconds {
+    reduce: f64,
+    horner: f64,
+    invert: f64,
+    coefficients: usize,
 }
 
 /// sampled-replay: a progress line of a replay every
@@ -191,7 +229,9 @@ pub(super) fn replay(
 ) -> Result<ReplayBatch, ReplayError> {
     let width = points.len();
     let mut good = vec![true; width];
-    let table = evaluate_table(trace, field, points, &mut good)?;
+    let started = std::time::Instant::now();
+    let (table, table_seconds) = evaluate_table(trace, field, points, &mut good)?;
+    let table_wall = started.elapsed().as_secs_f64();
     let zero = field.zero();
     let one = field.one();
     let mut weights = vec![zero; trace.slots * width];
@@ -305,6 +345,23 @@ pub(super) fn replay(
             100.0 * cache_hits as f64 / (cache_hits + cache_misses).max(1) as f64
         );
     }
+    // memlow1 (coordinator 2026-12-03): the coefficient table's share of the
+    // batch (`RUSTRED_ORDERED_MODULAR_STATS` only).
+    if super::statistics_requested() {
+        super::report_line(&format!(
+            "{{\"stage\":\"batch\",\"points\":{width},\"polynomials\":{},\"constants\":{},\"dense_coefficients\":{},\
+             \"ops\":{},\"table_seconds\":{table_wall:.3},\"reduce_seconds\":{:.3},\"horner_seconds\":{:.3},\
+             \"invert_seconds\":{:.3},\"pass_seconds\":{:.3}}}",
+            trace.polynomials.len(),
+            trace.constants.len(),
+            table_seconds.coefficients,
+            trace.ops.len(),
+            table_seconds.reduce,
+            table_seconds.horner,
+            table_seconds.invert,
+            started.elapsed().as_secs_f64() - table_wall,
+        ));
+    }
     Ok(ReplayBatch {
         values: terminals,
         good,
@@ -374,7 +431,7 @@ mod tests {
         xs.push(rows as u64);
         let points: Vec<Fe> = xs.iter().map(|&x| field.to_element(x)).collect();
         let mut good = vec![true; width];
-        let Ok(table) = evaluate_table(&trace, &field, &points, &mut good) else {
+        let Ok((table, _)) = evaluate_table(&trace, &field, &points, &mut good) else {
             panic!("evaluation failed");
         };
         assert_eq!(good.iter().filter(|good| !**good).count(), 1);
