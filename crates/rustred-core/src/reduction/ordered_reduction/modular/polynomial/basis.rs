@@ -109,6 +109,11 @@ impl BasisBuilder {
         self.basis
     }
 
+    /// Distinct factors found so far (never decreases).
+    pub fn factor_count(&self) -> usize {
+        self.basis.factor_count()
+    }
+
     fn factor(
         &mut self,
         denominator: &CoefficientPolynomial,

@@ -536,7 +536,9 @@ pub(crate) struct ModularStatistics {
     pub verification_failures: usize,
     pub cancel_checks: usize,
     /// `ModularPolynomial`: factor basis of the step-coefficient denominators
-    /// (all, linear) and the time to factor them.
+    /// (all, linear) and the time to factor them. A lift that switched to
+    /// sampled stops factoring once the count passes the threshold: then the
+    /// factors found up to that point.
     pub basis_factors: usize,
     pub basis_linear_factors: usize,
     pub factor_seconds: f64,
@@ -1521,6 +1523,15 @@ impl ModularRecorder {
             }
         }
         let factoring = Instant::now();
+        // memlow1: the factor count only grows, so once it passes the sampled
+        // threshold the lift replays sampled whatever the remaining
+        // denominators add: factoring stops there (the same switch, without
+        // the rest of the basis or its CAS calls; `basis_factors` then reports
+        // the factors found up to the stop).
+        let sampled_above = match self.lifter {
+            Lifter::Polynomial(_) => polynomial_sampled_above(),
+            Lifter::Sampled(_) | Lifter::Tadic(_) => None,
+        };
         let basis = {
             crate::prof!(FinFactor);
             let mut builder = BasisBuilder::default();
@@ -1528,6 +1539,9 @@ impl ModularRecorder {
                 // Factoring a denominator is a CAS call: one checkpoint each.
                 symbolica::utils::resources::checkpoint()?;
                 builder.push(coefficient)?;
+                if sampled_above.is_some_and(|above| builder.factor_count() > above) {
+                    break;
+                }
             }
             builder.finish()
         };
