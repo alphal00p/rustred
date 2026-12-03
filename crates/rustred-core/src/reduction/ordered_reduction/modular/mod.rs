@@ -1609,6 +1609,7 @@ impl ModularRecorder {
         if polynomials.len() != polynomial_total {
             return Err(error("the dense table misses polynomial references"));
         }
+        polynomials.shrink_to_fit();
         drop(kept);
         drop(entries);
         drop(entry_refs);

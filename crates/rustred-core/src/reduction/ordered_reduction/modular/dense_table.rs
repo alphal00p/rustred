@@ -124,6 +124,13 @@ impl DenseTable {
         }
     }
 
+    /// Give back the capacity the appends left over (review fix 3).
+    pub(super) fn shrink_to_fit(&mut self) {
+        self.starts.shrink_to_fit();
+        self.words.shrink_to_fit();
+        self.large.shrink_to_fit();
+    }
+
     /// Bytes held (statistics).
     pub(super) fn bytes(&self) -> usize {
         self.starts.capacity() * std::mem::size_of::<(u64, u64)>()

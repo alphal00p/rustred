@@ -26,6 +26,11 @@ const CHECKPOINT_ELEMENTS: usize = 1 << 16;
 /// batch inversion; one field inversion per chunk).
 const INVERT_CHUNK_ELEMENTS: usize = 1 << 16;
 
+/// memlow1 (review fix 3): most reduced coefficients of one chunk (8 MB); a
+/// chunk ends early when its rows reach it (at width 1 a chunk has 65,536
+/// rows of up to ~80 coefficients each).
+const REDUCED_CHUNK_ELEMENTS: usize = 1 << 20;
+
 /// Trace operations of a batch of `width` points between two checkpoints.
 pub(super) fn checkpoint_interval(width: usize) -> usize {
     (CHECKPOINT_ELEMENTS / width.max(1)).max(1)
@@ -90,16 +95,18 @@ fn evaluate_table(
     let mut seconds = TableSeconds::default();
     let mut start = 0;
     while start < total {
-        let end = (start + chunk_rows).min(total);
+        let last = (start + chunk_rows).min(total);
         let began = std::time::Instant::now();
         reduced.clear();
         ends.clear();
-        for index in start..end {
-            if index % interval == 0 {
+        let mut end = start;
+        while end < last && reduced.len() < REDUCED_CHUNK_ELEMENTS {
+            if end % interval == 0 {
                 resources::checkpoint().map_err(ReplayError::Stopped)?;
             }
-            let numerator_end = trace.polynomials.reduce_append(index, field, &mut reduced);
+            let numerator_end = trace.polynomials.reduce_append(end, field, &mut reduced);
             ends.push((numerator_end, reduced.len()));
+            end += 1;
         }
         let reduced_at = std::time::Instant::now();
         inverses.clear();
