@@ -383,21 +383,29 @@ impl Schedule {
         }
     }
 
-    /// Width of the batches that cut `points` into `batches`: with vector
-    /// kernels rounded up to whole packets (a batch of 9-15 points pays a
-    /// scalar tail; measured on an EPYC 9654: 2.3-3.0 ns per op and point at
-    /// 8-32 points against 10.9-13.4 scalar), within `batch_points` and the
-    /// bound (fewer batches may then run at once).
-    fn width(&self, points: usize, batches: usize) -> usize {
+    /// Width of the batches that cut `points` (of each of the `primes` primes
+    /// of a round) into `batches`: with vector kernels a whole number of
+    /// packets (a batch of 9-15 points pays a scalar tail; measured on an
+    /// EPYC 9654: 2.1-3.0 ns per op and point at 8-64 points against
+    /// 10.9-13.4 scalar): the packet multiple below or above the even cut,
+    /// whichever takes fewer waves of the running batches times points per
+    /// batch (the wider on a tie), and never wider than the lanes' share of
+    /// the bound (`widest`). (Rounding up past `widest` made a 27-point
+    /// bound run one 16-point batch at a time instead of three of 8.)
+    fn width(&self, points: usize, batches: usize, primes: usize) -> usize {
         let width = points.div_ceil(batches.max(1)).max(1);
         if self.packet <= 1 || width <= self.packet || width % self.packet == 0 {
             return width;
         }
-        let rounded = width.next_multiple_of(self.packet);
-        let cap = self
-            .bound
-            .map_or(self.largest, |bound| bound.min(self.largest));
-        if rounded <= cap { rounded } else { width }
+        let down = width / self.packet * self.packet;
+        let up = down + self.packet;
+        let waves_points =
+            |w: usize| (points.div_ceil(w) * primes.max(1)).div_ceil(self.running(w)) * w;
+        if up <= self.widest && waves_points(up) <= waves_points(down) {
+            up
+        } else {
+            down
+        }
     }
 
     /// Batches that can run together: the threads, or fewer under the bound.
@@ -857,7 +865,11 @@ impl<'a> SampledSource<'a> {
             self.points_budget(&samples[owner], count)?;
             let mut points = samples[owner].fresh_points(count);
             let schedule = self.schedule(executor.threads());
-            let width = schedule.width(count, schedule.batches(count, requests.len()));
+            let width = schedule.width(
+                count,
+                schedule.batches(count, requests.len()),
+                requests.len(),
+            );
             while !points.is_empty() {
                 let rest = points.split_off(width.min(points.len()));
                 jobs.push(Job {
@@ -1529,7 +1541,7 @@ mod tests {
                     for points in [1, 2, 16, 20, 25, 31, 43, 64, 123, 155, 160, 906] {
                         for primes in [1, 2, 3, 4] {
                             let batches = schedule.batches(points, primes);
-                            let width = schedule.width(points, batches);
+                            let width = schedule.width(points, batches, primes);
                             assert!(batches >= 1 && width <= bound.max(1));
                             assert!(schedule.running(width) * width <= bound.max(1));
                             assert!(schedule.running(width) <= threads);
@@ -1546,16 +1558,52 @@ mod tests {
         // allow: 155 points over 16 batches are 10 batches of 16, not 16 of 10.
         let packet = Schedule::with_floor(&options, 16, None, 8, 8);
         assert_eq!(packet.batches(155, 1), 16);
-        assert_eq!(packet.width(155, 16), 16);
-        assert_eq!(packet.width(123, 16), 8);
+        assert_eq!(packet.width(155, 16, 1), 16);
+        assert_eq!(packet.width(123, 16, 1), 8);
+        // A bound of 12 points (one lane): 8-point batches, not 10.
         assert_eq!(
-            Schedule::with_floor(&options, 16, Some(12), 8, 8).width(155, 16),
-            10
+            Schedule::with_floor(&options, 16, Some(12), 8, 8).width(155, 16, 1),
+            8
         );
         assert_eq!(
-            Schedule::with_floor(&options, 16, None, 4, 1).width(155, 16),
+            Schedule::with_floor(&options, 16, None, 4, 1).width(155, 16, 1),
             10
         );
+        // p55 (43 points per prime) within 27 points at 16 threads (measured
+        // on an EPYC 9654 with 447297478: one 16-point batch at a time):
+        // three lanes of 8 points.
+        let bound = Schedule::with_floor(&options, 16, Some(27), 8, 8);
+        let batches = bound.batches(43, 1);
+        let width = bound.width(43, batches, 1);
+        assert_eq!((bound.lanes(), width, bound.running(width)), (3, 8, 3));
+        // Without a bound, two primes of 43 points at 32 threads: 8-point
+        // batches (one wave of 12) rather than 16 (one wave of 6).
+        let wide = Schedule::with_floor(&options, 32, None, 8, 8);
+        assert_eq!(wide.width(43, wide.batches(43, 2), 2), 8);
+        // ... but 139 points at 8 threads: 6 batches of 24 (one wave) rather
+        // than 9 of 16 (two waves).
+        let eight = Schedule::with_floor(&options, 8, None, 8, 8);
+        assert_eq!(eight.width(139, eight.batches(139, 1), 1), 24);
+        // Every width is a whole number of packets where it exceeds one, and
+        // the running batches keep within the bound.
+        for threads in [1, 8, 16, 32, 48] {
+            for bound in [None, Some(9), Some(27), Some(64), Some(100), Some(128)] {
+                let schedule = Schedule::with_floor(&options, threads, bound, 8, 8);
+                for points in [9, 16, 25, 31, 43, 64, 123, 139, 155] {
+                    for primes in [1, 2, 3] {
+                        let batches = schedule.batches(points, primes);
+                        let width = schedule.width(points, batches, primes);
+                        assert!(
+                            width <= 8 || width % 8 == 0,
+                            "{threads} {bound:?} {points} {primes}"
+                        );
+                        if let Some(bound) = bound {
+                            assert!(schedule.running(width) * width <= bound);
+                        }
+                    }
+                }
+            }
+        }
         assert_eq!(
             min_width_floor(),
             MIN_BATCH_POINTS.max(super::super::simd::packet_points())
