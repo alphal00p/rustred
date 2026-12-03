@@ -1354,12 +1354,15 @@ impl ModularRecorder {
             entry_of.insert(reference.0, index as u32);
         }
         let all = self.take_op_store()?;
-        let guards = match self.guard_log.take() {
-            Some(log) => Some(self.channel_guards(&all, &patches, &log)?),
-            None => None,
+        let (guards, expands) = match self.guard_log.take() {
+            Some(log) => {
+                let (guards, expands) = self.channel_guards(&all, &patches, &log)?;
+                (Some(guards), Some(expands))
+            }
+            None => (None, None),
         };
         let mut out = Vec::with_capacity(patches.len());
-        for patch in patches {
+        for (channel, patch) in patches.into_iter().enumerate() {
             if patch.len() != inputs.len() {
                 return Err(error("a channel patch of another length"));
             }
@@ -1369,6 +1372,7 @@ impl ModularRecorder {
                 &live,
                 self.next_slot as usize,
                 self.terminal_slots as usize,
+                expands.as_ref().map(|bits| bits[channel].as_slice()),
             )?;
             let ops = sliced.ops;
             let mut patched: std::collections::HashMap<u32, Coefficient> =
@@ -1414,13 +1418,15 @@ impl ModularRecorder {
     /// inputs, so the channel's steps are its own steps, in its own order,
     /// and its guards, deduplicated in pop order, are the nonzero conditions
     /// of its own reduction. A `Cancel` of the mix that does not hold for a
-    /// channel is refused here (the replay would refuse it too).
+    /// channel is refused here (the replay would refuse it too). Also returns,
+    /// per channel, the bits of the pops it expands (`slice_channel` drops the
+    /// steps it does not: their weight for it is zero).
     fn channel_guards(
         &self,
         ops: &[Op],
         patches: &[Vec<Coefficient>],
         log: &[(u32, u32)],
-    ) -> Result<Vec<Vec<u32>>, ReductionError> {
+    ) -> Result<(Vec<Vec<u32>>, Vec<Vec<u64>>), ReductionError> {
         let channels = patches.len();
         let lanes = channels * PROBES;
         let field = &self.probe_field;
@@ -1518,7 +1524,9 @@ impl ModularRecorder {
             }
             out.push(list);
         }
-        Ok(out)
+        // Per channel, which pops it expands (for the numeric slice).
+        let expands = live.chunks(words).map(<[u64]>::to_vec).collect();
+        Ok((out, expands))
     }
 
     /// rr-par2: the table step sources intern into (prestage only).
@@ -3280,7 +3288,14 @@ fn slice_channel(
     live: &[bool],
     slots: usize,
     terminal_slots: usize,
+    // opcount1 grouped rows: bit p = the channel's weight at the p-th `Pop`
+    // is nonzero at the probe points (`ModularRecorder::channel_guards`); a
+    // popped key the channel does not expand is then sliced like one that is
+    // structurally zero for it (its step adds nothing for the channel).
+    // `None`: structural slicing only.
+    expands: Option<&[u64]>,
 ) -> Result<SlicedChannel, ReductionError> {
+    let mut pops = 0usize;
     // Liveness per union slot, and the channel's own dense slot numbering.
     let mut slot_live = vec![false; slots];
     let mut slot_map: Vec<u32> = vec![u32::MAX; slots];
@@ -3337,7 +3352,9 @@ fn slice_channel(
                     slot_live[previous] = false;
                 }
                 popped = Some(slot);
-                active = slot_live[slot];
+                active = slot_live[slot]
+                    && expands.is_none_or(|bits| bits[pops / 64] >> (pops % 64) & 1 == 1);
+                pops += 1;
                 if active {
                     out.push(Op::bare(OpTag::Pop, slot_map[slot]));
                 }
@@ -3446,7 +3463,7 @@ mod channel_slice_tests {
             Op::bare(OpTag::Pop, 2),
             Op::new(OpTag::TermAdd, 1, c),
         ];
-        let sliced = slice_channel(&ops, &[false, true], 3, 2).unwrap();
+        let sliced = slice_channel(&ops, &[false, true], 3, 2, None).unwrap();
         let tags: Vec<OpTag> = sliced.ops.iter().map(|op| op.tag()).collect();
         assert_eq!(
             tags,
