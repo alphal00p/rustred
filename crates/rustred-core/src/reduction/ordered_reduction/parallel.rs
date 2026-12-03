@@ -1712,6 +1712,10 @@ where
         self.prep.hollow = hollow;
     }
 
+    fn detach_intern(&mut self) {
+        self.prep.intern = None;
+    }
+
     fn threads(&self) -> usize {
         self.workers.pool.current_num_threads()
     }

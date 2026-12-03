@@ -1481,6 +1481,12 @@ impl ModularRecorder {
         tadic_targets: Option<&[i32]>,
     ) -> Result<(Finished, ModularStatistics), ReductionError> {
         crate::prof!(FinPrepare);
+        // memlow1: the workers' shared table of distinct step coefficients (a
+        // second exact copy of every coefficient interned here, rr-par2) and
+        // the reference of each of its ids serve the forward pass only; the
+        // caller drops its own handle on the table before the replay too.
+        self.shared = None;
+        self.shared_refs = Vec::new();
         // Resumable sampled replay: the request's resume directory (taken
         // before the trace store is), when its final state is there.
         let point_store_dir = self

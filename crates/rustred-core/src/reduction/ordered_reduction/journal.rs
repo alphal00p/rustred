@@ -442,6 +442,9 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
         output
     });
     drop(stepper);
+    // memlow1: the shared coefficient table serves the forward pass only;
+    // the recorder drops its own handle when it finishes (before the replay).
+    drop(table);
     kernel.set_light(false);
     let output = output?;
     kernel.forward_finished();

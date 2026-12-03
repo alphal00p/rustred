@@ -1517,6 +1517,7 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
             source,
             tail,
         );
+        source.detach_intern();
         // fwd-opt: light steps end with the request, whatever its outcome.
         kernel.set_light(false);
         output.and_then(|output| {
@@ -1802,6 +1803,10 @@ trait StepSource<K: OrderedKernel> {
     /// the scheduler reads step coefficients only through the ids (no tail
     /// journal), so the workers may free them after interning.
     fn attach_intern(&mut self, _table: std::sync::Arc<modular::SharedIntern>, _hollow: bool) {}
+
+    /// memlow1: the forward pass is over; a source holding the recorder's
+    /// shared coefficient table drops its handle (the replay never reads it).
+    fn detach_intern(&mut self) {}
 
     /// fwd-opt: the steps are computed on the scheduler thread by the kernel
     /// (light children can be taken right after each step).
