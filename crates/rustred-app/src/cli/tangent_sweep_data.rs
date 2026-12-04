@@ -251,6 +251,9 @@ fn presentation(library: &PLibrary, family: &str) -> Result<PresentationId, CliE
 /// with `--rows`, rows already in that directory are not reduced again (a package
 /// without a content digest needs `--trust-identity` for that).
 fn masters(options: &Options) -> Result<String, CliError> {
+    // A bad RUSTRED_REPLAY_MEMORY_GB / RUSTRED_REPLAY_POINTS is refused before
+    // any work (each request would refuse it at its start too).
+    rustred::reduction::ModularCommon::check_replay_environment().map_err(input)?;
     let library = library(&options.path("--library")?)?;
     let basis: SweepBasisFile = read(&options.path("--basis")?)?;
     basis.check().map_err(input)?;

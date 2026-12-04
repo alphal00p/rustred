@@ -304,40 +304,52 @@ impl OrderedWeightArithmetic {
 }
 
 /// The process defaults of the replay bounds, read once from the environment:
-/// `RUSTRED_REPLAY_POINTS=<P>` (a positive integer) and
-/// `RUSTRED_REPLAY_MEMORY_GB=<G>` (positive GiB, converted to MiB, at least 1);
-/// unset, empty or not positive: no default (a value that does not parse is
-/// said once on stderr and ignored). They reach every caller that leaves
+/// `RUSTRED_REPLAY_POINTS=<P>` (a non-negative integer) and
+/// `RUSTRED_REPLAY_MEMORY_GB=<G>` (non-negative GiB, may be fractional,
+/// converted to MiB, at least 1); unset, empty or 0: no default. A value that
+/// does not parse (e.g. "48G") is REFUSED: every modular request fails at its
+/// start ([`ModularCommon::validate`]) with a message naming the variable,
+/// instead of running without a bound. They reach every caller that leaves
 /// [`ModularCommon::replay_points`] / [`ModularCommon::replay_memory_mb`] at 0:
 /// library entry points, vakint, `p5l_library`, the examples.
-fn environment_replay_bounds() -> (usize, u64) {
-    static BOUNDS: std::sync::OnceLock<(usize, u64)> = std::sync::OnceLock::new();
-    *BOUNDS.get_or_init(|| {
-        let read = |name: &str| {
-            std::env::var(name)
-                .ok()
-                .map(|text| text.trim().to_string())
-                .filter(|text| !text.is_empty())
-        };
-        let points = read("RUSTRED_REPLAY_POINTS").map_or(0, |text| {
-            text.parse::<usize>().unwrap_or_else(|_| {
-                eprintln!("rustred replay: RUSTRED_REPLAY_POINTS={text:?} is not a number of points: ignored");
-                0
-            })
-        });
-        let memory_mb = read("RUSTRED_REPLAY_MEMORY_GB").map_or(0, |text| {
-            match text.parse::<f64>() {
-                Ok(gb) if gb.is_finite() && gb > 0.0 => ((gb * 1024.0) as u64).max(1),
-                _ => {
-                    eprintln!(
-                        "rustred replay: RUSTRED_REPLAY_MEMORY_GB={text:?} is not a positive number of GiB: ignored"
-                    );
-                    0
-                }
+fn environment_replay_bounds() -> Result<(usize, u64), String> {
+    static BOUNDS: std::sync::OnceLock<Result<(usize, u64), String>> = std::sync::OnceLock::new();
+    BOUNDS
+        .get_or_init(|| {
+            parse_replay_environment(
+                std::env::var("RUSTRED_REPLAY_POINTS").ok().as_deref(),
+                std::env::var("RUSTRED_REPLAY_MEMORY_GB").ok().as_deref(),
+            )
+        })
+        .clone()
+}
+
+/// [`environment_replay_bounds`] of given values (`None`: unset).
+fn parse_replay_environment(
+    points: Option<&str>,
+    memory_gb: Option<&str>,
+) -> Result<(usize, u64), String> {
+    let points = match points.map(str::trim).filter(|text| !text.is_empty()) {
+        None => 0,
+        Some(text) => text.parse::<usize>().map_err(|_| {
+            format!(
+                "RUSTRED_REPLAY_POINTS={text:?} is not a number of points (a non-negative integer, 0 = no bound)"
+            )
+        })?,
+    };
+    let memory_mb = match memory_gb.map(str::trim).filter(|text| !text.is_empty()) {
+        None => 0,
+        Some(text) => match text.parse::<f64>() {
+            Ok(gb) if gb == 0.0 => 0,
+            Ok(gb) if gb.is_finite() && gb > 0.0 => ((gb * 1024.0) as u64).max(1),
+            _ => {
+                return Err(format!(
+                    "RUSTRED_REPLAY_MEMORY_GB={text:?} is not a number of GiB (e.g. 48 or 0.5; 0 = no bound)"
+                ));
             }
-        });
-        (points, memory_mb)
-    })
+        },
+    };
+    Ok((points, memory_mb))
 }
 
 impl ModularCommon {
@@ -347,9 +359,11 @@ impl ModularCommon {
     /// (`RUSTRED_REPLAY_POINTS`, `RUSTRED_REPLAY_MEMORY_GB`); 0 = no bound.
     /// The default holds for each request on its own (requests that run side
     /// by side have one bound each).
-    pub fn replay_bounds(&self) -> (usize, u64) {
-        let (points, memory_mb) = environment_replay_bounds();
-        (
+    /// An invalid process default is an error (see
+    /// [`Self::check_replay_environment`]).
+    pub fn replay_bounds(&self) -> Result<(usize, u64), String> {
+        let (points, memory_mb) = environment_replay_bounds()?;
+        Ok((
             if self.replay_points > 0 {
                 self.replay_points
             } else {
@@ -360,23 +374,30 @@ impl ModularCommon {
             } else {
                 memory_mb
             },
-        )
+        ))
+    }
+
+    /// Whether `RUSTRED_REPLAY_POINTS` / `RUSTRED_REPLAY_MEMORY_GB` are unset
+    /// or valid; a program can call it at its start to refuse a bad value
+    /// before any work (every modular request refuses it anyway).
+    pub fn check_replay_environment() -> Result<(), String> {
+        environment_replay_bounds().map(|_| ())
     }
 
     /// The bound on the sampled replay's points in flight
     /// ([`Self::replay_bounds`]) for a trace whose one point costs
     /// `point_bytes`: `None` without a bound, else at least 1.
-    pub(crate) fn replay_points_bound(&self, point_bytes: usize) -> Option<usize> {
-        let (points, memory_mb) = self.replay_bounds();
+    pub(crate) fn replay_points_bound(&self, point_bytes: usize) -> Result<Option<usize>, String> {
+        let (points, memory_mb) = self.replay_bounds()?;
         let by_points = (points > 0).then_some(points);
         let by_memory = (memory_mb > 0).then(|| {
             let bytes = u128::from(memory_mb) << 20;
             usize::try_from(bytes / point_bytes.max(1) as u128).unwrap_or(usize::MAX)
         });
-        match (by_points, by_memory) {
+        Ok(match (by_points, by_memory) {
             (None, None) => None,
             (a, b) => Some(a.unwrap_or(usize::MAX).min(b.unwrap_or(usize::MAX)).max(1)),
-        }
+        })
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
@@ -390,6 +411,9 @@ impl ModularCommon {
         if self.max_primes < self.verification_primes + 2 {
             return Err("modular max_primes must be at least verification_primes + 2".into());
         }
+        // The process default of the replay bound: a bad value is refused here,
+        // at the start of every modular request, not run without a bound.
+        environment_replay_bounds()?;
         Ok(())
     }
 }
@@ -997,8 +1021,33 @@ mod tests {
             replay_memory_mb: 9,
             ..ModularCommon::default()
         };
-        assert_eq!(common.replay_bounds(), (7, 9));
-        assert_eq!(common.replay_points_bound(1 << 20), Some(7));
+        assert_eq!(common.replay_bounds(), Ok((7, 9)));
+        assert_eq!(common.replay_points_bound(1 << 20), Ok(Some(7)));
+    }
+
+    /// The process default of the replay bound: unset, empty and 0 mean no
+    /// bound, numbers are taken (GiB may be fractional), anything else is
+    /// refused with a message naming the variable (SF-3 of the candidate-1
+    /// review: "48G" ran without a bound).
+    #[test]
+    fn a_bad_replay_environment_value_is_refused() {
+        assert_eq!(parse_replay_environment(None, None), Ok((0, 0)));
+        assert_eq!(parse_replay_environment(Some(""), Some(" ")), Ok((0, 0)));
+        assert_eq!(parse_replay_environment(Some("0"), Some("0")), Ok((0, 0)));
+        assert_eq!(parse_replay_environment(Some("12"), Some("48")), Ok((12, 48 * 1024)));
+        assert_eq!(parse_replay_environment(None, Some("0.5")), Ok((0, 512)));
+        for (points, memory, name) in [
+            (None, Some("48G"), "RUSTRED_REPLAY_MEMORY_GB"),
+            (None, Some("-1"), "RUSTRED_REPLAY_MEMORY_GB"),
+            (None, Some("inf"), "RUSTRED_REPLAY_MEMORY_GB"),
+            (None, Some("NaN"), "RUSTRED_REPLAY_MEMORY_GB"),
+            (Some("ten"), None, "RUSTRED_REPLAY_POINTS"),
+            (Some("-3"), None, "RUSTRED_REPLAY_POINTS"),
+            (Some("4.5"), None, "RUSTRED_REPLAY_POINTS"),
+        ] {
+            let refused = parse_replay_environment(points, memory).expect_err(name);
+            assert!(refused.contains(name), "{refused}");
+        }
     }
 
     /// The replay's points-in-flight bound: none by default, the smaller of
@@ -1007,26 +1056,26 @@ mod tests {
     #[test]
     fn replay_bounds_convert_memory_into_points() {
         let common = ModularCommon::default();
-        assert_eq!(common.replay_points_bound(8), None);
+        assert_eq!(common.replay_points_bound(8).unwrap(), None);
         let points = ModularCommon {
             replay_points: 40,
             ..common
         };
-        assert_eq!(points.replay_points_bound(8), Some(40));
+        assert_eq!(points.replay_points_bound(8).unwrap(), Some(40));
         // 1 GiB at 4 MiB per point: 256 points.
         let memory = ModularCommon {
             replay_memory_mb: 1024,
             ..common
         };
-        assert_eq!(memory.replay_points_bound(4 << 20), Some(256));
-        assert_eq!(memory.replay_points_bound(3 << 30), Some(1));
+        assert_eq!(memory.replay_points_bound(4 << 20).unwrap(), Some(256));
+        assert_eq!(memory.replay_points_bound(3 << 30).unwrap(), Some(1));
         let both = ModularCommon {
             replay_points: 100,
             replay_memory_mb: 1024,
             ..common
         };
-        assert_eq!(both.replay_points_bound(4 << 20), Some(100));
-        assert_eq!(both.replay_points_bound(16 << 20), Some(64));
+        assert_eq!(both.replay_points_bound(4 << 20).unwrap(), Some(100));
+        assert_eq!(both.replay_points_bound(16 << 20).unwrap(), Some(64));
         let arithmetic = OrderedWeightArithmetic::ModularSampled(both, SampledOptions::default());
         assert_eq!(
             arithmetic.to_string(),

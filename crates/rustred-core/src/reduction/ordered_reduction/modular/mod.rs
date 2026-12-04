@@ -2067,11 +2067,15 @@ impl ModularRecorder {
         let replay_bound = match lifter {
             Lifter::Sampled(options) => {
                 let point_bytes = replay::point_bytes(&trace);
+                // The bounds in force (a bad process default was already
+                // refused when the request started: ModularCommon::validate).
+                let in_force = self.common.replay_bounds().map_err(error)?;
                 // A verification prime replays its points in one batch: the
                 // bound is at least that batch.
                 let bound = self
                     .common
                     .replay_points_bound(point_bytes)
+                    .map_err(error)?
                     .map(|bound| bound.max(options.verification_points));
                 statistics.replay_point_bytes = point_bytes;
                 statistics.replay_points_bound = bound.unwrap_or(0);
@@ -2085,11 +2089,9 @@ impl ModularRecorder {
                         trace.terminal_slots,
                         trace.window().row_count(),
                         trace.polynomials.len(),
-                        self.common.replay_bounds().0,
-                        self.common.replay_bounds().1,
-                        if self.common.replay_bounds()
-                            == (self.common.replay_points, self.common.replay_memory_mb)
-                        {
+                        in_force.0,
+                        in_force.1,
+                        if in_force == (self.common.replay_points, self.common.replay_memory_mb) {
                             ""
                         } else {
                             " (process default from RUSTRED_REPLAY_POINTS / RUSTRED_REPLAY_MEMORY_GB)"

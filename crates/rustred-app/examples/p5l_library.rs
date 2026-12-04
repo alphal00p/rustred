@@ -1015,6 +1015,11 @@ fn exact() -> ExactAlgebraLimits {
 /// the sampled replay's bound on the points in flight (`ModularCommon::replay_memory_mb` in MiB, `replay_points`); `(0, 0)`
 /// without them, and then the process default from the environment applies (`ModularCommon::replay_bounds`).
 fn replay_options(rest: &[String]) -> (usize, u64) {
+    // a bad RUSTRED_REPLAY_MEMORY_GB / RUSTRED_REPLAY_POINTS is refused before any work
+    if let Err(refused) = ModularCommon::check_replay_environment() {
+        eprintln!("p5l_library: {refused}");
+        std::process::exit(2);
+    }
     let mut points = 0;
     let mut memory_mb = 0;
     let mut rest = rest.iter();

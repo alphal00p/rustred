@@ -618,7 +618,9 @@ allows; schedule only, the
 rows are the same (`PTerminalOptions::replay_memory_gb`, `replay_points`;
 `ModularCommon::replay_memory_mb`, `replay_points`; no bound by default; without the
 options the process defaults `RUSTRED_REPLAY_MEMORY_GB=<G>` and `RUSTRED_REPLAY_POINTS=<P>`
-apply, as they do for every caller of the library that leaves the bound at 0:
+apply (0 or empty: no bound; a value that does not parse, e.g. `48G`, is refused:
+exit 4 here, an error at the start of every library request), as they do for
+every caller of the library that leaves the bound at 0:
 `p5l_library reduce-file` / `reduce-files` (which also take `--replay-memory-gb G` and
 `--replay-points P` after their positional arguments), vakint and the other
 programs, `ModularCommon::replay_bounds`); `--group N` (from 2 on) reduces the terminals N at a time, each group
