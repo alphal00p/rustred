@@ -325,6 +325,18 @@ pub(crate) struct PPriority {
     order: POrderKey,
 }
 
+/// memlow1: `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE=1|on|true` (opt-in; see
+/// `PKernel::programs_at_phase_end`).
+fn release_programs_by_phase() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE").as_deref(),
+            Ok("1" | "on" | "true")
+        )
+    })
+}
+
 /// `Route(t)` and `Apply(t)` of `t` lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PhasePlan {
@@ -4750,6 +4762,9 @@ impl OrderedKernel for PKernel<'_, '_> {
     }
 
     fn inspect_phase(&mut self, event: OrderedPhaseEvent<'_>) -> Result<(), PError> {
+        if event.boundary == OrderedPhaseBoundary::Finished {
+            self.programs_at_phase_end(event.phase);
+        }
         if let Some(stats) = &mut self.phase_stats {
             if event.boundary == OrderedPhaseBoundary::Started {
                 stats.start(event.phase, &event.progress);
@@ -4774,6 +4789,60 @@ impl OrderedKernel for PKernel<'_, '_> {
         };
         let descriptor = self.stepper.engine.phases.describe(event.phase);
         inspector.inspect(&event.with_descriptor(descriptor))
+    }
+}
+
+impl PKernel<'_, '_> {
+    /// memlow1: at the end of phase Apply(t) (reported on the calling thread
+    /// once every step of the phase is done) the lazy programs of owners with
+    /// t lines or more are dead for the rest of this forward pass: the later
+    /// phases are Route(t') / Apply(t') of t' < t, whose steps (and the
+    /// priorities of their children) use only owners of t' lines; a program
+    /// used anyway is built again. `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE=1|on|true`
+    /// releases them there (opt-in); `RUSTRED_P_CACHE_REPORT=1` prints the
+    /// resident lazy programs at every phase end.
+    fn programs_at_phase_end(&mut self, phase: usize) {
+        let release = release_programs_by_phase();
+        let report = super::cache_budget::report_requested();
+        if !release && !report {
+            return;
+        }
+        let library = self.stepper.library;
+        let Some(budget) = library.program_budget() else {
+            return;
+        };
+        let lines = self.stepper.engine.phases.describe(phase).support.unwrap_or(0);
+        let apply = !phase.is_multiple_of(2);
+        let (mut released, mut bytes) = (0usize, 0u64);
+        if release && apply {
+            for (class, slot) in &self.stepper.engine.owners {
+                if slot.t < lines {
+                    continue;
+                }
+                if let Some(super::library::OwnerProgram::Lane(step)) =
+                    library.owner(*class).and_then(|owner| owner.loaded_program())
+                {
+                    let freed = step.release_program();
+                    if freed > 0 {
+                        released += 1;
+                        bytes += freed;
+                    }
+                }
+            }
+        }
+        if report {
+            let stats = budget.stats();
+            eprintln!(
+                "rustred programs at the end of phase {phase} ({} {lines} lines): resident {} lazy programs, {:.3} GB \
+                 (nominal); released here {released} programs / {:.3} GB; builds {} rebuilds {}",
+                if apply { "Apply" } else { "Route" },
+                budget.resident_programs(),
+                stats.resident_bytes as f64 / 1e9,
+                bytes as f64 / 1e9,
+                stats.builds,
+                stats.rebuilds,
+            );
+        }
     }
 }
 

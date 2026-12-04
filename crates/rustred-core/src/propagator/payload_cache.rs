@@ -407,6 +407,16 @@ impl PProgramBudget {
         freed
     }
 
+    /// memlow1: the lazy programs resident now.
+    pub fn resident_programs(&self) -> usize {
+        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries
+            .iter()
+            .filter_map(Weak::upgrade)
+            .filter(|step| step.slot.try_read().map_or(true, |slot| slot.is_some()))
+            .count()
+    }
+
     fn tick(&self) -> u64 {
         self.clock.fetch_add(1, Ordering::Relaxed)
     }
@@ -503,6 +513,26 @@ impl PEvictableStep {
         step
     }
 
+    /// memlow1: drop the program if it is resident and no step holds it (as
+    /// [`PProgramBudget::release_unheld`] does for every program); returns its
+    /// weight (0 when it was not dropped). A later use builds it again.
+    pub fn release_if_unheld(&self) -> u64 {
+        let Ok(mut slot) = self.slot.try_write() else {
+            return 0;
+        };
+        if slot
+            .as_ref()
+            .is_some_and(|program| Arc::strong_count(program) == 1)
+        {
+            *slot = None;
+            drop(slot);
+            self.budget.resident.fetch_sub(self.weight, Ordering::Relaxed);
+            self.budget.evictions.fetch_add(1, Ordering::Relaxed);
+            return self.weight;
+        }
+        0
+    }
+
     /// How often the program was built.
     pub fn builds(&self) -> u64 {
         self.built.load(Ordering::Relaxed)
@@ -557,6 +587,10 @@ impl PLaneStep for PEvictableStep {
 
     fn order_key(&self, cx: &PStepContext<'_>, powers: &[i64]) -> Result<POrderKey, PError> {
         self.program()?.order_key(cx, powers)
+    }
+
+    fn release_program(&self) -> u64 {
+        self.release_if_unheld()
     }
 
     /// vk5l WP1: a lazy boxed owner keeps its box (built on use).
@@ -650,6 +684,30 @@ mod tests {
         assert_eq!(b.builds(), 2);
         assert_eq!(budget.stats().rebuilds, 1);
         assert!(budget.stats().resident_bytes <= 25);
+    }
+
+    /// memlow1: a program released at a phase end is uncharged, a held one
+    /// stays, and a later use builds it again (the release by phase).
+    #[test]
+    fn a_released_program_is_uncharged_and_rebuilt_on_use() {
+        let budget = PProgramBudget::new(100, 1);
+        let a = fake(&budget, 10);
+        let b = fake(&budget, 20);
+        a.program().unwrap();
+        let held = b.program().unwrap();
+        assert_eq!(budget.resident_programs(), 2);
+        assert_eq!(a.release_program(), 10);
+        assert_eq!(a.release_program(), 0, "already released");
+        assert_eq!(b.release_program(), 0, "a step holds it");
+        let stats = budget.stats();
+        assert_eq!((stats.resident_bytes, stats.evictions), (20, 1));
+        assert_eq!(budget.resident_programs(), 1);
+        drop(held);
+        assert_eq!(b.release_program(), 20);
+        assert_eq!(budget.stats().resident_bytes, 0);
+        a.program().unwrap();
+        assert_eq!((a.builds(), budget.stats().rebuilds), (2, 1));
+        assert_eq!(budget.stats().resident_bytes, 10);
     }
 
     #[test]

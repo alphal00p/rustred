@@ -22,6 +22,12 @@ pub trait PLaneStep: Send + Sync {
     fn order_key(&self, cx: &PStepContext<'_>, powers: &[i64]) -> Result<POrderKey, PError> {
         default_order_key(&cx.owner.spec, powers)
     }
+    /// memlow1: drop a lazily built program that no step holds (it is built
+    /// again on its next use); returns the bytes its budget counted. Every
+    /// other lane keeps its program (0).
+    fn release_program(&self) -> u64 {
+        0
+    }
     /// boxed-node: `Some(inside)` for an owner whose table covers only a box
     /// of its keys (a boxed Custom owner), `None` for every other owner. The
     /// load-time descent check steps only witness keys inside the box.
