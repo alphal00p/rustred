@@ -181,8 +181,12 @@ impl<'a, const N: usize> CandidateEvaluator<'a, N> {
         let mut conditions = Vec::new();
         // engine-specialize: the guards are deduplicated through a hash set (same first-appearance order as the
         // previous linear `contains`, which compared every new guard with every kept one: quadratic per rule)
-        let mut seen: std::collections::HashSet<CoefficientPolynomial> =
-            std::collections::HashSet::new();
+        // order1: a fast deterministic hash (the set is only probed, never
+        // iterated; SipHash was ~1 % of the heavy walk's workers).
+        let mut seen: std::collections::HashSet<
+            CoefficientPolynomial,
+            crate::propagator::engine::EngineHash,
+        > = std::collections::HashSet::default();
         let mut nonzero = |condition: &CoefficientPolynomial| {
             if !condition.is_constant() && seen.insert(condition.clone()) {
                 conditions.push(condition.clone().into());
@@ -419,8 +423,12 @@ impl<'a, const N: usize> CandidateEvaluator<'a, N> {
         let mut conditions = Vec::new();
         // engine-specialize: the guards are deduplicated through a hash set (same first-appearance order as the
         // previous linear `contains`, which compared every new guard with every kept one: quadratic per rule)
-        let mut seen: std::collections::HashSet<CoefficientPolynomial> =
-            std::collections::HashSet::new();
+        // order1: a fast deterministic hash (the set is only probed, never
+        // iterated; SipHash was ~1 % of the heavy walk's workers).
+        let mut seen: std::collections::HashSet<
+            CoefficientPolynomial,
+            crate::propagator::engine::EngineHash,
+        > = std::collections::HashSet::default();
         let mut nonzero = |condition: &CoefficientPolynomial| {
             if !condition.is_constant() && seen.insert(condition.clone()) {
                 conditions.push(condition.clone().into());

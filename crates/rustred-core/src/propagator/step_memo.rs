@@ -37,6 +37,7 @@ use smallvec::SmallVec;
 use crate::algebra::{Coefficient, CoefficientContext, ExactAlgebraLimits};
 
 use super::cache_budget::{SHARED_STEP_BYTES, STEP_BYTES, Size, account, coefficient_heap};
+use super::engine::EngineHash;
 use super::error::PError;
 
 /// Default capacity of a memo (entries; per thread, or of the shared memo).
@@ -242,7 +243,7 @@ impl<V> std::ops::Deref for Held<V> {
 }
 
 struct Memo<V> {
-    entries: HashMap<Box<[i64]>, Rc<V>>,
+    entries: HashMap<Box<[i64]>, Rc<V>, EngineHash>,
     /// Charged bytes of `entries`' own table (lane bytebound).
     table: u64,
     hits: u64,
@@ -252,7 +253,7 @@ struct Memo<V> {
 impl<V> Default for Memo<V> {
     fn default() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: HashMap::default(),
             table: 0,
             hits: 0,
             misses: 0,
@@ -297,7 +298,7 @@ fn route_size(value: &RouteExpansion) -> Size {
 /// (on this thread's polynomial context, [`rehome`]).
 #[derive(Default)]
 struct Coefficients {
-    index: HashMap<Coefficient, u32>,
+    index: HashMap<Coefficient, u32, EngineHash>,
     values: Vec<Coefficient>,
     /// Bytes charged by [`Self::intern`] and not yet taken by the state.
     pending: u64,
@@ -380,9 +381,9 @@ impl State {
         if self.limits != Some(limits) {
             self.discharge();
             next_generation();
-            self.insertion.entries = HashMap::new();
+            self.insertion.entries = HashMap::default();
             self.insertion.table = 0;
-            self.route.entries = HashMap::new();
+            self.route.entries = HashMap::default();
             self.route.table = 0;
             self.coefficients = Coefficients::default();
             self.limits = Some(limits);
@@ -949,8 +950,8 @@ const SHARDS: usize = 64;
 
 #[derive(Default)]
 struct Shard {
-    insertion: HashMap<Box<[i64]>, std::sync::Arc<InsertionWeights>>,
-    route: HashMap<Box<[i64]>, std::sync::Arc<RouteExpansion>>,
+    insertion: HashMap<Box<[i64]>, std::sync::Arc<InsertionWeights>, EngineHash>,
+    route: HashMap<Box<[i64]>, std::sync::Arc<RouteExpansion>, EngineHash>,
 }
 
 pub(crate) struct SharedMemo {
@@ -1038,7 +1039,7 @@ impl SharedMemo {
         key: &[i64],
         insertion: bool,
         limits: ExactAlgebraLimits,
-        map: impl Fn(&Shard) -> &HashMap<Box<[i64]>, std::sync::Arc<V>>,
+        map: impl Fn(&Shard) -> &HashMap<Box<[i64]>, std::sync::Arc<V>, EngineHash>,
     ) -> Option<std::sync::Arc<V>> {
         let stat = if insertion { 0 } else { 2 };
         if !self.admits(limits) {
@@ -1055,7 +1056,7 @@ impl SharedMemo {
         &self,
         key: &[i64],
         limits: ExactAlgebraLimits,
-        map: impl Fn(&mut Shard) -> &mut HashMap<Box<[i64]>, std::sync::Arc<V>>,
+        map: impl Fn(&mut Shard) -> &mut HashMap<Box<[i64]>, std::sync::Arc<V>, EngineHash>,
         value: &std::sync::Arc<V>,
         size: Size,
     ) {
