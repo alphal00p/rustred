@@ -1950,16 +1950,21 @@ fn accumulate_master_with(
     if contribution.is_zero() {
         return Ok(());
     }
-    if let std::collections::btree_map::Entry::Occupied(mut entry) = terms.entry(master.clone()) {
-        before_coalescing()?;
-        let sum = context.try_add(entry.get(), &contribution, limits.exact_algebra)?;
-        if sum.is_zero() {
-            entry.remove();
-        } else {
-            *entry.get_mut() = sum;
+    // order1: one search and one key clone per term (the vacant entry
+    // inserts; it was a second search and a second clone).
+    match terms.entry(master.clone()) {
+        std::collections::btree_map::Entry::Occupied(mut entry) => {
+            before_coalescing()?;
+            let sum = context.try_add(entry.get(), &contribution, limits.exact_algebra)?;
+            if sum.is_zero() {
+                entry.remove();
+            } else {
+                *entry.get_mut() = sum;
+            }
         }
-    } else {
-        terms.insert(master.clone(), contribution);
+        std::collections::btree_map::Entry::Vacant(entry) => {
+            entry.insert(contribution);
+        }
     }
     Ok(())
 }
