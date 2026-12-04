@@ -293,6 +293,19 @@ fn masters(options: &Options) -> Result<String, CliError> {
             .ok_or_else(|| input("--group needs a positive number"))?,
         None => 1,
     };
+    // --workers 0 shares the threads out (PTerminalOptions::workers); an
+    // explicit count that asks for more threads than the process may use is
+    // run as asked, but said.
+    if let Ok(cpus) = std::thread::available_parallelism()
+        && workers.saturating_mul(threads) > cpus.get()
+    {
+        eprintln!(
+            "tangent-sweep-data masters: --workers {workers} x --threads {threads} = {} threads \
+             on {} available CPUs (oversubscribed; --workers 0 shares them out)",
+            workers.saturating_mul(threads),
+            cpus.get()
+        );
+    }
     let id = presentation(&library, &basis.family.name)?;
     let keys = basis.keys().map_err(input)?;
     // memlow1 (review): a one-terminal basis is the process's whole run, so

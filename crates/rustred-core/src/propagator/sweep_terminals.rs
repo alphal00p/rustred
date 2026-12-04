@@ -35,8 +35,9 @@ const SCHEMA: &str = "rustred.tangent-sweep-masters.v1";
 /// How to run [`PLibrary::sweep_terminals_with`].
 #[derive(Clone, Copy, Debug, Default)]
 pub struct PTerminalOptions<'a> {
-    /// Keys in work at a time (0: as many as the caller's rayon pool has threads;
-    /// 1: on the calling thread).
+    /// Keys in work at a time (0: the caller's rayon pool threads shared out
+    /// among requests of `threads` threads each, at least one key; 1: on the
+    /// calling thread).
     pub workers: usize,
     /// Directory of the finished results.
     pub directory: Option<&'a Path>,
@@ -517,8 +518,11 @@ impl PLibrary {
             .step_by(group)
             .map(|start| start..(start + group).min(missing.len()))
             .collect();
+        // With `workers` 0 the pool's threads are shared out among the keys'
+        // requests, each of `threads` threads (not one key per pool thread,
+        // which with `threads` above 1 ran threads x pool threads at once).
         let workers = match options.workers {
-            0 => rayon::current_num_threads(),
+            0 => (rayon::current_num_threads() / options.threads.max(1)).max(1),
             workers => workers,
         }
         .clamp(1, tasks.len().max(1));
