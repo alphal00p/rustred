@@ -3,7 +3,7 @@ use super::super::model::{
     CandidateFamilyAdmission, CandidateReductionError, LazyRuleBody, PreparedRule, PreparedTerm,
     RuleBody, RuleBodyLoader,
 };
-use crate::algebra::{IndexedCoefficient, IndexedCoefficientContext, IndexedPolynomial};
+use crate::algebra::{IndexedCoefficientContext, IndexedPolynomial};
 use crate::family::{IntegralFamily, IntegralKey};
 use crate::foundry::artifact::SourcePortAudit;
 use crate::identity::ParametricIbpGenerator;
@@ -338,24 +338,104 @@ pub(crate) struct TermInterner {
     polynomials: HashSet<Arc<IndexedPolynomial>>,
 }
 
-impl TermInterner {
-    /// memlow1: replace the polynomials of `terms` (prepared with a body's own
-    /// interner) by this interner's equal ones, adding the new values: the
-    /// bodies of one chart then share every repeated polynomial.
-    pub(crate) fn canonicalize<const N: usize>(&mut self, terms: &mut [PreparedTerm<N>]) {
-        let mut share = |slot: &mut Arc<IndexedPolynomial>| {
-            if let Some(found) = self.polynomials.get(&**slot) {
-                if !Arc::ptr_eq(found, slot) {
-                    *slot = Arc::clone(found);
-                }
-            } else {
-                self.polynomials.insert(Arc::clone(slot));
+/// memlow1: the polynomials shared by the bodies of one lazy chart, without a
+/// global lock: 64 shards keyed by a hash computed outside any lock; a shard
+/// is locked only to read the candidates of a hash and to insert, and the
+/// candidates are compared outside it.
+pub(crate) struct SharedPolynomials {
+    shards: Box<[std::sync::Mutex<std::collections::HashMap<u64, Vec<Arc<IndexedPolynomial>>>>]>,
+}
+
+/// A small Fx-style hasher for [`SharedPolynomials`] (hashing whole polynomials
+/// with SipHash under a lock was the cost of the first version).
+#[derive(Default)]
+struct PolyHasher(u64);
+
+impl std::hash::Hasher for PolyHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for chunk in bytes.chunks(8) {
+            let mut word = [0_u8; 8];
+            word[..chunk.len()].copy_from_slice(chunk);
+            self.write_u64(u64::from_le_bytes(word));
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x51_7c_c1_b7_27_22_0a_95);
+    }
+    #[inline]
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(u64::from(value));
+    }
+    #[inline]
+    fn write_u16(&mut self, value: u16) {
+        self.write_u64(u64::from(value));
+    }
+    #[inline]
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+    #[inline]
+    fn write_i64(&mut self, value: i64) {
+        self.write_u64(value as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+impl Default for SharedPolynomials {
+    fn default() -> Self {
+        Self {
+            shards: (0..64).map(|_| Default::default()).collect(),
+        }
+    }
+}
+
+impl SharedPolynomials {
+    fn share(&self, slot: &mut Arc<IndexedPolynomial>) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = PolyHasher::default();
+        slot.hash(&mut hasher);
+        let hash = hasher.finish();
+        let shard = &self.shards[(hash >> 58) as usize];
+        let candidates: Vec<Arc<IndexedPolynomial>> = shard
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&hash)
+            .cloned()
+            .unwrap_or_default();
+        if let Some(found) = candidates.iter().find(|c| ***c == **slot) {
+            if !Arc::ptr_eq(found, slot) {
+                *slot = Arc::clone(found);
             }
-        };
+            return;
+        }
+        let mut map = shard.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(hash).or_default();
+        // another loader may have inserted it meanwhile (rare): compare only
+        // the candidates added since the read above
+        if let Some(found) = entry[candidates.len()..].iter().find(|c| ***c == **slot) {
+            *slot = Arc::clone(found);
+        } else {
+            entry.push(Arc::clone(slot));
+        }
+    }
+
+    /// memlow1: replace the polynomials of `terms` (prepared with a body's own
+    /// interner) by the chart's equal ones, adding the new values: the bodies
+    /// of one chart then share every repeated polynomial.
+    pub(crate) fn canonicalize<const N: usize>(&self, terms: &mut [PreparedTerm<N>]) {
         for term in terms {
-            share(&mut term.numerator);
-            share(&mut term.coefficient_denominator);
-            share(&mut term.denominator);
+            self.share(&mut term.numerator);
+            self.share(&mut term.coefficient_denominator);
+            self.share(&mut term.denominator);
         }
     }
 }

@@ -616,7 +616,7 @@ struct ChartBodies<const N: usize> {
     context: Arc<CandidateOwnerContext<N>>,
     variables: Vec<symbolica::poly::PolyVariable>,
     /// memlow1: the polynomials of this chart's loaded bodies, shared.
-    interner: std::sync::Mutex<crate::solver::TermInterner>,
+    interner: crate::solver::SharedPolynomials,
 }
 
 impl<const N: usize> crate::solver::RuleBodyLoader<N> for ChartBodies<N> {
@@ -714,7 +714,7 @@ impl Decoded {
                 ordinal,
                 context: Arc::clone(&context),
                 variables: variables.clone(),
-                interner: std::sync::Mutex::new(Default::default()),
+                interner: Default::default(),
             });
             let mut heads = (program.sectors[ordinal].rules.iter().enumerate()).map(
                 |(index, record)| -> Result<crate::solver::StreamedRule<N>, CandidateReductionError> {
