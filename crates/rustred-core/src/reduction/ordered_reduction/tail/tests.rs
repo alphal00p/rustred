@@ -137,7 +137,7 @@ impl Program {
         step([2, 0], &[], &[([9, 0], "1")], &["d-6"]);
         let context = CoefficientContext::try_new(["d"]).unwrap();
         let c = |text: &str| context.coefficient_fixture(text);
-        let edges = |edges: &[Edge]| {
+        let edges = |edges: &[Edge]| -> BTreeMap<IntegralKey, Coefficient> {
             edges
                 .iter()
                 .map(|(key, text)| (Self::key(*key), c(text)))
@@ -147,7 +147,7 @@ impl Program {
             .into_iter()
             .map(|(key, (terms, terminals, guards))| {
                 let step = OrderedStep {
-                    terms: edges(&terms),
+                    terms: edges(&terms).into(),
                     terminals: edges(&terminals),
                     nonzero_conditions: guards.iter().map(|text| c(text)).collect(),
                 };

@@ -235,7 +235,7 @@ fn ordered_step<const N: usize>(
     );
     match (terms, node) {
         (Ok(terms), _) => OrderedStep {
-            terms,
+            terms: terms.into(),
             nonzero_conditions: conditions,
             ..Default::default()
         },

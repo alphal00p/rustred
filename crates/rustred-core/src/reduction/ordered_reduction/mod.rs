@@ -17,6 +17,7 @@ mod parallel;
 pub(crate) mod parstats;
 pub(crate) mod resume;
 pub(crate) mod step_cache;
+pub(crate) mod step_terms;
 pub(crate) mod tail;
 
 pub use arithmetic::{
@@ -67,7 +68,8 @@ pub(crate) struct OrderedPosition<P> {
 /// One mathematically checked action. A terminal output is complete for this
 /// adapter; it is never placed back on the unreduced frontier.
 pub(crate) struct OrderedStep<K> {
-    pub terms: BTreeMap<K, Coefficient>,
+    /// The children in key order ([`step_terms::StepTerms`]).
+    pub terms: step_terms::StepTerms<K>,
     pub terminals: BTreeMap<IntegralKey, Coefficient>,
     pub nonzero_conditions: Vec<Coefficient>,
 }
@@ -75,7 +77,7 @@ pub(crate) struct OrderedStep<K> {
 impl<K> Default for OrderedStep<K> {
     fn default() -> Self {
         Self {
-            terms: BTreeMap::new(),
+            terms: step_terms::StepTerms::new(),
             terminals: BTreeMap::new(),
             nonzero_conditions: vec![],
         }
@@ -3599,7 +3601,7 @@ mod tests {
                 5 | 4 => {
                     let (polynomial, constant) = if *key == 5 { ("d+1", 7) } else { ("1-d", -7) };
                     OrderedStep {
-                        terms: BTreeMap::from([
+                        terms: crate::reduction::ordered_reduction::step_terms::StepTerms::from_iter([
                             (0, self.context.integer(constant)),
                             (1, self.context.coefficient_fixture(polynomial)),
                         ]),
@@ -3786,7 +3788,7 @@ mod tests {
                 });
             }
             Ok(OrderedStep {
-                terms: BTreeMap::from([
+                terms: crate::reduction::ordered_reduction::step_terms::StepTerms::from_iter([
                     (
                         key - 1,
                         c(format!("(123456789012345678901*d^2-{k}*d+5)/(3*d+{k})")),
@@ -4308,7 +4310,7 @@ mod tests {
                     }
                 } else {
                     OrderedStep {
-                        terms: BTreeMap::from([(key - 1, self.0.coefficient_fixture("-7/3"))]),
+                        terms: crate::reduction::ordered_reduction::step_terms::StepTerms::from_iter([(key - 1, self.0.coefficient_fixture("-7/3"))]),
                         ..Default::default()
                     }
                 })

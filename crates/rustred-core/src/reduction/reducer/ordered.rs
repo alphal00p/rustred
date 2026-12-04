@@ -306,12 +306,13 @@ impl OrderedKernel for ClosedKernel<'_, '_, '_> {
                 let selected = self.reducer.select_first_rule(key)?;
                 self.reducer
                     .retain_selected_rule_guards(&selected, request)?;
+                let mut terms = std::collections::BTreeMap::new();
                 for (child, coefficient) in
                     self.reducer.apply_selected_rule(key, selected, request)?
                 {
                     accumulate_master_in_request(
                         self.context(),
-                        &mut result.terms,
+                        &mut terms,
                         &child,
                         coefficient,
                         self.reducer.limits,
@@ -319,6 +320,7 @@ impl OrderedKernel for ClosedKernel<'_, '_, '_> {
                         work,
                     )?;
                 }
+                result.terms = terms.into();
             }
             self.reducer.statistics.record_rule_application();
         }

@@ -198,7 +198,7 @@ fn step<const N: usize>(
             work.record_rule_application();
             conditions.extend(local);
             Ok(OrderedStep {
-                terms,
+                terms: terms.into(),
                 nonzero_conditions: conditions,
                 ..Default::default()
             })

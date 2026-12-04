@@ -232,7 +232,7 @@ fn rebuild<Key: Ord, E: From<ReductionError>>(
         terminals.push((integral, coefficient.clone()));
     }
     Ok(OrderedStep {
-        terms: BTreeMap::from_iter(terms),
+        terms: crate::reduction::ordered_reduction::step_terms::StepTerms::from_iter(terms),
         terminals: BTreeMap::from_iter(terminals),
         nonzero_conditions: record.guards().cloned().collect(),
     })
@@ -318,7 +318,7 @@ fn rebuild_light<Key: Ord, E: From<ReductionError>>(
     }
     Ok((
         OrderedStep {
-            terms: BTreeMap::new(),
+            terms: crate::reduction::ordered_reduction::step_terms::StepTerms::new(),
             terminals: BTreeMap::from_iter(terminals),
             nonzero_conditions: record.guards().cloned().collect(),
         },

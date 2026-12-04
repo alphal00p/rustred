@@ -31,6 +31,7 @@ use smallvec::SmallVec;
 use crate::algebra::{Coefficient, CoefficientContext, ExactAlgebraError};
 use crate::family::IntegralKey;
 use crate::reduction::ordered_reduction::step_cache::codec::NodeStage;
+use crate::reduction::ordered_reduction::step_terms::{StepTerms, TermsForm, terms_form};
 use crate::reduction::ordered_reduction::step_cache::failure;
 use crate::reduction::ordered_reduction::step_cache::kernel::{
     ConcurrentStepCacheKernel, OrderedStepCacheKernel, run_with_step_cache_and_options,
@@ -2083,20 +2084,16 @@ pub(super) fn merge_all<K: Ord>(
     context: &CoefficientContext,
     limits: &ReductionLimits,
     mut pairs: Vec<(K, Coefficient)>,
-) -> Result<BTreeMap<K, Coefficient>, PError> {
-    // `RUSTRED_P_SORTED_MERGE=off`: the pair-by-pair B-tree merge (control).
-    static SORTED: OnceLock<bool> = OnceLock::new();
-    if !*SORTED.get_or_init(|| {
-        !matches!(
-            std::env::var("RUSTRED_P_SORTED_MERGE").as_deref(),
-            Ok("0" | "off" | "false")
-        )
-    }) {
+) -> Result<StepTerms<K>, PError> {
+    // `RUSTRED_P_SORTED_MERGE=off`: the pair-by-pair B-tree merge (control);
+    // `=map`: the sorted merge collected into a B-tree (control of the
+    // vector); default: the sorted merge kept as the step's vector.
+    if terms_form() == TermsForm::Pairs {
         let mut terms = BTreeMap::new();
         for (key, coefficient) in pairs {
             merge(context, limits, &mut terms, key, coefficient)?;
         }
-        return Ok(terms);
+        return Ok(StepTerms::Map(terms));
     }
     pairs.retain(|(_, coefficient)| !coefficient.is_zero());
     // Stable: equal keys keep their emission order (the order of the sums).
@@ -2117,7 +2114,21 @@ pub(super) fn merge_all<K: Ord>(
     if zeros {
         merged.retain(|(_, coefficient)| !coefficient.is_zero());
     }
-    Ok(merged.into_iter().collect())
+    Ok(StepTerms::from_sorted_unique(merged))
+}
+
+/// [`merge`] into a step's children (either form).
+pub(super) fn merge_terms<K: Ord>(
+    context: &CoefficientContext,
+    limits: &ReductionLimits,
+    terms: &mut StepTerms<K>,
+    key: K,
+    coefficient: Coefficient,
+) -> Result<(), PError> {
+    crate::prof_fine!(StepMerge);
+    terms.merge_with(key, coefficient, |left, right| {
+        crate::prof_wrap!(StepAdd, context.try_add(left, right, limits.exact_algebra)).map_err(algebra)
+    })
 }
 
 /// The route of a sector as an exact, verified transport.
@@ -3164,7 +3175,7 @@ impl<'l> PStepper<'l> {
                     self.route_child(owner.presentation, powers, &tag, coefficient)
                 }
             };
-        let direct = |terms: &mut BTreeMap<PKey, Coefficient>| -> Result<(), PError> {
+        let direct = |terms: &mut StepTerms<PKey>| -> Result<(), PError> {
             crate::prof!(RouteTransport);
             let key = IntegralKey::try_from_preallocated(powers.to_vec())
                 .map_err(|error| PError::MalformedLibrary(error.to_string()))?;
@@ -3173,7 +3184,7 @@ impl<'l> PStepper<'l> {
                 let (child, coefficient) =
                     child(endpoint.key().powers(), endpoint.coefficient().clone())?;
                 if self.keep_canonical_child(&child, &coefficient)? {
-                    merge(context, &self.limits, terms, child, coefficient)?;
+                    merge_terms(context, &self.limits, terms, child, coefficient)?;
                 }
             }
             Ok(())
@@ -3327,7 +3338,7 @@ impl<'l> PStepper<'l> {
         })??;
         step.terms = merge_all(context, &self.limits, pairs)?;
         if mode == super::step_memo::MemoMode::Check {
-            let mut reference = BTreeMap::new();
+            let mut reference = StepTerms::new();
             direct(&mut reference)?;
             if reference != step.terms {
                 return Err(super::step_memo::mismatch("route expansion"));
@@ -5052,7 +5063,7 @@ impl PStepper<'_> {
             nonzero_conditions,
         } = step;
         let context = self.library.coefficient_context();
-        let mut out = BTreeMap::new();
+        let mut out = StepTerms::new();
         for (key, coefficient) in terms {
             let (key, coefficient) = match &key {
                 PKey::Apply { class, view } if classes.contains(&class.0) => {
@@ -5064,7 +5075,7 @@ impl PStepper<'_> {
                 }
                 _ => (key, coefficient),
             };
-            merge(context, &self.limits, &mut out, key, coefficient)?;
+            merge_terms(context, &self.limits, &mut out, key, coefficient)?;
         }
         Ok(OrderedStep {
             terms: out,
@@ -6246,7 +6257,7 @@ mod tests {
                     let PKey::Route { view, .. } = &root else {
                         unreachable!()
                     };
-                    let expected = one_step.route_step(STAGE_SOURCE, view).unwrap().terms;
+                    let expected = one_step.route_step(STAGE_SOURCE, view).unwrap().terms.into_map();
                     for light_on in [false, true] {
                         let (children, _) = staged_route(&staged, root.clone(), light_on);
                         assert_eq!(children, expected, "{powers:?} {tag:?} light {light_on}");
