@@ -14,6 +14,13 @@
 //! record, state saves) stream the spilled entries back. The file is a cache:
 //! a resumed request rebuilds it from the saved state, and it is removed when
 //! the dictionary is dropped.
+//!
+//! memlow1 (one exact copy): in a THREADED walk the recorder's entries are
+//! the workers' shared-table entries themselves ([`Entries::push_shared`]),
+//! which the table holds until the walk ends; spilling them would free
+//! nothing, so they are never spilled and `RUSTRED_DICTIONARY_SPILL_BYTES`
+//! moves nothing to disk there. It acts on one-thread walks (and on entries
+//! pushed by [`Entries::push`]) only.
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::io::Write;
@@ -191,8 +198,9 @@ impl Entries {
     }
 
     /// memlow1: append a new distinct entry that is the workers' shared-table
-    /// entry itself (no second copy; never spilled: the table holds it anyway
-    /// until the walk ends).
+    /// entry itself (no second copy). Never spilled, whatever
+    /// `RUSTRED_DICTIONARY_SPILL_BYTES` says: the table holds the entry until
+    /// the walk ends, so a spill would only add a file write.
     pub(super) fn push_shared(&mut self, entry: std::sync::Arc<InternEntry>) {
         self.mem.push(Slot::Shared(entry));
     }
