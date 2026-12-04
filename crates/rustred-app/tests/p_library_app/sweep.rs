@@ -634,7 +634,8 @@ fn terminals_are_reduced_one_by_one_and_kept() {
 
 /// opcount1 grouped rows: keys reduced in groups (one channel request per
 /// group) give every key the result of its own request (terms, dimension, its
-/// own nonzero conditions, outside keys), and the same rows file.
+/// own nonzero conditions, outside keys), and the same rows file; on one
+/// thread and (piece 8: the journaled pass) on four, with a replay bound.
 #[test]
 fn grouped_terminals_equal_one_request_per_key() {
     let (_, presentation) = tops().into_iter().next().unwrap();
@@ -645,21 +646,24 @@ fn grouped_terminals_equal_one_request_per_key() {
         .map(|(key, _)| key)
         .collect();
     assert!(keys.len() >= 2);
-    let step = |group: usize, directory: Option<&std::path::Path>| {
-        let options = PTerminalOptions {
-            workers: 1,
-            directory,
-            memory_gb: Some(1.0),
-            trust_identity: true,
-            threads: 1,
-            replay_points: 0,
-            replay_memory_gb: None,
-            group,
+    let step_with =
+        |group: usize, directory: Option<&std::path::Path>, threads: usize, points: usize| {
+            let options = PTerminalOptions {
+                workers: 1,
+                directory,
+                memory_gb: Some(1.0),
+                trust_identity: true,
+                threads,
+                replay_points: points,
+                replay_memory_gb: None,
+                group,
+            };
+            library()
+                .sweep_terminals_with(presentation, &keys, &options)
+                .unwrap()
         };
-        library()
-            .sweep_terminals_with(presentation, &keys, &options)
-            .unwrap()
-    };
+    let step =
+        |group: usize, directory: Option<&std::path::Path>| step_with(group, directory, 1, 0);
     let same = |found: &[PReduction]| {
         assert_eq!(found.len(), keys.len());
         for (key, row) in keys.iter().zip(found) {
@@ -673,10 +677,13 @@ fn grouped_terminals_equal_one_request_per_key() {
     };
     same(&step(2, None));
     same(&step(keys.len(), None));
+    // opcount1 (piece 8): four threads walk the journaled pass.
+    same(&step_with(2, None, 4, 0));
+    same(&step_with(keys.len(), None, 4, 3));
     // The rows a grouped sweep keeps are those of a sweep key by key.
-    let rows = |group: usize| {
-        let directory = scratch(&format!("grouped-{group}"));
-        step(group, Some(&directory));
+    let rows = |group: usize, threads: usize| {
+        let directory = scratch(&format!("grouped-{group}-{threads}"));
+        step_with(group, Some(&directory), threads, 0);
         let file = std::fs::read_dir(&directory)
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -691,7 +698,9 @@ fn grouped_terminals_equal_one_request_per_key() {
         std::fs::remove_dir_all(&directory).unwrap();
         lines
     };
-    assert_eq!(rows(1), rows(keys.len()));
+    let single = rows(1, 1);
+    assert_eq!(single, rows(keys.len(), 1));
+    assert_eq!(single, rows(keys.len(), 4));
 }
 
 /// The modes of the command enter the computer algebra from one thread only,

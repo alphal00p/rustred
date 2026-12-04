@@ -6479,6 +6479,81 @@ mod tests {
         }
     }
 
+    /// opcount1 (piece 8): a grouped (channel) request on two threads, made as
+    /// `PLibrary::reduce_channels_per_input` makes it (two overlapping channels
+    /// of the staged inputs, each with its own conditions): on the journaled
+    /// pass its count on the shared step memo goes off at the joined forward
+    /// pass, BEFORE the channel replays; on the pipelined source (journal off)
+    /// it stays on until the request's end, as for any request there. Every
+    /// channel's terminals and conditions equal the one-thread ones. Ignored
+    /// by default (the shared memo is process-wide): run alone by
+    /// `the_shared_memo_tests_pass_alone`.
+    #[test]
+    #[ignore]
+    #[allow(clippy::mutable_key_type)]
+    fn a_grouped_request_releases_the_shared_step_memo_at_its_joined_pass() {
+        if !super::super::step_memo::shared_enabled_by_default() {
+            return;
+        }
+        let (library, _) = staged_library();
+        let grouped = |threads: usize| {
+            let engine = PEngine::with_staging(&library, false).unwrap();
+            let limits = ReductionLimits::default();
+            let inputs = staged_inputs(&library);
+            let one = library.coefficient_context().one();
+            let (mut initials, mut mixed) = (Vec::new(), BTreeMap::new());
+            for part in [&inputs[..3], &inputs[2..]] {
+                let initial = engine.initial(&library, part.to_vec(), &limits).unwrap();
+                for (key, value) in &initial {
+                    if !value.is_zero() {
+                        mixed.entry(key.clone()).or_insert_with(|| one.clone());
+                    }
+                }
+                initials.push(initial);
+            }
+            crate::reduction::ordered_reduction::modular_channels_set(initials, vec![7, 1_000_003]);
+            crate::reduction::ordered_reduction::modular_channels_set_per_input(true);
+            engine
+                .run_reporting(
+                    &library,
+                    mixed,
+                    OrderedWeightArithmetic::ModularSampled(Default::default(), Default::default()),
+                    OrderedSchedulerOptions {
+                        threads,
+                        ..Default::default()
+                    },
+                    None,
+                    limits,
+                    None,
+                    true,
+                    &mut BTreeSet::new(),
+                    None,
+                    None,
+                )
+                .unwrap();
+            let conditions =
+                crate::reduction::ordered_reduction::modular_channels_take_out_conditions()
+                    .unwrap();
+            let terms = crate::reduction::ordered_reduction::modular_channels_take_out().unwrap();
+            (terms, conditions)
+        };
+        let one = grouped(1);
+        assert_eq!(one.0.len(), 2);
+        assert!(one.0.iter().all(|terms| !terms.is_empty()));
+        for (journal, expected) in [
+            (false, vec![("finished", true)]),
+            (true, vec![("finished", true), ("joined", false)]),
+        ] {
+            crate::reduction::test_set_journal(Some(journal));
+            FORWARD_LOG.with(|log| log.borrow_mut().clear());
+            let two = grouped(2);
+            crate::reduction::test_set_journal(None);
+            let log = FORWARD_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()));
+            assert_eq!(two, one, "journal {journal}");
+            assert_eq!(log, expected, "journal {journal}");
+        }
+    }
+
     /// memlow1 (review should-fix 1): on the pipelined source (journal off) a
     /// speculative window that took shared-memo light handles may resolve them
     /// after `forward_finished` (a stray the scheduler never waits for). The
@@ -6530,6 +6605,7 @@ mod tests {
         for name in [
             "propagator::engine::tests::only_a_joined_forward_pass_releases_the_shared_step_memo_early",
             "propagator::engine::tests::a_light_handle_held_across_forward_finished_still_resolves",
+            "propagator::engine::tests::a_grouped_request_releases_the_shared_step_memo_at_its_joined_pass",
         ] {
             let output = std::process::Command::new(std::env::current_exe().unwrap())
                 .args(["--ignored", "--exact", name, "--test-threads", "1"])

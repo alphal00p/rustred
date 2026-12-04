@@ -4346,6 +4346,161 @@ mod tests {
         );
     }
 
+    /// opcount1 (piece 8): a channel request (several inputs mixed into one
+    /// request, each channel with its own nonzero conditions: grouped rows)
+    /// on `scheduler`, the journaled pass switched by `journal`: the
+    /// per-channel terminals (zero values left out) and conditions, the
+    /// traces the channel replays recorded, and whether the journaled pass
+    /// took the request.
+    #[allow(clippy::type_complexity)]
+    fn run_channels(
+        lattice: &Lattice,
+        channels: &[BTreeMap<IntegralKey, Coefficient>],
+        arithmetic: OrderedWeightArithmetic,
+        scheduler: OrderedSchedulerOptions,
+        journal: (bool, usize, usize),
+    ) -> (
+        Vec<(BTreeMap<IntegralKey, Coefficient>, Vec<Coefficient>)>,
+        Vec<Vec<u8>>,
+        bool,
+    ) {
+        let one = lattice.context.integer(1);
+        let mut mixed = BTreeMap::new();
+        for channel in channels {
+            for (key, value) in channel {
+                if !value.is_zero() {
+                    mixed.entry(key.clone()).or_insert_with(|| one.clone());
+                }
+            }
+        }
+        let lambdas = (0..channels.len() as u64)
+            .map(|k| 1 + mix(0xc4a7 ^ k) % 1_000_003)
+            .collect();
+        super::super::modular_channels_set(channels.to_vec(), lambdas);
+        super::super::modular_channels_set_per_input(true);
+        let before = super::super::journal::CHANNEL_RUNS.with(std::cell::Cell::get);
+        let (record, _, traces) =
+            run_journal(lattice, &mixed, arithmetic, scheduler, journal, None);
+        let journaled = super::super::journal::CHANNEL_RUNS.with(std::cell::Cell::get) > before;
+        let conditions = super::super::modular_channels_take_out_conditions();
+        let terms = super::super::modular_channels_take_out();
+        assert!(record.output.is_ok(), "{:?}", record.output);
+        let (terms, conditions) = (
+            terms.expect("per-channel terminals"),
+            conditions.expect("per-channel conditions"),
+        );
+        assert_eq!(terms.len(), channels.len());
+        let out = terms
+            .into_iter()
+            .zip(conditions)
+            .map(|(terms, conditions)| {
+                let terms = terms
+                    .into_iter()
+                    .filter(|(_, value)| !value.is_zero())
+                    .collect();
+                (terms, conditions)
+            })
+            .collect();
+        (out, traces, journaled)
+    }
+
+    /// opcount1 (piece 8): a channel request records through the journaled
+    /// pass at every thread count, window size and shard count, and gives
+    /// every channel exactly the terminals and the nonzero conditions of a
+    /// request of its own inputs alone; the per-channel results and the
+    /// channel replays' traces (byte for byte) are those of the sequential
+    /// scheduler and of the pipelined pass, which the journal never takes.
+    #[test]
+    fn journaled_channel_requests_equal_their_singles() {
+        let mut journaled = 0;
+        for seed in 0..4 {
+            let lattice = Lattice::new(60, seed);
+            let initial = lattice.initial();
+            // Three channels: every other input each, and one that holds
+            // every input with other coefficients (overlapping programs).
+            let mut channels = vec![BTreeMap::new(); 3];
+            for (index, (key, value)) in initial.iter().enumerate() {
+                channels[index % 2].insert(key.clone(), value.clone());
+                channels[2].insert(
+                    key.clone(),
+                    lattice
+                        .context
+                        .integer(1 + (mix(seed ^ index as u64) % 5) as i64),
+                );
+            }
+            for arithmetic in recorded() {
+                let singles: Vec<_> = channels
+                    .iter()
+                    .map(|channel| {
+                        let (record, _, _) = run_journal(
+                            &lattice,
+                            channel,
+                            arithmetic,
+                            p_tuned(1, 4096),
+                            (false, 0, 0),
+                            None,
+                        );
+                        let (output, _) = record.output.expect("single request");
+                        let terms: BTreeMap<_, _> = output
+                            .terms
+                            .into_iter()
+                            .filter(|(_, value)| !value.is_zero())
+                            .collect();
+                        (terms, output.nonzero_conditions)
+                    })
+                    .collect();
+                let (sequential, reference, took) = run_channels(
+                    &lattice,
+                    &channels,
+                    arithmetic,
+                    p_tuned(1, 4096),
+                    (false, 0, 0),
+                );
+                assert!(!took);
+                assert_eq!(
+                    sequential, singles,
+                    "seed {seed} {arithmetic:?}: channels vs singles"
+                );
+                assert_eq!(
+                    reference.len(),
+                    channels.len(),
+                    "one replayed trace per channel"
+                );
+                let (pipelined, traces, took) = run_channels(
+                    &lattice,
+                    &channels,
+                    arithmetic,
+                    p_tuned(4, 3),
+                    (false, 0, 0),
+                );
+                assert!(!took);
+                assert_eq!(pipelined, sequential, "seed {seed} pipelined");
+                assert_eq!(traces, reference, "seed {seed} pipelined traces");
+                for threads in [2, 3, 8] {
+                    for window_keys in [1, 5, 4096] {
+                        for shards in [1, 64] {
+                            let context = format!(
+                                "seed {seed} {arithmetic:?} t{threads} w{window_keys} s{shards}"
+                            );
+                            let (journal, traces, took) = run_channels(
+                                &lattice,
+                                &channels,
+                                arithmetic,
+                                p_tuned(threads, window_keys),
+                                (true, 0, shards),
+                            );
+                            assert!(took, "{context}: the journaled pass took the request");
+                            assert_eq!(journal, sequential, "{context}");
+                            assert_eq!(traces, reference, "{context}: trace bytes");
+                            journaled += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(journaled > 0);
+    }
+
     /// par-merge: a failing step, and steps that cancel and re-insert one
     /// destination at every other contribution (window and frontier keys):
     /// the journaled pass fails, counts and records exactly as the
