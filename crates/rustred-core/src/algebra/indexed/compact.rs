@@ -235,7 +235,8 @@ mod tests {
         assert_eq!(compact.summary.nterms, 3);
         assert_eq!(compact.summary.max_base_exponent, 4);
         assert_eq!(&*compact.summary.max_index_exponents, &[1, 7, 2]);
-        assert_eq!(compact.summary.max_coefficient_bits, 66);
+        // (2^63 - 1 + 5) * 3 ~ 1.5 * 2^64: 65 bits
+        assert_eq!(compact.summary.max_coefficient_bits, 65);
         // two monomials share the index part n1 n3^2
         assert_eq!(compact.offsets.len(), 3);
         assert_eq!(compact.escapes.len(), 1);
