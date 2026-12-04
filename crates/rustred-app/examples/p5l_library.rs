@@ -21,11 +21,13 @@
 //!     vk5l WP1: the reproduction line of a typed refusal (OutsideBox, OutsideCertifiedSet, NodeNotClosed):
 //!     the inputs at weight one reduced onto the terminals (Exact arithmetic, one thread); prints the terms, or the
 //!     error and exits 3. P_RETAIN=1 uses PUncoveredPolicy::Retain.
-//! p5l_library reduce-file <package dir> <inputs.tsv> <exact|modular> <threads>
+//! p5l_library reduce-file <package dir> <inputs.tsv> <exact|modular> <threads> [--replay-memory-gb G] [--replay-points P]
 //!     needs-compose: ONE request = the weighted sum of the file's inputs, one per line
 //!     `p<presentation>:<powers,...> TAB <numerator> TAB <denominator>` (polynomials in d as space-separated
 //!     `power:integer` monomials, integers of any size; empty = 1). Prints the terms like `reduce` (P_RETAIN=1 as there).
-//! p5l_library reduce-files <package dir> <list.tsv> <exact|modular> <threads>
+//! p5l_library reduce-files <package dir> <list.tsv> <exact|modular> <threads> [--replay-memory-gb G] [--replay-points P]
+//!     (both: the sampled replay's bound on the points in flight, as `rustred tangent-sweep-data masters`; without them the
+//!     process default RUSTRED_REPLAY_MEMORY_GB=<G> / RUSTRED_REPLAY_POINTS=<P> applies; schedule only, same results)
 //!     needs-compose: one process, the package loaded once, the list's chunks `<inputs.tsv> TAB <output.txt>` reduced in order
 //!     (each one request, as reduce-file), one shared step cache (P_STEP_CACHE=<dir>: opened, populated and saved after each
 //!     chunk; unset = in memory). A chunk's output is written when it finishes (`.tmp` then renamed); a refusal is written as
@@ -619,6 +621,7 @@ fn reduce_files_cli(args: &[String]) {
     let context = library.coefficient_context();
     let threads: usize = args.get(3).map_or(1, |t| t.parse().expect("threads"));
     let mode = args.get(2).cloned().unwrap_or_default();
+    let replay = replay_options(args.get(4..).unwrap_or_default());
     let binding = library.step_cache_binding().expect("step cache binding");
     let options = rustred::reduction::OrderedStepCacheOptions {
         populate: true,
@@ -647,8 +650,8 @@ fn reduce_files_cli(args: &[String]) {
         let n = inputs.len();
         let _ = rustred::reduction::take_resume_storage_stop();
         let arithmetic = match mode.as_str() {
-            "modular" | "polynomial" => modular_polynomial(threads),
-            "sampled" => modular_sampled(threads),
+            "modular" | "polynomial" => modular_polynomial(threads, replay),
+            "sampled" => modular_sampled(threads, replay),
             _ => OrderedWeightArithmetic::Exact,
         };
         let result = library.reduce(PReductionRequest {
@@ -841,9 +844,10 @@ fn reduce_file_cli(args: &[String]) {
     let pruning = target_keep_from_env();
     let context = library.coefficient_context();
     let threads: usize = args.get(3).map_or(1, |t| t.parse().expect("threads"));
+    let replay = replay_options(args.get(4..).unwrap_or_default());
     let arithmetic = match args.get(2).map(String::as_str) {
-        Some("modular" | "polynomial") => modular_polynomial(threads),
-        Some("sampled") => modular_sampled(threads),
+        Some("modular" | "polynomial") => modular_polynomial(threads, replay),
+        Some("sampled") => modular_sampled(threads, replay),
         _ => OrderedWeightArithmetic::Exact,
     };
     let started = Instant::now();
@@ -1007,7 +1011,40 @@ fn exact() -> ExactAlgebraLimits {
 /// vectors of sample points (memory = peak live slots x batch width x 8 B per
 /// batch): `RUSTRED_SAMPLED_BATCH_POINTS` (default 128) sets the width.
 /// A 12d2 final state recorded under `modular` continues as `sampled`.
-fn modular_sampled(threads: usize) -> OrderedWeightArithmetic {
+/// memint1: `--replay-memory-gb G` / `--replay-points P` after the positional arguments of reduce-file and reduce-files:
+/// the sampled replay's bound on the points in flight (`ModularCommon::replay_memory_mb` in MiB, `replay_points`); `(0, 0)`
+/// without them, and then the process default from the environment applies (`ModularCommon::replay_bounds`).
+fn replay_options(rest: &[String]) -> (usize, u64) {
+    let mut points = 0;
+    let mut memory_mb = 0;
+    let mut rest = rest.iter();
+    while let Some(flag) = rest.next() {
+        let value = rest
+            .next()
+            .unwrap_or_else(|| panic!("{flag} needs a value"));
+        match flag.as_str() {
+            "--replay-points" => {
+                points = value
+                    .parse::<usize>()
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .expect("--replay-points needs a positive number")
+            }
+            "--replay-memory-gb" => {
+                let gb = value
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|gb| gb.is_finite() && *gb > 0.0)
+                    .expect("--replay-memory-gb needs a positive number");
+                memory_mb = ((gb * 1024.0) as u64).max(1);
+            }
+            other => panic!("unknown option {other} (reduce-file / reduce-files take --replay-memory-gb G, --replay-points P)"),
+        }
+    }
+    (points, memory_mb)
+}
+
+fn modular_sampled(threads: usize, replay: (usize, u64)) -> OrderedWeightArithmetic {
     let mut options = rustred::reduction::SampledOptions::default();
     if let Some(points) = std::env::var("RUSTRED_SAMPLED_BATCH_POINTS")
         .ok()
@@ -1018,16 +1055,20 @@ fn modular_sampled(threads: usize) -> OrderedWeightArithmetic {
     OrderedWeightArithmetic::ModularSampled(
         ModularCommon {
             threads,
+            replay_points: replay.0,
+            replay_memory_mb: replay.1,
             ..Default::default()
         },
         options,
     )
 }
 
-fn modular_polynomial(threads: usize) -> OrderedWeightArithmetic {
+fn modular_polynomial(threads: usize, replay: (usize, u64)) -> OrderedWeightArithmetic {
     OrderedWeightArithmetic::ModularPolynomial(
         ModularCommon {
             threads,
+            replay_points: replay.0,
+            replay_memory_mb: replay.1,
             ..Default::default()
         },
         PolynomialOptions::default(),
@@ -1072,7 +1113,7 @@ fn reduce(library: &PLibrary, inputs: Vec<Input>) -> PReduction {
                     Default::default(),
                 )
             } else {
-                modular_polynomial(threads)
+                modular_polynomial(threads, (0, 0))
             },
             scheduler: OrderedSchedulerOptions::with_threads(threads),
             step_cache: process_step_cache(library),

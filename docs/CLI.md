@@ -616,7 +616,12 @@ rounds take fewer primes, the batches are cut narrower (down to 4 points, 8 wher
 AVX-512 replay kernels run, there in whole 8-point packets, or the bound) and no more run at once than the bound
 allows; schedule only, the
 rows are the same (`PTerminalOptions::replay_memory_gb`, `replay_points`;
-`ModularCommon::replay_memory_mb`, `replay_points`; no bound by default); `--group N` (from 2 on) reduces the terminals N at a time, each group
+`ModularCommon::replay_memory_mb`, `replay_points`; no bound by default; without the
+options the process defaults `RUSTRED_REPLAY_MEMORY_GB=<G>` and `RUSTRED_REPLAY_POINTS=<P>`
+apply, as they do for every caller of the library that leaves the bound at 0:
+`p5l_library reduce-file` / `reduce-files` (which also take `--replay-memory-gb G` and
+`--replay-points P` after their positional arguments), vakint and the other
+programs, `ModularCommon::replay_bounds`); `--group N` (from 2 on) reduces the terminals N at a time, each group
 as ONE request (one forward walk over a random mix of the group, one replay per terminal,
 `PLibrary::reduce_channels_per_input`) whose every result, and so every row, is that of the terminal's own
 request; a group whose channel replay fails is reduced terminal by terminal (`PTerminalOptions::group`); the replay bound holds for every terminal's replay of a group; a package without a content digest, `p-content.json`, has only its

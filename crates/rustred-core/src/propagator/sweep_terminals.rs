@@ -57,11 +57,13 @@ pub struct PTerminalOptions<'a> {
     pub threads: usize,
     /// memlow3: bound on the points that the replay batches of each key's request
     /// hold at the same time (`ModularCommon::replay_points`; 0, the default: no
-    /// bound, the thread count decides). Schedule only: results are the same.
+    /// bound, the thread count decides, unless the process default
+    /// `RUSTRED_REPLAY_POINTS` is set). Schedule only: results are the same.
     pub replay_points: usize,
     /// memlow3: the same bound as memory of the replay's per-point arrays, in
-    /// gigabytes (GiB, `ModularCommon::replay_memory_mb`; `None`: no bound). The
-    /// trace and the rest of the request come on top. With both, the smaller.
+    /// gigabytes (GiB, `ModularCommon::replay_memory_mb`; `None`: no bound unless
+    /// the process default `RUSTRED_REPLAY_MEMORY_GB` is set). The trace and the
+    /// rest of the request come on top. With both, the smaller.
     pub replay_memory_gb: Option<f64>,
     /// opcount1 grouped rows: keys per request. 0 and 1 (the default): every
     /// key is a request of its own. From 2 on, the keys left to reduce are

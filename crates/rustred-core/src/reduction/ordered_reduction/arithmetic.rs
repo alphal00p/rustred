@@ -79,7 +79,9 @@ pub struct ModularCommon {
     /// The rounds take fewer primes and narrower batches, and no more batches
     /// run together than the bound allows, whatever `threads` is; a bound
     /// below the verification points (one batch) is raised to them. Schedule
-    /// only: results are bit-identical for every value.
+    /// only: results are bit-identical for every value. 0 takes the process
+    /// default `RUSTRED_REPLAY_POINTS=<P>` when it is set
+    /// ([`Self::replay_bounds`]).
     pub replay_points: usize,
     /// The same bound given as memory, in MiB, of the replay batches' per-point
     /// arrays (0 = none): converted into points with the trace's cost of one
@@ -88,7 +90,8 @@ pub struct ModularCommon {
     /// coefficient table, whose rows hold the polynomials live at once). The
     /// trace itself and the rest of the request (and the allocator's
     /// fragmentation) are not counted. With both bounds the smaller one
-    /// applies.
+    /// applies. 0 takes the process default `RUSTRED_REPLAY_MEMORY_GB=<G>`
+    /// (GiB, may be fractional) when it is set ([`Self::replay_bounds`]).
     pub replay_memory_mb: u64,
 }
 
@@ -300,14 +303,74 @@ impl OrderedWeightArithmetic {
     }
 }
 
+/// The process defaults of the replay bounds, read once from the environment:
+/// `RUSTRED_REPLAY_POINTS=<P>` (a positive integer) and
+/// `RUSTRED_REPLAY_MEMORY_GB=<G>` (positive GiB, converted to MiB, at least 1);
+/// unset, empty or not positive: no default (a value that does not parse is
+/// said once on stderr and ignored). They reach every caller that leaves
+/// [`ModularCommon::replay_points`] / [`ModularCommon::replay_memory_mb`] at 0:
+/// library entry points, vakint, `p5l_library`, the examples.
+fn environment_replay_bounds() -> (usize, u64) {
+    static BOUNDS: std::sync::OnceLock<(usize, u64)> = std::sync::OnceLock::new();
+    *BOUNDS.get_or_init(|| {
+        let read = |name: &str| {
+            std::env::var(name)
+                .ok()
+                .map(|text| text.trim().to_string())
+                .filter(|text| !text.is_empty())
+        };
+        let points = read("RUSTRED_REPLAY_POINTS").map_or(0, |text| {
+            text.parse::<usize>().unwrap_or_else(|_| {
+                eprintln!("rustred replay: RUSTRED_REPLAY_POINTS={text:?} is not a number of points: ignored");
+                0
+            })
+        });
+        let memory_mb = read("RUSTRED_REPLAY_MEMORY_GB").map_or(0, |text| {
+            match text.parse::<f64>() {
+                Ok(gb) if gb.is_finite() && gb > 0.0 => ((gb * 1024.0) as u64).max(1),
+                _ => {
+                    eprintln!(
+                        "rustred replay: RUSTRED_REPLAY_MEMORY_GB={text:?} is not a positive number of GiB: ignored"
+                    );
+                    0
+                }
+            }
+        });
+        (points, memory_mb)
+    })
+}
+
 impl ModularCommon {
+    /// The replay bounds in force for this request, `(points, MiB)`: its own
+    /// [`Self::replay_points`] / [`Self::replay_memory_mb`], each one that is 0
+    /// replaced by the process default from the environment
+    /// (`RUSTRED_REPLAY_POINTS`, `RUSTRED_REPLAY_MEMORY_GB`); 0 = no bound.
+    /// The default holds for each request on its own (requests that run side
+    /// by side have one bound each).
+    pub fn replay_bounds(&self) -> (usize, u64) {
+        let (points, memory_mb) = environment_replay_bounds();
+        (
+            if self.replay_points > 0 {
+                self.replay_points
+            } else {
+                points
+            },
+            if self.replay_memory_mb > 0 {
+                self.replay_memory_mb
+            } else {
+                memory_mb
+            },
+        )
+    }
+
     /// The bound on the sampled replay's points in flight
-    /// ([`Self::replay_points`], [`Self::replay_memory_mb`]) for a trace whose
-    /// one point costs `point_bytes`: `None` without a bound, else at least 1.
+    /// ([`Self::replay_bounds`]) for a trace whose one point costs
+    /// `point_bytes`: `None` without a bound, else at least 1.
     pub(crate) fn replay_points_bound(&self, point_bytes: usize) -> Option<usize> {
-        let by_points = (self.replay_points > 0).then_some(self.replay_points);
-        let by_memory = (self.replay_memory_mb > 0).then(|| {
-            let bytes = u128::from(self.replay_memory_mb) << 20;
+        let (points, memory_mb) = self.replay_bounds();
+        let by_points = (points > 0).then_some(points);
+        let by_memory = (memory_mb > 0).then(|| {
+            let bytes = u128::from(memory_mb) << 20;
             usize::try_from(bytes / point_bytes.max(1) as u128).unwrap_or(usize::MAX)
         });
         match (by_points, by_memory) {
@@ -923,6 +986,19 @@ mod tests {
                 .to_string();
             assert!(error.contains(reason), "{text}: {error}");
         }
+    }
+
+    /// A request's own replay bounds are the ones in force, whatever the
+    /// process default from the environment is.
+    #[test]
+    fn a_request_s_own_replay_bounds_win_over_the_process_default() {
+        let common = ModularCommon {
+            replay_points: 7,
+            replay_memory_mb: 9,
+            ..ModularCommon::default()
+        };
+        assert_eq!(common.replay_bounds(), (7, 9));
+        assert_eq!(common.replay_points_bound(1 << 20), Some(7));
     }
 
     /// The replay's points-in-flight bound: none by default, the smaller of

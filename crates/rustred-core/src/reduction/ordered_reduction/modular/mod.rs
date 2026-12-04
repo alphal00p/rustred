@@ -2079,14 +2079,21 @@ impl ModularRecorder {
                     eprintln!(
                         "rustred replay: at most {bound} points in flight ({:.3} GiB per point: \
                          {} slots, {} terminal slots, {} window rows of {} polynomials; \
-                         replay_points {}, replay_memory_mb {}), {} threads",
+                         replay_points {}, replay_memory_mb {}{}), {} threads",
                         point_bytes as f64 / f64::from(1u32 << 30),
                         trace.slots,
                         trace.terminal_slots,
                         trace.window().row_count(),
                         trace.polynomials.len(),
-                        self.common.replay_points,
-                        self.common.replay_memory_mb,
+                        self.common.replay_bounds().0,
+                        self.common.replay_bounds().1,
+                        if self.common.replay_bounds()
+                            == (self.common.replay_points, self.common.replay_memory_mb)
+                        {
+                            ""
+                        } else {
+                            " (process default from RUSTRED_REPLAY_POINTS / RUSTRED_REPLAY_MEMORY_GB)"
+                        },
                         self.common.threads,
                     );
                 }

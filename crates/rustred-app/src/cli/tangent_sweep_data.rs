@@ -19,7 +19,9 @@
 //!                                                           K terminals per request, each with its own row;
 //!                                                           the replay's batches running together
 //!                                                           hold at most G GiB of per-point arrays and P
-//!                                                           points, whatever N: schedule only)
+//!                                                           points, whatever N: schedule only; without them
+//!                                                           RUSTRED_REPLAY_MEMORY_GB / RUSTRED_REPLAY_POINTS,
+//!                                                           if set, give the bound)
 //! add-result --data DIR --result FILE                       a result.json into <family>/results/<digest16>.json
 //!                                                           (on a basis with its terminals, else written through
 //!                                                           the relations of the smallest basis that drops them)
