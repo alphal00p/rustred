@@ -417,10 +417,60 @@ enum SlotRef {
 }
 
 /// A pending weight: its probe values (merge decisions) and its slot.
+/// walk1 W1 (c): the slot reference packed into one nonzero word, so the
+/// weight is 24 bytes (and `Option<JWeight>` too) instead of 32.
 #[derive(Clone, Copy)]
 struct JWeight {
     probe: Probe,
-    slot: SlotRef,
+    slot: PackedSlotRef,
+}
+
+impl JWeight {
+    fn new(probe: Probe, slot: SlotRef) -> Self {
+        Self {
+            probe,
+            slot: PackedSlotRef::new(slot),
+        }
+    }
+    fn slot(&self) -> SlotRef {
+        self.slot.get()
+    }
+    fn set_slot(&mut self, slot: SlotRef) {
+        self.slot = PackedSlotRef::new(slot);
+    }
+}
+
+/// walk1 W1 (c): a [`SlotRef`] in 8 bytes: bit 63 set for `Slot(slot)` (the
+/// slot in bits 0-31), clear for `Event` (`window + 1` in bits 32-62, the
+/// index in bits 0-31). Never zero, so `Option<JWeight>` needs no tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PackedSlotRef(std::num::NonZeroU64);
+
+impl PackedSlotRef {
+    const SLOT: u64 = 1 << 63;
+
+    fn new(slot: SlotRef) -> Self {
+        let word = match slot {
+            SlotRef::Slot(slot) => Self::SLOT | u64::from(slot),
+            SlotRef::Event { window, index } => {
+                assert!(window < (1 << 31) - 1, "journal window number {window} beyond 31 bits");
+                ((u64::from(window) + 1) << 32) | u64::from(index)
+            }
+        };
+        Self(std::num::NonZeroU64::new(word).expect("a packed slot reference is nonzero"))
+    }
+
+    fn get(self) -> SlotRef {
+        let word = self.0.get();
+        if word & Self::SLOT != 0 {
+            SlotRef::Slot(word as u32)
+        } else {
+            SlotRef::Event {
+                window: ((word >> 32) - 1) as u32,
+                index: word as u32,
+            }
+        }
+    }
 }
 
 /// One nonzero child of a prepared step. memlow2: its key is held packed
@@ -1250,9 +1300,9 @@ where
                             Err(error) => (Outcome::Fail(error), destination.weight),
                             Ok(()) => {
                                 if field.add_is_zero(&mut existing.probe, &contribution) {
-                                    (Outcome::Cancel(existing.slot), None)
+                                    (Outcome::Cancel(existing.slot()), None)
                                 } else {
-                                    (Outcome::Add(existing.slot), Some(existing))
+                                    (Outcome::Add(existing.slot()), Some(existing))
                                 }
                             }
                         }
@@ -1266,13 +1316,13 @@ where
                             Err(error) => (Outcome::Fail(error), None),
                             Ok(()) => (
                                 Outcome::New,
-                                Some(JWeight {
-                                    probe: contribution,
-                                    slot: SlotRef::Event {
+                                Some(JWeight::new(
+                                    contribution,
+                                    SlotRef::Event {
                                         window,
                                         index: event,
                                     },
-                                }),
+                                )),
                             ),
                         }
                     }
@@ -1438,7 +1488,7 @@ impl<K: ConcurrentOrderedKernel> Journal<'_, K> {
                 }
             }
             lap(1, split);
-            let parent_slot = resolve(record.weight.slot, &new_slots)?;
+            let parent_slot = resolve(record.weight.slot(), &new_slots)?;
             let parent = ModularWeight::layered(parent_slot, record.weight.probe);
             weights.begin_step(&parent)?;
             let range = record.outcomes.start as usize..record.outcomes.end as usize;
@@ -1584,6 +1634,9 @@ fn forward<K: ConcurrentOrderedKernel>(
 ) -> Result<RawOutput<ModularWeight>, K::Error> {
     let limits = kernel.limits();
     let total_phases = kernel.phase_count();
+    if total_phases > super::frontier::PACKED_PHASE_LIMIT {
+        return Err(invariant("a journaled walk of more than 65,536 phases (the packed frontier keeps a phase in two bytes)").into());
+    }
     let mut clocks = Clocks {
         on: super::parstats::enabled(),
         ..Default::default()
@@ -1638,10 +1691,7 @@ fn forward<K: ConcurrentOrderedKernel>(
                 packed,
                 Pending {
                     position,
-                    weight: JWeight {
-                        probe: *weight.probe(),
-                        slot: SlotRef::Slot(weight.slot()),
-                    },
+                    weight: JWeight::new(*weight.probe(), SlotRef::Slot(weight.slot())),
                 },
             ));
             frontier_keys += 1;
@@ -1821,13 +1871,13 @@ fn forward<K: ConcurrentOrderedKernel>(
                         |(shard, (_, admitted))| {
                             for &(id, event) in admitted.iter() {
                                 if let Some(weight) = shard.weight_at_mut(id)
-                                    && weight.slot
+                                    && weight.slot()
                                         == (SlotRef::Event {
                                             window: this_window,
                                             index: event,
                                         })
                                 {
-                                    weight.slot = SlotRef::Slot(new_slots_ref[event as usize]);
+                                    weight.set_slot(SlotRef::Slot(new_slots_ref[event as usize]));
                                 }
                             }
                         },
@@ -2019,10 +2069,10 @@ fn merge_shard<Q: FrontierKey, P: Clone + Ord + std::hash::Hash>(
                         outcome = Outcome::Fail(error);
                         ChildAction::Keep
                     } else if field.add_is_zero(&mut weight.probe, &item.probe) {
-                        outcome = Outcome::Cancel(weight.slot);
+                        outcome = Outcome::Cancel(weight.slot());
                         ChildAction::Remove
                     } else {
-                        outcome = Outcome::Add(weight.slot);
+                        outcome = Outcome::Add(weight.slot());
                         ChildAction::Keep
                     }
                 }
@@ -2038,13 +2088,13 @@ fn merge_shard<Q: FrontierKey, P: Clone + Ord + std::hash::Hash>(
                             outcome = Outcome::New;
                             ChildAction::Insert(Pending {
                                 position: position.clone(),
-                                weight: JWeight {
-                                    probe: item.probe,
-                                    slot: SlotRef::Event {
+                                weight: JWeight::new(
+                                    item.probe,
+                                    SlotRef::Event {
                                         window,
                                         index: item.event,
                                     },
-                                },
+                                ),
                             })
                         }
                     }
@@ -2177,5 +2227,37 @@ mod threshold_tests {
                 assert_eq!(above(&sorted).len(), window.min(sorted.len()));
             }
         }
+    }
+}
+
+/// walk1 W1 (c): the packed slot reference.
+#[cfg(test)]
+mod packed_slot_ref_tests {
+    use super::{JWeight, PackedSlotRef, SlotRef};
+
+    #[test]
+    fn a_packed_slot_reference_round_trips_and_keeps_the_weight_at_24_bytes() {
+        for slot in [
+            SlotRef::Slot(0),
+            SlotRef::Slot(7),
+            SlotRef::Slot(u32::MAX),
+            SlotRef::Event { window: 0, index: 0 },
+            SlotRef::Event { window: 5, index: u32::MAX },
+            SlotRef::Event { window: (1 << 31) - 2, index: 9 },
+        ] {
+            assert_eq!(PackedSlotRef::new(slot).get(), slot);
+        }
+        assert_ne!(
+            PackedSlotRef::new(SlotRef::Slot(3)),
+            PackedSlotRef::new(SlotRef::Event { window: 0, index: 3 })
+        );
+        assert_eq!(std::mem::size_of::<JWeight>(), 24);
+        assert_eq!(std::mem::size_of::<Option<JWeight>>(), 24);
+    }
+
+    #[test]
+    #[should_panic(expected = "beyond 31 bits")]
+    fn a_window_number_beyond_31_bits_is_refused() {
+        let _ = PackedSlotRef::new(SlotRef::Event { window: (1 << 31) - 1, index: 0 });
     }
 }

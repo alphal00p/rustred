@@ -293,10 +293,16 @@ struct Slot<C, W> {
     key: C,
     /// Interned priority (see `Priorities`).
     priority: u32,
-    phase: u32,
+    /// walk1 W1 (c): two bytes (with the packed key of 48 bytes and a
+    /// weight of 24 the slot is 80 bytes instead of 88); a walk of more than
+    /// [`PACKED_PHASE_LIMIT`] phases is refused before it starts.
+    phase: u16,
     /// `None`: a tombstone (cancelled or removed, its bucket entry pending).
     weight: Option<W>,
 }
+
+/// walk1 W1 (c): the number of phases a packed frontier can hold.
+pub(crate) const PACKED_PHASE_LIMIT: usize = u16::MAX as usize + 1;
 
 #[derive(Clone, Default)]
 struct Bucket {
@@ -729,7 +735,7 @@ impl<K: FrontierKey, P: Clone + Ord + Hash, W> Packed<K, P, W> {
         let slot = Slot {
             key: packed,
             priority,
-            phase: phase as u32,
+            phase: u16::try_from(phase).expect("a phase beyond PACKED_PHASE_LIMIT (refused at the walk's start)"),
             weight: Some(pending.weight),
         };
         let id = match self.free.pop() {
@@ -1700,6 +1706,14 @@ mod tests {
             }
             assert!(classic.is_empty() && packed.is_empty());
         }
+    }
+
+    #[test]
+    fn a_frontier_slot_of_a_48_byte_key_and_a_24_byte_weight_is_80_bytes() {
+        // walk1 W1 (c): the p frontier's slot (PackedPKey = u64 id + powers,
+        // JWeight = probe + packed slot reference), as stored.
+        type Weight = ([u64; 2], std::num::NonZeroU64);
+        assert_eq!(std::mem::size_of::<Option<Slot<(u64, CompactPowers), Weight>>>(), 80);
     }
 
     /// walk1 (W1 b): a dead priority entry holds a pointer (8 bytes), not a
