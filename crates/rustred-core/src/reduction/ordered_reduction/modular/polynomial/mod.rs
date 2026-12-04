@@ -167,18 +167,18 @@ fn replay<R: Representation>(
                 let spent = std::mem::take(target);
                 representation.recycle(spent);
             }
-            OpTag::Init => *target = representation.coefficient(op.coefficient)?,
+            OpTag::Init => *target = representation.coefficient(op.coefficient())?,
             OpTag::New | OpTag::TermNew => {
                 if census {
                     segment_volume[segment] += representation.words(&active);
                 }
-                *target = representation.product(&active, op.coefficient)?
+                *target = representation.product(&active, op.coefficient())?
             }
             OpTag::Add | OpTag::TermAdd => {
                 if census {
                     segment_volume[segment] += representation.words(&active);
                 }
-                representation.add_product(target, &active, op.coefficient)?
+                representation.add_product(target, &active, op.coefficient())?
             }
         }
         if census {

@@ -376,8 +376,8 @@ fn prefetch_op(
         prefetch_row(row);
     }
     let product = !matches!(tag, OpTag::Pop | OpTag::Cancel | OpTag::TermCancel);
-    if product && !op.coefficient.is_constant() {
-        polynomials.prefetch(op.coefficient.index(), width);
+    if product && !op.coefficient().is_constant() {
+        polynomials.prefetch(op.coefficient().index(), width);
     }
 }
 
@@ -471,7 +471,7 @@ pub(super) fn replay(
             _ => &mut terminals[slot * width..(slot + 1) * width],
         };
         let assign = matches!(tag, OpTag::Init | OpTag::New | OpTag::TermNew);
-        let reference = op.coefficient;
+        let reference = op.coefficient();
         let coefficient = if reference.is_constant() {
             Coefficient::Constant(constants[reference.index()])
         } else {
@@ -728,8 +728,8 @@ mod tests {
                 _ => &mut terminals[slot * width..(slot + 1) * width],
             };
             let assign = matches!(tag, OpTag::Init | OpTag::New | OpTag::TermNew);
-            let index = op.coefficient.index();
-            let coefficient = if op.coefficient.is_constant() {
+            let index = op.coefficient().index();
+            let coefficient = if op.coefficient().is_constant() {
                 Coefficient::Constant(constants[index])
             } else {
                 Coefficient::Row(&values[index * width..(index + 1) * width])

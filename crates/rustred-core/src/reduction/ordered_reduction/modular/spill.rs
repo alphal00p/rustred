@@ -509,7 +509,7 @@ mod tests {
         assert_eq!(store.len(), all.len());
         for (a, b) in store.iter().zip(&all) {
             assert_eq!(a.tag(), b.tag());
-            assert_eq!(a.coefficient, b.coefficient);
+            assert_eq!(a.coefficient(), b.coefficient());
         }
         drop(store);
         assert!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0) == 0);

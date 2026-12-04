@@ -29,6 +29,11 @@ runtime-arity-selection = []
 # fwd-profile (opt-in, default off, diagnostics): exclusive phase timer scopes
 # in the ordered p reduction (`prof.rs`); without it every scope is nothing.
 fwd-profile = []
+# walk1 W1 (a), test builds only: the op's slot split lowered from 29 to 18
+# bits (boundary 262,144, live-slot limit 2^21), so that small walks run the high-bit path
+# of the slot field (`modular::SLOT_BITS`); traces differ above 262,144 slots,
+# rows must not. Never part of a production build.
+slot-split-test = []
 
 [dependencies]
 bincode.workspace = true

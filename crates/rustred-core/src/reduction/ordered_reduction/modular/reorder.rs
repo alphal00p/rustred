@@ -49,7 +49,7 @@ use std::time::Instant;
 
 use super::dense_table::DenseTable;
 use super::spill::{self, OpStore, Spill};
-use super::{CONSTANT_FLAG, CoefRef, Op, OpTag, SLOT_MASK, Trace, error};
+use super::{CONSTANT_FLAG, CoefRef, Op, OpTag, SLOT_LIMIT, Trace, error};
 use crate::reduction::ReductionError;
 
 const NONE: u32 = u32::MAX;
@@ -160,7 +160,7 @@ fn validate(ops: &[Op], slots: usize, terminals: usize) -> Option<Program> {
                 if slot >= slots || live_instance(&current, &ends).is_some() {
                     return None;
                 }
-                if writes.len() > SLOT_MASK as usize {
+                if writes.len() >= SLOT_LIMIT as usize {
                     return None;
                 }
                 current[slot] = writes.len() as u32;
@@ -229,9 +229,9 @@ fn resolve_op(op: Op, current: &mut [u32], next: &mut u32) -> Op {
         OpTag::Init | OpTag::New => {
             current[slot] = *next;
             *next += 1;
-            Op::new(op.tag(), current[slot], op.coefficient)
+            Op::new(op.tag(), current[slot], op.coefficient())
         }
-        OpTag::Add | OpTag::Pop | OpTag::Cancel => Op::new(op.tag(), current[slot], op.coefficient),
+        OpTag::Add | OpTag::Pop | OpTag::Cancel => Op::new(op.tag(), current[slot], op.coefficient()),
         _ => op,
     }
 }
@@ -285,7 +285,7 @@ fn restore(trace: &mut Trace, mut resolved: OpStore, program: &Program) {
                 op.tag(),
                 OpTag::Init | OpTag::New | OpTag::Add | OpTag::Pop | OpTag::Cancel
             ) {
-                *op = Op::new(op.tag(), program.slots[op.slot()], op.coefficient);
+                *op = Op::new(op.tag(), program.slots[op.slot()], op.coefficient());
             }
         }
         trace.ops = OpStore::Memory(ops);
@@ -459,7 +459,7 @@ fn emit(
     for op in prologue.iter().filter(|op| op.tag() == OpTag::Init) {
         let slot = slots.take();
         slot_of[op.slot()] = slot;
-        out.push(Op::new(OpTag::Init, slot, renumber(op.coefficient)))?;
+        out.push(Op::new(OpTag::Init, slot, renumber(op.coefficient())))?;
     }
     for op in prologue.iter().filter(|op| op.tag() == OpTag::Init) {
         let instance = op.slot();
@@ -479,7 +479,7 @@ fn emit(
             match op.tag() {
                 OpTag::New | OpTag::Add => {
                     let child = op.slot();
-                    let coefficient = renumber(op.coefficient);
+                    let coefficient = renumber(op.coefficient());
                     if slot_of[child] == NONE {
                         let slot = slots.take();
                         slot_of[child] = slot;
@@ -500,7 +500,7 @@ fn emit(
                     } else {
                         OpTag::TermNew
                     };
-                    out.push(Op::new(tag, terminal as u32, renumber(op.coefficient)))?;
+                    out.push(Op::new(tag, terminal as u32, renumber(op.coefficient())))?;
                 }
                 // Cancels follow their instance's last write, TermCancels end
                 // the program; an Init only starts it (validated).
@@ -746,10 +746,10 @@ mod tests {
             let mut seen = 0usize;
             for op in reordered.ops.iter() {
                 if !matches!(op.tag(), OpTag::Pop | OpTag::Cancel | OpTag::TermCancel)
-                    && !op.coefficient.is_constant()
+                    && !op.coefficient().is_constant()
                 {
-                    assert!(op.coefficient.index() <= seen);
-                    seen = seen.max(op.coefficient.index() + 1);
+                    assert!(op.coefficient().index() <= seen);
+                    seen = seen.max(op.coefficient().index() + 1);
                 }
             }
             for points in [(2..14).collect::<Vec<u64>>(), vec![5, 40, 41, 43, 1000]] {
@@ -791,7 +791,7 @@ mod tests {
                     let ops = |t: &Trace| {
                         t.ops
                             .iter()
-                            .map(|op| (op.word, op.coefficient.0))
+                            .map(|op| op.raw())
                             .collect::<Vec<_>>()
                     };
                     assert_eq!(ops(&trace), ops(&original));

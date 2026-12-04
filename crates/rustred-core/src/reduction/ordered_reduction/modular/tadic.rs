@@ -49,7 +49,7 @@ use symbolica::utils::resources;
 use super::executor::Executor;
 use super::field::{DenseRational, Fe, reduce};
 use super::replay::{ReplayError, replay};
-use super::{CONSTANT_FLAG, CoefRef, ModularStatistics, OpTag, Trace, error};
+use super::{CONSTANT_FLAG, COEFFICIENT_INDEX_LIMIT, CoefRef, ModularStatistics, OpTag, Trace, error};
 use crate::algebra::Coefficient;
 use crate::family::IntegralKey;
 use crate::reduction::ReductionError;
@@ -631,7 +631,7 @@ pub(super) fn plan(
                 };
                 let value = table[slot];
                 if value != DEAD
-                    && let Some(valuation) = orders.valuation(op.coefficient)
+                    && let Some(valuation) = orders.valuation(op.coefficient())
                 {
                     active = active.max(value - valuation);
                 }
@@ -806,13 +806,13 @@ fn replay_series(
                 } else {
                     let precision = i32::from(need);
                     let product = if tag == OpTag::Init {
-                        match table.lookup(field, op.coefficient)? {
+                        match table.lookup(field, op.coefficient())? {
                             Lookup::Zero => Series::known_zero(precision),
                             Lookup::Expansion(expansion) => expansion.truncated(field, precision),
                         }
                     } else {
                         let factor = active.as_ref().ok_or_else(skipped_read)?;
-                        match table.lookup(field, op.coefficient)? {
+                        match table.lookup(field, op.coefficient())? {
                             Lookup::Zero => Series::known_zero(precision),
                             Lookup::Expansion(expansion) => {
                                 expansion.product(field, factor, precision)?
@@ -1009,7 +1009,7 @@ fn certificate(trace: &Trace, orders: &Orders, plan: &Plan, statistics: &mut Mod
         match op.tag() {
             OpTag::Cancel | OpTag::TermCancel => erasures += 1,
             OpTag::New | OpTag::Add | OpTag::TermNew | OpTag::TermAdd if need != DEAD16 => {
-                if let Some(valuation) = orders.valuation(op.coefficient) {
+                if let Some(valuation) = orders.valuation(op.coefficient()) {
                     *histogram.entry(valuation).or_default() += 1;
                 }
             }
@@ -1115,8 +1115,8 @@ pub(super) fn variant_images(
         if op.tag() != OpTag::Init {
             continue;
         }
-        let input = (op.coefficient.is_constant())
-            .then(|| &trace.constants[op.coefficient.index()])
+        let input = (op.coefficient().is_constant())
+            .then(|| &trace.constants[op.coefficient().index()])
             .filter(|(_, denominator)| *denominator == Integer::one())
             .and_then(|(numerator, _)| by_marker.get(numerator).copied())
             .ok_or_else(|| {
@@ -1140,7 +1140,7 @@ pub(super) fn variant_images(
     }
     let recorded: Vec<CoefRef> = init_ops
         .iter()
-        .map(|&(index, _)| trace.ops[index].coefficient)
+        .map(|&(index, _)| trace.ops[index].coefficient())
         .collect();
     // One fresh constant per (vector, input): no interned constant is shared.
     let mut references: Vec<Vec<CoefRef>> = Vec::with_capacity(vectors);
@@ -1151,10 +1151,10 @@ pub(super) fn variant_images(
             if denominator.is_zero() {
                 return Err(error("a t-adic weight has a zero denominator"));
             }
-            let index = trace.constants.len() as u32;
-            if index & CONSTANT_FLAG != 0 {
-                return Err(error("too many t-adic weight constants"));
-            }
+            let index = u32::try_from(trace.constants.len())
+                .ok()
+                .filter(|&index| index < COEFFICIENT_INDEX_LIMIT)
+                .ok_or_else(|| error("too many t-adic weight constants (at most 2^28)"))?;
             trace
                 .constants
                 .push((numerator.clone(), denominator.clone()));
@@ -1169,7 +1169,7 @@ pub(super) fn variant_images(
     let mut outcome = Ok(());
     for (vector, row) in references.iter().enumerate() {
         for (&(index, _), reference) in init_ops.iter().zip(row) {
-            trace.ops.to_mut()[index].coefficient = *reference;
+            trace.ops.to_mut()[index].set_coefficient(*reference);
         }
         match planned_images(
             trace, &orders, outputs, options, &seeds, vector, max_primes, executor, statistics,
@@ -1182,7 +1182,7 @@ pub(super) fn variant_images(
         }
     }
     for (&(index, _), reference) in init_ops.iter().zip(&recorded) {
-        trace.ops.to_mut()[index].coefficient = *reference;
+        trace.ops.to_mut()[index].set_coefficient(*reference);
     }
     outcome.map(|()| images)
 }

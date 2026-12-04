@@ -221,21 +221,111 @@ pub(super) enum OpTag {
     TermCancel = 7,
 }
 
+/// walk1 (W1 a): the slot of an op is split. Its low `SLOT_BITS` bits sit
+/// in the op word under the 3-bit tag; its next `SLOT_HIGH_BITS` bits sit
+/// in bits 28-30 of the coefficient word (`SLOT_HIGH_SHIFT`), which a
+/// coefficient reference never uses: indices stay below
+/// [`COEFFICIENT_INDEX_LIMIT`] (2^28) and the constant flag is bit 31. A
+/// slot below 2^`SLOT_BITS` leaves those bits zero, so every op, trace and
+/// digest of such a walk is byte-identical to the 29-bit encoding; the
+/// live-slot limit grows from 2^29 to 2^32 - 1 ([`SLOT_LIMIT`]) at no trace
+/// cost. Unit tests lower the split to 12 bits (limit 2^15) and the
+/// test-only feature `slot-split-test` (a CLI for crossing rows) to 18 bits
+/// (boundary 262,144, limit 2^21 = 2,097,152: an sC walk, 1.2 M peak
+/// slots, crosses it), so that small walks run the high-bit path; the codec
+/// is also tested at the production split ([`op_codec`]).
+#[cfg(test)]
+const SLOT_BITS: u32 = 12;
+#[cfg(all(not(test), feature = "slot-split-test"))]
+const SLOT_BITS: u32 = 18;
+#[cfg(all(not(test), not(feature = "slot-split-test")))]
 const SLOT_BITS: u32 = 29;
 const SLOT_MASK: u32 = (1 << SLOT_BITS) - 1;
+const SLOT_HIGH_BITS: u32 = 3;
+const SLOT_HIGH_SHIFT: u32 = 28;
+const SLOT_HIGH_MASK: u32 = ((1 << SLOT_HIGH_BITS) - 1) << SLOT_HIGH_SHIFT;
+/// walk1 (W1 a): live frontier slots (and terminal accumulators) are
+/// numbered below this bound; allocation at the bound fails with a typed
+/// error, never wraps.
+const SLOT_LIMIT: u32 = op_codec::slot_limit(SLOT_BITS);
+/// walk1 (W1 a): the number of distinct constant (and, separately,
+/// polynomial) coefficient references; interning one more fails with a typed
+/// error (bits 28-30 of a reference belong to the slot).
+const COEFFICIENT_INDEX_LIMIT: u32 = 1 << SLOT_HIGH_SHIFT;
+/// walk1 (W1 a): the largest slot the layered mode (`RUSTRED_ORDERED_LAYERED`)
+/// may use: its ops hold a raw shared-table id in the whole coefficient word
+/// until `ModularRecorder::layered_map_refs` numbers it, so it keeps the
+/// 29-bit (low-field) limit.
+pub(super) const LAYERED_SLOT_LIMIT: u32 = SLOT_MASK;
+
+/// walk1 (W1 a): the split slot codec as functions of the split point, so a
+/// unit test can run it at a lowered split without the feature.
+pub(super) mod op_codec {
+    use super::{SLOT_HIGH_BITS, SLOT_HIGH_MASK, SLOT_HIGH_SHIFT};
+
+    /// The number of slots the split at `low` bits can address, capped at
+    /// `u32::MAX` (slot `u32::MAX` itself is never handed out).
+    pub(crate) const fn slot_limit(low: u32) -> u32 {
+        if low + SLOT_HIGH_BITS >= 32 {
+            u32::MAX
+        } else {
+            1 << (low + SLOT_HIGH_BITS)
+        }
+    }
+
+    /// `(word, coefficient word)` of an op.
+    #[inline(always)]
+    pub(crate) fn encode(low: u32, tag: u32, slot: u32, coefficient: u32) -> (u32, u32) {
+        assert!(
+            coefficient & SLOT_HIGH_MASK == 0,
+            "coefficient reference {coefficient:#x} reaches into the slot bits"
+        );
+        assert!(slot < slot_limit(low), "slot {slot} beyond the op encoding");
+        let mask = (1_u32 << low) - 1;
+        (
+            (tag << low) | (slot & mask),
+            coefficient | ((slot >> low) << SLOT_HIGH_SHIFT),
+        )
+    }
+
+    /// The slot of `(word, coefficient word)`.
+    #[inline(always)]
+    pub(crate) fn slot(low: u32, word: u32, coefficient: u32) -> u32 {
+        let mask = (1_u32 << low) - 1;
+        (word & mask) | (((coefficient & SLOT_HIGH_MASK) >> SLOT_HIGH_SHIFT) << low)
+    }
+
+    /// The coefficient reference bits of a coefficient word.
+    #[inline(always)]
+    pub(crate) fn coefficient(coefficient: u32) -> u32 {
+        coefficient & !SLOT_HIGH_MASK
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub(super) struct Op {
     word: u32,
-    pub coefficient: CoefRef,
+    /// The coefficient reference, with the slot's high bits in bits 28-30
+    /// (walk1 W1 a): read it with [`Op::coefficient`], write it with
+    /// [`Op::set_coefficient`].
+    coefficient_word: u32,
 }
 
 impl Op {
     /// fwd-opt: an op of the layered mode whose coefficient is still a raw
-    /// shared-table id (`ModularRecorder::layered_map_refs` numbers it).
+    /// shared-table id (`ModularRecorder::layered_map_refs` numbers it). The
+    /// raw id fills the whole coefficient word, so the slot must fit the low
+    /// field ([`LAYERED_SLOT_LIMIT`]; the layered frontier refuses beyond).
     pub(super) fn layered(tag: OpTag, slot: u32, raw: u32) -> Self {
-        Self::new(tag, slot, CoefRef(raw))
+        assert!(
+            slot <= LAYERED_SLOT_LIMIT,
+            "layered slot {slot} beyond the 29-bit field"
+        );
+        Self {
+            word: ((tag as u32) << SLOT_BITS) | slot,
+            coefficient_word: raw,
+        }
     }
 
     /// fwd-opt: an op without a coefficient (`Pop`, `Cancel`, `TermCancel`).
@@ -244,9 +334,10 @@ impl Op {
     }
 
     fn new(tag: OpTag, slot: u32, coefficient: CoefRef) -> Self {
+        let (word, coefficient_word) = op_codec::encode(SLOT_BITS, tag as u32, slot, coefficient.0);
         Self {
-            word: ((tag as u32) << SLOT_BITS) | slot,
-            coefficient,
+            word,
+            coefficient_word,
         }
     }
     #[inline(always)]
@@ -264,8 +355,73 @@ impl Op {
     }
     #[inline(always)]
     pub fn slot(self) -> usize {
-        (self.word & SLOT_MASK) as usize
+        op_codec::slot(SLOT_BITS, self.word, self.coefficient_word) as usize
     }
+    /// The coefficient reference (without the slot's high bits).
+    #[inline(always)]
+    pub fn coefficient(self) -> CoefRef {
+        CoefRef(op_codec::coefficient(self.coefficient_word))
+    }
+    /// Replace the coefficient reference, keeping the slot's high bits.
+    #[inline(always)]
+    pub fn set_coefficient(&mut self, coefficient: CoefRef) {
+        assert!(
+            coefficient.0 & SLOT_HIGH_MASK == 0,
+            "coefficient reference {:#x} reaches into the slot bits",
+            coefficient.0
+        );
+        self.coefficient_word = coefficient.0 | (self.coefficient_word & SLOT_HIGH_MASK);
+    }
+    /// fwd-opt (layered mode): the raw shared-table id an op of
+    /// [`Op::layered`] holds before its reference is numbered.
+    pub(super) fn layered_raw(self) -> u32 {
+        self.coefficient_word
+    }
+    /// fwd-opt (layered mode): number the raw id ([`Op::layered_raw`]); the
+    /// slot fits the low field, so the whole word is the reference.
+    pub(super) fn bind_layered(&mut self, coefficient: CoefRef) {
+        assert!(
+            coefficient.0 & SLOT_HIGH_MASK == 0,
+            "coefficient reference {:#x} reaches into the slot bits",
+            coefficient.0
+        );
+        self.coefficient_word = coefficient.0;
+    }
+    /// The two words as stored (digests, serialisation): byte-identical to
+    /// the 29-bit encoding for every slot below 2^29.
+    #[inline(always)]
+    pub(super) fn raw(self) -> (u32, u32) {
+        (self.word, self.coefficient_word)
+    }
+}
+
+/// walk1 (W1 a): the typed error of a coefficient reference count that
+/// reached [`COEFFICIENT_INDEX_LIMIT`].
+/// walk1 (W1 a): a count or number read from a resume state, refused (typed
+/// error, never truncated) above `max`.
+fn resume_u32(value: u64, max: u32, what: &str) -> Result<u32, String> {
+    u32::try_from(value)
+        .ok()
+        .filter(|&v| v <= max)
+        .ok_or_else(|| format!("{what}: {value} is above this binary's limit {max} (not continued)"))
+}
+
+/// walk1 (W1 a): a coefficient reference read from a resume state. A state
+/// of an older encoding with an index at or above 2^28 would put bits into
+/// the slot field: it is refused.
+fn resume_reference(value: u64) -> Result<u32, String> {
+    u32::try_from(value)
+        .ok()
+        .filter(|&v| v & SLOT_HIGH_MASK == 0)
+        .ok_or_else(|| {
+            format!("coefficient reference {value:#x} at or above 2^28 in its kind (an older encoding): not continued")
+        })
+}
+
+fn coefficient_limit_error(kind: &str) -> ReductionError {
+    error(format!(
+        "too many distinct {kind} coefficients (at most 2^28 per kind: bits 28-30 of a reference hold the slot)"
+    ))
 }
 
 fn statistics_requested() -> bool {
@@ -277,7 +433,7 @@ impl Trace {
         use std::hash::{DefaultHasher, Hash};
         let mut hasher = DefaultHasher::new();
         for op in &self.ops {
-            (op.word, op.coefficient.0).hash(&mut hasher);
+            op.raw().hash(&mut hasher);
         }
         self.constants.hash(&mut hasher);
         for index in 0..self.polynomials.len() {
@@ -1256,7 +1412,7 @@ impl ModularRecorder {
             if matches!(op.tag(), OpTag::Pop | OpTag::Cancel | OpTag::TermCancel) {
                 continue;
             }
-            let old = op.coefficient.0;
+            let old = op.coefficient().0;
             let new = match renumber.get(&old) {
                 Some(&new) => new,
                 None => {
@@ -1267,10 +1423,10 @@ impl ModularRecorder {
                         && let Some(&shared) = by_value.get(value)
                     {
                         renumber.insert(old, shared);
-                        op.coefficient = CoefRef(shared);
+                        op.set_coefficient(CoefRef(shared));
                         continue;
                     }
-                    let reference = if op.coefficient.is_constant() {
+                    let reference = if op.coefficient().is_constant() {
                         constants += 1;
                         (constants - 1) | CONSTANT_FLAG
                     } else {
@@ -1289,7 +1445,7 @@ impl ModularRecorder {
                     reference
                 }
             };
-            op.coefficient = CoefRef(new);
+            op.set_coefficient(CoefRef(new));
         }
         let mut copy = self.clone_for_channel();
         copy.ops = ops;
@@ -1397,7 +1553,7 @@ impl ModularRecorder {
             // journaled and the pipelined pass can be compared.
             let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
             for op in all.iter() {
-                digest = (digest ^ ((u64::from(op.word) << 32) | u64::from(op.coefficient.0)))
+                digest = (digest ^ ((u64::from(op.raw().0) << 32) | u64::from(op.raw().1)))
                     .wrapping_mul(0x0000_0100_0000_01b3);
             }
             report_line(&format!(
@@ -1589,7 +1745,7 @@ impl ModularRecorder {
                     pop += 1;
                 }
                 OpTag::New | OpTag::Add => {
-                    let value = self.probe(op.coefficient);
+                    let value = self.probe(op.coefficient());
                     let assign = op.tag() == OpTag::New;
                     let at = slot * lanes;
                     for lane in 0..lanes {
@@ -1711,16 +1867,16 @@ impl ModularRecorder {
             self.constant_probe.push(values[0]);
             let reference = CoefRef(self.constant_count | CONSTANT_FLAG);
             self.constant_count += 1;
-            if self.constant_count >= CONSTANT_FLAG {
-                return Err(error("too many distinct constant coefficients"));
+            if self.constant_count >= COEFFICIENT_INDEX_LIMIT {
+                return Err(coefficient_limit_error("constant"));
             }
             reference
         } else {
             self.polynomial_probe.push(values);
             let reference = CoefRef(self.polynomial_count);
             self.polynomial_count += 1;
-            if self.polynomial_count >= CONSTANT_FLAG {
-                return Err(error("too many distinct polynomial coefficients"));
+            if self.polynomial_count >= COEFFICIENT_INDEX_LIMIT {
+                return Err(coefficient_limit_error("polynomial"));
             }
             reference
         };
@@ -1793,8 +1949,11 @@ impl ModularRecorder {
             return Ok(slot);
         }
         let slot = self.next_slot;
-        if slot > SLOT_MASK {
-            return Err(error("too many simultaneously live frontier slots"));
+        if slot >= SLOT_LIMIT {
+            return Err(error(format!(
+                "too many simultaneously live frontier slots (at most {})",
+                SLOT_LIMIT - 1
+            )));
         }
         self.next_slot += 1;
         Ok(slot)
@@ -2497,7 +2656,8 @@ impl ModularRecorder {
                     op.tag(),
                     OpTag::Init | OpTag::New | OpTag::Add | OpTag::TermNew | OpTag::TermAdd
                 ) {
-                    op.coefficient = self.intern_id(op.coefficient.0)?;
+                    let reference = self.intern_id(op.layered_raw())?;
+                    op.bind_layered(reference);
                 }
             }
             Ok(())
@@ -2594,8 +2754,8 @@ impl OrderedWeights for ModularRecorder {
             self.polynomial_probe.push(values);
             let reference = CoefRef(self.polynomial_count);
             self.polynomial_count += 1;
-            if self.polynomial_count >= CONSTANT_FLAG {
-                return Err(error("too many distinct polynomial coefficients"));
+            if self.polynomial_count >= COEFFICIENT_INDEX_LIMIT {
+                return Err(coefficient_limit_error("polynomial"));
             }
             let index = u32::try_from(self.entries.len())
                 .map_err(|_| error("too many distinct coefficients"))?;
@@ -2851,7 +3011,7 @@ impl OrderedWeights for ModularRecorder {
             let (coefficient, reference) = r
                 .item(|r| {
                     let coefficient = super::resume::get_coefficient(r, &template)?;
-                    Ok((coefficient, CoefRef(r.varint()? as u32)))
+                    Ok((coefficient, CoefRef(resume_reference(r.varint()?)?)))
                 })
                 .map_err(e)?;
             let hash = FxBuild.hash_one(&coefficient);
@@ -2882,15 +3042,23 @@ impl OrderedWeights for ModularRecorder {
             probes.push(values);
         }
         self.polynomial_probe = probes;
-        self.constant_count = r.item(|r| r.varint()).map_err(e)? as u32;
-        self.polynomial_count = r.item(|r| r.varint()).map_err(e)? as u32;
+        self.constant_count = r
+            .item(|r| resume_u32(r.varint()?, COEFFICIENT_INDEX_LIMIT - 1, "constant coefficients"))
+            .map_err(e)?;
+        self.polynomial_count = r
+            .item(|r| resume_u32(r.varint()?, COEFFICIENT_INDEX_LIMIT - 1, "polynomial coefficients"))
+            .map_err(e)?;
         let n = r.item(|r| r.len(usize::MAX)).map_err(e)?;
         self.free_slots = (0..n)
-            .map(|_| r.item(|r| r.varint().map(|v| v as u32)))
+            .map(|_| r.item(|r| resume_u32(r.varint()?, SLOT_LIMIT - 1, "a free slot")))
             .collect::<Result<_, _>>()
             .map_err(e)?;
-        self.next_slot = r.item(|r| r.varint()).map_err(e)? as u32;
-        self.terminal_slots = r.item(|r| r.varint()).map_err(e)? as u32;
+        self.next_slot = r
+            .item(|r| resume_u32(r.varint()?, SLOT_LIMIT, "live slots"))
+            .map_err(e)?;
+        self.terminal_slots = r
+            .item(|r| resume_u32(r.varint()?, SLOT_LIMIT, "terminal accumulators"))
+            .map_err(e)?;
         let n = r.item(|r| r.len(usize::MAX)).map_err(e)?;
         self.phase_starts = (0..n)
             .map(|_| r.item(|r| Ok((r.varint()? as usize, r.varint()? as usize))))
@@ -2912,7 +3080,7 @@ impl OrderedWeights for ModularRecorder {
         r: &mut super::step_cache::codec::Reader<'_>,
     ) -> Result<ModularWeight, ReductionError> {
         let e = |m: String| error(format!("resume state: {m}"));
-        let slot = r.varint().map_err(e)? as u32;
+        let slot = resume_u32(r.varint().map_err(e)?, SLOT_LIMIT - 1, "a weight's slot").map_err(e)?;
         let mut probe = [self.probe_field.zero(); PROBES];
         for value in &mut probe {
             *value = self.probe_field.to_element(r.varint().map_err(e)?);
@@ -2961,8 +3129,8 @@ impl OrderedWeights for ModularRecorder {
         contribution: ModularContribution,
     ) -> Result<ModularWeight, ReductionError> {
         let slot = self.terminal_slots;
-        if slot > SLOT_MASK {
-            return Err(error("too many terminal accumulators"));
+        if slot >= SLOT_LIMIT {
+            return Err(error(format!("too many terminal accumulators (at most {})", SLOT_LIMIT - 1)));
         }
         self.terminal_slots += 1;
         self.ops
@@ -3131,8 +3299,11 @@ impl OrderedWeights for ModularRecorder {
                     }
                     None => {
                         let accumulator = self.next_slot;
-                        if accumulator > SLOT_MASK {
-                            return Err(error("too many simultaneously live frontier slots"));
+                        if accumulator >= SLOT_LIMIT {
+                            return Err(error(format!(
+                                "too many simultaneously live frontier slots (at most {})",
+                                SLOT_LIMIT - 1
+                            )));
                         }
                         self.next_slot += 1;
                         self.ops.push(Op::new(OpTag::New, accumulator, reference));
@@ -3167,8 +3338,8 @@ impl OrderedWeights for ModularRecorder {
                 Some(slot) => self.ops.push(Op::new(OpTag::TermAdd, slot, reference)),
                 None => {
                     let slot = self.terminal_slots;
-                    if slot > SLOT_MASK {
-                        return Err(error("too many terminal accumulators"));
+                    if slot >= SLOT_LIMIT {
+                        return Err(error(format!("too many terminal accumulators (at most {})", SLOT_LIMIT - 1)));
                     }
                     self.terminal_slots += 1;
                     self.ops.push(Op::new(OpTag::TermNew, slot, reference));
@@ -3348,8 +3519,8 @@ impl Trace {
     fn canonical_bytes(&self, lookups: usize) -> Vec<u8> {
         let mut out = Vec::new();
         for op in &self.ops {
-            out.extend_from_slice(&op.word.to_le_bytes());
-            out.extend_from_slice(&op.coefficient.0.to_le_bytes());
+            out.extend_from_slice(&op.raw().0.to_le_bytes());
+            out.extend_from_slice(&op.raw().1.to_le_bytes());
         }
         out.extend_from_slice(b"|constants|");
         for (numerator, denominator) in &self.constants {
@@ -3609,7 +3780,7 @@ fn slice_channel(
                 slot_live[slot] = on;
                 if on {
                     let s = map(slot, &mut slot_map, &mut free, &mut next_slot);
-                    out.push(Op::new(OpTag::Init, s, op.coefficient));
+                    out.push(Op::new(OpTag::Init, s, op.coefficient()));
                 }
             }
             OpTag::Pop => {
@@ -3638,7 +3809,7 @@ fn slice_channel(
             OpTag::New => {
                 if active {
                     let s = map(slot, &mut slot_map, &mut free, &mut next_slot);
-                    out.push(Op::new(OpTag::New, s, op.coefficient));
+                    out.push(Op::new(OpTag::New, s, op.coefficient()));
                     slot_live[slot] = true;
                 } else {
                     release(slot, &mut slot_map, &mut free);
@@ -3653,7 +3824,7 @@ fn slice_channel(
                         OpTag::New
                     };
                     let s = map(slot, &mut slot_map, &mut free, &mut next_slot);
-                    out.push(Op::new(tag, s, op.coefficient));
+                    out.push(Op::new(tag, s, op.coefficient()));
                     slot_live[slot] = true;
                 }
             }
@@ -3667,7 +3838,7 @@ fn slice_channel(
             OpTag::TermNew => {
                 if active {
                     let t = term(slot, &mut term_map, &mut next_term);
-                    out.push(Op::new(OpTag::TermNew, t, op.coefficient));
+                    out.push(Op::new(OpTag::TermNew, t, op.coefficient()));
                     term_live[slot] = true;
                     term_written[slot] = true;
                 } else {
@@ -3685,7 +3856,7 @@ fn slice_channel(
                         OpTag::TermNew
                     };
                     let t = term(slot, &mut term_map, &mut next_term);
-                    out.push(Op::new(tag, t, op.coefficient));
+                    out.push(Op::new(tag, t, op.coefficient()));
                     term_live[slot] = true;
                     term_written[slot] = true;
                 }
@@ -3832,5 +4003,98 @@ mod channel_slice_tests {
         );
         let error = refused.expect_err("a guard log refuses the tail rewrite");
         assert!(format!("{error:?}").contains("guard log"), "{error:?}");
+    }
+}
+
+/// walk1 W1 (a): the split slot field.
+#[cfg(test)]
+mod slot_field_tests {
+    use super::*;
+
+    const REFERENCES: [u32; 8] = [
+        0,
+        7,
+        COEFFICIENT_INDEX_LIMIT - 1,
+        CONSTANT_FLAG,
+        CONSTANT_FLAG | 5,
+        CONSTANT_FLAG | (COEFFICIENT_INDEX_LIMIT - 1),
+        1 << 20,
+        (1 << 27) | 1,
+    ];
+
+    /// At the production split (29) and at a lowered one (12): every tag,
+    /// slot and reference round-trips; below 2^low the words are exactly the
+    /// old encoding `((tag << low) | slot, reference)`.
+    #[test]
+    fn the_op_codec_round_trips_and_is_the_old_encoding_below_the_split() {
+        for low in [29_u32, 12] {
+            let limit = op_codec::slot_limit(low);
+            let split = 1_u32 << low;
+            let slots = [0, 1, split - 1, split, split + 5, 2 * split + 3, limit / 2 + 9, limit - 1];
+            for tag in 0..8_u32 {
+                for &slot in &slots {
+                    for &reference in &REFERENCES {
+                        let (word, coefficient) = op_codec::encode(low, tag, slot, reference);
+                        assert_eq!(op_codec::slot(low, word, coefficient), slot, "low {low} slot {slot}");
+                        assert_eq!(op_codec::coefficient(coefficient), reference);
+                        assert_eq!(word >> low, tag);
+                        if slot < split {
+                            assert_eq!((word, coefficient), ((tag << low) | slot, reference));
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(op_codec::slot_limit(29), u32::MAX);
+        assert_eq!(op_codec::slot_limit(12), 1 << 15);
+        assert_eq!(SLOT_LIMIT, op_codec::slot_limit(SLOT_BITS));
+    }
+
+    /// A reference at 2^28 would wrap into the slot: refused, never encoded.
+    #[test]
+    #[should_panic(expected = "reaches into the slot bits")]
+    fn a_reference_at_2_28_is_refused_by_the_codec() {
+        let _ = op_codec::encode(29, OpTag::Add as u32, 3, COEFFICIENT_INDEX_LIMIT);
+    }
+
+    /// A slot at the limit is refused, never wrapped.
+    #[test]
+    #[should_panic(expected = "beyond the op encoding")]
+    fn a_slot_at_the_limit_is_refused_by_the_codec() {
+        let _ = op_codec::encode(12, OpTag::New as u32, op_codec::slot_limit(12), 0);
+    }
+
+    /// Ops above the split (this test build's split is 12 bits): slot, tag
+    /// and reference read back, and a reference rewrite keeps the slot.
+    #[test]
+    fn an_op_above_the_split_keeps_its_slot_through_a_reference_rewrite() {
+        let slot = (1_u32 << SLOT_BITS) * 5 + 3;
+        let mut op = Op::new(OpTag::Add, slot, CoefRef(5));
+        assert_eq!((op.tag(), op.slot(), op.coefficient()), (OpTag::Add, slot as usize, CoefRef(5)));
+        op.set_coefficient(CoefRef(CONSTANT_FLAG | 9));
+        assert_eq!((op.tag(), op.slot(), op.coefficient()), (OpTag::Add, slot as usize, CoefRef(CONSTANT_FLAG | 9)));
+        let bare = Op::bare(OpTag::Pop, slot);
+        assert_eq!((bare.tag(), bare.slot(), bare.coefficient()), (OpTag::Pop, slot as usize, CoefRef(CONSTANT_FLAG)));
+    }
+
+    /// Resume states: counts and references beyond this binary's limits are
+    /// refused with a message, never truncated.
+    #[test]
+    fn resume_numbers_beyond_the_limits_are_refused() {
+        assert_eq!(resume_u32(5, 10, "x"), Ok(5));
+        assert!(resume_u32(11, 10, "x").is_err());
+        assert!(resume_u32(1 << 40, u32::MAX, "x").is_err());
+        assert_eq!(resume_reference(u64::from(CONSTANT_FLAG | 7)), Ok(CONSTANT_FLAG | 7));
+        assert_eq!(resume_reference(u64::from(COEFFICIENT_INDEX_LIMIT - 1)), Ok(COEFFICIENT_INDEX_LIMIT - 1));
+        assert!(resume_reference(u64::from(COEFFICIENT_INDEX_LIMIT)).is_err());
+        assert!(resume_reference(u64::from(CONSTANT_FLAG | COEFFICIENT_INDEX_LIMIT)).is_err());
+        assert!(resume_reference(1 << 33).is_err());
+    }
+
+    /// The layered mode keeps the low field.
+    #[test]
+    #[should_panic(expected = "beyond the 29-bit field")]
+    fn a_layered_op_beyond_the_low_field_is_refused() {
+        let _ = Op::layered(OpTag::New, LAYERED_SLOT_LIMIT + 1, 3);
     }
 }

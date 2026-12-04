@@ -214,7 +214,9 @@ impl<Q: Eq, P> Shard<Q, P> {
             }
         };
         u32::try_from(local as usize * SHARDS + shard)
-            .map_err(|_| invariant("too many layered frontier slots"))
+            .ok()
+            .filter(|&slot| slot <= super::modular::LAYERED_SLOT_LIMIT)
+            .ok_or_else(|| invariant("too many layered frontier slots (the layered mode keeps the 29-bit slot field)"))
     }
 
     fn free_slot(&mut self, slot: u32) {

@@ -62,11 +62,11 @@ impl Window {
         let mut references = 0u64;
         for (index, op) in trace.ops.iter().enumerate() {
             if matches!(op.tag(), OpTag::Pop | OpTag::Cancel | OpTag::TermCancel)
-                || op.coefficient.is_constant()
+                || op.coefficient().is_constant()
             {
                 continue;
             }
-            let polynomial = op.coefficient.index();
+            let polynomial = op.coefficient().index();
             if first[polynomial] == NONE {
                 first[polynomial] = index as u64;
             }
@@ -231,7 +231,7 @@ mod tests {
         let mut first = vec![usize::MAX; n];
         let mut last = vec![0; n];
         for (index, op) in ops.iter().enumerate().skip(2) {
-            let p = op.coefficient.index();
+            let p = op.coefficient().index();
             first[p] = first[p].min(index);
             last[p] = index;
         }

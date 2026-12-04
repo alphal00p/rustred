@@ -256,7 +256,7 @@ where
                             local.representation.add_product(
                                 &mut destination,
                                 &active,
-                                op.coefficient,
+                                op.coefficient(),
                             )?;
                         }
                         self.wrote(scope, target, local);
@@ -272,7 +272,7 @@ where
                         representation.add_product(
                             &mut terminals[target],
                             &active,
-                            op.coefficient,
+                            op.coefficient(),
                         )?;
                     }
                     OpTag::Init | OpTag::Pop | OpTag::Cancel | OpTag::TermCancel => {}
@@ -345,7 +345,7 @@ where
                     for &index in &flow.inits {
                         let op = trace.ops[index as usize];
                         let value = flow.target[index as usize];
-                        match guard.representation.coefficient(op.coefficient) {
+                        match guard.representation.coefficient(op.coefficient()) {
                             Ok(weight) => *lock(&pass.values[value as usize]) = weight,
                             Err(error) => {
                                 pass.fail(error);
