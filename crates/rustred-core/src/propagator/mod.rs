@@ -27,6 +27,8 @@ pub mod terminal;
 
 // Ordered adapter and test support (M2-T6).
 pub mod engine;
+/// order1: walk priorities as compared (rank words of programmed orders).
+pub(crate) mod order_rank;
 pub mod testing;
 
 // Kernels and the Insertion, SeriesParallel and Carpet lanes (M2-T4).

@@ -56,6 +56,17 @@ All comparisons are simpler-first. The comparator applies, in order:
    sign-group ordering and ascending/descending directions.
 
 Both priority vectors list axes in comparison order, not ranks by slot.
+
+`CompiledOrder::excess_rank_words` computes this comparison once for one
+retained key (support bits and excess, as `compare_excess`): a word vector
+(each degree-row sum as two words with the sign bit flipped, the support
+count, the support weight, the support bits in `support_priority` order, the
+coordinates in pass order, a `Descending` one complemented) whose
+lexicographic order is exactly `compare_excess`'s, `Equal` included. The p
+walk keeps these words in its priorities instead of re-validating and
+re-summing both operands at every comparison. `RUSTRED_P_ORDER_RANK=off`
+restores the per-call comparison; `RUSTRED_P_ORDER_RANK=check` runs both and
+panics on any difference (an order audit for whole runs).
 Every vector has the family arity. Weights are unsigned integers. Every axis
 of each sign must have a positive coefficient in at least one prefix or suffix row, and
 no row may be identically zero. Native validation checks vector dimensions,

@@ -244,6 +244,143 @@ impl CompiledOrder {
         )
     }
 
+    /// Number of words of [`Self::excess_rank_words`]: two per degree row (both
+    /// groups), the support count, the support weight, the support bits (64
+    /// per word) and one per coordinate.
+    pub fn excess_rank_len(&self) -> usize {
+        let descriptor = self.descriptor();
+        let rows = descriptor.pre_support_degree_rows.len() + descriptor.degree_rows.len();
+        2 * rows + 2 + self.arity().div_ceil(64) + self.arity()
+    }
+
+    /// The comparison of [`Self::compare_excess`] computed once per operand: a
+    /// word vector whose lexicographic order (unsigned words) is exactly the
+    /// order `compare_excess` gives between two operands, `Equal` included.
+    /// The words follow `compare_views` component by component: every
+    /// pre-support degree row (its i128 sum, sign bit flipped, high word
+    /// first), the support count, the support weight, the support bits in
+    /// `support_priority` order (most significant bit first, set = active),
+    /// every degree row, then the coordinates in the order of the
+    /// coordinate passes, a `Descending` one complemented. The coordinate
+    /// passes and directions depend only on the support, which is identical
+    /// whenever they are reached (the support components tie only on equal
+    /// supports: `support_priority` is a permutation). Validation as
+    /// `compare_excess`; `out` is cleared first.
+    pub fn excess_rank_words(
+        &self,
+        support: &[bool],
+        values: &[u64],
+        out: &mut Vec<u64>,
+    ) -> Result<(), Error> {
+        arity(self.arity(), support.len())?;
+        arity(self.arity(), values.len())?;
+        for (axis, (&active, &value)) in support.iter().zip(values).enumerate() {
+            if self.is_two_sided(axis) && !active {
+                return Err(Error::TwoSidedOutOfRange { axis });
+            }
+            let maximum = if active {
+                i64::MAX as u64 - 1
+            } else {
+                1u64 << 63
+            };
+            if value > maximum {
+                return Err(Error::ExcessOutOfRange { axis });
+            }
+        }
+        let view = View::Unsigned { support, values };
+        let size = self.arity();
+        let descriptor = self.descriptor();
+        let two_sided = |axis| self.is_two_sided(axis);
+        out.clear();
+        out.reserve(self.excess_rank_len());
+        let push_sum = |out: &mut Vec<u64>, sum: i128| {
+            let bits = sum as u128 ^ (1u128 << 127);
+            out.push((bits >> 64) as u64);
+            out.push(bits as u64);
+        };
+        for row in &descriptor.pre_support_degree_rows {
+            let mut sum = 0i128;
+            for axis in 0..size {
+                let ts = two_sided(axis);
+                let weight = if view.active(axis, ts) {
+                    row.active[axis]
+                } else {
+                    row.inactive[axis]
+                };
+                sum += i128::from(weight) * view.absolute(axis, ts);
+            }
+            push_sum(out, sum);
+        }
+        let (mut count, mut weight) = (0u64, 0u64);
+        for axis in 0..size {
+            if view.active(axis, two_sided(axis)) {
+                count += 1;
+                weight += descriptor.support_weights[axis];
+            }
+        }
+        out.push(count);
+        out.push(weight);
+        let mut word = 0u64;
+        for (at, &axis) in descriptor.support_priority.iter().enumerate() {
+            if view.active(axis, two_sided(axis)) {
+                word |= 1u64 << (63 - at % 64);
+            }
+            if at % 64 == 63 {
+                out.push(word);
+                word = 0;
+            }
+        }
+        if size % 64 != 0 {
+            out.push(word);
+        }
+        for row in &descriptor.degree_rows {
+            let mut sum = 0i128;
+            for axis in 0..size {
+                let ts = two_sided(axis);
+                let weight = if view.active(axis, ts) {
+                    row.active[axis]
+                } else {
+                    row.inactive[axis]
+                };
+                sum += i128::from(weight) * view.excess(axis, ts);
+            }
+            push_sum(out, sum);
+        }
+        let passes = if descriptor.coordinate_groups == CoordinateGroups::Interleaved {
+            1
+        } else {
+            2
+        };
+        for pass in 0..passes {
+            for &axis in &descriptor.coordinate_priority {
+                let ts = two_sided(axis);
+                let active = view.active(axis, ts);
+                if descriptor.coordinate_groups != CoordinateGroups::Interleaved {
+                    let active_pass = (descriptor.coordinate_groups
+                        == CoordinateGroups::ActiveFirst)
+                        == (pass == 0);
+                    if active != active_pass {
+                        continue;
+                    }
+                }
+                // Unsigned excess: a validated u64, compared as its value.
+                let value = values[axis];
+                let direction = if active {
+                    descriptor.active_direction
+                } else {
+                    descriptor.inactive_direction
+                };
+                out.push(if direction == Direction::Descending {
+                    !value
+                } else {
+                    value
+                });
+            }
+        }
+        debug_assert_eq!(out.len(), self.excess_rank_len());
+        Ok(())
+    }
+
     /// Compare retained signed excess offsets on one fixed support. These
     /// offsets must come from physical i64 shifts; applicability is separate.
     /// On a two-sided axis the support bit names the raw chart (`n >= 1` or

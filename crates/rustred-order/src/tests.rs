@@ -1393,3 +1393,194 @@ fn two_sided_range_and_retained_support_fail_closed() {
             .is_err()
     );
 }
+
+/// splitmix64: a small deterministic generator for the rank-word tests.
+struct Mix(u64);
+
+impl Mix {
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^ (z >> 31)
+    }
+    fn below(&mut self, n: u64) -> u64 {
+        self.next() % n
+    }
+    fn permutation(&mut self, size: usize) -> Vec<usize> {
+        let mut p: Vec<usize> = (0..size).collect();
+        for i in (1..size).rev() {
+            p.swap(i, self.below(i as u64 + 1) as usize);
+        }
+        p
+    }
+    fn weight(&mut self) -> u64 {
+        match self.below(10) {
+            0 => 0,
+            // Large weights, still with an admitted row sum at arity 72.
+            1 => 1 << (40 + self.below(14)),
+            _ => self.below(6),
+        }
+    }
+}
+
+fn random_descriptor(mix: &mut Mix) -> OrderDescriptor {
+    let size = match mix.below(8) {
+        0 => 1 + mix.below(3) as usize,
+        1 => 60 + mix.below(12) as usize,
+        _ => 2 + mix.below(24) as usize,
+    };
+    let row = |mix: &mut Mix| DegreeRow {
+        active: (0..size).map(|_| mix.weight()).collect(),
+        inactive: (0..size).map(|_| mix.weight()).collect(),
+    };
+    let pre = mix.below(3) as usize;
+    let rows = 1 + mix.below(3) as usize;
+    let mut descriptor = OrderDescriptor {
+        pre_support_degree_rows: (0..pre).map(|_| row(mix)).collect(),
+        support_weights: (0..size).map(|_| mix.weight()).collect(),
+        support_priority: mix.permutation(size),
+        degree_rows: (0..rows).map(|_| row(mix)).collect(),
+        coordinate_priority: mix.permutation(size),
+        coordinate_groups: match mix.below(3) {
+            0 => CoordinateGroups::ActiveFirst,
+            1 => CoordinateGroups::InactiveFirst,
+            _ => CoordinateGroups::Interleaved,
+        },
+        active_direction: if mix.below(2) == 0 {
+            Direction::Ascending
+        } else {
+            Direction::Descending
+        },
+        inactive_direction: if mix.below(2) == 0 {
+            Direction::Ascending
+        } else {
+            Direction::Descending
+        },
+        two_sided: Vec::new(),
+    };
+    // Every coordinate covered with either sign: one more row of ones.
+    if mix.below(2) == 0 {
+        descriptor.degree_rows.push(DegreeRow {
+            active: vec![1; size],
+            inactive: vec![1; size],
+        });
+    } else {
+        descriptor.pre_support_degree_rows.push(DegreeRow {
+            active: vec![1; size],
+            inactive: vec![1; size],
+        });
+    }
+    if mix.below(4) == 0 {
+        let mut flags: Vec<bool> = (0..size).map(|_| mix.below(3) == 0).collect();
+        flags[mix.below(size as u64) as usize] = true;
+        descriptor.two_sided = flags;
+    }
+    descriptor
+}
+
+/// A retained key (support bits, excess) of `order`: small values (many
+/// ties), sometimes the largest admitted ones.
+fn random_retained(mix: &mut Mix, order: &CompiledOrder) -> (Vec<bool>, Vec<u64>) {
+    let size = order.arity();
+    let support: Vec<bool> = (0..size)
+        .map(|axis| order.is_two_sided(axis) || mix.below(2) == 0)
+        .collect();
+    let values = support
+        .iter()
+        .map(|&active| match mix.below(16) {
+            0 if active => i64::MAX as u64 - 1,
+            0 => 1u64 << 63,
+            1 => mix.below(1 << 40),
+            _ => mix.below(3),
+        })
+        .collect();
+    (support, values)
+}
+
+fn rank(order: &CompiledOrder, key: &(Vec<bool>, Vec<u64>)) -> Vec<u64> {
+    let mut words = Vec::new();
+    order.excess_rank_words(&key.0, &key.1, &mut words).unwrap();
+    assert_eq!(words.len(), order.excess_rank_len());
+    words
+}
+
+#[test]
+fn excess_rank_words_order_equals_compare_excess_on_random_programs_and_keys() {
+    let mut mix = Mix(0x6f72_6465_7231);
+    let mut pairs = 0u64;
+    let mut decided_late = 0u64;
+    for _ in 0..400 {
+        let Ok(order) = CompiledOrder::compile(random_descriptor(&mut mix), Limits::default()) else {
+            continue;
+        };
+        let mut keys: Vec<(Vec<bool>, Vec<u64>)> = Vec::new();
+        for _ in 0..24 {
+            keys.push(random_retained(&mut mix, &order));
+        }
+        // Near twins: one coordinate or one support bit changed, so that
+        // comparisons reach the later components.
+        for at in 0..24 {
+            let mut twin = keys[at].clone();
+            let axis = mix.below(order.arity() as u64) as usize;
+            if mix.below(3) == 0 && !order.is_two_sided(axis) {
+                twin.0[axis] = !twin.0[axis];
+                twin.1[axis] = twin.1[axis].min(3);
+            } else {
+                twin.1[axis] = twin.1[axis].saturating_add(1).min(3);
+            }
+            keys.push(twin);
+            keys.push(keys[at].clone());
+        }
+        let words: Vec<Vec<u64>> = keys.iter().map(|key| rank(&order, key)).collect();
+        for (a, (ka, wa)) in keys.iter().zip(&words).enumerate() {
+            for (kb, wb) in keys.iter().zip(&words).skip(a) {
+                let expected = order.compare_excess(&ka.0, &ka.1, &kb.0, &kb.1).unwrap();
+                assert_eq!(
+                    wa.cmp(wb),
+                    expected.ordering,
+                    "{:?} vs {:?} under {:?}",
+                    ka,
+                    kb,
+                    order.descriptor()
+                );
+                assert_eq!(wb.cmp(wa), expected.ordering.reverse());
+                pairs += 1;
+                decided_late += u64::from(matches!(
+                    expected.component,
+                    Some(Component::DegreeRow(_) | Component::Coordinate(_))
+                ));
+            }
+        }
+    }
+    // The pairs must reach the degree rows and coordinates, not only support.
+    assert!(pairs > 100_000, "{pairs}");
+    assert!(decided_late > 1000, "{decided_late} of {pairs}");
+}
+
+#[test]
+fn excess_rank_words_validate_as_compare_excess() {
+    let order = compile(OrderDescriptor::spired_uncut_two_sided(vec![true, false]));
+    let mut words = Vec::new();
+    assert_eq!(
+        order
+            .excess_rank_words(&[false, true], &[1, 0], &mut words)
+            .unwrap_err(),
+        Error::TwoSidedOutOfRange { axis: 0 }
+    );
+    assert_eq!(
+        order
+            .excess_rank_words(&[true, false], &[0, (1u64 << 63) + 1], &mut words)
+            .unwrap_err(),
+        Error::ExcessOutOfRange { axis: 1 }
+    );
+    assert!(order.excess_rank_words(&[true], &[0], &mut words).is_err());
+    let order = compile(standard(3));
+    assert_eq!(
+        order
+            .excess_rank_words(&[true, false, true], &[i64::MAX as u64, 0, 0], &mut words)
+            .unwrap_err(),
+        Error::ExcessOutOfRange { axis: 0 }
+    );
+}

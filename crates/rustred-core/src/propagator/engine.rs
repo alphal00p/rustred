@@ -55,12 +55,13 @@ use super::error::PError;
 use super::lane::{LaneRoles, OwnerLane};
 use super::library::{OwnerProgram, PInspector, PLibrary, POwner};
 use super::orbit::{OwnerOrbit, owner_orbit, routed_orbit};
+use super::order_rank::POrder;
 use super::path_census::{
     PCensusAgg, PCensusKind, PCensusOwner, PPathCensus, PRouteRecord, PStepRecord,
 };
 use super::presentation::Presentation;
 use super::step::{
-    OrderEntries, PChild, PKeyView, POrderKey, PStage, PStepContext, PStepOut, default_order_key,
+    OrderEntries, PChild, PKeyView, PStage, PStepContext, PStepOut, default_order_key,
 };
 use super::tag::GammaTag;
 use super::terminal::PTerminalCodec;
@@ -322,10 +323,13 @@ impl FrontierKey for PKey {
 
 /// Position inside one phase, larger first: the node rank of the owner, then
 /// the owner's order key. Route keys have no descent inside their phase.
+/// order1: the order key as compared ([`POrder`]: a programmed order's key
+/// as its rank words, made once here; the same order as
+/// [`super::step::POrderKey`]'s).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) struct PPriority {
     rank: u32,
-    order: POrderKey,
+    order: POrder,
 }
 
 /// memlow1: `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE=1|on|true` (opt-in; see
@@ -2597,7 +2601,7 @@ impl<'l> PStepper<'l> {
             PKey::Route { .. } => {
                 return Ok(PPriority {
                     rank: 0,
-                    order: POrderKey::Lexicographic(Default::default()),
+                    order: POrder::Lexicographic(Default::default()),
                 });
             }
         };
@@ -2613,7 +2617,7 @@ impl<'l> PStepper<'l> {
             };
             Ok(PPriority {
                 rank: slot.rank,
-                order,
+                order: POrder::new(order),
             })
         })
     }
@@ -2665,7 +2669,7 @@ impl<'l> PStepper<'l> {
         }
         Ok(PPriority {
             rank: 0,
-            order: POrderKey::Lexicographic(order),
+            order: POrder::Lexicographic(order),
         })
     }
 
@@ -2698,7 +2702,7 @@ impl<'l> PStepper<'l> {
         order.push(e);
         Ok(PPriority {
             rank: 0,
-            order: POrderKey::Lexicographic(order),
+            order: POrder::Lexicographic(order),
         })
     }
 
@@ -4594,14 +4598,7 @@ impl OrderedKernel for PKernel<'_, '_> {
     }
 
     fn priority_heap_bytes(priority: &PPriority) -> [usize; 2] {
-        use crate::reduction::ordered_reduction::memstats::block;
-        match &priority.order {
-            POrderKey::Lexicographic(entries) if entries.spilled() => {
-                [block(entries.as_ptr(), entries.capacity()), 0]
-            }
-            POrderKey::Lexicographic(_) => [0, 0],
-            POrderKey::Complexity(key) => [0, key.shared_heap_bytes()],
-        }
+        priority.order.heap_bytes()
     }
 
     /// eng-mem: the compact form of a packed pending key straight from the
@@ -6253,7 +6250,7 @@ mod tests {
         let cell = staged_engine.routed_cell(STAGE_SOURCE, 0b111).unwrap();
         let lexicographic = |entries: &[i64]| PPriority {
             rank: 0,
-            order: POrderKey::Lexicographic(entries.iter().copied().collect()),
+            order: POrder::Lexicographic(entries.iter().copied().collect()),
         };
         assert_eq!(
             OrderedStepper::position(&staged, &root).unwrap().priority,
