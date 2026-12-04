@@ -1,5 +1,6 @@
 //! rr-alloc: per-thread memos of exact step coefficients (switch
-//! `RUSTRED_P_STEP_MEMO`, default off).
+//! `RUSTRED_P_STEP_MEMO`, default ON since M5 batch 3: see [`mode`];
+//! `0|off|false` disables it).
 //!
 //! A p step builds its child coefficients in `Q(d)` with exact Symbolica
 //! arithmetic on every application, although the coefficients are functions of
