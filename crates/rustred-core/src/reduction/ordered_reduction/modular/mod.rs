@@ -2922,6 +2922,17 @@ impl OrderedWeights for ModularRecorder {
         terminal: &mut Option<ModularWeight>,
         probe: Option<[Fe; PROBES]>,
     ) -> Result<super::TailRewriteReport, ReductionError> {
+        // opcount1 (review SF-2): the step guard log of a channel recording
+        // (per-channel conditions) indexes the recorded Pops; a rewritten tail
+        // replaces Pops and pushes new ones, so the logged guards would attach
+        // to the wrong steps. Refused: the caller then reduces the channels one
+        // by one.
+        if self.guard_log.is_some() {
+            return Err(error(
+                "a tail rewrite of a channel recording with per-channel conditions (the step guard log \
+                 indexes the replaced Pops)",
+            ));
+        }
         // A spilled trace is rewritten only after its last flushed op.
         let flushed = self.op_count() - self.ops.len();
         if rewrite.ops < flushed {
@@ -3557,4 +3568,34 @@ mod channel_slice_tests {
         assert!(structural.ops.iter().all(|op| op.tag() != OpTag::Cancel));
     }
 
+    /// opcount1 (review SF-2): a channel recording with per-channel conditions
+    /// refuses a tail rewrite, because its step guard log indexes the recorded
+    /// Pops that the rewrite replaces (the caller then reduces the channels one
+    /// by one).
+    #[test]
+    fn a_tail_rewrite_is_refused_while_a_step_guard_log_exists() {
+        use super::super::{OrderedWeights, TailRewrite};
+        let context = CoefficientContext::try_new(["d"]).unwrap();
+        let (common, lifter) = Lifter::of(OrderedWeightArithmetic::ModularSampled(
+            Default::default(),
+            Default::default(),
+        ))
+        .unwrap();
+        let mut recorder =
+            ModularRecorder::try_new(&context, ReductionLimits::default(), common, lifter).unwrap();
+        recorder.set_multi();
+        recorder.set_step_guard_log();
+        let refused = recorder.rewrite_tail(
+            TailRewrite {
+                ops: 0,
+                entries: &[],
+                live: None,
+                keep: false,
+            },
+            &mut None,
+            None,
+        );
+        let error = refused.expect_err("a guard log refuses the tail rewrite");
+        assert!(format!("{error:?}").contains("guard log"), "{error:?}");
+    }
 }

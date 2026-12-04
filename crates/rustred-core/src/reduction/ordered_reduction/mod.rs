@@ -1459,6 +1459,17 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
             weights.set_multi();
             // opcount1 grouped rows: each channel's own nonzero conditions.
             let per_input = modular::channels::per_input_conditions();
+            // opcount1 (review SF-2): the adjoint tail rewrites the recorded
+            // Pops, which the step guard log indexes: refused before the walk
+            // (the caller reduces the channels one by one), and the tail's
+            // `rewrite_tail` refuses a guard log as well.
+            if per_input && tail.enabled {
+                kernel.set_light(false);
+                return Err(modular::error(
+                    "per-channel conditions with the adjoint tail (RUSTRED_ORDERED_ADJOINT_TAIL)",
+                )
+                .into());
+            }
             if per_input {
                 weights.set_step_guard_log();
             }
