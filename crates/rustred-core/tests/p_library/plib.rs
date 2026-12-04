@@ -2036,11 +2036,12 @@ fn a_route_carries_eps_axes_at_every_power() {
             "{source:?}"
         );
         // Route, Apply, nothing in between: never a subsector. With the
-        // staged route transport (RUSTRED_P_ROUTE_STAGED) a numerator of
-        // r >= 2 powers on slot 1 adds its r - 1 partial transports.
-        let staged = matches!(
+        // staged route transport (RUSTRED_P_ROUTE_STAGED, the default; =0
+        // turns it off) a numerator of r >= 2 powers on slot 1 adds its r - 1
+        // partial transports.
+        let staged = !matches!(
             std::env::var("RUSTRED_P_ROUTE_STAGED").as_deref(),
-            Ok("1" | "on" | "true")
+            Ok("0" | "off" | "false")
         );
         let stages = if staged { (-source[1]).max(1) - 1 } else { 0 };
         assert_eq!(

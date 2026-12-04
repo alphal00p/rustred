@@ -680,8 +680,10 @@ impl PLibrary {
     /// `RUSTRED_ORDERED_ADJOINT_TAIL=on`, never reads), plus
     /// `P_PRUNE_ZERO_CHILDREN=off` while known-zero children are NOT pruned
     /// (pruning is the default since M5 batch 4; a cache written without it
-    /// is a distinct identity). The pruning setting is captured once per
-    /// process, shared with requests.
+    /// is a distinct identity), plus `P_ROUTE_STAGED=on` while the staged
+    /// Route runs (the default; `RUSTRED_P_ROUTE_STAGED=0` turns it off and
+    /// gives the identity of earlier caches and states). The pruning and
+    /// staging settings are captured once per process, shared with requests.
     pub fn step_identity(&self) -> String {
         let mut identity = self.identity();
         if self.orbit_canonicalization() {
@@ -713,6 +715,12 @@ impl PLibrary {
         }
         if !prune_zero_children_enabled() {
             identity.push_str(",P_PRUNE_ZERO_CHILDREN=off");
+        }
+        // memint1 batch 2: the staged Route is the default; its recorded steps
+        // differ from the one-step transport's, so step caches and saved states
+        // (the resume identity holds this string) of the two never mix.
+        if super::engine::route_staged_requested() {
+            identity.push_str(",P_ROUTE_STAGED=on");
         }
         // vk5l WP2: recipe steps (boxed nodes, 5L only) are steps of their
         // Custom owners; their semantics version joins the cache binding of a

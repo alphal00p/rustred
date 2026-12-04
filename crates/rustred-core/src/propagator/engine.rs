@@ -227,20 +227,23 @@ impl Ord for PKey {
 /// Route ids are presentation ids (`u32`), so the two never meet.
 const STAGE_ID: u64 = 1 << 32;
 
-/// eng-stage: `RUSTRED_P_ROUTE_STAGED=1|on|true` (default off): every Route
-/// step of a key with at least two numerator powers on a routed sector is
-/// done in stages, one power of one source numerator slot per stage over
-/// the whole population of its sector ([`StageCell`]); identical
-/// intermediates merge on the frontier. The children of every Route phase,
-/// with their weights, are those of the one-step transport; the recorded
-/// trace is not. Unset or any other value: the one-step transport, exactly.
-/// Read once per process.
+/// eng-stage: the staged Route, THE DEFAULT since memint1's batch 2
+/// (`RUSTRED_P_ROUTE_STAGED=0|off|false` turns it off; unset or any other
+/// value: on): every Route step of a key with at least two numerator powers
+/// on a routed sector is done in stages, one power of one source numerator
+/// slot per stage over the whole population of its sector ([`StageCell`]);
+/// identical intermediates merge on the frontier. The children of every Route
+/// phase, with their weights, are those of the one-step transport; the
+/// recorded trace is not (11-18 % fewer operations on the five-loop keys,
+/// rows byte-identical). The library's step identity carries
+/// `P_ROUTE_STAGED=on` while it is on, so step caches and saved states of
+/// the two settings never mix. Read once per process.
 pub(crate) fn route_staged_requested() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(
+        !matches!(
             std::env::var("RUSTRED_P_ROUTE_STAGED").as_deref(),
-            Ok("1" | "on" | "true")
+            Ok("0" | "off" | "false")
         )
     })
 }
@@ -5807,6 +5810,12 @@ mod tests {
         // M5 batch 4: pruning is the default; the identity of a process that
         // does NOT prune carries the marker.
         let marker = ",P_PRUNE_ZERO_CHILDREN=off";
+        // memint1 batch 2: the staged Route (the default) is in the identity.
+        let staged = if super::route_staged_requested() {
+            ",P_ROUTE_STAGED=on"
+        } else {
+            ""
+        };
         for (route, high, suffix) in [
             (true, true, "-sector-domain"),
             (false, true, "-apply-domain"),
@@ -5819,7 +5828,7 @@ mod tests {
             assert_eq!(
                 library.step_identity(),
                 format!(
-                    "{},P_ORBIT_CANON_VERSION={}{suffix},P_ADJOINT_TAIL=off{}",
+                    "{},P_ORBIT_CANON_VERSION={}{suffix},P_ADJOINT_TAIL=off{}{staged}",
                     library.identity(),
                     super::super::P_ORBIT_CANON_VERSION,
                     if on { "" } else { marker }
@@ -5827,7 +5836,7 @@ mod tests {
             );
         }
         library.set_orbit_canonicalization(false);
-        let expected_identity = format!("{legacy}{}", if on { "" } else { marker });
+        let expected_identity = format!("{legacy}{}{staged}", if on { "" } else { marker });
         assert_eq!(library.step_identity(), expected_identity);
         let binding = library.step_cache_binding().unwrap();
         assert_eq!(binding.family_fingerprint, expected_identity);
@@ -5956,12 +5965,17 @@ mod tests {
         let on: serde_json::Value =
             serde_json::from_slice(&std::fs::read(root.join("on.json")).unwrap()).unwrap();
         assert_eq!(off["value"], on["value"]);
+        // memint1 batch 2: the staged Route's marker (the default) comes last.
+        let staged = if super::route_staged_requested() {
+            ",P_ROUTE_STAGED=on"
+        } else {
+            ""
+        };
+        let on_identity = on["identity"].as_str().unwrap();
+        let base = on_identity.strip_suffix(staged).unwrap();
         assert_eq!(
             off["identity"].as_str().unwrap(),
-            format!(
-                "{},P_PRUNE_ZERO_CHILDREN=off",
-                on["identity"].as_str().unwrap()
-            )
+            format!("{base},P_PRUNE_ZERO_CHILDREN=off{staged}")
         );
         if keep.is_none() {
             std::fs::remove_dir_all(root).unwrap();

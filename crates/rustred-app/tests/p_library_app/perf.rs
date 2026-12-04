@@ -153,6 +153,14 @@ fn open(library: &PLibrary, directory: &std::path::Path, populate: bool) -> Arc<
 fn an_exact_prepared_step_cache_replays_without_a_miss_under_every_arithmetic() {
     let library = &scope_two().library;
     let scratch = Scratch::new("perf-r1");
+    // memint1 batch 2: under the staged Route (the default; =0 turns it off)
+    // the tail's pending keys include Stage keys, which have no compact form:
+    // the tail is declined and no table is written, so every replay takes the
+    // cache's records (the case without the table).
+    let staged = !matches!(
+        std::env::var("RUSTRED_P_ROUTE_STAGED").as_deref(),
+        Ok("0" | "off" | "false")
+    );
     for (cell, k1k2) in [("L2_d1_r6", 1), ("L2_d1_r8", 2)] {
         let inputs = benchmark_cell(library, k1k2);
         let off = reduce(library, &inputs, OrderedWeightArithmetic::Exact, None).unwrap();
@@ -168,8 +176,13 @@ fn an_exact_prepared_step_cache_replays_without_a_miss_under_every_arithmetic() 
         assert_eq!(prepared.unwrap().terms, off.terms, "{cell}");
         cache.save().unwrap();
         let records = cache.statistics().records;
+        assert_eq!(
+            directory.join(TAIL_FILE).exists(),
+            !staged,
+            "{cell}: a tail table is written exactly without the staged Route"
+        );
         for table in [true, false] {
-            if !table {
+            if !table && !staged {
                 std::fs::remove_file(directory.join(TAIL_FILE)).unwrap();
             }
             for arithmetic in arithmetics() {
