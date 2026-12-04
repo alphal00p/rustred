@@ -1363,7 +1363,10 @@ impl PEngine {
             tadic,
             tadic_variants,
             phase_stats: stage_stats::enabled().then(PhaseStats::default),
-            active: library.program_budget().map(super::payload_cache::PProgramBudget::enter_request),
+            active: library
+                .program_budget()
+                .map(super::payload_cache::PProgramBudget::enter_request),
+            forward_end_release: ends_with_forward_release(&arithmetic),
         };
         let output = run_with_step_cache_and_options(
             &mut kernel,
@@ -4463,6 +4466,19 @@ struct PKernel<'l, 'r> {
     /// memlow1 (review SF-5): this request counts on its library's programs
     /// until its forward pass ends.
     active: Option<super::payload_cache::ActiveRequest>,
+    /// memlow1: the forward pass of this request ends with the forward-end
+    /// release of the unheld programs ([`ends_with_forward_release`]); only
+    /// such a request releases programs by phase.
+    forward_end_release: bool,
+}
+
+/// memlow1: whether the forward pass of a request with this arithmetic ends
+/// with `forward_finished`, which releases every unheld lazy program: every
+/// arithmetic but the exact one (`run_modular`, `journal::run`). An exact
+/// request keeps its programs for the next request of the process, so the
+/// release by phase would make that request rebuild them.
+fn ends_with_forward_release(arithmetic: &OrderedWeightArithmetic) -> bool {
+    !matches!(arithmetic, OrderedWeightArithmetic::Exact)
 }
 
 impl PKernel<'_, '_> {
@@ -4838,7 +4854,10 @@ impl PKernel<'_, '_> {
     /// used anyway is built again. They are released there by default
     /// (`RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE=0|off|false`: not), except while
     /// another request of the process is in its forward pass on the same
-    /// library (review SF-5: requests side by side would rebuild them);
+    /// library (review SF-5: requests side by side would rebuild them), and
+    /// except on a request without the forward-end release (exact arithmetic:
+    /// its programs stay for the next request of the process); so a release
+    /// here only comes early for what the request releases at its end anyway.
     /// `RUSTRED_P_CACHE_REPORT=1` prints the resident lazy programs at every
     /// phase end.
     fn programs_at_phase_end(&mut self, phase: usize) {
@@ -4863,7 +4882,7 @@ impl PKernel<'_, '_> {
         // memlow1 (review SF-5): another request of the process in its forward
         // pass may still need these programs: release nothing then.
         let shared = budget.active_requests() > 1;
-        if release && apply && !shared {
+        if release && apply && !shared && self.forward_end_release {
             for (class, slot) in &self.stepper.engine.owners {
                 if slot.t < lines {
                     continue;
@@ -4889,7 +4908,15 @@ impl PKernel<'_, '_> {
                 budget.resident_programs(),
                 stats.resident_bytes as f64 / 1e9,
                 bytes as f64 / 1e9,
-                if release && apply && shared { " (skipped: other requests active)" } else { "" },
+                if !(release && apply) {
+                    ""
+                } else if !self.forward_end_release {
+                    " (skipped: exact arithmetic keeps programs for the next request)"
+                } else if shared {
+                    " (skipped: other requests active)"
+                } else {
+                    ""
+                },
                 stats.builds,
                 stats.rebuilds,
             );
@@ -5210,6 +5237,17 @@ mod tests {
     use crate::propagator::step::PLaneStep;
 
     const BUBBLE: PresentationId = PresentationId(1);
+
+    #[test]
+    fn only_requests_with_a_forward_end_release_release_programs_by_phase() {
+        assert!(!ends_with_forward_release(&OrderedWeightArithmetic::Exact));
+        assert!(ends_with_forward_release(
+            &OrderedWeightArithmetic::ModularSampled(Default::default(), Default::default())
+        ));
+        assert!(ends_with_forward_release(
+            &OrderedWeightArithmetic::ModularPolynomial(Default::default(), Default::default())
+        ));
+    }
 
     fn presentation(
         context: &CoefficientContext,
