@@ -616,7 +616,9 @@ rounds take fewer primes, the batches are cut narrower (down to 4 points, 8 wher
 AVX-512 replay kernels run, there in whole 8-point packets, or the bound) and no more run at once than the bound
 allows; schedule only, the
 rows are the same (`PTerminalOptions::replay_memory_gb`, `replay_points`;
-`ModularCommon::replay_memory_mb`, `replay_points`; no bound by default; without the
+`ModularCommon::replay_memory_mb`, `replay_points`; the bound acts on the sampled replay
+only: exact arithmetic and a polynomial lift that never switches to sampling (128 factors
+or fewer) do not use it, the latter says so once on stderr; no bound by default; without the
 options the process defaults `RUSTRED_REPLAY_MEMORY_GB=<G>` and `RUSTRED_REPLAY_POINTS=<P>`
 apply (0 or empty: no bound; a value that does not parse, e.g. `48G`, is refused:
 exit 4 here, an error at the start of every library request), as they do for

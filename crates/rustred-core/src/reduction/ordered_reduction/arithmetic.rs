@@ -74,7 +74,9 @@ pub struct ModularCommon {
     /// difference. Diagnostic only: costs the full exact run.
     pub cross_check_exact: bool,
     /// Sampled replay (`ModularSampled`, and `ModularPolynomial` lifts that
-    /// switch to it): the most sample points that the replay batches running
+    /// switch to it; a lift that stays polynomial ignores it and says so once
+    /// on stderr, the t-adic replay and exact arithmetic ignore it): the most
+    /// sample points that the replay batches running
     /// at the same time may hold; 0 = no bound (the thread count decides).
     /// The rounds take fewer primes and narrower batches, and no more batches
     /// run together than the bound allows, whatever `threads` is; a bound

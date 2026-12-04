@@ -2140,7 +2140,22 @@ impl ModularRecorder {
                 }
                 bound
             }
-            _ => None,
+            _ => {
+                // SF-6: a bound set for a request whose lift is not the sampled
+                // replay (a polynomial lift that never switches) does not
+                // apply: say so (once per process) instead of nothing.
+                let (points, memory_mb) = self.common.replay_bounds().map_err(error)?;
+                if points > 0 || memory_mb > 0 {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        eprintln!(
+                            "rustred replay: the replay bound (replay_points {points}, replay_memory_mb {memory_mb}) \
+                             does not apply here: this lift is not the sampled replay"
+                        )
+                    });
+                }
+                None
+            }
         };
         let executor = Executor::new(self.common.threads)?;
         let lift_with =

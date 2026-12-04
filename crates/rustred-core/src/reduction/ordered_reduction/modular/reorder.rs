@@ -39,6 +39,10 @@
 //! point in flight for +39 % replay time (+161 s transform on a mapped
 //! trace), p46 -8.5 % for +27 % (+127 s). It pays where memory, not time,
 //! bounds the points in flight.
+//! DISK (SF-6 of the candidate-1 review): on a mapped (spilled) trace the
+//! transform writes the resolved ops and then the reordered program beside
+//! it: keep about TWICE the trace's size free on the spill disk (three copies
+//! of the program exist at the peak).
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::time::Instant;
