@@ -13,6 +13,7 @@ use super::limits::{
     IndexedAlgebraLimits, ceil_log2, check_limit, estimated_indexed_add, estimated_indexed_mul,
     integer_magnitude_bits, verify_polynomial_execution_envelope,
 };
+use super::compact::{CompactPoly, ESCAPE};
 use super::value::{IndexedCoefficient, IndexedPolynomial};
 
 /// Prospective mathematical bounds used immediately by one specialization.
@@ -162,6 +163,19 @@ impl IndexedCoefficientContext {
             limits,
             denominator_preflight,
         )?;
+        self.normalize_specialized_parts(numerator, denominator, limits)
+    }
+
+    /// The coefficient of a specialised numerator and denominator: the zero
+    /// check, the nonconstant denominator kept as the nonzero guard, the
+    /// normalisation and its validation (shared by the raw and the compact
+    /// evaluation).
+    fn normalize_specialized_parts(
+        &self,
+        numerator: CoefficientPolynomial,
+        denominator: CoefficientPolynomial,
+        limits: IndexedAlgebraLimits,
+    ) -> Result<(Coefficient, Option<CoefficientPolynomial>), IndexedAlgebraError> {
         if denominator.is_zero() {
             return Err(IndexedAlgebraError::ZeroDenominator);
         }
@@ -908,6 +922,588 @@ mod engine_specialize_tests {
                 specialization_integer_bit_bound(&coefficient, &exponents, base_count, &assignment)
                     .ok()
             );
+        }
+    }
+}
+
+// ----- walk1: the evaluation over CompactPoly (memlow1's stored form) -----
+//
+// The same checks, the same arithmetic and the same output as the raw path
+// (`specialize_raw_parts`), read from the compact form: per call the bit
+// bound and the i128 index product of each DISTINCT index part (slot) once,
+// then one scan over (base exponent, slot, coefficient) appending with the
+// same `append_monomial` in the same (Symbolica's) order. Refusals are the
+// raw path's: the same limits checked in the same order with the same values.
+
+/// walk1: a step's memo of specialised denominators. Valid for ONE assignment
+/// (one key): the caller clears it before the next key. Keyed by the address
+/// of the interned compact denominator, which the rule body keeps alive.
+#[allow(dead_code)] // until the prepared-term integration (memlow1's storage) calls it
+#[derive(Default)]
+pub(crate) struct CompactDenominatorMemo {
+    entries: std::collections::HashMap<usize, (SpecializationPreflight, CoefficientPolynomial)>,
+    hits: u64,
+}
+
+#[allow(dead_code)]
+impl CompactDenominatorMemo {
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+    }
+
+    pub(crate) fn hits(&self) -> u64 {
+        self.hits
+    }
+}
+
+/// The bit bound of one slot at one assignment (see `compact_slot_bits`).
+#[allow(dead_code)]
+#[derive(Clone, Copy)]
+enum SlotBits {
+    /// An index of the part is assigned 0: every term of the slot bounds to 0.
+    Zero,
+    /// The summed `bits(value) x exponent` of the part (at most `u64::MAX / 2`).
+    Bits(u64),
+    /// Too large for the shortcut: each term runs the raw path's checked loop.
+    Exact,
+}
+
+#[allow(dead_code)]
+impl IndexedCoefficientContext {
+    /// walk1: [`Self::specialize_sealed_parts`] read from the compact forms of
+    /// the numerator and the denominator (same context check, same limits in
+    /// the same order, same arithmetic, same result). `memo` (one assignment)
+    /// reuses the specialised denominator of an interned compact denominator.
+    pub(crate) fn specialize_sealed_compact(
+        &self,
+        numerator: (&IndexedPolynomial, &CompactPoly),
+        denominator: (&IndexedPolynomial, &CompactPoly),
+        assignment: &[i64],
+        limits: IndexedAlgebraLimits,
+        memo: Option<&mut CompactDenominatorMemo>,
+    ) -> Result<(Coefficient, Option<CoefficientPolynomial>), IndexedAlgebraError> {
+        if !self.owns_fingerprint(&numerator.0.context) || !self.owns_fingerprint(&denominator.0.context) {
+            return Err(IndexedAlgebraError::WrongContext);
+        }
+        self.validate_index_arity(assignment)?;
+        let assignment = &assignment[..self.index_count()];
+        if self.base.variables().len() != 1 {
+            // a compact form exists only for one base variable (memlow1's compile)
+            return self.specialize_raw_parts(&numerator.0.raw, &denominator.0.raw, assignment, limits);
+        }
+        let value_bits: Vec<IndexValueBits> = assignment.iter().copied().map(IndexValueBits::of).collect();
+        let (num, den) = (numerator.1, denominator.1);
+        let numerator_preflight = self.preflight_specialize_compact(num, &value_bits, limits)?;
+        let key = std::ptr::from_ref(den) as usize;
+        let memoized = memo.as_ref().and_then(|memo| memo.entries.get(&key).cloned());
+        let denominator_preflight = match &memoized {
+            Some((preflight, _)) => *preflight,
+            None => self.preflight_specialize_compact(den, &value_bits, limits)?,
+        };
+        check_compact_normalization_limits(num, den, numerator_preflight, denominator_preflight, limits)?;
+        let numerator_value = self.execute_specialize_compact(num, assignment, limits, numerator_preflight)?;
+        let denominator_value = match memoized {
+            Some((_, value)) => {
+                if let Some(memo) = memo {
+                    memo.hits += 1;
+                }
+                value
+            }
+            None => {
+                let value = self.execute_specialize_compact(den, assignment, limits, denominator_preflight)?;
+                if let Some(memo) = memo {
+                    memo.entries.insert(key, (denominator_preflight, value.clone()));
+                }
+                value
+            }
+        };
+        self.normalize_specialized_parts(numerator_value, denominator_value, limits)
+    }
+
+    /// [`Self::preflight_specialize_polynomial_raw`] of the polynomial `source`
+    /// was compiled from (same checks, order and values).
+    fn preflight_specialize_compact(
+        &self,
+        source: &CompactPoly,
+        value_bits: &[IndexValueBits],
+        limits: IndexedAlgebraLimits,
+    ) -> Result<SpecializationPreflight, IndexedAlgebraError> {
+        let nterms = source.nterms();
+        check_limit(
+            "coefficient specialization output terms",
+            nterms,
+            limits.exact_algebra.max_polynomial_terms,
+            limits.exact_algebra.diagnostics_enabled,
+        )?;
+        let operations = estimated_indexed_mul(
+            "coefficient specialization power operations",
+            nterms,
+            self.index_count(),
+            limits.diagnostics_enabled,
+        )?;
+        check_limit(
+            "coefficient specialization power operations",
+            operations,
+            limits.max_specialization_power_operations,
+            limits.diagnostics_enabled,
+        )?;
+        let slot_bits = compact_slot_bits(source, value_bits);
+        let mut largest_term_bits = 0usize;
+        let mut escapes = source.escapes.iter();
+        for j in 0..nterms {
+            let slot = source.slots[j];
+            let requested = if source.coefficients[j] == ESCAPE {
+                let (_, escaped) = escapes.next().expect("an escape per ESCAPE marker");
+                compact_term_bits(escaped, source.part(slot), slot_bits[slot as usize], value_bits)?
+            } else {
+                compact_term_bits(
+                    &Integer::Single(source.coefficients[j]),
+                    source.part(slot),
+                    slot_bits[slot as usize],
+                    value_bits,
+                )?
+            };
+            check_limit(
+                "coefficient specialization integer bits",
+                requested,
+                limits.max_specialization_integer_bits,
+                limits.diagnostics_enabled,
+            )?;
+            largest_term_bits = largest_term_bits.max(requested);
+        }
+        let collision_bits = ceil_log2(nterms);
+        let collected_bits = largest_term_bits.checked_add(collision_bits).ok_or(
+            IndexedAlgebraError::ResourceCountOverflow {
+                resource: "coefficient specialization integer bits",
+            },
+        )?;
+        check_limit(
+            "coefficient specialization integer bits",
+            collected_bits,
+            limits.max_specialization_integer_bits,
+            limits.diagnostics_enabled,
+        )?;
+        let output_exponent_entry_bound = estimated_indexed_mul(
+            "coefficient specialization output exponent entries",
+            nterms,
+            1,
+            limits.diagnostics_enabled || limits.exact_algebra.diagnostics_enabled,
+        )?;
+        Ok(SpecializationPreflight {
+            output_term_bound: nterms,
+            output_exponent_entry_bound,
+            largest_output_integer_bit_bound: collected_bits,
+        })
+    }
+
+    /// [`Self::execute_specialize_polynomial_raw`] of the polynomial `source`
+    /// was compiled from: one scan, the slot's i128 index product, the same
+    /// `append_monomial` in the same order, the same output checks.
+    fn execute_specialize_compact(
+        &self,
+        source: &CompactPoly,
+        assignment: &[i64],
+        limits: IndexedAlgebraLimits,
+        preflight: SpecializationPreflight,
+    ) -> Result<CoefficientPolynomial, IndexedAlgebraError> {
+        let mut result = crate::algebra::thread_owned::zero_with_capacity_thread_owned(
+            &self.base.template().numerator,
+            source.nterms(),
+        );
+        let products = compact_slot_products(source, assignment);
+        let mut escapes = source.escapes.iter();
+        for j in 0..source.nterms() {
+            let slot = source.slots[j];
+            let product = products[slot as usize];
+            let coefficient = source.coefficients[j];
+            let specialized = if coefficient == ESCAPE {
+                let (_, escaped) = escapes.next().expect("an escape per ESCAPE marker");
+                specialize_compact_term(escaped.clone(), product, source.part(slot), assignment)
+            } else {
+                match product {
+                    Some(1) => Integer::Single(coefficient),
+                    // the same value and variant as `Single(c) * Integer::from(p)` (Symbolica normalises both)
+                    Some(p) => match i128::from(coefficient).checked_mul(p) {
+                        Some(value) => Integer::from(value),
+                        None => Integer::Single(coefficient) * Integer::from(p),
+                    },
+                    None => specialize_compact_term(Integer::Single(coefficient), None, source.part(slot), assignment),
+                }
+            };
+            result.append_monomial(specialized, &[u16::from(source.base_exponents[j])]);
+        }
+        if result.variables().as_ref() != self.base.variables().as_ref() {
+            return Err(IndexedAlgebraError::WrongContext);
+        }
+        verify_polynomial_execution_envelope(
+            &result,
+            preflight.output_term_bound,
+            preflight.output_exponent_entry_bound,
+            preflight.largest_output_integer_bit_bound,
+            "coefficient specialization",
+        )?;
+        validate_polynomial_on_map(
+            &result,
+            self.base.variables(),
+            crate::algebra::CoefficientPolynomialPart::Numerator,
+            limits.exact_algebra,
+        )?;
+        Ok(result)
+    }
+}
+
+/// The bit bound of each slot at one assignment: [`SlotBits::Bits`] when the
+/// raw path's checked loop cannot overflow on that part, [`SlotBits::Zero`]
+/// when it meets a zero-valued index before any possible overflow.
+#[allow(dead_code)]
+fn compact_slot_bits(source: &CompactPoly, value_bits: &[IndexValueBits]) -> Vec<SlotBits> {
+    let slots = source.offsets.len().saturating_sub(1);
+    (0..slots as u32)
+        .map(|slot| {
+            let mut sum = 0u64;
+            for &(position, exponent) in source.part(slot) {
+                match value_bits[usize::from(position)] {
+                    IndexValueBits::Zero => return SlotBits::Zero,
+                    IndexValueBits::Unit => {}
+                    IndexValueBits::Bits(bits) => match bits.checked_mul(u64::from(exponent)) {
+                        Some(power) if sum.saturating_add(power) <= u64::MAX / 2 => sum += power,
+                        _ => return SlotBits::Exact,
+                    },
+                }
+            }
+            SlotBits::Bits(sum)
+        })
+        .collect()
+}
+
+/// [`specialization_integer_bit_bound_with`] of one term from its slot.
+#[allow(dead_code)]
+fn compact_term_bits(
+    coefficient: &Integer,
+    part: &[(u8, u8)],
+    slot: SlotBits,
+    value_bits: &[IndexValueBits],
+) -> Result<usize, IndexedAlgebraError> {
+    let overflow = IndexedAlgebraError::ResourceCountOverflow {
+        resource: "coefficient specialization integer bits",
+    };
+    let mut requested = integer_magnitude_bits(coefficient);
+    if requested == 0 {
+        return Ok(0);
+    }
+    match slot {
+        SlotBits::Zero => return Ok(0),
+        // both below 2^63: no overflow, as in the raw loop
+        SlotBits::Bits(bits) => requested += bits,
+        SlotBits::Exact => {
+            for &(position, exponent) in part {
+                match value_bits[usize::from(position)] {
+                    IndexValueBits::Zero => return Ok(0),
+                    IndexValueBits::Unit => {}
+                    IndexValueBits::Bits(bits) => {
+                        let power = bits.checked_mul(u64::from(exponent)).ok_or(overflow.clone())?;
+                        requested = requested.checked_add(power).ok_or(overflow.clone())?;
+                    }
+                }
+            }
+        }
+    }
+    usize::try_from(requested).map_err(|_| overflow)
+}
+
+/// [`small_index_power_product`] of each slot (the same checked operations in
+/// the same order).
+#[allow(dead_code)]
+fn compact_slot_products(source: &CompactPoly, assignment: &[i64]) -> Vec<Option<i128>> {
+    let slots = source.offsets.len().saturating_sub(1);
+    (0..slots as u32)
+        .map(|slot| {
+            let mut product: i128 = 1;
+            for &(position, exponent) in source.part(slot) {
+                let power = i128::from(assignment[usize::from(position)]).checked_pow(u32::from(exponent))?;
+                product = product.checked_mul(power)?;
+            }
+            Some(product)
+        })
+        .collect()
+}
+
+/// The raw path's term arithmetic for an escaped coefficient or a part whose
+/// product leaves i128.
+#[allow(dead_code)]
+fn specialize_compact_term(
+    coefficient: Integer,
+    product: Option<i128>,
+    part: &[(u8, u8)],
+    assignment: &[i64],
+) -> Integer {
+    match product {
+        Some(1) => coefficient,
+        Some(product) => coefficient * Integer::from(product),
+        None => {
+            let mut specialized = coefficient;
+            for &(position, exponent) in part {
+                specialized = specialized * Integer::from(assignment[usize::from(position)]).pow(u64::from(exponent));
+            }
+            specialized
+        }
+    }
+}
+
+/// [`check_coefficient_specialization_normalization_limits`] from the compact
+/// forms (one base variable: its degree is the summary's).
+#[allow(dead_code)]
+fn check_compact_normalization_limits(
+    numerator_source: &CompactPoly,
+    denominator_source: &CompactPoly,
+    numerator: SpecializationPreflight,
+    denominator: SpecializationPreflight,
+    limits: IndexedAlgebraLimits,
+) -> Result<(), IndexedAlgebraError> {
+    let normalization_input_term_pairs = estimated_indexed_mul(
+        "coefficient specialization normalization input term pairs",
+        numerator.output_term_bound.max(1),
+        denominator.output_term_bound,
+        limits.diagnostics_enabled || limits.exact_algebra.diagnostics_enabled,
+    )?;
+    check_limit(
+        "coefficient specialization normalization input term pairs",
+        normalization_input_term_pairs,
+        limits.exact_algebra.max_term_operations,
+        limits.exact_algebra.diagnostics_enabled,
+    )?;
+    let numerator_is_zero = numerator_source.nterms() == 0;
+    let denominator_is_one = compact_is_one(denominator_source);
+    let (numerator_bits, denominator_bits) = if numerator_is_zero || denominator_is_one {
+        (
+            numerator.largest_output_integer_bit_bound,
+            denominator.largest_output_integer_bit_bound,
+        )
+    } else {
+        let term_cap = limits.exact_algebra.max_polynomial_terms;
+        (
+            normalized_factor_envelope_compact(
+                numerator_source,
+                numerator.output_term_bound,
+                numerator.largest_output_integer_bit_bound,
+                term_cap,
+                "coefficient specialization normalized numerator support",
+                limits.diagnostics_enabled,
+            )?
+            .1,
+            normalized_factor_envelope_compact(
+                denominator_source,
+                denominator.output_term_bound,
+                denominator.largest_output_integer_bit_bound,
+                term_cap,
+                "coefficient specialization normalized denominator support",
+                limits.diagnostics_enabled,
+            )?
+            .1,
+        )
+    };
+    check_limit(
+        "coefficient specialization normalized integer bits",
+        numerator_bits.max(denominator_bits),
+        limits.max_specialization_integer_bits,
+        limits.diagnostics_enabled,
+    )
+}
+
+/// [`normalized_factor_envelope_from_source`] over the one base variable.
+#[allow(dead_code)]
+fn normalized_factor_envelope_compact(
+    source: &CompactPoly,
+    mapped_term_bound: usize,
+    mapped_integer_bit_bound: usize,
+    successful_term_cap: usize,
+    resource: &'static str,
+    diagnostics_enabled: bool,
+) -> Result<(usize, usize), IndexedAlgebraError> {
+    if source.nterms() == 0 {
+        return Ok((0, 0));
+    }
+    let degree = usize::from(source.summary.max_base_exponent);
+    let support_size = estimated_indexed_mul(resource, 1, degree + 1, diagnostics_enabled)?;
+    check_limit(resource, support_size, successful_term_cap, diagnostics_enabled)?;
+    let integer_bit_bound = estimated_indexed_add(
+        resource,
+        mapped_integer_bit_bound.max(1),
+        estimated_indexed_add(
+            resource,
+            support_size.saturating_sub(1),
+            ceil_log2(mapped_term_bound),
+            diagnostics_enabled,
+        )?,
+        diagnostics_enabled,
+    )?;
+    Ok((support_size, integer_bit_bound))
+}
+
+/// `is_one` of the polynomial a compact form was compiled from.
+#[allow(dead_code)]
+fn compact_is_one(source: &CompactPoly) -> bool {
+    source.nterms() == 1
+        && source.coefficients[0] == 1
+        && source.base_exponents[0] == 0
+        && source.part(source.slots[0]).is_empty()
+}
+
+#[cfg(test)]
+mod compact_eval_tests {
+    use super::*;
+    use crate::algebra::CoefficientContext;
+    use std::sync::Arc;
+
+    /// A small deterministic generator (no test dependency).
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+
+        fn signed(&mut self, magnitude: i64) -> i64 {
+            (self.below(2 * magnitude as u64 + 1) as i64) - magnitude
+        }
+    }
+
+    fn context(indices: usize) -> IndexedCoefficientContext {
+        let base = CoefficientContext::new(["d"]);
+        IndexedCoefficientContext::try_new(&base, "compact-eval", indices).unwrap()
+    }
+
+    /// A random polynomial in d and the indices: small and escaped
+    /// coefficients (i64::MIN, i128, beyond i128), sparse index parts shared
+    /// between monomials, now and then an exponent that leaves i128.
+    fn random_polynomial(c: &IndexedCoefficientContext, rng: &mut Rng, indices: usize) -> IndexedPolynomial {
+        let template = c.zero().split_sealed().0;
+        let mut p = template.raw.zero();
+        let parts: Vec<Vec<u16>> = (0..1 + rng.below(6))
+            .map(|_| {
+                (0..indices)
+                    .map(|_| match rng.below(10) {
+                        0..=5 => 0,
+                        6..=8 => 1 + rng.below(4) as u16,
+                        _ => 1 + rng.below(40) as u16,
+                    })
+                    .collect()
+            })
+            .collect();
+        for _ in 0..rng.below(40) {
+            let part = &parts[rng.below(parts.len() as u64) as usize];
+            let mut exponents = vec![rng.below(7) as u16];
+            exponents.extend_from_slice(part);
+            let value = match rng.below(20) {
+                0 => Integer::Single(i64::MIN),
+                1 => Integer::from(i128::from(i64::MAX) * i128::from(rng.signed(1 << 40))),
+                2 => Integer::from(i128::MAX) * Integer::from(rng.signed(1000)),
+                _ => Integer::Single(rng.signed(60)),
+            };
+            p.append_monomial(value, &exponents);
+        }
+        IndexedPolynomial {
+            raw: p,
+            context: Arc::clone(&template.context),
+        }
+    }
+
+    fn compiled(p: &IndexedPolynomial) -> CompactPoly {
+        CompactPoly::compile(&p.raw, 1).expect("compiles")
+    }
+
+    fn assignment(rng: &mut Rng, indices: usize) -> Vec<i64> {
+        (0..indices)
+            .map(|_| match rng.below(12) {
+                0 => 0,
+                1 => rng.signed(1_000_000_000_000),
+                2 => i64::MIN + rng.below(3) as i64,
+                _ => rng.signed(7),
+            })
+            .collect()
+    }
+
+    fn limit_sets() -> Vec<IndexedAlgebraLimits> {
+        let default = IndexedAlgebraLimits::default();
+        let mut tight_bits = default;
+        tight_bits.max_specialization_integer_bits = 150;
+        let mut tight_terms = default;
+        tight_terms.exact_algebra.max_polynomial_terms = 12;
+        let mut tight_operations = default;
+        tight_operations.max_specialization_power_operations = 40;
+        let mut tight_pairs = default;
+        tight_pairs.exact_algebra.max_term_operations = 60;
+        vec![default, tight_bits, tight_terms, tight_operations, tight_pairs]
+    }
+
+    /// The compact evaluation gives the raw path's result on random
+    /// polynomials, keys and limits: the same coefficient, the same guard,
+    /// the same refusal.
+    #[test]
+    fn the_compact_evaluation_is_the_raw_specialisation() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+        let (mut ok, mut refused) = (0, 0);
+        for round in 0..400 {
+            let indices = [1, 2, 3, 5, 8][round % 5];
+            let c = context(indices);
+            let numerator = random_polynomial(&c, &mut rng, indices);
+            let mut denominator = random_polynomial(&c, &mut rng, indices);
+            if round % 7 == 0 {
+                denominator = c.zero().split_sealed().1; // the constant 1
+            }
+            let (cn, cd) = (compiled(&numerator), compiled(&denominator));
+            for _ in 0..6 {
+                let key = assignment(&mut rng, indices);
+                for limits in limit_sets() {
+                    let raw = c.specialize_sealed_parts(&numerator, &denominator, &key, limits);
+                    let compact =
+                        c.specialize_sealed_compact((&numerator, &cn), (&denominator, &cd), &key, limits, None);
+                    assert_eq!(compact, raw, "round {round} key {key:?}");
+                    if let (Ok((a, _)), Ok((b, _))) = (&compact, &raw) {
+                        assert_eq!(a.numerator.coefficients, b.numerator.coefficients, "integer variants");
+                        assert_eq!(a.denominator.coefficients, b.denominator.coefficients, "integer variants");
+                    }
+                    if raw.is_ok() { ok += 1 } else { refused += 1 }
+                }
+            }
+        }
+        assert!(ok > 1000 && refused > 100, "both outcomes covered: {ok} / {refused}");
+    }
+
+    /// With the memo the denominator of many terms at one key is specialised
+    /// once; every result stays the raw one.
+    #[test]
+    fn the_denominator_memo_changes_no_result() {
+        let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+        for round in 0..60 {
+            let indices = [2, 3, 5][round % 3];
+            let c = context(indices);
+            let denominator = random_polynomial(&c, &mut rng, indices);
+            let cd = compiled(&denominator);
+            let numerators: Vec<_> = (0..8).map(|_| random_polynomial(&c, &mut rng, indices)).collect();
+            let key = assignment(&mut rng, indices);
+            let limits = IndexedAlgebraLimits::default();
+            let mut memo = CompactDenominatorMemo::default();
+            for numerator in &numerators {
+                let cn = compiled(numerator);
+                let raw = c.specialize_sealed_parts(numerator, &denominator, &key, limits);
+                let compact = c.specialize_sealed_compact(
+                    (numerator, &cn),
+                    (&denominator, &cd),
+                    &key,
+                    limits,
+                    Some(&mut memo),
+                );
+                assert_eq!(compact, raw, "round {round}");
+            }
+            memo.clear();
         }
     }
 }
