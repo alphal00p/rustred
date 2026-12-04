@@ -78,11 +78,7 @@ fn optional_fixed_and_guard_boundaries_never_split_or_refine_baseline_piece() {
         match kind {
             0 => shortcut.fixed[0] = Some(2),
             1 => shortcut.equalities.push(minus(&c, 0, 2)),
-            _ => shortcut.rhs.push(PreparedTerm {
-                shift: [0; 3],
-                coefficient: c.zero().into(),
-                denominator: minus(&c, 0, 2).into(),
-            }),
+            _ => shortcut.rhs.push(PreparedTerm::new([0; 3], c.zero().into(), minus(&c, 0, 2).into())),
         }
         install(&mut p, vec![shortcut, rule(11)]);
         let limits = OwnerDomainMatchLimits {
@@ -139,11 +135,7 @@ fn optional_excluded_conjunction_can_use_a_later_nonzero_atom_but_keeps_original
     );
     assert_eq!((stats.split_operations, stats.refinement_steps), (0, 0));
     // Even a zero coefficient keeps its original denominator's forbidden face.
-    batch(&mut p).rules[0].rhs.push(PreparedTerm {
-        shift: [0; 3],
-        coefficient: c.zero().into(),
-        denominator: minus(&c, 0, 2).into(),
-    });
+    batch(&mut p).rules[0].rhs.push(PreparedTerm::new([0; 3], c.zero().into(), minus(&c, 0, 2).into()));
     let pieces = collect(&p, &[0; 3], &[None, None, Some(0)], Some(0));
     assert_eq!(pieces.len(), 1);
     assert_eq!(
@@ -294,11 +286,7 @@ fn concrete_evaluator_needs_baseline_and_selected_alternative_still_has_descent_
         .zero_sectors
         .clear();
     let mut shortcut = alternative(7);
-    shortcut.rhs.push(PreparedTerm {
-        shift: [1, 0, 0],
-        coefficient: c.one().into(),
-        denominator: poly(&c, c.one()).into(),
-    });
+    shortcut.rhs.push(PreparedTerm::new([1, 0, 0], c.one().into(), poly(&c, c.one()).into()));
     install(&mut p, vec![shortcut]);
     let apply = |p: &CandidateOwnerPrograms<3>| {
         let shared = &p.context.shared;
@@ -398,11 +386,7 @@ fn native_applied_pipeline_uses_marked_rule_and_reports_bad_descent_without_fall
         .zero_sectors
         .clear();
     let mut shortcut = alternative(7);
-    shortcut.rhs.push(PreparedTerm {
-        shift: [-1, 0, 0],
-        coefficient: c.one().into(),
-        denominator: poly(&c, c.one()).into(),
-    });
+    shortcut.rhs.push(PreparedTerm::new([-1, 0, 0], c.one().into(), poly(&c, c.one()).into()));
     install(&mut p, vec![shortcut, rule(11)]);
     for raising in [false, true] {
         batch(&mut p).rules[0].rhs[0].shift[0] = if raising { 1 } else { -1 };

@@ -162,11 +162,7 @@ fn finite_partition_matches_existing_evaluator_priority_poles_and_whole_conjunct
         .exceptions
         .push(vec![minus(&c, 0, 1), minus(&c, 1, 1)]);
     // A zero coefficient must not erase its ORIGINAL denominator pole.
-    second.rhs.push(PreparedTerm {
-        shift: [0; 3],
-        coefficient: c.zero().into(),
-        denominator: minus(&c, 0, 3).into(),
-    });
+    second.rhs.push(PreparedTerm::new([0; 3], c.zero().into(), minus(&c, 0, 3).into()));
     let mut third = rule(2);
     third.fixed[0] = Some(3);
     b.rules = vec![first, second, third];
@@ -603,11 +599,7 @@ fn coupled_refinement_fixture(stage: usize) -> Arc<CandidateOwnerPrograms<3>> {
         }
         1 => first.equalities.push(guard),
         2 => first.exceptions.push(vec![guard]),
-        3 => first.rhs.push(PreparedTerm {
-            shift: [0; 3],
-            coefficient: c.zero().into(),
-            denominator: guard.into(),
-        }),
+        3 => first.rhs.push(PreparedTerm::new([0; 3], c.zero().into(), guard.into())),
         _ => unreachable!(),
     }
     batch(&mut p).rules = vec![first, rule(1)];

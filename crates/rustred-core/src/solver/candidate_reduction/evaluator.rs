@@ -473,8 +473,9 @@ impl<'a, const N: usize> CandidateEvaluator<'a, N> {
         target: &IntegralKey,
         nonzero: &mut impl FnMut(&CoefficientPolynomial),
     ) -> Result<Option<(IntegralKey, Coefficient)>, CandidateReductionError> {
-        let (coefficient, denominator) = self.context.specialize_sealed(
-            &term.coefficient,
+        let (coefficient, denominator) = self.context.specialize_sealed_parts(
+            &term.numerator,
+            &term.coefficient_denominator,
             target.powers(),
             self.limits.indexed_algebra,
         )?;

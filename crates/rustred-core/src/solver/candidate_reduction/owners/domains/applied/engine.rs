@@ -572,7 +572,7 @@ impl<const N: usize> CandidateOwnerPrograms<N> {
             budget.native()?;
             let coefficient = super::restriction::coefficient(
                 context,
-                &rule.rhs[ordinal].coefficient,
+                &rule.rhs[ordinal].coefficient(),
                 &fixed,
                 affine,
                 algebra_limits,

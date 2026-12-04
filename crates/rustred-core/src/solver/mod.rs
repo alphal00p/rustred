@@ -89,7 +89,7 @@ pub use candidate_reduction::{
     RootAdmissionError, RootRegionInput, RoutedCandidateApplication, RoutedCandidateLimits,
     RoutedCandidateReducer, UnresolvedPolicy, pick_entry_intersection_witness,
 };
-pub(crate) use candidate_reduction::{LazyRhs, PreparedTerm, RuleBodyLoader, StreamedRule};
+pub(crate) use candidate_reduction::{LazyRhs, PreparedTerm, RuleBodyLoader, StreamedRule, TermInterner};
 pub use case::{
     AffineCase, AffineGeometryError, AffineIntersection, Case, CaseIntersectionBudget,
     CaseIntersectionError, CaseIntersectionFailure, CaseIntersectionLimits, CaseIntersectionResult,

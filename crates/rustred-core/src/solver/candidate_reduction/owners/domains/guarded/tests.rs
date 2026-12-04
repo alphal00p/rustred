@@ -100,11 +100,7 @@ fn rule(
         case: affine.into(),
         equalities: vec![equality],
         exceptions: vec![],
-        rhs: vec![PreparedTerm {
-            shift,
-            denominator: poly(c, &c.integer(1)).into(),
-            coefficient: coefficient.into(),
-        }]
+        rhs: vec![PreparedTerm::new(shift, coefficient.into(), poly(c, &c.integer(1)).into())]
         .into(),
     }
 }
@@ -287,7 +283,7 @@ fn guarded_whole_exclusion_and_original_poles_survive_zero_rhs() {
     assert_eq!(out.admitted, 0);
     let r = &mut batch(&mut p).rules[0];
     r.exceptions.clear();
-    r.rhs[0].coefficient = c.zero().into();
+    r.rhs[0].set_coefficient(c.zero());
     r.rhs[0].denominator = diagonal(&c, 1).into();
     let (out, result) = collect(
         &p,
@@ -312,11 +308,7 @@ fn guarded_original_child_source_validity_precedes_native_cancellation() {
     let mut p = fixture();
     let c = p.context.coefficient_context().clone();
     let mut r = rule(&p, 1, c.integer(1), [-1, 0, 0]);
-    let opposite = PreparedTerm {
-        shift: r.rhs[0].shift,
-        coefficient: c.integer(-1).into(),
-        denominator: r.rhs[0].denominator.clone(),
-    };
+    let opposite = PreparedTerm::new(r.rhs[0].shift, c.integer(-1).into(), r.rhs[0].denominator.clone());
     r.rhs.push(opposite);
     batch(&mut p).rules = vec![r];
     // Incoming C=1 on n0=n1. The actual child shift makes C=0.
@@ -429,11 +421,7 @@ fn guarded_reuses_strict_descent_and_equal_shift_coalescence() {
     let mut p = fixture();
     let c = p.context.coefficient_context().clone();
     let mut r = rule(&p, 1, c.index(0).unwrap(), [-1, 0, 0]);
-    let opposite = PreparedTerm {
-        shift: r.rhs[0].shift,
-        coefficient: c.sub(&c.zero(), &r.rhs[0].coefficient).unwrap().into(),
-        denominator: r.rhs[0].denominator.clone(),
-    };
+    let opposite = PreparedTerm::new(r.rhs[0].shift, c.sub(&c.zero(), &r.rhs[0].coefficient()).unwrap().into(), r.rhs[0].denominator.clone());
     r.rhs.push(opposite);
     batch(&mut p).rules = vec![r];
     let (out, result) = collect(

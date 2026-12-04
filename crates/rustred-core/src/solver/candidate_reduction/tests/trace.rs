@@ -182,7 +182,7 @@ fn original_denominator_zero_skips_zero_coefficient_and_can_fall_through() {
         .unwrap()[0]
         .rhs[0];
     first.denominator = denominator.into();
-    first.coefficient = context.zero().into();
+    first.set_coefficient(context.zero());
     let report = owner.trace_targets([key([4])], Default::default()).unwrap();
     assert_eq!(report.uncovered(), &BTreeSet::from([key([2])]));
     assert_eq!(report.rule_applications(), 1);
@@ -222,12 +222,12 @@ fn dimension_stays_symbolic_even_with_a_pole_at_four() {
         .get_mut(&[true])
         .unwrap()[0]
         .rhs[0];
-    term.coefficient = coefficient.clone().into();
+    term.set_coefficient(coefficient.clone());
     term.denominator = denominator.into();
     let report = owner.trace_targets([key([4])], Default::default()).unwrap();
     assert_eq!(report.uncovered(), &BTreeSet::from([key([3])]));
     assert_eq!(
-        *std::sync::Arc::get_mut(&mut owner.program).unwrap().rules[&[true]][0].rhs[0].coefficient,
+        std::sync::Arc::get_mut(&mut owner.program).unwrap().rules[&[true]][0].rhs[0].coefficient(),
         coefficient
     );
 }
@@ -751,10 +751,15 @@ fn prepared_terms_share_equal_coefficients_and_denominators() {
         &rules[1].rhs[0],
         &rules[1].rhs[1],
     );
-    assert!(std::sync::Arc::ptr_eq(&a.coefficient, &b.coefficient));
-    assert!(std::sync::Arc::ptr_eq(&a.coefficient, &c.coefficient));
-    assert!(!std::sync::Arc::ptr_eq(&a.coefficient, &d.coefficient));
-    assert_ne!(*a.coefficient, *d.coefficient);
+    // memlow1: a coefficient is interned as its numerator and denominator.
+    let same = |x: &crate::solver::PreparedTerm<1>, y: &crate::solver::PreparedTerm<1>| {
+        std::sync::Arc::ptr_eq(&x.numerator, &y.numerator)
+            && std::sync::Arc::ptr_eq(&x.coefficient_denominator, &y.coefficient_denominator)
+    };
+    assert!(same(a, b));
+    assert!(same(a, c));
+    assert!(!same(a, d));
+    assert_ne!(a.coefficient(), d.coefficient());
     assert!(std::sync::Arc::ptr_eq(&a.denominator, &d.denominator));
     assert_eq!(
         (a.shift, b.shift, c.shift, d.shift),

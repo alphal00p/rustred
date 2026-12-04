@@ -239,10 +239,10 @@ fn native_coupled_guards_whole_exceptions_and_all_original_denominators_are_borr
             prepared.exceptions.as_slice()
         ));
         assert_eq!(region.excluded_zero_conjunctions()[0].len(), 2);
-        assert!(std::ptr::eq(
+        assert_eq!(
             region.coefficient(),
-            &*prepared.rhs[region.term_ordinal()].coefficient
-        ));
+            prepared.rhs[region.term_ordinal()].coefficient()
+        );
         let denominators: Vec<_> = region.original_denominators().collect();
         assert_eq!(denominators.len(), 2);
         assert!(std::ptr::eq(denominators[0], &*prepared.rhs[0].denominator));

@@ -73,15 +73,25 @@ impl<const N: usize> CandidateOwnerContext<N> {
         target: &crate::solver::Integral<N>,
         terms: crate::solver::ExactRow<N>,
         denominators: &[Arc<crate::algebra::IndexedPolynomial>],
+        shared: Option<&std::sync::Mutex<crate::solver::TermInterner>>,
     ) -> Result<Vec<crate::solver::PreparedTerm<N>>, CandidateReductionError> {
         let mut interner = term_interner_with(denominators);
-        prepare_terms(
+        let mut prepared = prepare_terms(
             &self.shared.context,
             target,
             terms,
             self.limits,
             &mut interner,
-        )
+        )?;
+        // memlow1: the chart's bodies share their polynomials.
+        if let Some(shared) = shared {
+            drop(interner);
+            shared
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .canonicalize(&mut prepared);
+        }
+        Ok(prepared)
     }
 }
 

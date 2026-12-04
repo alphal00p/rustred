@@ -127,8 +127,8 @@ impl<'a, const N: usize> OwnerSuccessorRegion<'a, N> {
     pub fn source_conditions(&self) -> &'a [IndexedPolynomial] {
         self.source_conditions
     }
-    pub fn coefficient(&self) -> &'a IndexedCoefficient {
-        &self.term.coefficient
+    pub fn coefficient(&self) -> IndexedCoefficient {
+        self.term.coefficient()
     }
     pub fn shift(&self) -> [i64; N] {
         self.term.shift()

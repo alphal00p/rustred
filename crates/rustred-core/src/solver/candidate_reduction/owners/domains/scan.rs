@@ -156,7 +156,7 @@ fn scan<'a, const N: usize>(
                     limits.diagnostic_limit(limits.max_terms),
                     "terms",
                 )?;
-                if term.coefficient.raw().is_zero() {
+                if term.numerator.raw().is_zero() {
                     charge(&mut stats.exact_zero_terms, 1, None, "zero terms")?;
                     continue;
                 }

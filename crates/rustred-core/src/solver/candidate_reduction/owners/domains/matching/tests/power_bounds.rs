@@ -31,11 +31,7 @@ fn power_bounded_partition_matches_concrete_ordered_dispatch() {
     second
         .exceptions
         .push(vec![minus(&c, 0, 1), minus(&c, 1, 1)]);
-    second.rhs.push(PreparedTerm {
-        shift: [0; 3],
-        coefficient: c.zero().into(),
-        denominator: minus(&c, 0, 3).into(),
-    });
+    second.rhs.push(PreparedTerm::new([0; 3], c.zero().into(), minus(&c, 0, 3).into()));
     batch(&mut p).rules = vec![first, second, rule(2)];
     batch(&mut p)
         .terminals

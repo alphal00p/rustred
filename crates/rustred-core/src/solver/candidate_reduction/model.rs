@@ -542,14 +542,47 @@ impl<'a, const N: usize> IntoIterator for &'a RuleBody<N> {
 /// its denominator are shared (`Arc`): preparation interns equal values, so a
 /// table whose terms repeat coefficients or pivot denominators holds each one
 /// once. The values and their arithmetic are unchanged.
+///
+/// memlow1: the coefficient is held as its numerator and its denominator,
+/// each an interned indexed polynomial (a lazy program interns them across
+/// its bodies): coefficient denominators repeat (95 % on the 5-loop owners)
+/// and the term denominator is the same value, so each is held once.
 #[derive(Debug)]
 pub(crate) struct PreparedTerm<const N: usize> {
     pub shift: [i8; N],
-    pub coefficient: Arc<IndexedCoefficient>,
+    pub numerator: Arc<IndexedPolynomial>,
+    pub coefficient_denominator: Arc<IndexedPolynomial>,
     pub denominator: Arc<IndexedPolynomial>,
 }
 
 impl<const N: usize> PreparedTerm<N> {
+    /// A term of `coefficient` (split into its parts, not interned).
+    pub fn new(
+        shift: [i8; N],
+        coefficient: Arc<IndexedCoefficient>,
+        denominator: Arc<IndexedPolynomial>,
+    ) -> Self {
+        let (numerator, coefficient_denominator) = coefficient.split_sealed();
+        Self {
+            shift,
+            numerator: Arc::new(numerator),
+            coefficient_denominator: Arc::new(coefficient_denominator),
+            denominator,
+        }
+    }
+
+    /// The coefficient, rebuilt from its parts (for readers outside the walk).
+    pub fn coefficient(&self) -> IndexedCoefficient {
+        IndexedCoefficient::from_sealed_parts(&self.numerator, &self.coefficient_denominator)
+    }
+
+    /// Replace the coefficient (tests and overlays).
+    pub fn set_coefficient(&mut self, coefficient: impl Into<Arc<IndexedCoefficient>>) {
+        let (numerator, denominator) = coefficient.into().split_sealed();
+        self.numerator = Arc::new(numerator);
+        self.coefficient_denominator = Arc::new(denominator);
+    }
+
     /// The shift widened to `i64` (the arithmetic type of keys).
     pub fn shift(&self) -> [i64; N] {
         self.shift.map(i64::from)

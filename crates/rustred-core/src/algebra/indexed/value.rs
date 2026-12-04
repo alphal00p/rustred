@@ -32,6 +32,34 @@ impl IndexedCoefficient {
     pub fn to_expression(&self) -> Atom {
         self.raw.to_expression()
     }
+
+    /// memlow1: the numerator and the denominator as indexed polynomials of
+    /// this coefficient's context (no normalisation: they are coprime).
+    pub(crate) fn split_sealed(&self) -> (IndexedPolynomial, IndexedPolynomial) {
+        (
+            IndexedPolynomial {
+                raw: self.raw.numerator.clone(),
+                context: Arc::clone(&self.context),
+            },
+            IndexedPolynomial {
+                raw: self.raw.denominator.clone(),
+                context: Arc::clone(&self.context),
+            },
+        )
+    }
+
+    /// memlow1: the coefficient whose parts [`Self::split_sealed`] gave (same
+    /// context, coprime, normalised as they were).
+    pub(crate) fn from_sealed_parts(numerator: &IndexedPolynomial, denominator: &IndexedPolynomial) -> Self {
+        debug_assert_eq!(numerator.context, denominator.context);
+        Self {
+            raw: Coefficient {
+                numerator: numerator.raw.clone(),
+                denominator: denominator.raw.clone(),
+            },
+            context: Arc::clone(&numerator.context),
+        }
+    }
 }
 
 /// A polynomial over the exact index-extended map `K(n)`.

@@ -143,12 +143,11 @@ impl<const N: usize> CandidateOwnerPrograms<N> {
                         for term in &rule.rhs {
                             out.rhs_terms += 1;
                             refs.push(("term_denominator", term.denominator.raw()));
-                            let c = term.coefficient.raw();
-                            if c.denominator != *term.denominator.raw() {
+                            if term.coefficient_denominator.raw() != term.denominator.raw() {
                                 out.coefficient_denominator_mismatches += 1;
                             }
                             if limits.coefficient_numerators {
-                                refs.push(("coefficient_numerator", &c.numerator));
+                                refs.push(("coefficient_numerator", term.numerator.raw()));
                             }
                         }
                     }

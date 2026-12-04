@@ -28,11 +28,7 @@ fn diagonal(stage: usize) -> Arc<CandidateOwnerPrograms<3>> {
         }
         1 => first.equalities.push(guard),
         2 => first.exceptions.push(vec![guard]),
-        3 => first.rhs.push(PreparedTerm {
-            shift: [0; 3],
-            coefficient: c.zero().into(),
-            denominator: guard.into(),
-        }),
+        3 => first.rhs.push(PreparedTerm::new([0; 3], c.zero().into(), guard.into())),
         _ => unreachable!(),
     }
     batch(&mut p).rules = vec![first, rule(1)];
@@ -295,11 +291,7 @@ fn finite_positive_refinement_preserves_nonlinear_guard_whole_and_pole_and_sourc
         .exceptions
         .push(vec![minus(&c, 0, 2), minus(&c, 1, 6)]);
     // Even an identically zero original term retains its denominator guard.
-    first.rhs.push(PreparedTerm {
-        shift: [0; 3],
-        coefficient: c.zero().into(),
-        denominator: minus(&c, 0, 3).into(),
-    });
+    first.rhs.push(PreparedTerm::new([0; 3], c.zero().into(), minus(&c, 0, 3).into()));
     batch(&mut p).rules = vec![first, rule(1)];
     let (_, pieces) = refined(
         &p,

@@ -35,6 +35,7 @@ pub use model::{
     CandidateReachabilityReport, CandidateReductionError, CandidateStatistics, UnresolvedPolicy,
 };
 pub(crate) use model::{PreparedTerm, RuleBodyLoader};
+pub(crate) use preparation::shared::TermInterner;
 pub use ordered::CandidateOrderedReduction;
 pub use owners::{
     BoundOwnerOverlay, BoundOwnerSearch, CandidateIntegralIdentity, CandidateOwnerContext,

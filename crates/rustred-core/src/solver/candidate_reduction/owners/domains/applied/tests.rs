@@ -49,11 +49,7 @@ fn term(
     shift: [i8; 3],
     coefficient: IndexedCoefficient,
 ) -> PreparedTerm<3> {
-    PreparedTerm {
-        shift,
-        coefficient: coefficient.into(),
-        denominator: poly(c, &c.integer(1)).into(),
-    }
+    PreparedTerm::new(shift, coefficient.into(), poly(c, &c.integer(1)).into())
 }
 fn rule(ordinal: usize, rhs: Vec<PreparedTerm<3>>) -> PreparedRule<3> {
     PreparedRule {
@@ -215,7 +211,7 @@ fn applied_zero_activation_is_removed_before_child_root_but_saved_root_is_author
     let (out, stats) = collect(&p, [0; 3], [None, None, Some(0)], Some(10));
     assert!(out.edges.is_empty() && out.problems.is_empty());
     assert_eq!(stats.zero_terms, 1);
-    batch(&mut p).rules[0].rhs[0].coefficient = c.integer(1).into();
+    batch(&mut p).rules[0].rhs[0].set_coefficient(c.integer(1));
     let (out, _) = collect(&p, [0; 3], [None, None, Some(0)], Some(10));
     assert_eq!(out.problems, [OwnerAppliedProblemKind::InvalidChildRoot]);
     Arc::get_mut(

@@ -328,10 +328,36 @@ pub(in crate::solver::candidate_reduction) fn prepare_records<const N: usize>(
 /// t162-export: equal coefficients and denominators of one prepared batch are
 /// stored once (`Arc`), so the loaded form of a table grows with its distinct
 /// values, not with its RHS terms. Interning only shares equal values.
+///
+/// memlow1: numerators, coefficient denominators and term denominators are
+/// interned in one set (a coefficient denominator and its term denominator
+/// are the same value); a lazy program keeps one set per chart across its
+/// bodies ([`TermInterner::canonicalize`]).
 #[derive(Default)]
 pub(crate) struct TermInterner {
-    coefficients: HashSet<Arc<IndexedCoefficient>>,
-    denominators: HashSet<Arc<IndexedPolynomial>>,
+    polynomials: HashSet<Arc<IndexedPolynomial>>,
+}
+
+impl TermInterner {
+    /// memlow1: replace the polynomials of `terms` (prepared with a body's own
+    /// interner) by this interner's equal ones, adding the new values: the
+    /// bodies of one chart then share every repeated polynomial.
+    pub(crate) fn canonicalize<const N: usize>(&mut self, terms: &mut [PreparedTerm<N>]) {
+        let mut share = |slot: &mut Arc<IndexedPolynomial>| {
+            if let Some(found) = self.polynomials.get(&**slot) {
+                if !Arc::ptr_eq(found, slot) {
+                    *slot = Arc::clone(found);
+                }
+            } else {
+                self.polynomials.insert(Arc::clone(slot));
+            }
+        };
+        for term in terms {
+            share(&mut term.numerator);
+            share(&mut term.coefficient_denominator);
+            share(&mut term.denominator);
+        }
+    }
 }
 
 fn intern<T: Hash + Eq>(set: &mut HashSet<Arc<T>>, value: T) -> Arc<T> {
@@ -397,6 +423,7 @@ pub(crate) fn prepare_terms<const N: usize>(
         )?;
         let coefficient =
             context.admit_storage_result_with_limits(term.coefficient, limits.exact_algebra)?;
+        let (numerator, coefficient_denominator) = coefficient.split_sealed();
         let mut shift = [0_i8; N];
         for (i, out) in shift.iter_mut().enumerate() {
             *out = i8::try_from(i64::from(term.integral[i].value()) - i64::from(target[i].value()))
@@ -408,8 +435,9 @@ pub(crate) fn prepare_terms<const N: usize>(
         }
         rhs.push(PreparedTerm {
             shift,
-            coefficient: intern(&mut interner.coefficients, coefficient),
-            denominator: intern(&mut interner.denominators, denominator),
+            numerator: intern(&mut interner.polynomials, numerator),
+            coefficient_denominator: intern(&mut interner.polynomials, coefficient_denominator),
+            denominator: intern(&mut interner.polynomials, denominator),
         });
     }
     rhs.shrink_to_fit();
@@ -420,8 +448,7 @@ pub(crate) fn prepare_terms<const N: usize>(
 /// body shares its dispatch denominators).
 pub(crate) fn term_interner_with(denominators: &[Arc<IndexedPolynomial>]) -> TermInterner {
     TermInterner {
-        coefficients: HashSet::new(),
-        denominators: denominators.iter().cloned().collect(),
+        polynomials: denominators.iter().cloned().collect(),
     }
 }
 
@@ -558,7 +585,7 @@ pub(in crate::solver::candidate_reduction) fn prepare_batch_from<
                                 denominator,
                                 limits.exact_algebra,
                             )
-                            .map(|denominator| intern(&mut interner.denominators, denominator))
+                            .map(|denominator| intern(&mut interner.polynomials, denominator))
                     })
                     .collect::<Result<Vec<_>, _>>()?;
                 RuleBody::lazy(LazyRuleBody {

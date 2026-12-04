@@ -109,11 +109,7 @@ fn excluded_and_lookahead_retains_other_branches_original_poles_and_source_condi
     let first = &mut batch(&mut p).rules[0];
     first.exceptions.push(vec![minus(&c, 0, 2)]);
     // Even a zero RHS coefficient must retain the original denominator pole.
-    first.rhs.push(PreparedTerm {
-        shift: [0; 3],
-        coefficient: c.zero().into(),
-        denominator: minus(&c, 1, 3).into(),
-    });
+    first.rhs.push(PreparedTerm::new([0; 3], c.zero().into(), minus(&c, 1, 3).into()));
     Arc::get_mut(&mut Arc::get_mut(&mut p).unwrap().context)
         .unwrap()
         .shared

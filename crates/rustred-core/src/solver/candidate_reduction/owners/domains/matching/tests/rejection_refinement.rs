@@ -36,11 +36,7 @@ fn retry_fixture(poles: bool) -> Arc<CandidateOwnerPrograms<3>> {
         &c,
         c.add(&c.index(0).unwrap(), &c.index(2).unwrap()).unwrap(),
     ));
-    first.rhs.push(PreparedTerm {
-        shift: [0; 3],
-        coefficient: c.zero().into(),
-        denominator: costly(&c, poles).into(),
-    });
+    first.rhs.push(PreparedTerm::new([0; 3], c.zero().into(), costly(&c, poles).into()));
     install(&mut p, first);
     p
 }
@@ -135,11 +131,7 @@ fn rejection_refinement_actual_fifteen_point_shape_keeps_all_previously_applicab
         )
         .unwrap(),
     )]);
-    first.rhs.push(PreparedTerm {
-        shift: [0; 3],
-        coefficient: c.zero().into(),
-        denominator: costly(&c, false).into(),
-    });
+    first.rhs.push(PreparedTerm::new([0; 3], c.zero().into(), costly(&c, false).into()));
     let owner = Arc::get_mut(
         Arc::get_mut(&mut p)
             .unwrap()
@@ -370,11 +362,7 @@ fn rejection_refinement_optional_refusal_preserves_original_positive_tail_unknow
     .unwrap();
     Arc::get_mut(&mut owner.batches[0]).unwrap().rules[0]
         .rhs
-        .push(PreparedTerm {
-            shift: [0; 3],
-            coefficient: c.zero().into(),
-            denominator: costly(&c, false).into(),
-        });
+        .push(PreparedTerm::new([0; 3], c.zero().into(), costly(&c, false).into()));
     for (index, rank) in [Some(10), None].into_iter().enumerate() {
         let (stats, pieces) = run(&p, rank);
         assert_eq!(normalized(&pieces), normalized(&baseline[index].1));

@@ -102,34 +102,62 @@ impl IndexedCoefficientContext {
         self.specialize_authenticated(value, assignment, limits)
     }
 
+    /// memlow1: [`Self::specialize_sealed`] of the coefficient `numerator /
+    /// denominator` held as its two parts (a prepared term's numerator and its
+    /// interned denominator): the same checks, the same arithmetic.
+    pub(crate) fn specialize_sealed_parts(
+        &self,
+        numerator: &crate::algebra::IndexedPolynomial,
+        denominator: &crate::algebra::IndexedPolynomial,
+        assignment: &[i64],
+        limits: IndexedAlgebraLimits,
+    ) -> Result<(Coefficient, Option<CoefficientPolynomial>), IndexedAlgebraError> {
+        if !self.owns_fingerprint(&numerator.context) || !self.owns_fingerprint(&denominator.context) {
+            return Err(IndexedAlgebraError::WrongContext);
+        }
+        self.validate_index_arity(assignment)?;
+        let assignment = &assignment[..self.index_count()];
+        self.specialize_raw_parts(&numerator.raw, &denominator.raw, assignment, limits)
+    }
+
     fn specialize_authenticated(
         &self,
         value: &IndexedCoefficient,
         assignment: &[i64],
         limits: IndexedAlgebraLimits,
     ) -> Result<(Coefficient, Option<CoefficientPolynomial>), IndexedAlgebraError> {
+        self.specialize_raw_parts(&value.raw.numerator, &value.raw.denominator, assignment, limits)
+    }
+
+    fn specialize_raw_parts(
+        &self,
+        raw_numerator: &CoefficientPolynomial,
+        raw_denominator: &CoefficientPolynomial,
+        assignment: &[i64],
+        limits: IndexedAlgebraLimits,
+    ) -> Result<(Coefficient, Option<CoefficientPolynomial>), IndexedAlgebraError> {
         let numerator_preflight =
-            self.preflight_specialize_polynomial_raw(&value.raw.numerator, assignment, limits)?;
+            self.preflight_specialize_polynomial_raw(raw_numerator, assignment, limits)?;
         let denominator_preflight =
-            self.preflight_specialize_polynomial_raw(&value.raw.denominator, assignment, limits)?;
+            self.preflight_specialize_polynomial_raw(raw_denominator, assignment, limits)?;
         check_coefficient_specialization_normalization_limits(
-            &value.raw.numerator,
-            &value.raw.denominator,
+            raw_numerator,
+            raw_denominator,
             numerator_preflight,
             denominator_preflight,
-            value.raw.numerator.is_zero(),
-            value.raw.denominator.is_one(),
+            raw_numerator.is_zero(),
+            raw_denominator.is_one(),
             self.base.variables().len(),
             limits,
         )?;
         let numerator = self.execute_specialize_polynomial_raw(
-            &value.raw.numerator,
+            raw_numerator,
             assignment,
             limits,
             numerator_preflight,
         )?;
         let denominator = self.execute_specialize_polynomial_raw(
-            &value.raw.denominator,
+            raw_denominator,
             assignment,
             limits,
             denominator_preflight,

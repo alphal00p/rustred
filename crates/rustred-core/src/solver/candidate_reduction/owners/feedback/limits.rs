@@ -254,7 +254,7 @@ impl OwnerOverlayUsage {
                 "overlay RHS terms",
             )?;
             for term in &rule.rhs {
-                self.coefficient(term.coefficient.raw(), limits)?;
+                self.coefficient(term.coefficient().raw(), limits)?;
                 self.polynomial(term.denominator.raw(), limits)?;
             }
         }

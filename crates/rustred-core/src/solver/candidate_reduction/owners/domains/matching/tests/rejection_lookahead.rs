@@ -233,11 +233,7 @@ fn rejection_lookahead_checks_original_zero_denominators_but_does_not_bypass_unk
     let c = p.context.coefficient_context().clone();
     let mut first = rule(17);
     first.equalities.push(diagonal(&c));
-    first.rhs.push(PreparedTerm {
-        shift: [0; 3],
-        coefficient: c.zero().into(),
-        denominator: poly(&c, c.index(2).unwrap()).into(),
-    });
+    first.rhs.push(PreparedTerm::new([0; 3], c.zero().into(), poly(&c, c.index(2).unwrap()).into()));
     install(&mut p, first);
     let pieces = collect(&p, &[0; 3], &[None, None, Some(0)], Some(11));
     assert_eq!(pieces.len(), 1);
@@ -248,11 +244,7 @@ fn rejection_lookahead_checks_original_zero_denominators_but_does_not_bypass_unk
     first.equalities.clear();
     first.rhs.insert(
         0,
-        PreparedTerm {
-            shift: [0; 3],
-            coefficient: c.zero().into(),
-            denominator: diagonal(&c).into(),
-        },
+        PreparedTerm::new([0; 3], c.zero().into(), diagonal(&c).into()),
     );
     let (stats, pieces) = refined(
         &p,
@@ -396,16 +388,8 @@ fn rejection_lookahead_optional_preflight_is_inconclusive_but_mandatory_error_st
             }
             _ => {
                 first.rhs = vec![
-                    PreparedTerm {
-                        shift: [0; 3],
-                        coefficient: c.zero().into(),
-                        denominator: quadratic(&c).into(),
-                    },
-                    PreparedTerm {
-                        shift: [0; 3],
-                        coefficient: c.zero().into(),
-                        denominator: poly(&c, c.zero()).into(),
-                    },
+                    PreparedTerm::new([0; 3], c.zero().into(), quadratic(&c).into()),
+                    PreparedTerm::new([0; 3], c.zero().into(), poly(&c, c.zero()).into()),
                 ]
                 .into();
                 OwnerDomainPredicate::OriginalDenominator {

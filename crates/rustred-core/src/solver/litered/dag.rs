@@ -194,8 +194,9 @@ impl<const N: usize> SampleProgram<N> {
     ) -> Result<Coefficient, LiteRedError> {
         Ok(view
             .context()
-            .specialize_sealed(
-                &rule.rhs[term].coefficient,
+            .specialize_sealed_parts(
+                &rule.rhs[term].numerator,
+                &rule.rhs[term].coefficient_denominator,
                 &key[..self.index_count],
                 view.limits().indexed_algebra,
             )
@@ -227,10 +228,11 @@ impl<const N: usize> SampleProgram<N> {
             .collect::<Result<Vec<_>, _>>()?;
         let mut terms = Vec::with_capacity(rule.rhs.len());
         for term in &rule.rhs {
-            let raw = term.coefficient.raw();
-            let numerator = ZpIndexPolynomial::compile(&raw.numerator, sample, count)?;
-            let denominator = ZpIndexPolynomial::compile(&raw.denominator, sample, count)?;
-            let guard = if term.denominator.raw() == &raw.denominator {
+            let (raw_numerator, raw_denominator) =
+                (term.numerator.raw(), term.coefficient_denominator.raw());
+            let numerator = ZpIndexPolynomial::compile(raw_numerator, sample, count)?;
+            let denominator = ZpIndexPolynomial::compile(raw_denominator, sample, count)?;
+            let guard = if term.denominator.raw() == raw_denominator {
                 None
             } else {
                 Some(compile(&term.denominator)?)
