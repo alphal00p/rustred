@@ -1,5 +1,5 @@
 //! The single exact one-step evaluator shared by candidate callers.
-use super::model::{CandidateReductionError, PreparedRule, PreparedTerm};
+use super::model::{CandidateReductionError, PreparedPolynomial, PreparedRule, PreparedTerm};
 use crate::algebra::{
     Coefficient, CoefficientPolynomial, IndexedCoefficientContext, IndexedPolynomial,
 };
@@ -473,12 +473,30 @@ impl<'a, const N: usize> CandidateEvaluator<'a, N> {
         target: &IntegralKey,
         nonzero: &mut impl FnMut(&CoefficientPolynomial),
     ) -> Result<Option<(IntegralKey, Coefficient)>, CandidateReductionError> {
-        let (coefficient, denominator) = self.context.specialize_sealed_parts(
-            &term.numerator,
-            &term.coefficient_denominator,
-            target.powers(),
-            self.limits.indexed_algebra,
-        )?;
+        // memlow1 + walk1: a term whose shared parts carry their compact forms
+        // (RUSTRED_P_COMPACT_TERMS=1) is evaluated from them: the same checks,
+        // arithmetic and result as the raw parts give.
+        let (coefficient, denominator) = match term.compact_parts() {
+            Some((numerator, coefficient_denominator)) => {
+                compact_memo::with(target.powers(), &term.coefficient_denominator, |memo| {
+                    let raw_numerator: &IndexedPolynomial = &term.numerator;
+                    let raw_denominator: &IndexedPolynomial = &term.coefficient_denominator;
+                    self.context.specialize_sealed_compact(
+                        (raw_numerator, numerator),
+                        (raw_denominator, coefficient_denominator),
+                        target.powers(),
+                        self.limits.indexed_algebra,
+                        Some(memo),
+                    )
+                })?
+            }
+            None => self.context.specialize_sealed_parts(
+                &term.numerator,
+                &term.coefficient_denominator,
+                target.powers(),
+                self.limits.indexed_algebra,
+            )?,
+        };
         if let Some(denominator) = denominator {
             nonzero(&denominator);
         }
@@ -535,4 +553,47 @@ pub(super) fn validate_entry_rank(
         }
     }
     Ok(())
+}
+
+/// walk1: the per-thread memo of specialised coefficient denominators of one
+/// key (a rule's terms share interned denominators). It is cleared whenever
+/// the key changes and holds the denominators it keys by address, so an
+/// address cannot be reused while it is a key.
+mod compact_memo {
+    use super::PreparedPolynomial;
+    use crate::algebra::CompactDenominatorMemo;
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct State {
+        key: Vec<i64>,
+        memo: CompactDenominatorMemo,
+        held: std::collections::HashMap<usize, Arc<PreparedPolynomial>>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    pub(super) fn with<R>(
+        key: &[i64],
+        denominator: &Arc<PreparedPolynomial>,
+        f: impl FnOnce(&mut CompactDenominatorMemo) -> R,
+    ) -> R {
+        let mut state = STATE.with(|state| std::mem::take(&mut *state.borrow_mut()));
+        if state.key != key {
+            state.key.clear();
+            state.key.extend_from_slice(key);
+            state.memo.clear();
+            state.held.clear();
+        }
+        state
+            .held
+            .entry(Arc::as_ptr(denominator) as usize)
+            .or_insert_with(|| Arc::clone(denominator));
+        let out = f(&mut state.memo);
+        STATE.with(|cell| *cell.borrow_mut() = state);
+        out
+    }
 }

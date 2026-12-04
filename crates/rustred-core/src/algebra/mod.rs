@@ -18,6 +18,7 @@ pub(crate) use coefficient::{
     validate_coefficient_on_map, validate_coefficient_structure_on_map, validate_polynomial_on_map,
 };
 pub(crate) use indexed::BaseCoefficientSystem;
+pub(crate) use indexed::CompactDenominatorMemo;
 pub use indexed::{
     IndexedAlgebraError, IndexedAlgebraLimits, IndexedCoefficient, IndexedCoefficientContext,
     IndexedContextLimits, IndexedGuardLimits, IndexedPolynomial,

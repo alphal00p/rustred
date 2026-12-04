@@ -27,6 +27,7 @@ pub use error::IndexedAlgebraError;
 pub(crate) use guard_preflight::is_native_guard_preflight_refusal;
 pub use limits::{IndexedAlgebraLimits, IndexedContextLimits};
 pub(crate) use limits::{ceil_log2, integer_magnitude_bits};
+pub(crate) use specialization::CompactDenominatorMemo;
 pub use value::{IndexedCoefficient, IndexedPolynomial};
 
 #[cfg(test)]
