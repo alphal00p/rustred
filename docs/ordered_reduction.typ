@@ -162,7 +162,7 @@ classic frontier), and a kernel whose steps can be computed detached, so
 `RUSTRED_ORDERED_PIPELINE=off` turns it off as well. One thread keeps the
 sequential scheduler. With `RUSTRED_ORDERED_LAYERED=on` (default off) a request
 that the layered pass accepts runs the layered pass instead, at every thread
-count. Three
+count. Four
 environment variables control it, and no result depends on them:
 
 - `RUSTRED_ORDERED_JOURNAL=on|off` (also `1`/`0`, `true`/`false`; default on).
@@ -180,6 +180,10 @@ environment variables control it, and no result depends on them:
 - `RUSTRED_ORDERED_JOURNAL_SHARDS=n`: the shard count, rounded up to a power of
   two, at most 4096; default the power of two at or above 4 x threads, within 16
   to 256.
+- `RUSTRED_ORDERED_JOURNAL_SELECT=on|off` (default on): the next window's
+  threshold, the window-th distinct candidate in pop order, by a hash
+  deduplication and a selection; `off` sorts every candidate. Both give the same
+  threshold and the same roots.
 
 A window holds at most `window_keys` popped weights plus the steps of its keys;
 products are formed by the merging thread, so the frontier at every window

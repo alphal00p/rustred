@@ -171,6 +171,82 @@ fn default_window_keys(fallback: usize, _threads: usize) -> usize {
     fallback
 }
 
+/// order1: the next window's threshold by selection (default) or, with
+/// `RUSTRED_ORDERED_JOURNAL_SELECT=off`, by a full sort of the candidates.
+/// Both give the same threshold and the same set of roots.
+fn select_candidates() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("RUSTRED_ORDERED_JOURNAL_SELECT").as_deref(),
+            Ok("off" | "0" | "false")
+        )
+    })
+}
+
+/// The next window's last key: the `window`-th distinct candidate in pop
+/// order (decreasing (priority, key)), `None` without candidates; the
+/// duplicates are removed from `candidates`. order1: by selection (`select`;
+/// duplicates (one key from several parents: equal keys have equal
+/// positions) dropped by hash, then the `window`-th selected in O(n)) or by
+/// the full sort, which also leaves `candidates` in pop order. Both give the
+/// same key and the same set of candidates; the roots' order is free (the
+/// closure is a set and its keys are sorted).
+fn window_threshold<K, P>(
+    candidates: &mut Vec<(K, OrderedPosition<P>)>,
+    window: usize,
+    select: bool,
+) -> Option<(K, OrderedPosition<P>)>
+where
+    K: Ord + std::hash::Hash + Clone + Send + Sync,
+    P: Ord + Clone + Send + Sync,
+{
+    if select {
+        dedup_by_hash(candidates);
+        let last = window.min(candidates.len()).checked_sub(1)?;
+        Some(
+            candidates
+                .select_nth_unstable_by(last, |a, b| {
+                    (&b.1.priority, &b.0).cmp(&(&a.1.priority, &a.0))
+                })
+                .1
+                .clone(),
+        )
+    } else {
+        candidates
+            .par_sort_unstable_by(|a, b| (&b.1.priority, &b.0).cmp(&(&a.1.priority, &a.0)));
+        candidates.dedup_by(|a, b| a.0 == b.0);
+        candidates
+            .get(window.min(candidates.len()).checked_sub(1)?)
+            .cloned()
+    }
+}
+
+/// order1: drop the later occurrences of every key (by frontier hash and
+/// key equality), keeping the first; the order of the rest is kept.
+fn dedup_by_hash<K: std::hash::Hash + Eq + Sync, V: Sync>(items: &mut Vec<(K, V)>) {
+    let hashes: Vec<u64> = items
+        .par_iter()
+        .map(|(key, _)| FrontierHash::Fx.hash_one(key))
+        .collect();
+    let mut table: HashTable<u32> = HashTable::with_capacity(items.len());
+    let mut keep = vec![false; items.len()];
+    for (at, &hash) in hashes.iter().enumerate() {
+        if table
+            .find(hash, |&other| items[other as usize].0 == items[at].0)
+            .is_none()
+        {
+            table.insert_unique(hash, at as u32, |&other| hashes[other as usize]);
+            keep[at] = true;
+        }
+    }
+    let mut at = 0;
+    items.retain(|_| {
+        at += 1;
+        keep[at - 1]
+    });
+}
+
 /// Shard count: `RUSTRED_ORDERED_JOURNAL_SHARDS` (rounded up to a power of
 /// two) or the power of two at or above `4 * threads`, within 16..=256.
 fn shard_count(threads: usize) -> usize {
@@ -836,12 +912,8 @@ where
                         .map(|(key, priority)| (key, OrderedPosition { phase, priority })),
                 );
             }
-            candidates
-                .par_sort_unstable_by(|a, b| (&b.1.priority, &b.0).cmp(&(&a.1.priority, &a.0)));
-            candidates.dedup_by(|a, b| a.0 == b.0);
-            let (last_key, last_position) = candidates
-                .get(self.window_keys.min(candidates.len()).checked_sub(1)?)?
-                .clone();
+            let (last_key, last_position) =
+                window_threshold(&mut candidates, self.window_keys, select_candidates())?;
             let mut next = (last_position.priority, last_key);
             if let Some(bound) = bound
                 && (&bound.0, &bound.1) > (&next.0, &next.1)
@@ -1801,6 +1873,62 @@ mod window_tests {
         for threads in [0, 1, 2, 8, 15, 16, 32, 64, 256] {
             assert_eq!(default_window_keys(4096, threads), 4096);
             assert_eq!(default_window_keys(3, threads), 3);
+        }
+    }
+}
+
+#[cfg(test)]
+mod threshold_tests {
+    use super::{OrderedPosition, window_threshold};
+
+    /// order1: the next window's threshold and kept set by selection equal
+    /// those of the full sort, with duplicates, ties of priority and every
+    /// window size from 1 to past the candidate count.
+    #[test]
+    fn selection_gives_the_threshold_and_the_set_of_the_sort() {
+        let mut state = 0x6f72_6465_7231_0003u64;
+        let mut next = move || {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state >> 33
+        };
+        for round in 0..300 {
+            let n = (next() % 400) as usize;
+            let mut candidates: Vec<(u64, OrderedPosition<u32>)> = Vec::new();
+            for _ in 0..n {
+                let key = next() % (n as u64 / 2 + 1);
+                // Equal keys have equal positions; priorities tie often.
+                let priority = (key % 7) as u32;
+                candidates.push((key, OrderedPosition { phase: 3, priority }));
+            }
+            let window = 1 + (next() % (n as u64 + 3)) as usize;
+            let mut sorted = candidates.clone();
+            let mut selected = candidates.clone();
+            let by_sort = window_threshold(&mut sorted, window, false);
+            let by_select = window_threshold(&mut selected, window, true);
+            assert_eq!(
+                by_sort.as_ref().map(|(k, p)| (*k, p.priority)),
+                by_select.as_ref().map(|(k, p)| (*k, p.priority)),
+                "round {round}"
+            );
+            let set = |v: &Vec<(u64, OrderedPosition<u32>)>| {
+                let mut keys: Vec<u64> = v.iter().map(|(k, _)| *k).collect();
+                keys.sort_unstable();
+                keys
+            };
+            assert_eq!(set(&sorted), set(&selected), "round {round}");
+            if let Some((key, position)) = by_sort {
+                let above = |v: &Vec<(u64, OrderedPosition<u32>)>| {
+                    let mut kept: Vec<u64> = v
+                        .iter()
+                        .filter(|(k, p)| (&p.priority, k) >= (&position.priority, &key))
+                        .map(|(k, _)| *k)
+                        .collect();
+                    kept.sort_unstable();
+                    kept
+                };
+                assert_eq!(above(&sorted), above(&selected), "round {round}");
+                assert_eq!(above(&sorted).len(), window.min(sorted.len()));
+            }
         }
     }
 }
