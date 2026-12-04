@@ -147,6 +147,28 @@ impl Files<'_> {
         }
     }
 
+    /// memlow2: the saved routes of the package, in place: mapped read-only
+    /// from a directory, borrowed from an embedded package.
+    fn saved_routes(&self, name: &str) -> Result<PSavedRoutes, PError> {
+        Self::check_name(name)?;
+        match self.0 {
+            PLibrarySource::Directory(directory) => {
+                let path = directory.join(name);
+                PSavedRoutes::map_file(&path).map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::NotFound {
+                        malformed(format!("missing file {name} in {}", directory.display()))
+                    } else {
+                        malformed(format!("reading {}: {error}", path.display()))
+                    }
+                })?
+            }
+            PLibrarySource::Memory(_) => match self.read(name)? {
+                Cow::Borrowed(bytes) => PSavedRoutes::decode_static(bytes),
+                Cow::Owned(bytes) => PSavedRoutes::decode(&bytes),
+            },
+        }
+    }
+
     /// `name` with exactly `bytes` bytes.
     fn read_sized(&self, name: &str, bytes: u64) -> Result<Cow<'static, [u8]>, PError> {
         let content = self.read(name)?;
@@ -1147,7 +1169,7 @@ fn load_unchecked(
         }
         // The verified load proves every route itself (descent certificate).
         if !options.verify_descent {
-            builder.set_saved_routes(PSavedRoutes::decode(&files.read(ROUTES_FILE)?)?);
+            builder.set_saved_routes(files.saved_routes(ROUTES_FILE)?);
         }
     }
     if let Some(file) = &manifest.files.orbits {
