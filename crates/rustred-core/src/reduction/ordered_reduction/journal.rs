@@ -83,7 +83,10 @@ use super::inspection::{
     OrderedFrontierEntry, OrderedPhaseBoundary, OrderedPhaseEvent, OrderedStateView,
 };
 use super::modular::{self, ModularRecorder, ModularWeight, Probe, ProbeField, SharedIntern};
-use super::parallel::{ClosureStep, OrderedStepper, Workers, at_or_above, layered_closure};
+use super::parallel::{
+    ClosureBound, ClosureStep, OrderedStepper, Workers, at_or_above, layered_closure,
+    layered_closure_bounded,
+};
 use super::{
     ConcurrentOrderedKernel, FrontierHash, Lifter, OrderedKernel, OrderedOutput, OrderedPosition,
     OrderedStep, OrderedWeights, Pending, RawOutput, Scheduled, TailOptions, check_descent,
@@ -112,6 +115,68 @@ thread_local! {
     /// thread (0: the default).
     pub(super) static TEST: std::cell::Cell<Option<(bool, usize, usize)>> =
         const { std::cell::Cell::new(None) };
+}
+
+/// Tests: window closures cut by their byte bound (this process).
+#[cfg(test)]
+pub(super) static TEST_CUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the byte bound of the window closures on this thread
+    /// (`Some(None)`: no bound; `None`: as the environment says).
+    pub(super) static TEST_BOUND: std::cell::Cell<Option<Option<u64>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// memlow2: the byte bound of a window's closure
+/// (`RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES=n`, 0 = none): a closure stops
+/// growing when the records it holds (the children of its prepared steps,
+/// their terminals and the window keys, by their sizes) reach it. Default:
+/// an eighth of the job's memory (the smallest cgroup `memory.max` above this
+/// process, else the host's memory). The window's key count
+/// (`RUSTRED_ORDERED_JOURNAL_WINDOW`, 4,096) stays the upper cap of its
+/// roots; the bound protects a job whose few roots close a huge window.
+fn closure_budget() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(test) = TEST_BOUND.with(std::cell::Cell::get) {
+        return test;
+    }
+    static BYTES: OnceLock<Option<u64>> = OnceLock::new();
+    *BYTES.get_or_init(|| match std::env::var("RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES") {
+        Ok(value) => value.trim().parse::<u64>().ok().filter(|&bytes| bytes > 0),
+        Err(_) => job_memory().map(|bytes| bytes / 8),
+    })
+}
+
+/// The memory a job may use: the smallest `memory.max` of the cgroups above
+/// this process (cgroup v2), else the host's `MemTotal`.
+fn job_memory() -> Option<u64> {
+    let host = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
+        text.lines()
+            .find(|line| line.starts_with("MemTotal:"))
+            .and_then(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
+            .map(|kb| kb * 1024)
+    });
+    let mut limit = host;
+    if let Some(path) = std::fs::read_to_string("/proc/self/cgroup")
+        .ok()
+        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("0::").map(str::to_owned)))
+    {
+        let mut dir = std::path::PathBuf::from(format!("/sys/fs/cgroup{path}"));
+        loop {
+            if let Some(bytes) = std::fs::read_to_string(dir.join("memory.max"))
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+            {
+                limit = Some(limit.map_or(bytes, |limit| limit.min(bytes)));
+            }
+            if !dir.pop() || dir == std::path::Path::new("/sys/fs") {
+                break;
+            }
+        }
+    }
+    limit
 }
 
 #[cfg(test)]
@@ -628,6 +693,8 @@ struct Preparer<'a, S: OrderedStepper> {
     window_keys: usize,
     shard_count: usize,
     timed: bool,
+    /// memlow2: the byte bound of a window's closure ([`closure_budget`]).
+    closure_budget: Option<u64>,
 }
 
 /// The keys of a window closure: the steps prepared, in pop order, without
@@ -647,22 +714,72 @@ struct Speculation<K, P> {
 /// The steps of `roots` and of their same-phase descendants at or above
 /// `threshold`, prepared on the workers, as window keys in pop order
 /// (weights unset).
+///
+/// memlow2: with a byte `budget` the closure stops growing when the records
+/// its prepared steps hold reach it. The window is then cut: its threshold
+/// becomes the greatest key that was due but not stepped (roots included),
+/// which is stepped now, and the keys stepped below it are dropped. That
+/// window is closed above its new threshold: a same-phase key above it
+/// descends from a key above it (children are popped after their parent),
+/// which was stepped, so the key was found, and as it is above every key
+/// not stepped, it was stepped. Returns the keys and the new threshold
+/// (`None`: not cut). A step's records do not depend on the threshold, so
+/// the window's keys are those of any other partition: the trace is the same.
 fn close_keys<S: OrderedStepper>(
     workers: &Workers,
     stepper: &S,
     table: &SharedIntern,
     roots: Vec<(S::Key, OrderedPosition<S::Priority>)>,
     threshold: &Scheduled<S::Key, S::Priority>,
-) -> Vec<WinKey<S::Key, S::Priority, S::Error, S::Account>>
+    budget: Option<u64>,
+) -> (
+    Vec<WinKey<S::Key, S::Priority, S::Error, S::Account>>,
+    Option<Scheduled<S::Key, S::Priority>>,
+)
 where
     S::Key: FrontierKey,
 {
-    let closure: Vec<
+    let bound = budget.map(|_| ClosureBound::new());
+    let held = std::sync::atomic::AtomicU64::new(0);
+    let child_bytes = std::mem::size_of::<JChild<S::Key, S::Priority>>() as u64;
+    let terminal_bytes = std::mem::size_of::<JTerminal>() as u64;
+    let key_bytes = std::mem::size_of::<WinKey<S::Key, S::Priority, S::Error, S::Account>>() as u64;
+    let mut closure: Vec<
         ClosureStep<S::Key, S::Priority, JStep<S::Key, S::Priority>, S::Error, S::Account>,
-    > = layered_closure(workers, stepper, roots, |parent, _, step, found| {
-        prepare(stepper, table, parent, step, found, threshold)
+    > = layered_closure_bounded(workers, stepper, roots, bound.as_ref(), |parent, _, step, found| {
+        let prepared = prepare(stepper, table, parent, step, found, threshold);
+        if let (Some(budget), Some(bound)) = (budget, &bound) {
+            let bytes = prepared.children.len() as u64 * child_bytes
+                + prepared.terminals.len() as u64 * terminal_bytes
+                + key_bytes;
+            if held.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes >= budget {
+                bound.stop();
+            }
+        }
+        prepared
     });
-    workers.install(|| {
+    let mut cut = None;
+    if let Some(bound) = bound
+        && bound.stopped()
+        && let Some((key, position)) = bound
+            .into_unstepped()
+            .into_iter()
+            .max_by(|a, b| (&a.1.priority, &a.0).cmp(&(&b.1.priority, &b.0)))
+    {
+        let new_threshold = Scheduled {
+            phase: threshold.phase,
+            priority: position.priority.clone(),
+            key: key.clone(),
+        };
+        closure.retain(|step| at_or_above(&step.position, &step.key, &new_threshold));
+        closure.extend(layered_closure(workers, stepper, vec![(key, position)], |parent, _, step, found| {
+            prepare(stepper, table, parent, step, found, &new_threshold)
+        }));
+        cut = Some(new_threshold);
+        #[cfg(test)]
+        TEST_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+    let keys = workers.install(|| {
         let mut keys: Vec<WinKey<S::Key, S::Priority, S::Error, S::Account>> = closure
             .into_par_iter()
             .map(|step| {
@@ -681,7 +798,8 @@ where
             .collect();
         keys.par_sort_unstable_by(|a, b| (&b.priority, &b.key).cmp(&(&a.priority, &a.key)));
         keys
-    })
+    });
+    (keys, cut)
 }
 
 /// The window index of `keys` (by frontier hash and packed key).
@@ -763,7 +881,29 @@ where
                     priority,
                     key: <S::Key as FrontierKey>::unpack(&packed),
                 };
-                (threshold, None)
+                match self.closure_budget {
+                    None => (threshold, None),
+                    // memlow2: under a byte bound the roots are closed before
+                    // they are popped: a cut raises the threshold, and only the
+                    // keys at or above it are popped below.
+                    Some(budget) => {
+                        let peeked: Vec<Vec<(S::Key, S::Priority)>> = workers.install(|| {
+                            shards
+                                .par_iter()
+                                .map(|shard| shard.top_in_phase(phase, per_shard).0)
+                                .collect()
+                        });
+                        let roots: Vec<(S::Key, OrderedPosition<S::Priority>)> = peeked
+                            .into_iter()
+                            .flatten()
+                            .map(|(key, priority)| (key, OrderedPosition { phase, priority }))
+                            .filter(|(key, position)| at_or_above(position, key, &threshold))
+                            .collect();
+                        let (keys, cut) =
+                            close_keys(workers, self.stepper, self.table, roots, &threshold, Some(budget));
+                        (cut.unwrap_or(threshold), Some(keys))
+                    }
+                }
             }
         };
         let threshold_packed = threshold.key.pack();
@@ -813,7 +953,9 @@ where
                     })
                     .collect(),
                 &threshold,
-            ),
+                None,
+            )
+            .0,
         };
         tick(1, &mut lap);
         // The roots' weights; a root the speculation did not close (never,
@@ -845,7 +987,9 @@ where
                     })
                     .collect(),
                 &threshold,
-            );
+                None,
+            )
+            .0;
             for key in extra {
                 if index
                     .find(key.hash, |&i| keys[i as usize].packed == key.packed)
@@ -1489,19 +1633,26 @@ fn forward<K: ConcurrentOrderedKernel>(
             window_keys,
             shard_count,
             timed: clocks.on,
+            closure_budget: closure_budget(),
         };
         // The windows of the phase. The closure of the window after next is
         // computed by a speculation thread from its candidates while the
         // next window is merged and this one is journaled.
         std::thread::scope(|outer| -> Result<(), K::Error> {
+            let budget = preparer.closure_budget;
             let speculate = |speculation: Speculation<K::Key, K::Priority>| {
                 let Speculation { roots, threshold } = speculation;
                 std::thread::Builder::new()
                     .name("rustred-journal-speculate".into())
                     .spawn_scoped(outer, move || {
-                        let keys = workers
-                            .captured(|| close_keys(workers, stepper, table, roots, &threshold));
-                        Closed { threshold, keys }
+                        // memlow2: a cut closure carries its raised threshold.
+                        let (keys, cut) = workers.captured(|| {
+                            close_keys(workers, stepper, table, roots, &threshold, budget)
+                        });
+                        Closed {
+                            threshold: cut.unwrap_or(threshold),
+                            keys,
+                        }
                     })
                     .expect("a journal speculation thread")
             };

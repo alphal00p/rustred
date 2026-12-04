@@ -61,7 +61,7 @@
 use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use rayon::prelude::*;
@@ -581,10 +581,71 @@ where
         + Sync
         + Send,
 {
+    layered_closure_bounded(workers, stepper, roots, None, detach)
+}
+
+/// memlow2: a stop for a window closure ([`layered_closure_bounded`]): once
+/// [`ClosureBound::stop`] is called no new step starts, and the keys that
+/// were due (roots not yet started, newly found children) are kept here.
+pub(super) struct ClosureBound<K, P> {
+    stopped: AtomicBool,
+    unstepped: Mutex<Vec<(K, OrderedPosition<P>)>>,
+}
+
+impl<K, P> ClosureBound<K, P> {
+    pub(super) fn new() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            unstepped: Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(super) fn stop(&self) {
+        self.stopped.store(true, Ordering::Relaxed);
+    }
+
+    pub(super) fn stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    fn keep(&self, key: K, position: OrderedPosition<P>) {
+        lock(&self.unstepped).push((key, position));
+    }
+
+    /// The keys that were not stepped.
+    pub(super) fn into_unstepped(self) -> Vec<(K, OrderedPosition<P>)> {
+        self.unstepped
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// [`layered_closure`] that starts no new step once `bound` is stopped (the
+/// caller stops it, e.g. at a byte budget): the steps computed are returned
+/// and the keys not stepped are in `bound`.
+pub(super) fn layered_closure_bounded<S, X, F>(
+    workers: &Workers,
+    stepper: &S,
+    roots: Vec<(S::Key, OrderedPosition<S::Priority>)>,
+    bound: Option<&ClosureBound<S::Key, S::Priority>>,
+    detach: F,
+) -> Vec<ClosureStep<S::Key, S::Priority, X, S::Error, S::Account>>
+where
+    S: OrderedStepper,
+    X: Send,
+    F: Fn(
+            &S::Key,
+            &OrderedPosition<S::Priority>,
+            OrderedStep<S::Key>,
+            &mut Vec<(S::Key, OrderedPosition<S::Priority>)>,
+        ) -> X
+        + Sync
+        + Send,
+{
     let stats = super::parstats::enabled();
     let counters = stats.then(WindowCounters::default);
     let started = stats.then(std::time::Instant::now);
-    let detached = close_window(workers, stepper, roots, counters.as_ref(), detach);
+    let detached = close_window(workers, stepper, roots, counters.as_ref(), bound, detach);
     if let (Some(started), Some(counters)) = (started, &counters) {
         use super::parstats::{SOURCE, nanos};
         SOURCE.windows.fetch_add(1, Ordering::Relaxed);
@@ -642,6 +703,7 @@ fn close_window<S, X, F>(
     stepper: &S,
     roots: Vec<(S::Key, OrderedPosition<S::Priority>)>,
     counters: Option<&WindowCounters>,
+    bound: Option<&ClosureBound<S::Key, S::Priority>>,
     detach: F,
 ) -> Vec<Detached<S::Key, S::Priority, X, S::Error, S::Account>>
 where
@@ -657,7 +719,7 @@ where
         + Send,
 {
     if roots.len() < inline_window() {
-        return close_window_inline(stepper, roots, counters, &detach);
+        return close_window_inline(stepper, roots, counters, bound, &detach);
     }
     let closure = Closure {
         stepper,
@@ -674,15 +736,17 @@ where
         discovered: Mutex::new(Vec::new()),
         counters,
         budget: &workers.budget,
+        bound,
     };
     let mut rooted: Vec<Option<Detached<S::Key, S::Priority, X, S::Error, S::Account>>> =
         roots.iter().map(|_| None).collect();
+    // (`step` returns `None` for a key the stopped bound kept.)
     {
         let closure = &closure;
         workers.pool.install(|| {
             rayon::scope(|scope| {
                 for ((key, position), slot) in roots.into_iter().zip(rooted.iter_mut()) {
-                    scope.spawn(move |scope| *slot = Some(closure.step(scope, key, position)));
+                    scope.spawn(move |scope| *slot = closure.step(scope, key, position));
                 }
             })
         });
@@ -696,11 +760,8 @@ where
             .discovered
             .fetch_add(discovered.len() as u64, Ordering::Relaxed);
     }
-    rooted
-        .into_iter()
-        .map(|step| step.expect("every root step completes in the scope"))
-        .chain(discovered)
-        .collect()
+    // A root is missing only when the bound stopped the closure first.
+    rooted.into_iter().flatten().chain(discovered).collect()
 }
 
 /// `RUSTRED_ORDERED_INLINE_WINDOW=n` (rr-par, switch; unset = 0 = off): a
@@ -724,6 +785,7 @@ fn close_window_inline<S, X, F>(
     stepper: &S,
     roots: Vec<(S::Key, OrderedPosition<S::Priority>)>,
     counters: Option<&WindowCounters>,
+    bound: Option<&ClosureBound<S::Key, S::Priority>>,
     detach: &F,
 ) -> Vec<Detached<S::Key, S::Priority, X, S::Error, S::Account>>
 where
@@ -758,10 +820,22 @@ where
         }
     };
     for (key, position) in roots {
+        if let Some(bound) = bound
+            && bound.stopped()
+        {
+            bound.keep(key, position);
+            continue;
+        }
         out.push(step(key, position, &mut pending));
     }
     let mut discovered = 0u64;
     while let Some((key, position)) = pending.pop() {
+        if let Some(bound) = bound
+            && bound.stopped()
+        {
+            bound.keep(key, position);
+            continue;
+        }
         discovered += 1;
         out.push(step(key, position, &mut pending));
     }
@@ -790,6 +864,8 @@ struct Closure<'a, S: OrderedStepper, X, F> {
     discovered: Mutex<Vec<Detached<S::Key, S::Priority, X, S::Error, S::Account>>>,
     counters: Option<&'a WindowCounters>,
     budget: &'a ResourceBudget,
+    /// memlow2: the closure's stop (no new step once stopped).
+    bound: Option<&'a ClosureBound<S::Key, S::Priority>>,
 }
 
 impl<'a, S, X, F> Closure<'a, S, X, F>
@@ -806,15 +882,22 @@ where
         + Send,
 {
     /// The step of `key`; spawns the steps of its new window children.
+    /// `None` (the key kept in the bound) once the bound is stopped.
     fn step<'scope>(
         &'scope self,
         scope: &rayon::Scope<'scope>,
         key: S::Key,
         position: OrderedPosition<S::Priority>,
-    ) -> Detached<S::Key, S::Priority, X, S::Error, S::Account>
+    ) -> Option<Detached<S::Key, S::Priority, X, S::Error, S::Account>>
     where
         'a: 'scope,
     {
+        if let Some(bound) = self.bound
+            && bound.stopped()
+        {
+            bound.keep(key, position);
+            return None;
+        }
         let (detached, found) = self.budget.run_captured(|| {
             crate::prof!(Source);
             let _timer = self
@@ -836,12 +919,13 @@ where
         for (child, position) in found {
             if lock(&self.seen[seen_shard(&child)]).insert(child.clone()) {
                 scope.spawn(move |scope| {
-                    let step = self.step(scope, child, position);
-                    lock(&self.discovered).push(step);
+                    if let Some(step) = self.step(scope, child, position) {
+                        lock(&self.discovered).push(step);
+                    }
                 });
             }
         }
-        detached
+        Some(detached)
     }
 }
 
@@ -906,6 +990,7 @@ impl<'w, K: ConcurrentOrderedKernel> Prefetched<'w, K> {
             &stepper,
             roots,
             counters.as_ref(),
+            None,
             |parent, _, step, found| {
                 for child in step.terms.keys() {
                     if stepper.later_phase(parent, child) {
@@ -1234,6 +1319,7 @@ where
         stepper,
         roots,
         counters.as_ref(),
+        None,
         |parent, _, mut step, found| {
             crate::prof!(Prestage);
             if prep.light
@@ -2636,6 +2722,7 @@ fn run_window<K: ConcurrentOrderedKernel, A: ConcurrentWeights>(
             &stepper,
             roots,
             clock.counters(),
+            None,
             |parent, position, step, found| {
                 let children = step
                     .terms
@@ -4559,6 +4646,56 @@ mod tests {
             .unwrap_or_default();
         assert!(left.is_empty(), "spill files left: {left:?}");
         let _ = std::fs::remove_dir(&dir);
+    }
+
+    /// memlow2: under a byte bound on the window closures (1 byte: every
+    /// closure is cut after its first step; 4 KiB; 1 MiB) the journaled pass
+    /// records the sequential trace byte for byte and reproduces every
+    /// output, at 2 and 8 threads, windows of 64 and 4,096 keys, 1 and 64
+    /// shards; closures were cut.
+    #[test]
+    fn journaled_pass_under_a_closure_byte_bound_records_the_sequential_trace() {
+        use super::super::journal::{TEST_BOUND, TEST_CUTS};
+        let cuts_before = TEST_CUTS.load(Ordering::Relaxed);
+        for seed in 0..3 {
+            let lattice = Lattice::new(60, seed);
+            let initial = lattice.initial();
+            for arithmetic in recorded() {
+                let (sequential, _, reference) = run_journal(
+                    &lattice,
+                    &initial,
+                    arithmetic,
+                    p_tuned(1, 4096),
+                    (false, 0, 0),
+                    None,
+                );
+                for budget in [1u64, 4096, 1 << 20] {
+                    for threads in [2, 8] {
+                        for (window_keys, shards) in [(64, 1), (4096, 64)] {
+                            let context = format!(
+                                "seed {seed} {arithmetic:?} bound {budget} t{threads} w{window_keys} s{shards}"
+                            );
+                            TEST_BOUND.with(|bound| bound.set(Some(Some(budget))));
+                            let (journal, _, traces) = run_journal(
+                                &lattice,
+                                &initial,
+                                arithmetic,
+                                p_tuned(threads, window_keys),
+                                (true, window_keys, shards),
+                                None,
+                            );
+                            TEST_BOUND.with(|bound| bound.set(None));
+                            assert_eq!(journal, sequential, "{context}");
+                            assert_eq!(traces, reference, "{context}: trace bytes");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            TEST_CUTS.load(Ordering::Relaxed) > cuts_before,
+            "the bound must have cut closures"
+        );
     }
 
     /// par-merge: a failing step, and steps that cancel and re-insert one
