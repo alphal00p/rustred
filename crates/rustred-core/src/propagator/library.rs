@@ -910,6 +910,17 @@ impl PLibrary {
         self.terminal_map.as_ref()
     }
 
+    /// owner1 (r5): the family name of the presentation of the owner of the
+    /// residual terminal `id` and its key, from the library's records only
+    /// (no payload is read); `None` for `Unit` or an unknown id.
+    pub(crate) fn residual_family_and_key(&self, id: PTerminalId) -> Option<(&str, &IntegralKey)> {
+        let Some(PTerminal::Residual { owner, key }) = self.terminals.get(id.0 as usize) else {
+            return None;
+        };
+        let owner = self.owners.get(owner)?;
+        Some((self.presentation(owner.spec.presentation).family.name(), key))
+    }
+
     /// owner1 (r5): the loop count of the presentation of the owner of the
     /// residual terminal `id` (`None` for `Unit` or an unknown id).
     pub(crate) fn residual_loops(&self, id: PTerminalId) -> Option<u8> {

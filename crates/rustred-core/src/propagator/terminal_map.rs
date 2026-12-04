@@ -272,6 +272,16 @@ impl PTerminalMap {
             if !matches!(library.terminals().get(name.id as usize), Some(PTerminal::Residual { .. })) {
                 return Err(malformed(format!("terminal map: {what} {} is not a residual terminal", name.id)));
             }
+            // From the library's records (the family name of the owner's
+            // presentation): no payload is read. Only a name that differs (a
+            // boxed owner names its residuals by its box's node) is checked
+            // through the payload's provenance prefix.
+            if let Some((family, key)) = library.residual_family_and_key(id)
+                && family == name.node
+                && key.powers() == name.key.as_slice()
+            {
+                return Ok(());
+            }
             let residual = library
                 .residual_terminal(id)?
                 .ok_or_else(|| malformed(format!("terminal map: {what} {} is unknown", name.id)))?;
