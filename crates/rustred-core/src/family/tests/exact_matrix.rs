@@ -77,22 +77,23 @@ fn symbolica_matrix_backend_preserves_generic_sizes_orientation_and_replay() {
         assert!(
             family
                 .inverse_basis()
+                .unwrap()
                 .iter()
                 .flatten()
                 .all(|entry| context.contains(entry))
         );
         if size == 2 {
             assert_eq!(
-                family.inverse_basis()[0][1],
+                family.inverse_basis().unwrap()[0][1],
                 context.coefficient_fixture("-x/6")
             );
-            assert_eq!(family.inverse_basis()[1][0], context.zero());
+            assert_eq!(family.inverse_basis().unwrap()[1][0], context.zero());
             assert_eq!(
-                family.inverse_basis()[0][0],
+                family.inverse_basis().unwrap()[0][0],
                 context.coefficient_fixture("1/2")
             );
             assert_eq!(
-                family.inverse_basis()[1][1],
+                family.inverse_basis().unwrap()[1][1],
                 context.coefficient_fixture("1/3")
             );
         }
@@ -124,7 +125,14 @@ fn exact_replay_detects_retained_determinant_and_inverse_tampering() {
         upper_bidiagonal_basis(&context, 4),
     )
     .unwrap();
-    inverse_tamper.inverse_basis[0][0] = context.zero();
+    inverse_tamper.inverse_basis().unwrap();
+    inverse_tamper
+        .inverse
+        .cell
+        .get_mut()
+        .unwrap()
+        .as_mut()
+        .unwrap()[0][0] = context.zero();
     assert!(matches!(
         inverse_tamper.verify_exact_replay(),
         Err(IntegralFamilyError::InternalVerificationFailure { detail })
@@ -221,6 +229,7 @@ fn symbolic_size_four_tracks_pivot_sign_rational_determinant_and_sources() {
     assert!(
         family
             .inverse_basis()
+            .unwrap()
             .iter()
             .flatten()
             .all(|entry| context.contains(entry))

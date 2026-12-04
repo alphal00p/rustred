@@ -9,14 +9,14 @@ use crate::algebra::{
 };
 
 use super::error::{IntegralFamilyError, check_family_limit};
-use super::exact::{coefficients_are_equal, invert_symbolic_matrix};
+use super::exact::{coefficients_are_equal, invert_symbolic_matrix, rational_constant_determinant};
 use super::fingerprint::{build_family_fingerprint, preflight_family_identity_strings};
 use super::kinematics::{
     build_contractions, build_coordinates, checked_derivative_cache_census,
     checked_scalar_product_count,
 };
 use super::model::{
-    AffineDenominator, CoefficientLocation, DerivativeContractions, FamilyDomain,
+    AffineDenominator, CoefficientLocation, DerivativeContractions, FamilyDomain, FamilyInverse,
     FamilyNonZeroCondition, IntegralFamily, IntegralFamilyLimits,
 };
 
@@ -240,8 +240,23 @@ impl IntegralFamily {
         // so the matrix boundary can admit retained bytes before making its
         // single fallible native-input clone. It then retains the certified
         // inverse row orientation.
-        let (inverse_basis, basis_determinant) =
-            invert_symbolic_matrix(&coefficients, &denominators, limits)?;
+        // memlow2: the determinant exactly now (a singular basis is refused
+        // here), the inverse on first use (FamilyInverse): for rational
+        // constants by forward elimination alone, otherwise (and with the
+        // diagnostic ceilings on) by the full inversion, kept.
+        let inverse = FamilyInverse::default();
+        let basis_determinant = match (!limits.diagnostics_enabled)
+            .then(|| rational_constant_determinant(&coefficients, &denominators))
+            .flatten()
+        {
+            Some(determinant) => determinant?,
+            None => {
+                let (inverse_basis, determinant) =
+                    invert_symbolic_matrix(&coefficients, &denominators, limits)?;
+                let _ = inverse.cell.set(Ok(inverse_basis));
+                determinant
+            }
+        };
         let determinant_nonzero = make_family_nonzero_condition(
             CoefficientLocation::BasisDeterminantNumerator,
             basis_determinant.numerator.clone(),
@@ -280,7 +295,7 @@ impl IntegralFamily {
             external_gram,
             power_shifts,
             limits,
-            inverse_basis,
+            inverse,
             domain,
             derivative_contractions: DerivativeContractions::new(),
         };

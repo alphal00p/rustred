@@ -437,7 +437,7 @@ fn relations_in_canonical_denominators(
     }
     let matrix_limits = symbolica_matrix_limits(family.construction_limits());
     let (inverse_times_constants, _) =
-        multiply_coefficient_matrices(context, family.inverse_basis(), &constants, matrix_limits)?;
+        multiply_coefficient_matrices(context, family.inverse_basis()?, &constants, matrix_limits)?;
 
     let mut affine_inverse =
         zero_matrix(context, affine_size, affine_size, "affine inverse entries")?;
@@ -450,7 +450,7 @@ fn relations_in_canonical_denominators(
             )
             .map_err(IntegralFamilyError::from)?;
         for column in 0..arity {
-            affine_inverse[row + 1][column + 1] = family.inverse_basis()[row][column].clone();
+            affine_inverse[row + 1][column + 1] = family.inverse_basis()?[row][column].clone();
         }
     }
 

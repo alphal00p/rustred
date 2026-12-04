@@ -30,7 +30,12 @@ impl IntegralFamily {
                     .to_owned(),
             });
         }
-        verify_inverse(&self.coefficients, &basis, &self.inverse_basis, self.limits)?;
+        verify_inverse(
+            &self.coefficients,
+            &basis,
+            self.inverse_basis()?,
+            self.limits,
+        )?;
 
         for coordinate in 0..self.coordinates.len() {
             let expansion = self.scalar_product_expansion(coordinate)?;

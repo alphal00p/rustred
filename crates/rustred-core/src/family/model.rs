@@ -253,7 +253,8 @@ pub struct IntegralFamily {
     pub(super) external_gram: Vec<Vec<Coefficient>>,
     pub(super) power_shifts: Vec<Coefficient>,
     pub(super) limits: IntegralFamilyLimits,
-    pub(super) inverse_basis: Vec<Vec<Coefficient>>,
+    /// memlow2: the basis inverse, built on first use ([`FamilyInverse`]).
+    pub(super) inverse: FamilyInverse,
     pub(super) domain: FamilyDomain,
     // denominator -> differentiated loop -> contraction momentum, built on
     // first use (M5 1L-3L: family construction at library load was dominated
@@ -278,6 +279,17 @@ impl DerivativeContractions {
     pub(super) fn new() -> Self {
         Self::default()
     }
+}
+
+/// memlow2: the basis inverse of a family, built on first use (a loaded
+/// library decodes every family; a request reads few inverses). The
+/// determinant (and so the domain) is exact from construction; concurrent
+/// first uses wait for one build, and a build cut off by the caller's budget
+/// is returned without being kept.
+#[derive(Debug, Default)]
+pub(super) struct FamilyInverse {
+    pub(super) cell: std::sync::OnceLock<Result<Vec<Vec<Coefficient>>, IntegralFamilyError>>,
+    pub(super) building: std::sync::Mutex<()>,
 }
 
 impl IntegralFamily {
@@ -347,9 +359,39 @@ impl IntegralFamily {
         &self.power_shifts
     }
 
-    /// Matrix `A^-1` in `S = A^-1 (D-c)` orientation.
-    pub fn inverse_basis(&self) -> &[Vec<Coefficient>] {
-        &self.inverse_basis
+    /// Matrix `A^-1` in `S = A^-1 (D-c)` orientation (memlow2: built once on
+    /// first use, [`FamilyInverse`]; a build cut off by the caller's budget is
+    /// not kept).
+    pub fn inverse_basis(&self) -> Result<&[Vec<Coefficient>], IntegralFamilyError> {
+        let inverse = &self.inverse;
+        if let Some(kept) = inverse.cell.get() {
+            return kept.as_ref().map(Vec::as_slice).map_err(Clone::clone);
+        }
+        let _turn = inverse
+            .building
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        if let Some(kept) = inverse.cell.get() {
+            return kept.as_ref().map(Vec::as_slice).map_err(Clone::clone);
+        }
+        match super::exact::invert_symbolic_matrix(
+            &self.coefficients,
+            &self.denominators,
+            self.limits,
+        ) {
+            Err(error)
+                if crate::reduction::resource_limit_error(&error).is_some()
+                    || symbolica::utils::resources::checkpoint().is_err() =>
+            {
+                Err(error)
+            }
+            built => inverse
+                .cell
+                .get_or_init(|| built.map(|(inverse, _)| inverse))
+                .as_ref()
+                .map(Vec::as_slice)
+                .map_err(Clone::clone),
+        }
     }
 
     pub fn domain(&self) -> &FamilyDomain {

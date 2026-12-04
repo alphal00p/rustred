@@ -85,7 +85,7 @@ pub(super) fn derive_denominator_map(
         algebra.context,
         &source_rows,
         &scalar_rows,
-        target.inverse_basis(),
+        target.inverse_basis()?,
         native_limits,
     ) {
         Ok(result) => result,

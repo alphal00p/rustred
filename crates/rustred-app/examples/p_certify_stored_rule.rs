@@ -353,7 +353,7 @@ mod app {
             .position(|x| *x == coordinate)
             .ok_or("missing scalar-product coordinate")?;
         for j in 0..n {
-            out[j] = f.inverse_basis()[position][j].clone();
+            out[j] = f.inverse_basis().expect("the basis inverse")[position][j].clone();
             let term = c
                 .try_mul(&out[j], f.denominators()[j].constant(), limits.arithmetic())
                 .map_err(err)?;

@@ -401,7 +401,7 @@ fn relations_in_parent_denominators(
         .collect::<Vec<_>>();
     let limits = symbolica_matrix_limits(parent.construction_limits());
     let (inverse_times_constants, _) =
-        multiply_coefficient_matrices(context, parent.inverse_basis(), &constants, limits)?;
+        multiply_coefficient_matrices(context, parent.inverse_basis()?, &constants, limits)?;
 
     let mut affine_inverse = vec![vec![context.zero(); affine_size]; affine_size];
     affine_inverse[0][0] = context.one();
@@ -411,7 +411,7 @@ fn relations_in_parent_denominators(
             parent.construction_limits().exact_algebra,
         )?;
         for column in 0..arity {
-            affine_inverse[row + 1][column + 1] = parent.inverse_basis()[row][column].clone();
+            affine_inverse[row + 1][column + 1] = parent.inverse_basis()?[row][column].clone();
         }
     }
 

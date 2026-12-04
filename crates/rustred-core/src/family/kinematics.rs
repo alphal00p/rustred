@@ -57,7 +57,7 @@ impl IntegralFamily {
         &self,
         coordinate: usize,
     ) -> Result<DenominatorExpansion, IntegralFamilyError> {
-        let Some(inverse_row) = self.inverse_basis.get(coordinate) else {
+        let Some(inverse_row) = self.inverse_basis()?.get(coordinate) else {
             return Err(IntegralFamilyError::ScalarProductOutOfRange {
                 index: coordinate,
                 scalar_products: self.coordinates.len(),
@@ -317,7 +317,7 @@ impl IntegralFamily {
                 continue;
             }
             for (target, inverse_coefficient) in
-                self.inverse_basis[scalar_product].iter().enumerate()
+                self.inverse_basis()?[scalar_product].iter().enumerate()
             {
                 let contribution = self.coefficients.try_mul(
                     scalar_coefficient,

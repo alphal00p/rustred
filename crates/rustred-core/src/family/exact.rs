@@ -95,6 +95,61 @@ fn constant_coefficient(context: &CoefficientContext, value: &Rational) -> Coeff
 /// entry that is not a coefficient of `context`. M5 1L-3L: the
 /// general path over `Q(d)` was a third of a cold 1L-3L vakint request with
 /// the 1-4 library (444 families decoded at load).
+/// memlow2: the determinant of a square matrix of rational constants of
+/// `context` by forward elimination (no inverse, no identity products);
+/// `None` where [`invert_rational_constant_matrix`] takes the general path
+/// (an entry not a rational constant, or the size). A zero pivot column is
+/// [`IntegralFamilyError::SingularDenominatorBasis`]. The value is the
+/// determinant the inversion returns.
+pub(crate) fn rational_constant_determinant<Row>(
+    context: &CoefficientContext,
+    matrix: &[Row],
+) -> Option<Result<Coefficient, IntegralFamilyError>>
+where
+    Row: AsRef<[Coefficient]>,
+{
+    let size = matrix.len();
+    if size == 0 || size > 64 {
+        return None;
+    }
+    let mut left = Vec::with_capacity(size);
+    for row in matrix {
+        let row = row.as_ref();
+        if row.len() != size {
+            return None;
+        }
+        if !row.iter().all(|value| context.contains(value)) {
+            return None;
+        }
+        let values: Option<Vec<Rational>> = row.iter().map(rational_constant).collect();
+        left.push(values?);
+    }
+    let mut determinant = Rational::one();
+    for column in 0..size {
+        let Some(pivot) = (column..size).find(|&row| !left[row][column].is_zero()) else {
+            return Some(Err(IntegralFamilyError::SingularDenominatorBasis));
+        };
+        if pivot != column {
+            left.swap(pivot, column);
+            determinant = determinant.neg();
+        }
+        let value = left[column][column].clone();
+        determinant = &determinant * &value;
+        let inverse = value.inv();
+        for row in column + 1..size {
+            if left[row][column].is_zero() {
+                continue;
+            }
+            let factor = &left[row][column] * &inverse;
+            for k in column..size {
+                let l = &left[column][k] * &factor;
+                left[row][k] = &left[row][k] - &l;
+            }
+        }
+    }
+    Some(Ok(constant_coefficient(context, &determinant)))
+}
+
 #[allow(clippy::type_complexity)]
 fn invert_rational_constant_matrix<Row>(
     context: &CoefficientContext,

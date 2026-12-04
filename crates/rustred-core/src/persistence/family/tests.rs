@@ -71,7 +71,10 @@ fn native_family_roundtrips_general_affine_geometry_without_input_text() {
         assert_eq!(actual.denominators(), expected.denominators());
         assert_eq!(actual.external_gram(), expected.external_gram());
         assert_eq!(actual.power_shifts(), expected.power_shifts());
-        assert_eq!(actual.inverse_basis(), expected.inverse_basis());
+        assert_eq!(
+            actual.inverse_basis().unwrap(),
+            expected.inverse_basis().unwrap()
+        );
         assert_eq!(actual.domain(), expected.domain());
         assert!(table.len() < expected.denominator_count().pow(2) + 6);
     }
