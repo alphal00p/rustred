@@ -7,6 +7,7 @@
 //! rejects that behavior at the authenticated boundary.
 
 mod base_coefficients;
+pub(crate) mod compact;
 mod context;
 mod error;
 mod guard_preflight;
