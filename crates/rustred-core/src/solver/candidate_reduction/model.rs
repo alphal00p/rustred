@@ -399,7 +399,7 @@ pub(crate) struct LazyRuleBody<const N: usize> {
 /// load as before). Dispatch reads only [`Self::dispatch_denominators`], so a
 /// rule that is never selected is never restored. A loaded body is kept.
 pub(crate) struct RuleBody<const N: usize> {
-    terms: std::sync::OnceLock<Vec<PreparedTerm<N>>>,
+    terms: once_cell::sync::OnceCell<Vec<PreparedTerm<N>>>,
     lazy: Option<LazyRuleBody<N>>,
 }
 
@@ -421,7 +421,7 @@ impl<const N: usize> From<Vec<PreparedTerm<N>>> for RuleBody<N> {
 
 impl<const N: usize> RuleBody<N> {
     pub fn eager(terms: Vec<PreparedTerm<N>>) -> Self {
-        let cell = std::sync::OnceLock::new();
+        let cell = once_cell::sync::OnceCell::new();
         let _ = cell.set(terms);
         Self {
             terms: cell,
@@ -431,7 +431,7 @@ impl<const N: usize> RuleBody<N> {
 
     pub fn lazy(body: LazyRuleBody<N>) -> Self {
         Self {
-            terms: std::sync::OnceLock::new(),
+            terms: once_cell::sync::OnceCell::new(),
             lazy: Some(body),
         }
     }
@@ -443,19 +443,22 @@ impl<const N: usize> RuleBody<N> {
             return Ok(terms);
         }
         let lazy = self.lazy.as_ref().expect("an eager body is always set");
-        let terms = lazy.loader.load(lazy.index, &lazy.denominators)?;
-        if terms.len() != lazy.len {
-            return Err(CandidateReductionError::InvalidInput(format!(
-                "lazy rule body {}: {} terms loaded, {} recorded",
-                lazy.index,
-                terms.len(),
-                lazy.len
-            )));
-        }
-        // Two threads may load the same body; the values are equal, the
-        // first one is kept.
-        let _ = self.terms.set(terms);
-        Ok(self.terms.get().expect("just set"))
+        // memlow1: one loader per body; threads that need it meanwhile wait
+        // for it instead of preparing a copy of their own. A failed load is
+        // returned and the next call tries again.
+        let terms = self.terms.get_or_try_init(|| {
+            let terms = lazy.loader.load(lazy.index, &lazy.denominators)?;
+            if terms.len() != lazy.len {
+                return Err(CandidateReductionError::InvalidInput(format!(
+                    "lazy rule body {}: {} terms loaded, {} recorded",
+                    lazy.index,
+                    terms.len(),
+                    lazy.len
+                )));
+            }
+            Ok(terms)
+        })?;
+        Ok(terms)
     }
 
     /// Number of terms, without loading.
