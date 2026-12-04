@@ -127,6 +127,18 @@ thread_local! {
     /// (`Some(None)`: no bound; `None`: as the environment says).
     pub(super) static TEST_BOUND: std::cell::Cell<Option<Option<u64>>> =
         const { std::cell::Cell::new(None) };
+    /// Tests: whether a bounded closure steps in priority order on this
+    /// thread (`None`: as the environment says).
+    pub(super) static TEST_ORDER: std::cell::Cell<Option<bool>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// memlow2: a window closure's byte bound and its order.
+#[derive(Clone, Copy, Debug)]
+struct ClosureBudget {
+    bytes: u64,
+    /// The closure steps its keys greatest first (`close_window_ordered`).
+    ordered: bool,
 }
 
 /// memlow2: the byte bound of a window's closure
@@ -137,31 +149,70 @@ thread_local! {
 /// process, else the host's memory). The window's key count
 /// (`RUSTRED_ORDERED_JOURNAL_WINDOW`, 4,096) stays the upper cap of its
 /// roots; the bound protects a job whose few roots close a huge window.
-fn closure_budget() -> Option<u64> {
+///
+/// Under a bound set by `RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES` the closure
+/// steps its keys greatest first (each task steps the greatest key due when
+/// it runs), so that a cut drops few prepared steps (L6d1 / d5 at 1 GiB:
+/// +6 % / +1 % walk); under the default bound it keeps the work-stealing
+/// closure, which costs nothing where it does not cut (the ordered one costs
+/// ~9 % there) and drops the stepped keys below the cut where it does.
+/// `RUSTRED_ORDERED_JOURNAL_CLOSURE_ORDER=ordered|steal` chooses either.
+fn closure_budget() -> Option<ClosureBudget> {
+    // The bound, and whether it was set explicitly.
+    static BYTES: OnceLock<(Option<u64>, bool)> = OnceLock::new();
+    let (bytes, explicit) =
+        *BYTES.get_or_init(
+            || match std::env::var("RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES") {
+                Ok(value) => (
+                    value.trim().parse::<u64>().ok().filter(|&bytes| bytes > 0),
+                    true,
+                ),
+                Err(_) => (job_memory().map(|bytes| bytes / 8), false),
+            },
+        );
+    let ordered = {
+        #[cfg(test)]
+        let test = TEST_ORDER.with(std::cell::Cell::get);
+        #[cfg(not(test))]
+        let test: Option<bool> = None;
+        test.unwrap_or_else(|| {
+            static ORDER: OnceLock<Option<bool>> = OnceLock::new();
+            ORDER
+                .get_or_init(|| {
+                    match std::env::var("RUSTRED_ORDERED_JOURNAL_CLOSURE_ORDER").as_deref() {
+                        Ok("steal") => Some(false),
+                        Ok("ordered") => Some(true),
+                        _ => None,
+                    }
+                })
+                .unwrap_or(explicit)
+        })
+    };
     #[cfg(test)]
     if let Some(test) = TEST_BOUND.with(std::cell::Cell::get) {
-        return test;
+        return test.map(|bytes| ClosureBudget { bytes, ordered });
     }
-    static BYTES: OnceLock<Option<u64>> = OnceLock::new();
-    *BYTES.get_or_init(|| match std::env::var("RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES") {
-        Ok(value) => value.trim().parse::<u64>().ok().filter(|&bytes| bytes > 0),
-        Err(_) => job_memory().map(|bytes| bytes / 8),
-    })
+    bytes.map(|bytes| ClosureBudget { bytes, ordered })
 }
 
 /// The memory a job may use: the smallest `memory.max` of the cgroups above
 /// this process (cgroup v2), else the host's `MemTotal`.
 fn job_memory() -> Option<u64> {
-    let host = std::fs::read_to_string("/proc/meminfo").ok().and_then(|text| {
-        text.lines()
-            .find(|line| line.starts_with("MemTotal:"))
-            .and_then(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
-            .map(|kb| kb * 1024)
-    });
+    let host = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|text| {
+            text.lines()
+                .find(|line| line.starts_with("MemTotal:"))
+                .and_then(|line| line.split_whitespace().nth(1)?.parse::<u64>().ok())
+                .map(|kb| kb * 1024)
+        });
     let mut limit = host;
     if let Some(path) = std::fs::read_to_string("/proc/self/cgroup")
         .ok()
-        .and_then(|text| text.lines().find_map(|line| line.strip_prefix("0::").map(str::to_owned)))
+        .and_then(|text| {
+            text.lines()
+                .find_map(|line| line.strip_prefix("0::").map(str::to_owned))
+        })
     {
         let mut dir = std::path::PathBuf::from(format!("/sys/fs/cgroup{path}"));
         loop {
@@ -694,7 +745,7 @@ struct Preparer<'a, S: OrderedStepper> {
     shard_count: usize,
     timed: bool,
     /// memlow2: the byte bound of a window's closure ([`closure_budget`]).
-    closure_budget: Option<u64>,
+    closure_budget: Option<ClosureBudget>,
 }
 
 /// The keys of a window closure: the steps prepared, in pop order, without
@@ -731,7 +782,7 @@ fn close_keys<S: OrderedStepper>(
     table: &SharedIntern,
     roots: Vec<(S::Key, OrderedPosition<S::Priority>)>,
     threshold: &Scheduled<S::Key, S::Priority>,
-    budget: Option<u64>,
+    budget: Option<ClosureBudget>,
 ) -> (
     Vec<WinKey<S::Key, S::Priority, S::Error, S::Account>>,
     Option<Scheduled<S::Key, S::Priority>>,
@@ -739,25 +790,33 @@ fn close_keys<S: OrderedStepper>(
 where
     S::Key: FrontierKey,
 {
-    let bound = budget.map(|_| ClosureBound::new());
+    let bound = budget.map(|budget| ClosureBound::new(budget.ordered));
     let held = std::sync::atomic::AtomicU64::new(0);
     let child_bytes = std::mem::size_of::<JChild<S::Key, S::Priority>>() as u64;
     let terminal_bytes = std::mem::size_of::<JTerminal>() as u64;
     let key_bytes = std::mem::size_of::<WinKey<S::Key, S::Priority, S::Error, S::Account>>() as u64;
     let mut closure: Vec<
         ClosureStep<S::Key, S::Priority, JStep<S::Key, S::Priority>, S::Error, S::Account>,
-    > = layered_closure_bounded(workers, stepper, roots, bound.as_ref(), |parent, _, step, found| {
-        let prepared = prepare(stepper, table, parent, step, found, threshold);
-        if let (Some(budget), Some(bound)) = (budget, &bound) {
-            let bytes = prepared.children.len() as u64 * child_bytes
-                + prepared.terminals.len() as u64 * terminal_bytes
-                + key_bytes;
-            if held.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes >= budget {
-                bound.stop();
+    > = layered_closure_bounded(
+        workers,
+        stepper,
+        roots,
+        bound.as_ref(),
+        |parent, _, step, found| {
+            let prepared = prepare(stepper, table, parent, step, found, threshold);
+            if let (Some(budget), Some(bound)) = (budget, &bound) {
+                let bytes = prepared.children.len() as u64 * child_bytes
+                    + prepared.terminals.len() as u64 * terminal_bytes
+                    + key_bytes;
+                if held.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed) + bytes
+                    >= budget.bytes
+                {
+                    bound.stop();
+                }
             }
-        }
-        prepared
-    });
+            prepared
+        },
+    );
     let mut cut = None;
     if let Some(bound) = bound
         && bound.stopped()
@@ -772,9 +831,12 @@ where
             key: key.clone(),
         };
         closure.retain(|step| at_or_above(&step.position, &step.key, &new_threshold));
-        closure.extend(layered_closure(workers, stepper, vec![(key, position)], |parent, _, step, found| {
-            prepare(stepper, table, parent, step, found, &new_threshold)
-        }));
+        closure.extend(layered_closure(
+            workers,
+            stepper,
+            vec![(key, position)],
+            |parent, _, step, found| prepare(stepper, table, parent, step, found, &new_threshold),
+        ));
         cut = Some(new_threshold);
         #[cfg(test)]
         TEST_CUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -899,8 +961,14 @@ where
                             .map(|(key, priority)| (key, OrderedPosition { phase, priority }))
                             .filter(|(key, position)| at_or_above(position, key, &threshold))
                             .collect();
-                        let (keys, cut) =
-                            close_keys(workers, self.stepper, self.table, roots, &threshold, Some(budget));
+                        let (keys, cut) = close_keys(
+                            workers,
+                            self.stepper,
+                            self.table,
+                            roots,
+                            &threshold,
+                            Some(budget),
+                        );
                         (cut.unwrap_or(threshold), Some(keys))
                     }
                 }
@@ -936,26 +1004,28 @@ where
         let (stepper, table) = (self.stepper, self.table);
         let mut keys = match keys.take() {
             Some(keys) => keys,
-            None => close_keys(
-                workers,
-                stepper,
-                table,
-                roots
-                    .iter()
-                    .map(|(scheduled, _, _)| {
-                        (
-                            scheduled.key.clone(),
-                            OrderedPosition {
-                                phase,
-                                priority: scheduled.priority.clone(),
-                            },
-                        )
-                    })
-                    .collect(),
-                &threshold,
-                None,
-            )
-            .0,
+            None => {
+                close_keys(
+                    workers,
+                    stepper,
+                    table,
+                    roots
+                        .iter()
+                        .map(|(scheduled, _, _)| {
+                            (
+                                scheduled.key.clone(),
+                                OrderedPosition {
+                                    phase,
+                                    priority: scheduled.priority.clone(),
+                                },
+                            )
+                        })
+                        .collect(),
+                    &threshold,
+                    None,
+                )
+                .0
+            }
         };
         tick(1, &mut lap);
         // The roots' weights; a root the speculation did not close (never,
