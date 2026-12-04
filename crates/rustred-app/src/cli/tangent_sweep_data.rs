@@ -7,10 +7,17 @@
 //! masters    --library DIR --basis FILE --output FILE       the terminals of a basis through the library's tables
 //!            [--rows DIR] [--workers N]                     (the sweep's terminal step, `PLibrary::sweep_terminals`:
 //!            [--memory-gb N] [--trust-identity yes]         with DIR its rows are kept there and a stopped run
-//!            [--threads N]                                  goes on; the rows of a sweep's directory are reused;
+//!            [--threads N] [--group K]                      goes on; the rows of a sweep's directory are reused;
 //!            [--replay-memory-gb G] [--replay-points P]     a package without a content digest needs
 //!                                                           --trust-identity for DIR; N threads per terminal,
-//!                                                           default 1; the replay's batches running together
+//!                                                           1 to 1024, default 1: from 2 on the forward walk
+//!                                                           is the journaled pass, but with RUSTRED_RESUME_DIR
+//!                                                           set (also RUSTRED_ORDERED_JOURNAL=off,
+//!                                                           RUSTRED_ORDERED_FRONTIER_MEMSTATS, or --group K
+//!                                                           from 2 on) it is the pipelined one, same rows;
+//!                                                           --workers 0 shares the CPUs out among terminals;
+//!                                                           K terminals per request, each with its own row;
+//!                                                           the replay's batches running together
 //!                                                           hold at most G GiB of per-point arrays and P
 //!                                                           points, whatever N: schedule only)
 //! add-result --data DIR --result FILE                       a result.json into <family>/results/<digest16>.json
