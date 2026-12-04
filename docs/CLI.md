@@ -603,7 +603,8 @@ and its replay modulo primes (1 by default; the rows are the same for every
 value, `PTerminalOptions::threads`); `--replay-memory-gb G` and `--replay-points P`
 bound what the replay batches that run at the same time hold: at most `G` GiB
 of per-point arrays (one point costs (peak slots + terminal slots +
-polynomials) x 8 bytes of the key's trace; the trace and the rest of the
+coefficient window rows) x 8 bytes of the key's trace, the window rows being
+the polynomials live at once; the trace and the rest of the
 request come on top) and at most `P` points, whatever `--threads` is: the
 rounds take fewer primes, the batches are cut narrower (down to 4 points, 8 where the
 AVX-512 replay kernels run, there in whole 8-point packets, or the bound) and no more run at once than the bound

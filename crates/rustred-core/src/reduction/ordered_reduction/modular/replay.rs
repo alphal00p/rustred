@@ -94,15 +94,15 @@ struct TableSeconds {
 }
 
 /// memlow3: bytes that one point of a replay batch holds: the frontier weights
-/// and the terminal accumulators (`replay`) and the coefficient table
-/// (`evaluate_table`). The denominators are inverted per chunk of
-/// `INVERT_CHUNK_ELEMENTS` (memlow1), a per-batch constant, not a per-point
-/// cost (before that chunking they were a second table of the size of the
-/// first: + polynomials x 8 bytes per point). Keep it in step with the
-/// allocations of the two functions: the replay's bound on the points in
-/// flight (`ModularCommon::replay_memory_mb`) divides by it.
+/// and the terminal accumulators (`replay`) and the coefficient table, which is
+/// the window's rows (memlow2 (A), `Polynomials::new`), not one row per
+/// polynomial. The denominators are inverted per group of at most a window
+/// chunk of rows, a per-batch constant, not a per-point cost. Keep it in step
+/// with the allocations of `replay` and `Polynomials::new`: the replay's bound
+/// on the points in flight (`ModularCommon::replay_memory_mb`) divides by it.
+/// Plans the window if it is not planned yet (the first replay would).
 pub(super) fn point_bytes(trace: &Trace) -> usize {
-    (trace.slots + trace.terminal_slots + trace.polynomials.len()) * std::mem::size_of::<Fe>()
+    (trace.slots + trace.terminal_slots + trace.window().row_count()) * std::mem::size_of::<Fe>()
 }
 
 impl TableSeconds {

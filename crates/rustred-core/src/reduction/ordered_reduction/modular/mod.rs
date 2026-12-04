@@ -1909,11 +1909,12 @@ impl ModularRecorder {
                 if let Some(bound) = bound {
                     eprintln!(
                         "rustred replay: at most {bound} points in flight ({:.3} GiB per point: \
-                         {} slots, {} terminal slots, {} polynomials; replay_points {}, \
-                         replay_memory_mb {}), {} threads",
+                         {} slots, {} terminal slots, {} window rows of {} polynomials; \
+                         replay_points {}, replay_memory_mb {}), {} threads",
                         point_bytes as f64 / f64::from(1u32 << 30),
                         trace.slots,
                         trace.terminal_slots,
+                        trace.window().row_count(),
                         trace.polynomials.len(),
                         self.common.replay_points,
                         self.common.replay_memory_mb,

@@ -83,8 +83,9 @@ pub struct ModularCommon {
     pub replay_points: usize,
     /// The same bound given as memory, in MiB, of the replay batches' per-point
     /// arrays (0 = none): converted into points with the trace's cost of one
-    /// point, (peak slots + terminal slots + polynomials) x 8 bytes (the
-    /// weights, the terminal accumulators and the coefficient table). The
+    /// point, (peak slots + terminal slots + coefficient window rows) x 8
+    /// bytes (the weights, the terminal accumulators and the windowed
+    /// coefficient table, whose rows hold the polynomials live at once). The
     /// trace itself and the rest of the request (and the allocator's
     /// fragmentation) are not counted. With both bounds the smaller one
     /// applies.
