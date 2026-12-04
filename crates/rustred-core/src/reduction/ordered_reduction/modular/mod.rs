@@ -40,6 +40,7 @@ mod polynomial;
 mod reorder;
 mod replay;
 mod sampled;
+mod shared_spill;
 mod simd;
 mod spill;
 pub(super) mod tadic;
@@ -818,9 +819,15 @@ const UNREACHED: u32 = u32::MAX;
 /// (validation, constant test and probe values), computed by the worker
 /// that met the value first.
 pub(crate) struct InternEntry {
-    coefficient: Coefficient,
+    /// memlow2: the value encoded, in RAM or in the table's file, and the
+    /// digest of its encoding (`shared_spill.rs`): 64 bytes in all, no
+    /// inline `Coefficient`.
+    value: shared_spill::Value,
+    digest: u128,
     hash: u64,
-    probe: Result<(bool, [Fe; PROBES]), ReductionError>,
+    /// memlow2: the error boxed (an entry holds the 24-byte result, not the
+    /// size of a `ReductionError`).
+    probe: Result<(bool, [Fe; PROBES]), Box<ReductionError>>,
 }
 
 /// rr-par2 (`RUSTRED_ORDERED_PRESTAGE=1`): a concurrent table of the
@@ -840,6 +847,9 @@ pub(crate) struct SharedIntern {
     /// par-merge: a process-unique number of this table (keys the workers'
     /// front caches, [`FRONT`]).
     serial: u64,
+    /// memlow2: the encoded values (in RAM, or in a file when a trace spill or
+    /// resume directory exists).
+    values: std::sync::Arc<shared_spill::SharedValues>,
 }
 
 /// par-merge: tables created in this process ([`SharedIntern::serial`]).
@@ -918,13 +928,18 @@ impl SharedIntern {
         read: impl Fn(&InternEntry) -> R,
     ) -> (u32, R) {
         let front = (hash as usize ^ (hash >> 32) as usize) & (FRONT_ENTRIES - 1);
+        // memlow2: the looked-up value's digest, computed once if it meets a
+        // spilled value of the same hash.
+        let digest = std::cell::Cell::new(None);
         let hit = FRONT.with(|cache| {
             let cache = cache.borrow();
             if cache.0 != self.serial {
                 return None;
             }
             match &cache.1[front] {
-                Some((cached, id, entry)) if *cached == hash && entry.coefficient == *coefficient => {
+                Some((cached, id, entry))
+                    if *cached == hash && entry.digest == shared_spill::digest_of(coefficient, &digest) =>
+                {
                     Some((*id, read(entry)))
                 }
                 _ => None,
@@ -933,7 +948,7 @@ impl SharedIntern {
         if let Some(hit) = hit {
             return hit;
         }
-        let (id, value, entry) = self.id_locked(coefficient, hash, &read);
+        let (id, value, entry) = self.id_locked(coefficient, hash, &read, &digest);
         FRONT.with(|cache| {
             let mut cache = cache.borrow_mut();
             if cache.0 != self.serial {
@@ -952,6 +967,7 @@ impl SharedIntern {
         coefficient: &Coefficient,
         hash: u64,
         read: &impl Fn(&InternEntry) -> R,
+        digest: &std::cell::Cell<Option<u128>>,
     ) -> (u32, R, std::sync::Arc<InternEntry>) {
         let shard = Self::shard_of(hash);
         let find = |guard: &InternShard| {
@@ -959,7 +975,7 @@ impl SharedIntern {
             guard
                 .table
                 .find(hash, |&index| {
-                    entries[index as usize].coefficient == *coefficient
+                    entries[index as usize].digest == shared_spill::digest_of(coefficient, digest)
                 })
                 .copied()
         };
@@ -984,7 +1000,11 @@ impl SharedIntern {
                 let dense = DenseRational::from_coefficient(coefficient);
                 let values = evaluate_probe(&self.probe_field, &self.probe_points, &dense)?;
                 Ok((dense.is_constant(), values))
-            });
+            })
+            .map_err(Box::new);
+        // memlow2: a new value is encoded (and written to the file) outside
+        // the lock (one another worker inserted meanwhile leaves unused bytes).
+        let (stored, stored_digest) = self.values.store(coefficient);
         let mut guard = self.lock(shard);
         if let Some(index) = find(&guard) {
             let entry = &guard.entries[index as usize];
@@ -999,7 +1019,8 @@ impl SharedIntern {
             .filter(|&index| index < (1 << (32 - INTERN_SHARD_BITS)) - 1)
             .expect("fewer than 2^26 distinct step coefficients per intern shard");
         let entry = InternEntry {
-            coefficient: coefficient.clone(),
+            value: stored,
+            digest: stored_digest,
             hash,
             probe,
         };
@@ -1077,8 +1098,13 @@ impl ModularRecorder {
                 probe_points: self.probe_points,
                 shards: (0..INTERN_SHARDS).map(|_| Default::default()).collect(),
                 serial: INTERN_TABLES.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                values: shared_spill::SharedValues::for_new_table(self.context.zero()),
             })
         });
+        // memlow2: the recorder reads the table's encoded values back.
+        if let Some(shared) = &self.shared {
+            self.entries.bind_shared(std::sync::Arc::clone(&shared.values));
+        }
     }
 
     pub(crate) fn try_new(
@@ -1620,14 +1646,14 @@ impl ModularRecorder {
     ) -> Result<CoefRef, ReductionError> {
         self.lookups += 1;
         let entries = &self.entries;
-        let cache = std::cell::Cell::new(None);
-        if let Some(&index) = self.table.find(entry.hash, |&index| {
-            entries.eq_at(index, &entry.coefficient, &cache)
-        }) {
+        if let Some(&index) = self
+            .table
+            .find(entry.hash, |&index| entries.eq_entry(index, &entry))
+        {
             return Ok(self.entry_refs[index as usize]);
         }
         crate::prof!(InternNew);
-        let (constant, values) = entry.probe.clone()?;
+        let (constant, values) = entry.probe.clone().map_err(|error| *error)?;
         let hash = entry.hash;
         self.push_new(NewEntry::Shared(entry), hash, constant, values)
     }
@@ -2292,6 +2318,18 @@ impl ModularRecorder {
 /// can place unusable primes and bad points inside a full lift.
 #[cfg(test)]
 pub(crate) mod test_hooks {
+    /// memlow2: the shared tables this thread creates spill their values
+    /// above `threshold` heap bytes into `dir` (`None`: as the environment
+    /// says).
+    pub(crate) fn set_shared_spill(spill: Option<std::path::PathBuf>) {
+        super::shared_spill::TEST_SPILL.with(|t| *t.borrow_mut() = spill);
+    }
+
+    /// memlow2: values written to the shared spills of this process.
+    pub(crate) fn shared_spill_written() -> u64 {
+        super::shared_spill::TEST_WRITTEN.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// The first `count` reconstruction primes of a lift with `seed`.
     pub(crate) fn lift_primes(seed: u64, count: usize) -> Vec<u64> {
         super::lift::first_primes(seed, false, count)
@@ -2681,6 +2719,10 @@ impl OrderedWeights for ModularRecorder {
             spill::Spill::at(dir, resume)?,
         )));
         self.entries.enable_spill(dir, self.context.zero());
+        // memlow2: the shared table's values in the resume directory too.
+        if let Some(shared) = &self.shared {
+            shared.values.spill_to(dir);
+        }
         Ok(true)
     }
 

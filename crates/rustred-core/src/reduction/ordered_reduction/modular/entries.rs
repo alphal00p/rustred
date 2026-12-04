@@ -17,10 +17,9 @@
 //!
 //! memlow1 (one exact copy): in a THREADED walk the recorder's entries are
 //! the workers' shared-table entries themselves ([`Entries::push_shared`]),
-//! which the table holds until the walk ends; spilling them would free
-//! nothing, so they are never spilled and `RUSTRED_DICTIONARY_SPILL_BYTES`
-//! moves nothing to disk there. It acts on one-thread walks (and on entries
-//! pushed by [`Entries::push`]) only.
+//! which the table holds until the walk ends. memlow2: the table spills
+//! their large values itself (`shared_spill.rs`, the same switch); a slot of
+//! such an entry reads the value back from the table's file.
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::io::Write;
@@ -31,7 +30,7 @@ use crate::algebra::Coefficient;
 use crate::reduction::ReductionError;
 
 use super::super::resume;
-use super::super::step_cache::codec::{Reader, Writer};
+use super::super::step_cache::codec::Reader;
 use super::{InternEntry, error};
 
 struct Spilled {
@@ -59,26 +58,22 @@ impl Drop for DictSpill {
 /// One dictionary entry: in RAM (its own copy, or memlow1: the workers'
 /// shared-table entry of the same value, so that a threaded walk holds one
 /// exact copy of each coefficient instead of two), or spilled / taken.
+/// memlow2: `Owned` is boxed, so that a slot is 16 bytes (a threaded walk
+/// stores 8-byte `Shared` handles in it; inline, every slot took the size of
+/// a `Coefficient`).
 enum Slot {
     Empty,
-    Owned(Coefficient),
+    Owned(Box<Coefficient>),
     Shared(std::sync::Arc<InternEntry>),
-}
-
-impl Slot {
-    fn coefficient(&self) -> Option<&Coefficient> {
-        match self {
-            Slot::Owned(coefficient) => Some(coefficient),
-            Slot::Shared(entry) => Some(&entry.coefficient),
-            Slot::Empty => None,
-        }
-    }
 }
 
 #[derive(Default)]
 pub(super) struct Entries {
     mem: Vec<Slot>,
     spill: Option<DictSpill>,
+    /// memlow2: the encoded values of the workers' shared table, for its
+    /// entries' values (`Slot::Shared`).
+    shared_values: Option<std::sync::Arc<SharedValues>>,
 }
 
 fn spill_threshold() -> Option<usize> {
@@ -90,16 +85,9 @@ fn spill_threshold() -> Option<usize> {
     })
 }
 
-fn encode(coefficient: &Coefficient) -> Vec<u8> {
-    let mut w = Writer { bytes: Vec::new() };
-    resume::put_coefficient(&mut w, coefficient);
-    w.bytes
-}
-
-fn digest(bytes: &[u8]) -> u128 {
-    let hash = blake3::hash(bytes);
-    u128::from_le_bytes(hash.as_bytes()[..16].try_into().expect("16 bytes"))
-}
+// memlow2: one codec and one digest for both spills (the dictionary's and
+// the shared table's), so that their digests compare.
+use super::shared_spill::{SharedValues, digest, digest_of, encode};
 
 /// A clone holds every entry in RAM (spilled entries read back): clones are
 /// rare (channel replay copies) and must not share the spill file.
@@ -108,14 +96,15 @@ impl Clone for Entries {
         Self {
             mem: (0..self.mem.len())
                 .map(|i| {
-                    Slot::Owned(
+                    Slot::Owned(Box::new(
                         self.get(i)
                             .expect("dictionary spill readable while cloning")
                             .into_owned(),
-                    )
+                    ))
                 })
                 .collect(),
             spill: None,
+            shared_values: None,
         }
     }
 }
@@ -159,7 +148,11 @@ impl Entries {
     /// A RAM-only dictionary of `entries` (channel replay copies).
     pub(super) fn from_vec(entries: Vec<Coefficient>) -> Self {
         Self {
-            mem: entries.into_iter().map(Slot::Owned).collect(),
+            shared_values: None,
+            mem: entries
+                .into_iter()
+                .map(|coefficient| Slot::Owned(Box::new(coefficient)))
+                .collect(),
             spill: None,
         }
     }
@@ -193,7 +186,7 @@ impl Entries {
             self.mem.push(Slot::Empty);
             return Ok(());
         }
-        self.mem.push(Slot::Owned(coefficient.clone()));
+        self.mem.push(Slot::Owned(Box::new(coefficient.clone())));
         Ok(())
     }
 
@@ -207,8 +200,11 @@ impl Entries {
 
     /// Entry `index` (borrowed from RAM or read back from the spill file).
     pub(super) fn get(&self, index: usize) -> Result<Cow<'_, Coefficient>, ReductionError> {
-        if let Some(coefficient) = self.mem.get(index).and_then(Slot::coefficient) {
-            return Ok(Cow::Borrowed(coefficient));
+        match self.mem.get(index) {
+            Some(Slot::Owned(coefficient)) => return Ok(Cow::Borrowed(&**coefficient)),
+            // memlow2: in RAM, or read back from the shared table's spill.
+            Some(Slot::Shared(entry)) => return self.read_shared(entry).map(Cow::Owned),
+            Some(Slot::Empty) | None => {}
         }
         let spill = self
             .spill
@@ -241,14 +237,9 @@ impl Entries {
     pub(super) fn take(&mut self, index: usize) -> Result<Coefficient, ReductionError> {
         if let Some(slot) = self.mem.get_mut(index) {
             match std::mem::replace(slot, Slot::Empty) {
-                Slot::Owned(coefficient) => return Ok(coefficient),
-                // The last holder moves the value out; else a copy.
-                Slot::Shared(entry) => {
-                    return Ok(std::sync::Arc::try_unwrap(entry).map_or_else(
-                        |entry| entry.coefficient.clone(),
-                        |entry| entry.coefficient,
-                    ));
-                }
+                Slot::Owned(coefficient) => return Ok(*coefficient),
+                // memlow2: decoded from the shared table's encoded value.
+                Slot::Shared(entry) => return self.read_shared(&entry),
                 Slot::Empty => {}
             }
         }
@@ -264,21 +255,45 @@ impl Entries {
         cache: &Cell<Option<u128>>,
     ) -> bool {
         match self.mem.get(index as usize) {
-            Some(Slot::Owned(entry)) => entry == coefficient,
-            Some(Slot::Shared(entry)) => entry.coefficient == *coefficient,
+            Some(Slot::Owned(entry)) => **entry == *coefficient,
+            Some(Slot::Shared(entry)) => entry.digest == digest_of(coefficient, cache),
             Some(Slot::Empty) => {
                 let Some(at) = self.spill.as_ref().and_then(|s| s.at.get(&index)) else {
                     return false;
                 };
-                let digest = cache.get().unwrap_or_else(|| {
-                    let d = digest(&encode(coefficient));
-                    cache.set(Some(d));
-                    d
-                });
-                at.digest == digest
+                at.digest == digest_of(coefficient, cache)
             }
             None => false,
         }
+    }
+
+    /// memlow2: whether entry `index` equals the shared-table entry `entry`
+    /// (the recorder interning a worker's entry): the same entry, or the
+    /// same digest of the encoded value.
+    pub(super) fn eq_entry(&self, index: u32, entry: &std::sync::Arc<InternEntry>) -> bool {
+        match self.mem.get(index as usize) {
+            Some(Slot::Shared(other)) => std::sync::Arc::ptr_eq(other, entry) || other.digest == entry.digest,
+            Some(Slot::Owned(value)) => digest(&encode(value)) == entry.digest,
+            Some(Slot::Empty) => self
+                .spill
+                .as_ref()
+                .and_then(|s| s.at.get(&index))
+                .is_some_and(|at| at.digest == entry.digest),
+            None => false,
+        }
+    }
+
+    /// memlow2: the shared table's values, for its entries' values.
+    pub(super) fn bind_shared(&mut self, values: std::sync::Arc<SharedValues>) {
+        self.shared_values = Some(values);
+    }
+
+    /// The value of a shared-table entry, decoded.
+    fn read_shared(&self, entry: &InternEntry) -> Result<Coefficient, ReductionError> {
+        self.shared_values
+            .as_ref()
+            .ok_or_else(|| error("a shared dictionary entry without the table's values"))?
+            .read(&entry.value, entry.digest)
     }
 
     /// Heap bytes held in RAM, entries spilled, bytes on disk (statistics).
@@ -288,7 +303,9 @@ impl Entries {
             .mem
             .iter()
             .filter_map(|slot| match slot {
-                Slot::Owned(coefficient) => Some(super::super::coefficient_heap_bytes(coefficient)),
+                Slot::Owned(coefficient) => Some(
+                    super::super::coefficient_heap_bytes(coefficient) + std::mem::size_of::<Coefficient>(),
+                ),
                 Slot::Shared(_) | Slot::Empty => None,
             })
             .sum();
@@ -298,5 +315,22 @@ impl Entries {
 
     pub(super) fn vec_bytes(&self) -> usize {
         self.mem.capacity() * std::mem::size_of::<Slot>()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// memlow2: a dictionary slot is two words (tag + one pointer), whatever
+    /// the size of a `Coefficient`; a shared-table entry is 64 bytes (its
+    /// value encoded elsewhere, the probe error boxed).
+    #[test]
+    fn a_slot_is_two_words_and_an_entry_has_no_inline_error() {
+        assert_eq!(std::mem::size_of::<super::Slot>(), 16);
+        let coefficient = std::mem::size_of::<crate::algebra::Coefficient>();
+        assert_eq!(
+            std::mem::size_of::<super::InternEntry>(),
+            64,
+            "InternEntry (Coefficient {coefficient} B)"
+        );
     }
 }

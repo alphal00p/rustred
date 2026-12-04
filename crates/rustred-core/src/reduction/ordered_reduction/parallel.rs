@@ -4501,6 +4501,66 @@ mod tests {
         assert!(journaled > 0);
     }
 
+    /// memlow2: with the workers' shared table writing every value to its
+    /// file (digests for equality, values read back by the recorder's
+    /// finish), the journaled pass still records the sequential trace byte
+    /// for byte and reproduces every output, at several thread counts, window
+    /// sizes and shard counts; values were written and no file is left. (The
+    /// other journaled tests run with the values encoded in RAM.)
+    #[test]
+    fn journaled_pass_with_the_shared_table_spilled_records_the_sequential_trace() {
+        let dir = std::env::temp_dir().join(format!(
+            "rustred-shared-spill-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).expect("test spill directory");
+        let written_before = super::super::modular::test_hooks::shared_spill_written();
+        for seed in 0..3 {
+            let lattice = Lattice::new(60, seed);
+            let initial = lattice.initial();
+            for arithmetic in recorded() {
+                let (sequential, _, reference) = run_journal(
+                    &lattice,
+                    &initial,
+                    arithmetic,
+                    p_tuned(1, 4096),
+                    (false, 0, 0),
+                    None,
+                );
+                for threads in [2, 8] {
+                    for window_keys in [1, 64] {
+                        for shards in [1, 64] {
+                            let context =
+                                format!("seed {seed} {arithmetic:?} t{threads} w{window_keys} s{shards}");
+                            super::super::modular::test_hooks::set_shared_spill(Some(dir.clone()));
+                            let (journal, _, traces) = run_journal(
+                                &lattice,
+                                &initial,
+                                arithmetic,
+                                p_tuned(threads, window_keys),
+                                (true, 0, shards),
+                                None,
+                            );
+                            super::super::modular::test_hooks::set_shared_spill(None);
+                            assert_eq!(journal, sequential, "{context}");
+                            assert_eq!(traces, reference, "{context}: trace bytes");
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            super::super::modular::test_hooks::shared_spill_written() > written_before,
+            "the spill must have written values"
+        );
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .map(|entries| entries.flatten().map(|e| e.path()).collect())
+            .unwrap_or_default();
+        assert!(left.is_empty(), "spill files left: {left:?}");
+        let _ = std::fs::remove_dir(&dir);
+    }
+
     /// par-merge: a failing step, and steps that cancel and re-insert one
     /// destination at every other contribution (window and frontier keys):
     /// the journaled pass fails, counts and records exactly as the
