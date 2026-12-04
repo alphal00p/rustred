@@ -167,8 +167,16 @@ environment variables control it, and no result depends on them:
 
 - `RUSTRED_ORDERED_JOURNAL=on|off` (also `1`/`0`, `true`/`false`; default on).
   `off` keeps the pipelined path, which records the same trace.
-- `RUSTRED_ORDERED_JOURNAL_WINDOW=n`: the keys per window; default four times the
-  scheduler's `window_keys`.
+- `RUSTRED_ORDERED_JOURNAL_WINDOW=n`: the keys per window; default the scheduler's
+  `window_keys` (4,096) at every thread count, chosen for memory: a window's
+  closure is held until it is journaled, so the walk's peak grows with the
+  window. Measured (walk only, installed r4 tables, L6d1 / d5 at 8 and 16
+  threads): 4,096 keys against 16,384 take the walk peak from 49-63 to 36-44 GiB
+  for -1.4 to +5.4 % of walk time (at 32 threads 38.2 against 49.3 GiB for
+  +11.3 %); 16,384 keys buy up to 5 % of walk time at 8 or 16 threads and ~11 %
+  at 32 threads for +11 to +19 GiB (a 32-thread job with memory to spare gains
+  most from it), and 65,536 keys a further -8 % (L6d1) / -6.5 % (d5) at 16
+  threads for another +9 / +12 GiB.
 - `RUSTRED_ORDERED_JOURNAL_SHARDS=n`: the shard count, rounded up to a power of
   two, at most 4096; default the power of two at or above 4 x threads, within 16
   to 256.

@@ -58,7 +58,8 @@
 //! cross-checked arithmetic, adjoint tail, channel replay, resume directory
 //! or frontier statistics; `RUSTRED_ORDERED_JOURNAL=off` keeps the
 //! pipelined path. `RUSTRED_ORDERED_JOURNAL_WINDOW=n` sets the window size
-//! (default: four times the scheduler's `window_keys`) and
+//! (default: the scheduler's `window_keys`, 4,096, at every thread count;
+//! see [`default_window_keys`]) and
 //! `RUSTRED_ORDERED_JOURNAL_SHARDS=n` the shard count (default: the power of
 //! two at or above 4 x threads, 16 to 256); neither changes a result. One
 //! thread keeps the sequential scheduler (unchanged).
@@ -131,16 +132,36 @@ fn usize_environment(name: &str) -> Option<usize> {
         .filter(|&value| value > 0)
 }
 
-/// Window keys per window: `RUSTRED_ORDERED_JOURNAL_WINDOW`, or four times the
-/// scheduler's `window_keys` (measured: fewer windows amortise their set-up).
-fn window_keys(fallback: usize) -> usize {
+/// Window keys per window: `RUSTRED_ORDERED_JOURNAL_WINDOW`, or
+/// [`default_window_keys`] for the walk's thread count.
+fn window_keys(fallback: usize, threads: usize) -> usize {
     if test_sizes().0 > 0 {
         return test_sizes().0;
     }
     static N: OnceLock<Option<usize>> = OnceLock::new();
     N.get_or_init(|| usize_environment("RUSTRED_ORDERED_JOURNAL_WINDOW"))
-        .unwrap_or(fallback.saturating_mul(4))
+        .unwrap_or_else(|| default_window_keys(fallback, threads))
         .max(1)
+}
+
+/// The default window: the scheduler's `window_keys` (4,096) at every thread
+/// count, chosen for memory. A window's closure (its steps, children and
+/// coefficients) is held until the window is journaled, so the walk's peak
+/// grows with the window while its time falls only a little: measured walk
+/// only on the installed r4 tables (L6d1 / d5, 8 and 16 threads), 4,096
+/// against 16,384 keys took the walk peak from 49-63 to 36-44 GiB for -1.4
+/// to +5.4 % of walk time; 1,024 lowers it little more for +9 to +26 %. At
+/// 32 threads the saving costs more time: 38.2 against 49.3 GiB for +11.3 %
+/// (L6d1, 1,274 against 1,145 s).
+/// Larger windows are for jobs with memory to spare
+/// (`RUSTRED_ORDERED_JOURNAL_WINDOW`): 16,384 keys buy up to 5 % of walk
+/// time at 8 or 16 threads and ~11 % at 32 threads for +11 to +19 GiB, and
+/// 65,536 keys a further -8 % (L6d1) / -6.5 % (d5) at 16 threads for another
+/// +9 / +12 GiB. The window size changes
+/// neither the recorded program nor a result; the thread count is passed so
+/// that a later per-thread choice stays here.
+fn default_window_keys(fallback: usize, _threads: usize) -> usize {
+    fallback
 }
 
 /// Shard count: `RUSTRED_ORDERED_JOURNAL_SHARDS` (rounded up to a power of
@@ -435,7 +456,7 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
             nonzero_conditions,
             work,
             workers,
-            window_keys(window),
+            window_keys(window, workers.threads()),
             shard_count(workers.threads()),
         );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1719,4 +1740,19 @@ fn report(
             .collect::<Vec<_>>()
             .join(","),
     ));
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::default_window_keys;
+
+    /// The default window is the scheduler's window keys at every thread
+    /// count (memory first).
+    #[test]
+    fn the_default_window_is_the_schedulers_at_every_thread_count() {
+        for threads in [0, 1, 2, 8, 15, 16, 32, 64, 256] {
+            assert_eq!(default_window_keys(4096, threads), 4096);
+            assert_eq!(default_window_keys(3, threads), 3);
+        }
+    }
 }
