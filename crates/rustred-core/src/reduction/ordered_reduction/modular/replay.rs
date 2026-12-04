@@ -100,9 +100,12 @@ struct TableSeconds {
 /// chunk of rows, a per-batch constant, not a per-point cost. Keep it in step
 /// with the allocations of `replay` and `Polynomials::new`: the replay's bound
 /// on the points in flight (`ModularCommon::replay_memory_mb`) divides by it.
-/// Plans the window if it is not planned yet (the first replay would).
+/// Plans the window if it is not planned yet (the first replay would). With
+/// `RUSTRED_REPLAY_PRODUCT_CACHE=<n>` (off by default) a batch also holds the
+/// n cached products per point.
 pub(super) fn point_bytes(trace: &Trace) -> usize {
-    (trace.slots + trace.terminal_slots + trace.window().row_count()) * std::mem::size_of::<Fe>()
+    (trace.slots + trace.terminal_slots + trace.window().row_count() + product_cache_entries())
+        * std::mem::size_of::<Fe>()
 }
 
 impl TableSeconds {
