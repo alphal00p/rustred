@@ -23,7 +23,12 @@
 //!    residual terminals as its residual keys and the owner presentation's
 //!    family (`custom::inspect_custom_payload`, structure only);
 //! 5. the basis layer `layer/p-layer.json` when listed (M2-T9): its schema and
-//!    bound versions, then its rows; set as the program's basis map;
+//!    bound versions, then its rows; set as the program's basis map; the
+//!    terminal map `terminal-map.json` when listed (owner1, r5,
+//!    `rustred::propagator::terminal_map`): schema, version, digest, rows; set
+//!    on the program (it joins the identity) and, after the build, checked
+//!    against the terminals (every terminal beyond the original set has its
+//!    entry, every entry names such a terminal, every row only original ones);
 //! 6. the rule ordering `ordering.json` when listed (p artefact v2,
 //!    [`super::ordering`]): schema and version, every owner once in class
 //!    order; set on the program (its tag joins the identity);
@@ -57,6 +62,7 @@ use std::sync::Arc;
 use rustred::algebra::CoefficientContext;
 use rustred::family::IntegralFamily;
 use rustred::propagator::basis::{PBasisLayer, PBasisOptions, derive_basis_layer};
+use rustred::propagator::terminal_map::PTerminalMap;
 use rustred::propagator::census::PCensus;
 use rustred::propagator::custom::inspect_custom_payload;
 use rustred::propagator::descent;
@@ -74,6 +80,7 @@ use rustred::propagator::{
 use super::content::PContentCheck;
 use super::format::{
     CENSUS_FILE, CENSUS_JSON_FILE, CountsRecord, FAMILIES_FILE, LAYER_FILE, LIBRARY_FILE,
+    TERMINAL_MAP_FILE,
     LaneRecord, LibraryManifest, OwnerRecord, P_OPEN_NODE_RECORD_VERSION, SYMBOLICA_SAVE_FORMAT,
     TOPOLOGY_FILE, TerminalRecord, check_save_format, decode_census, decode_family_file,
     decode_payload_file, decode_topology, family_file, malformed, owner_file, unique_memory_names,
@@ -813,6 +820,26 @@ fn load_layer(
     PBasisLayer::from_json(text, context).map(Some)
 }
 
+/// owner1 (r5): the terminal map of the package, if `library.json` lists one
+/// (`rustred::propagator::terminal_map::PTerminalMap::from_json`: schema,
+/// version, digest, rows); checked against the built program afterwards.
+fn load_terminal_map(
+    files: &Files<'_>,
+    manifest: &LibraryManifest,
+    context: &CoefficientContext,
+) -> Result<Option<PTerminalMap>, PError> {
+    let Some(file) = &manifest.files.terminal_map else {
+        return Ok(None);
+    };
+    if file != TERMINAL_MAP_FILE {
+        return Err(malformed(format!("{LIBRARY_FILE}: terminal map file {file}")));
+    }
+    let bytes = files.read(TERMINAL_MAP_FILE)?;
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|error| malformed(format!("{TERMINAL_MAP_FILE}: {error}")))?;
+    PTerminalMap::from_json(text, context).map(Some)
+}
+
 /// The rows of a package's layer are the ones this library derives (M2-T9's
 /// `derive_basis_layer`, with its fresh-`d` checks, onto the masters of the
 /// library's scope, `PBasisOptions::for_library`): a row mapping a residual
@@ -970,6 +997,7 @@ fn load_unchecked(
         }
     }
     let layer = load_layer(&files, &manifest, &context)?;
+    let terminal_map = load_terminal_map(&files, &manifest, &context)?.map(Arc::new);
 
     // The program.
     let [first, last] = manifest.scope;
@@ -1102,6 +1130,9 @@ fn load_unchecked(
     if let Some(layer) = &layer {
         builder.set_basis_map(Arc::new(layer.clone()))?;
     }
+    if let Some(map) = &terminal_map {
+        builder.set_terminal_map(Arc::clone(map))?;
+    }
     if let Some(file) = &manifest.files.ordering {
         if file != ORDERING_FILE {
             return Err(malformed(format!("{LIBRARY_FILE}: ordering file {file}")));
@@ -1184,6 +1215,9 @@ fn load_unchecked(
     }
     if let Some(layer) = &layer {
         layer.check_library(&library)?;
+    }
+    if let Some(map) = &terminal_map {
+        map.check_library(&library)?;
     }
     if options.verify_descent {
         descent::check(&library)?;

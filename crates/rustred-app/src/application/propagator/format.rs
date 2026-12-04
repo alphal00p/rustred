@@ -61,6 +61,9 @@ pub const TOPOLOGY_FILE: &str = "topology/p-topologies.json";
 pub const CENSUS_FILE: &str = "census.rrbin";
 pub const CENSUS_JSON_FILE: &str = "census.json";
 pub const LAYER_FILE: &str = "layer/p-layer.json";
+/// owner1 (r5): the terminal map of a package with extra residual terminals
+/// (`rustred::propagator::terminal_map`).
+pub const TERMINAL_MAP_FILE: &str = "terminal-map.json";
 
 /// Name of the manifest entry holding the Symbolica save format.
 pub const SYMBOLICA_SAVE_FORMAT: &str = "SYMBOLICA_SAVE_FORMAT";
@@ -770,6 +773,12 @@ pub struct FilesRecord {
     /// (`orbits.rrbin`, `rustred::propagator::saved_orbits`), if any.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub orbits: Option<String>,
+    /// owner1 (r5): the terminal map (`terminal-map.json`,
+    /// `rustred::propagator::terminal_map`) of a package whose owners have
+    /// residual terminals beyond its original set; absent otherwise. An
+    /// engine without the map refuses the package (unknown field).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_map: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

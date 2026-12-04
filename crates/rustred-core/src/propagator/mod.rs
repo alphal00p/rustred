@@ -76,6 +76,9 @@ pub mod descent;
 // Basis layer onto the Forcer masters (M2-T9).
 pub mod basis;
 
+// Extra residual terminals mapped onto the original ones (owner1, r5).
+pub mod terminal_map;
+
 // Static-score route-map choice (M5 maps, p5l-maps-rs).
 pub mod route_choice;
 

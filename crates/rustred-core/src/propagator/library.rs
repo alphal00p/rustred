@@ -413,6 +413,9 @@ pub struct PLibrary {
     edge_maps: Vec<EdgeMap>,
     terminals: Vec<PTerminal>,
     basis_map: Option<Arc<dyn PBasisMap>>,
+    /// owner1 (r5): extra residual terminals mapped onto the original ones
+    /// before any output names them ([`super::terminal_map`]).
+    terminal_map: Option<Arc<super::terminal_map::PTerminalMap>>,
     /// p artefact v2: explicit rule orders of Custom owners and the ordering
     /// tag (`<P_ORDERING_VERSION>:<heuristic>`) that joins the identity.
     rule_orders: BTreeMap<OwnerClassId, Arc<PRuleOrder>>,
@@ -514,6 +517,7 @@ impl PLibrary {
             terminals: vec![PTerminal::Unit],
             residuals: BTreeMap::new(),
             basis_map: None,
+            terminal_map: None,
             rule_orders: BTreeMap::new(),
             ordering: None,
             revision: None,
@@ -545,12 +549,21 @@ impl PLibrary {
         } else {
             String::new()
         };
+        // owner1 (r5): a library that ships a terminal map names its format
+        // version; a library without one keeps its identity byte for byte.
+        let terminal_map = self.terminal_map.as_ref().map_or_else(String::new, |_| {
+            format!(
+                ",{}={}",
+                super::terminal_map::P_TERMINAL_MAP_VERSION_KEY,
+                super::terminal_map::P_TERMINAL_MAP_VERSION
+            )
+        });
         // p5l-library-6: the content revision of the package, last.
         let revision = self.revision.as_ref().map_or_else(String::new, |name| {
             format!(",{P_PACKAGE_REVISION_KEY}={name}")
         });
         format!(
-            "p-library:scope={}-{}:{}{families_5l}{ordering}{revision}",
+            "p-library:scope={}-{}:{}{families_5l}{ordering}{terminal_map}{revision}",
             self.scope.start(),
             self.scope.end(),
             versions.join(",")
@@ -889,6 +902,75 @@ impl PLibrary {
 
     pub fn basis_map(&self) -> Option<&Arc<dyn PBasisMap>> {
         self.basis_map.as_ref()
+    }
+
+    /// owner1 (r5): the terminal map of a package with extra residual
+    /// terminals ([`super::terminal_map`]), if any.
+    pub fn terminal_map(&self) -> Option<&Arc<super::terminal_map::PTerminalMap>> {
+        self.terminal_map.as_ref()
+    }
+
+    /// owner1 (r5): the loop count of the presentation of the owner of the
+    /// residual terminal `id` (`None` for `Unit` or an unknown id).
+    pub(crate) fn residual_loops(&self, id: PTerminalId) -> Option<u8> {
+        let Some(PTerminal::Residual { owner, .. }) = self.terminals.get(id.0 as usize) else {
+            return None;
+        };
+        let owner = self.owners.get(owner)?;
+        Some(self.presentation(owner.spec.presentation).loops)
+    }
+
+    /// owner1 (r5): raw engine terms with every extra terminal of the
+    /// terminal map replaced by its row on the original terminals (raw
+    /// convention, [`super::terminal_map`]); unchanged without a map or
+    /// under the test-only control.
+    fn expand_extra_terminals(
+        &self,
+        raw: Vec<(PTerminalId, GammaTag, Coefficient)>,
+        limits: &ReductionLimits,
+    ) -> Result<Vec<(PTerminalId, GammaTag, Coefficient)>, PError> {
+        let Some(map) = self
+            .terminal_map
+            .as_ref()
+            .filter(|_| super::terminal_map::maps_applied())
+        else {
+            return Ok(raw);
+        };
+        let algebra = |error| PError::Engine(ReductionError::ExactAlgebra(error));
+        let mut out = Vec::with_capacity(raw.len());
+        for (terminal, tag, coefficient) in raw {
+            let Some(row) = map.row(terminal) else {
+                out.push((terminal, tag, coefficient));
+                continue;
+            };
+            for (target, shift, factor) in row {
+                let tag = tag.add(shift);
+                // A saturated exponent never leaves the engine.
+                tag.encode_dense(&mut Vec::new())?;
+                let value = self
+                    .context
+                    .try_mul(&coefficient, factor, limits.exact_algebra)
+                    .map_err(algebra)?;
+                out.push((*target, tag, value));
+            }
+        }
+        Ok(out)
+    }
+
+    /// owner1 (r5): the t-adic paths do not apply the terminal map: a
+    /// t-adic request that reaches an extra terminal is refused.
+    fn refuse_extra_terminal_tadic(&self, terminal: PTerminalId) -> Result<(), PError> {
+        if self
+            .terminal_map
+            .as_ref()
+            .is_some_and(|map| super::terminal_map::maps_applied() && map.row(terminal).is_some())
+        {
+            return Err(PError::Unsupported(format!(
+                "a t-adic request reached the extra terminal {} of the terminal map; use the exact path",
+                terminal.0
+            )));
+        }
+        Ok(())
     }
 
     /// t162-export: what a consumer prints for the residual terminal `id`
@@ -1281,6 +1363,7 @@ impl PLibrary {
                 Ok((terminal, tag, coefficient.clone()))
             })
             .collect::<Result<Vec<_>, PError>>()?;
+        let raw = self.expand_extra_terminals(raw, &limits)?;
         if onto_masters {
             self.onto_masters(run.loops, raw, &limits, &mut terms)?;
         } else {
@@ -1503,6 +1586,7 @@ impl PLibrary {
         let mut rows = Vec::with_capacity(tadic.terminals.len());
         for key in &tadic.terminals {
             let (terminal, tag) = run.engine.decode_terminal(key, self.terminal_limit())?;
+            self.refuse_extra_terminal_tadic(terminal)?;
             rows.push(if onto_masters {
                 self.tadic_rows(run.loops, terminal, &tag)?
             } else {
@@ -1639,6 +1723,7 @@ impl PLibrary {
         tag: &GammaTag,
         d0: i64,
     ) -> Result<i32, PError> {
+        self.refuse_extra_terminal_tadic(terminal)?;
         let Some(loops) = loops else {
             return Ok(0);
         };
@@ -1858,6 +1943,7 @@ impl PLibrary {
                     Ok((terminal, tag, coefficient.clone()))
                 })
                 .collect::<Result<Vec<_>, PError>>()?;
+            let raw = self.expand_extra_terminals(raw, &limits)?;
             if onto_masters {
                 self.onto_masters(loops, raw, &limits, &mut terms)?;
             } else {
@@ -2077,6 +2163,9 @@ pub struct PLibraryBuilder {
     terminals: Vec<PTerminal>,
     residuals: BTreeMap<(OwnerClassId, IntegralKey), PTerminalId>,
     basis_map: Option<Arc<dyn PBasisMap>>,
+    /// owner1 (r5): extra residual terminals mapped onto the original ones
+    /// before any output names them ([`super::terminal_map`]).
+    terminal_map: Option<Arc<super::terminal_map::PTerminalMap>>,
     rule_orders: BTreeMap<OwnerClassId, Arc<PRuleOrder>>,
     ordering: Option<String>,
     revision: Option<String>,
@@ -2216,6 +2305,20 @@ impl PLibraryBuilder {
     pub fn set_basis_map(&mut self, map: Arc<dyn PBasisMap>) -> Result<(), PError> {
         if self.basis_map.replace(map).is_some() {
             return Err(malformed("the basis map is set twice"));
+        }
+        Ok(())
+    }
+
+    /// owner1 (r5): the terminal map of a package with extra residual
+    /// terminals ([`super::terminal_map`]); it joins the identity. Check it
+    /// against the built library with
+    /// [`super::terminal_map::PTerminalMap::check_library`].
+    pub fn set_terminal_map(
+        &mut self,
+        map: Arc<super::terminal_map::PTerminalMap>,
+    ) -> Result<(), PError> {
+        if self.terminal_map.replace(map).is_some() {
+            return Err(malformed("the terminal map is set twice"));
         }
         Ok(())
     }
@@ -2384,6 +2487,7 @@ impl PLibraryBuilder {
             edge_maps: self.edge_maps,
             terminals: self.terminals,
             basis_map: self.basis_map,
+            terminal_map: self.terminal_map,
             rule_orders: self.rule_orders,
             ordering: self.ordering,
             revision: self.revision,

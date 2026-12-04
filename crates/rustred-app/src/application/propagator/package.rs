@@ -291,6 +291,7 @@ fn p_library_parts(
             ordering: None,
             routes: None,
             orbits: None,
+            terminal_map: None,
         },
         presentations,
         nodes: (assembled.nodes.iter())
