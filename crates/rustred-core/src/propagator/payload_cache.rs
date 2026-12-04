@@ -307,6 +307,9 @@ pub struct PProgramBudget {
     builds: AtomicU64,
     rebuilds: AtomicU64,
     evictions: AtomicU64,
+    /// memlow1 (review SF-5): requests of the process in their forward pass on
+    /// this library (the phase release is skipped while more than one is).
+    active_requests: std::sync::atomic::AtomicUsize,
     build_millis: AtomicU64,
     entries: Mutex<Vec<Weak<PEvictableStep>>>,
 }
@@ -335,6 +338,7 @@ impl PProgramBudget {
             builds: AtomicU64::new(0),
             rebuilds: AtomicU64::new(0),
             evictions: AtomicU64::new(0),
+            active_requests: std::sync::atomic::AtomicUsize::new(0),
             build_millis: AtomicU64::new(0),
             entries: Mutex::new(Vec::new()),
         })
@@ -407,6 +411,18 @@ impl PProgramBudget {
         freed
     }
 
+    /// memlow1 (review SF-5): a request starts its forward pass on this
+    /// library; it counts until the guard is dropped.
+    pub fn enter_request(self: &Arc<Self>) -> ActiveRequest {
+        self.active_requests.fetch_add(1, Ordering::Relaxed);
+        ActiveRequest(Arc::clone(self))
+    }
+
+    /// memlow1 (review SF-5): requests in their forward pass on this library.
+    pub fn active_requests(&self) -> usize {
+        self.active_requests.load(Ordering::Relaxed)
+    }
+
     /// memlow1: the lazy programs resident now.
     pub fn resident_programs(&self) -> usize {
         let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
@@ -464,6 +480,16 @@ impl PProgramBudget {
 }
 
 type PProgramBuild = Box<dyn Fn() -> Result<Arc<dyn PLaneStep>, PError> + Send + Sync>;
+
+/// memlow1 (review SF-5): one request in its forward pass on a library's
+/// programs ([`PProgramBudget::enter_request`]); dropping it ends the count.
+pub struct ActiveRequest(Arc<PProgramBudget>);
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        self.0.active_requests.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// The program of an owner with a lazy payload, built on use and evictable
 /// under its library's [`PProgramBudget`].
@@ -710,6 +736,21 @@ mod tests {
         a.program().unwrap();
         assert_eq!((a.builds(), budget.stats().rebuilds), (2, 1));
         assert_eq!(budget.stats().resident_bytes, 10);
+    }
+
+    /// memlow1 (review SF-5): the requests in their forward pass are counted
+    /// until their guards drop.
+    #[test]
+    fn active_requests_are_counted_until_their_guards_drop() {
+        let budget = PProgramBudget::new(100, 1);
+        assert_eq!(budget.active_requests(), 0);
+        let first = budget.enter_request();
+        let second = budget.enter_request();
+        assert_eq!(budget.active_requests(), 2);
+        drop(first);
+        assert_eq!(budget.active_requests(), 1);
+        drop(second);
+        assert_eq!(budget.active_requests(), 0);
     }
 
     #[test]

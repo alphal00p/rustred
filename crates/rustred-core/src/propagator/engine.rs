@@ -332,14 +332,15 @@ pub(crate) struct PPriority {
     order: POrder,
 }
 
-/// memlow1: `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE=1|on|true` (opt-in; see
+/// memlow1: the release of lazy programs by phase, ON by default;
+/// `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE=0|off|false` turns it off (see
 /// `PKernel::programs_at_phase_end`).
 fn release_programs_by_phase() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        matches!(
+        !matches!(
             std::env::var("RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE").as_deref(),
-            Ok("1" | "on" | "true")
+            Ok("0" | "off" | "false")
         )
     })
 }
@@ -1362,6 +1363,7 @@ impl PEngine {
             tadic,
             tadic_variants,
             phase_stats: stage_stats::enabled().then(PhaseStats::default),
+            active: library.program_budget().map(super::payload_cache::PProgramBudget::enter_request),
         };
         let output = run_with_step_cache_and_options(
             &mut kernel,
@@ -4458,6 +4460,9 @@ struct PKernel<'l, 'r> {
     tadic_variants: Option<crate::reduction::TadicVariants>,
     /// eng-stage: `RUSTRED_P_PHASE_STATS=1` lines (`None`: off).
     phase_stats: Option<PhaseStats>,
+    /// memlow1 (review SF-5): this request counts on its library's programs
+    /// until its forward pass ends.
+    active: Option<super::payload_cache::ActiveRequest>,
 }
 
 impl PKernel<'_, '_> {
@@ -4716,6 +4721,8 @@ impl OrderedKernel for PKernel<'_, '_> {
     /// p5l-library-3: the Custom programs of lazy payloads are not used by
     /// the replay; release them (5L: up to the program budget, 32 GB).
     fn forward_finished(&mut self) {
+        // memlow1 (review SF-5): this request no longer needs programs.
+        self.active = None;
         // lane bytebound: the memo byte counters (RUSTRED_P_CACHE_REPORT=1).
         super::cache_budget::forward_finished();
         if let Some(budget) = self.stepper.library.program_budget() {
@@ -4828,9 +4835,12 @@ impl PKernel<'_, '_> {
     /// t lines or more are dead for the rest of this forward pass: the later
     /// phases are Route(t') / Apply(t') of t' < t, whose steps (and the
     /// priorities of their children) use only owners of t' lines; a program
-    /// used anyway is built again. `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE=1|on|true`
-    /// releases them there (opt-in); `RUSTRED_P_CACHE_REPORT=1` prints the
-    /// resident lazy programs at every phase end.
+    /// used anyway is built again. They are released there by default
+    /// (`RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE=0|off|false`: not), except while
+    /// another request of the process is in its forward pass on the same
+    /// library (review SF-5: requests side by side would rebuild them);
+    /// `RUSTRED_P_CACHE_REPORT=1` prints the resident lazy programs at every
+    /// phase end.
     fn programs_at_phase_end(&mut self, phase: usize) {
         let release = release_programs_by_phase();
         let report = super::cache_budget::report_requested();
@@ -4850,7 +4860,10 @@ impl PKernel<'_, '_> {
             .unwrap_or(0);
         let apply = !phase.is_multiple_of(2);
         let (mut released, mut bytes) = (0usize, 0u64);
-        if release && apply {
+        // memlow1 (review SF-5): another request of the process in its forward
+        // pass may still need these programs: release nothing then.
+        let shared = budget.active_requests() > 1;
+        if release && apply && !shared {
             for (class, slot) in &self.stepper.engine.owners {
                 if slot.t < lines {
                     continue;
@@ -4871,11 +4884,12 @@ impl PKernel<'_, '_> {
             let stats = budget.stats();
             eprintln!(
                 "rustred programs at the end of phase {phase} ({} {lines} lines): resident {} lazy programs, {:.3} GB \
-                 (nominal); released here {released} programs / {:.3} GB; builds {} rebuilds {}",
+                 (nominal); released here {released} programs / {:.3} GB{}; builds {} rebuilds {}",
                 if apply { "Apply" } else { "Route" },
                 budget.resident_programs(),
                 stats.resident_bytes as f64 / 1e9,
                 bytes as f64 / 1e9,
+                if release && apply && shared { " (skipped: other requests active)" } else { "" },
                 stats.builds,
                 stats.rebuilds,
             );
