@@ -64,6 +64,7 @@ use rustred::family::IntegralFamily;
 use rustred::propagator::basis::{PBasisLayer, PBasisOptions, derive_basis_layer};
 use rustred::propagator::terminal_map::PTerminalMap;
 use rustred::propagator::census::PCensus;
+use rustred::propagator::census_compact::CompactCensus;
 use rustred::propagator::custom::inspect_custom_payload;
 use rustred::propagator::descent;
 use rustred::propagator::error::PError;
@@ -82,7 +83,7 @@ use super::format::{
     CENSUS_FILE, CENSUS_JSON_FILE, CountsRecord, FAMILIES_FILE, LAYER_FILE, LIBRARY_FILE,
     TERMINAL_MAP_FILE,
     LaneRecord, LibraryManifest, OwnerRecord, P_OPEN_NODE_RECORD_VERSION, SYMBOLICA_SAVE_FORMAT,
-    TOPOLOGY_FILE, TerminalRecord, check_save_format, decode_census, decode_family_file,
+    TOPOLOGY_FILE, TerminalRecord, check_save_format, decode_census_compact, decode_family_file,
     decode_payload_file, decode_topology, family_file, malformed, owner_file, unique_memory_names,
 };
 use super::generate::CustomOwnerPayload;
@@ -625,7 +626,8 @@ pub fn read_owner_records(
 
 /// The counts `library.json` records for `library`.
 pub(super) fn counts_of(library: &PLibrary, tops: usize) -> CountsRecord {
-    let census = library.census();
+    // memlow2: from the compact census (no full census at load).
+    let census = library.census_compact();
     let mut owners: BTreeMap<LaneRecord, usize> = BTreeMap::new();
     for owner in library.owners() {
         *owners.entry(LaneRecord::of(owner.spec.lane)).or_default() += 1;
@@ -636,11 +638,9 @@ pub(super) fn counts_of(library: &PLibrary, tops: usize) -> CountsRecord {
         tops,
         dag_nodes: dag.map_or(0, |dag| dag.nodes.len()),
         dag_edges: dag.map_or(0, |dag| dag.edges.len()),
-        classes: census.classes.len(),
-        sectors: census.sectors.len(),
-        zero_sectors: (census.sectors.values())
-            .filter(|fate| matches!(fate, rustred::propagator::census::PSectorFate::Zero))
-            .count(),
+        classes: census.classes().len(),
+        sectors: census.sector_count(),
+        zero_sectors: census.zero_count(),
         edge_maps: library.edge_maps().len(),
         terminals: library.terminals().len(),
         owners,
@@ -770,7 +770,7 @@ fn load_census(
     files: &Files<'_>,
     manifest: &LibraryManifest,
     verify: bool,
-) -> Result<PCensus, PError> {
+) -> Result<CompactCensus, PError> {
     if (
         manifest.files.census.as_str(),
         manifest.files.census_json.as_str(),
@@ -781,7 +781,8 @@ fn load_census(
             manifest.files.census, manifest.files.census_json
         )));
     }
-    let census = decode_census(&files.read(CENSUS_FILE)?)?;
+    // memlow2: straight into the compact census.
+    let census = decode_census_compact(&files.read(CENSUS_FILE)?)?;
     if !verify {
         // census.json is the human-readable mirror of census.rrbin; parsing
         // and comparing it (22 MB for scope 1-4) is part of the verified
@@ -791,7 +792,7 @@ fn load_census(
     let json = files.read(CENSUS_JSON_FILE)?;
     let json = std::str::from_utf8(&json)
         .map_err(|error| malformed(format!("{CENSUS_JSON_FILE}: {error}")))?;
-    if PCensus::from_json(json)? != census {
+    if PCensus::from_json(json)? != census.to_census() {
         return Err(malformed(format!(
             "{CENSUS_FILE} and {CENSUS_JSON_FILE} disagree"
         )));
@@ -1014,7 +1015,7 @@ fn load_unchecked(
             return Err(malformed(format!("edge map {position} is out of order")));
         }
     }
-    let classes: BTreeMap<String, OwnerClassId> = (census.classes.iter())
+    let classes: BTreeMap<String, OwnerClassId> = (census.classes().iter())
         .map(|(id, record)| (record.key.label(), *id))
         .collect();
     for (position, record) in manifest.terminals.iter().enumerate() {
@@ -1116,7 +1117,7 @@ fn load_unchecked(
             terminals: record.terminals.iter().map(|&id| PTerminalId(id)).collect(),
         });
     }
-    builder.set_census(census)?;
+    builder.set_census_compact(census)?;
     for owner in owners {
         if open.contains_key(&owner.class) {
             builder.add_owner_with_program(owner, OwnerProgram::Missing { ledger: 0 })?;

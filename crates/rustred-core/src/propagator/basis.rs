@@ -701,7 +701,7 @@ fn library_terminal(
             key: Vec::new(),
         }),
         PTerminal::Residual { owner, key } => {
-            let record = library.census().classes.get(owner).ok_or_else(|| {
+            let record = library.census_classes().get(owner).ok_or_else(|| {
                 malformed(format!(
                     "terminal {} is a residual of the unknown class {:016x}",
                     id.0, owner.0
@@ -1264,7 +1264,7 @@ fn residual_deficits(library: &PLibrary, found: &[Found]) -> Vec<Deficit> {
         let PTerminal::Residual { owner, key } = terminal else {
             continue;
         };
-        if let Some(record) = library.census().classes.get(owner) {
+        if let Some(record) = library.census_classes().get(owner) {
             let entry = owners.entry(*owner).or_insert_with(|| Deficit {
                 presentation: record.owner.0,
                 deficit: 0,
@@ -1669,7 +1669,7 @@ pub fn derive_basis_layer(
     for (index, terminal) in library.terminals().iter().enumerate() {
         if let PTerminal::Residual { owner, key } = terminal {
             residuals.insert(PTerminalId(index as u32), residuals.len());
-            let label = (library.census().classes.get(owner))
+            let label = (library.census_classes().get(owner))
                 .map(|record| record.key.label())
                 .unwrap_or_else(|| format!("{:016x}", owner.0));
             names.push(format!("{index} ({label} {:?})", key.powers()));

@@ -67,7 +67,8 @@ use crate::identity::{ParametricIbpGenerator, RowId};
 use crate::reduction::{ReductionError, ReductionLimits};
 use crate::sector::symmetry::integral_transport::{ExpansionLimits, Prepared};
 
-use super::census::{PSectorFate, SignedAffineLoopMap};
+use super::census::SignedAffineLoopMap;
+use super::census_compact::CensusFate;
 use super::custom::{PCustomFallback, PFallbackApplied, build_custom_fallback};
 use super::error::PError;
 use super::lane::{LaneDecision, LaneRoles, OwnerLane, SchemeRoles};
@@ -1925,8 +1926,8 @@ fn build_fallback(
             owner.class.0
         )));
     }
-    let map = match library.census().sectors.get(&(target, support)) {
-        Some(PSectorFate::Owner { class, map }) if *class == owner.class => map,
+    let map = match library.census_compact().fate(target, support) {
+        Some(CensusFate::Owner { class, map, .. }) if class == owner.class => map,
         _ => {
             return Err(PError::MalformedLibrary(format!(
                 "sector ({}, {support:#x}) is not routed onto the Scheme owner {:016x}",

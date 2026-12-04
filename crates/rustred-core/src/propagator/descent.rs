@@ -51,6 +51,7 @@ use crate::sector::symmetry::{self, CoefficientMatrix, MomentumMap};
 use crate::sector::{Mask, OrderingPolicy};
 
 use super::census::{PSectorFate, SignedAffineLoopMap};
+use super::census_compact::CensusFate;
 use super::custom::{CustomPayloadSummary, inspect_custom_payload};
 use super::error::PError;
 use super::lane::{LaneRoles, OwnerLane};
@@ -127,8 +128,7 @@ fn support_of(p: &Presentation, powers: &[i64]) -> u64 {
 /// The owner sector of `owner`'s class.
 fn owner_sector(library: &PLibrary, owner: &POwnerSpec) -> Result<(PresentationId, u64), PError> {
     library
-        .census()
-        .classes
+        .census_classes()
         .get(&owner.class)
         .map(|record| record.owner)
         .ok_or_else(|| malformed(format!("owner {:016x} outside the census", owner.class.0)))
@@ -928,7 +928,7 @@ impl From<PError> for Refusal {
 
 impl<'l> Tracer<'l> {
     fn new(library: &'l PLibrary, options: TraceOptions) -> Self {
-        let census = library.census();
+        let census = library.census_compact();
         let max_lines = library
             .presentations()
             .iter()
@@ -936,7 +936,7 @@ impl<'l> Tracer<'l> {
             .max()
             .unwrap_or(0);
         // The engine's rank: parents first by DAG node, then class id.
-        let mut order: Vec<_> = census.classes.iter().collect();
+        let mut order: Vec<_> = census.classes().iter().collect();
         order.sort_by_key(|(class, record)| (record.node.is_none(), record.node, **class));
         let count = u32::try_from(order.len()).unwrap_or(u32::MAX);
         let ranks = order
@@ -948,7 +948,7 @@ impl<'l> Tracer<'l> {
             })
             .collect();
         let owner_sectors = census
-            .classes
+            .classes()
             .iter()
             .map(|(&class, record)| (record.owner, class))
             .collect();
@@ -978,8 +978,7 @@ impl<'l> Tracer<'l> {
     fn class_t(&self, class: OwnerClassId) -> Result<usize, PError> {
         let record = self
             .library
-            .census()
-            .classes
+            .census_classes()
             .get(&class)
             .ok_or_else(|| malformed(format!("unknown owner class {:016x}", class.0)))?;
         Ok(usize::from(record.t))
@@ -1045,10 +1044,10 @@ impl<'l> Tracer<'l> {
         if let Some(prepared) = self.routes.get(&(id, support)) {
             return prepared.clone();
         }
-        let census = self.library.census();
-        let compiled = match census.sectors.get(&(id, support)) {
-            Some(PSectorFate::Owner { class, map }) => {
-                let (owner, owner_support) = census.classes[class].owner;
+        let census = self.library.census_compact();
+        let compiled = match census.fate(id, support) {
+            Some(CensusFate::Owner { class, map, .. }) => {
+                let (owner, owner_support) = census.classes()[&class].owner;
                 compile_route(
                     self.presentation(id)?,
                     self.presentation(owner)?,
@@ -1085,10 +1084,10 @@ impl<'l> Tracer<'l> {
                         Vec::new(),
                     ));
                 }
-                let census = self.library.census();
-                let class = match census.sectors.get(&(*id, support)) {
-                    Some(PSectorFate::Zero) => return Ok((Vec::new(), Vec::new())),
-                    Some(PSectorFate::Owner { class, .. }) => *class,
+                let census = self.library.census_compact();
+                let class = match census.fate(*id, support) {
+                    Some(CensusFate::Zero) => return Ok((Vec::new(), Vec::new())),
+                    Some(CensusFate::Owner { class, .. }) => class,
                     None => {
                         return Err(malformed(format!(
                             "sector {support:#x} of presentation {} is not in the census",
@@ -1096,7 +1095,7 @@ impl<'l> Tracer<'l> {
                         )));
                     }
                 };
-                let (owner, owner_support) = census.classes[&class].owner;
+                let (owner, owner_support) = census.classes()[&class].owner;
                 let prepared = self.route(*id, support)?;
                 let key = IntegralKey::try_new(powers.iter().copied())
                     .map_err(|error| malformed(error.to_string()))?;
@@ -1120,7 +1119,7 @@ impl<'l> Tracer<'l> {
             }
             TraceKey::Apply(class, powers, tag) => {
                 let cx = self.context(*class)?;
-                let (id, support) = self.library.census().classes[class].owner;
+                let (id, support) = self.library.census_classes()[class].owner;
                 if support_of(self.presentation(id)?, powers) != support {
                     return Err(malformed(format!(
                         "Apply key {powers:?} outside the support {support:#x} of its owner"
@@ -1179,10 +1178,10 @@ impl<'l> Tracer<'l> {
     fn flips_q(&self, id: PresentationId, powers: &[i64]) -> Result<bool, PError> {
         let support = support_of(self.presentation(id)?, powers);
         Ok(matches!(
-            self.library.census().sectors.get(&(id, support)),
-            Some(PSectorFate::Owner { class, map })
+            self.library.census_compact().fate(id, support),
+            Some(CensusFate::Owner { class, map, .. })
                 if map.external_sign < 0
-                    && self.library.census().classes[class].owner != (id, support)
+                    && self.library.census_classes()[&class].owner != (id, support)
         ))
     }
 

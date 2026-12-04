@@ -320,7 +320,7 @@ pub(crate) fn orbit_sectors(library: &PLibrary) -> Vec<(PresentationId, u64)> {
             (presentation.id, lines)
         })
         .collect();
-    sectors.extend(library.census().classes.values().map(|record| record.owner));
+    sectors.extend(library.census_classes().values().map(|record| record.owner));
     sectors.into_iter().collect()
 }
 

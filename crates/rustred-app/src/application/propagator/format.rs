@@ -37,6 +37,7 @@ use rustred::persistence::{
     NativeFamilyRecord,
 };
 use rustred::propagator::census::{PCensus, PClassRecord, PSectorFate, SignedAffineLoopMap};
+use rustred::propagator::census_compact::{CompactCensus, CompactCensusBuilder};
 use rustred::propagator::class::OwnerClassKey;
 use rustred::propagator::error::PError;
 use rustred::propagator::lane::{
@@ -353,14 +354,13 @@ pub fn encode_census(census: &PCensus) -> Result<Vec<u8>, PError> {
     Ok(out)
 }
 
-/// Inverse of [`encode_census`]: every class under the id of its canonical
-/// bytes, no class or sector twice.
-pub fn decode_census(bytes: &[u8]) -> Result<PCensus, PError> {
-    let parts = sections(bytes, CENSUS_MAGIC, 1, CENSUS_FILE)?;
-    let record: CensusRecord = bincode_decode(parts[0], CENSUS_FILE)?;
+/// The class records of `census.rrbin`, checked as [`decode_census`] does.
+fn class_records(
+    classes: Vec<ClassRecord>,
+) -> Result<BTreeMap<OwnerClassId, PClassRecord>, PError> {
     let fail = |detail: String| malformed(format!("{CENSUS_FILE}: {detail}"));
-    let mut census = PCensus::default();
-    for class in record.classes {
+    let mut records = BTreeMap::new();
+    for class in classes {
         let &[loops, lines, eps_lines, ..] = class.canonical.as_slice() else {
             return Err(fail(format!("class {:016x}: canonical bytes", class.id)));
         };
@@ -388,14 +388,65 @@ pub fn decode_census(bytes: &[u8]) -> Result<PCensus, PError> {
             t: class.t,
             eps_lines: class.eps_lines,
         };
-        if census
-            .classes
-            .insert(OwnerClassId(class.id), record)
-            .is_some()
-        {
+        if records.insert(OwnerClassId(class.id), record).is_some() {
             return Err(fail(format!("class {:016x} appears twice", class.id)));
         }
     }
+    Ok(records)
+}
+
+/// memlow2: `census.rrbin` straight into the compact census: the sector
+/// records are read one by one into [`CompactCensusBuilder`] (no record list,
+/// no ordered map of every sector); a file not in census order is decoded as
+/// [`decode_census`] does and then compacted.
+pub fn decode_census_compact(bytes: &[u8]) -> Result<CompactCensus, PError> {
+    let parts = sections(bytes, CENSUS_MAGIC, 1, CENSUS_FILE)?;
+    let body = parts[0];
+    let config = bincode::config::standard();
+    let fail = |detail: String| malformed(format!("{CENSUS_FILE}: {detail}"));
+    let rest = |at: usize| body.get(at..).ok_or_else(|| fail("truncated".to_owned()));
+    let (classes, mut at): (Vec<ClassRecord>, usize) =
+        bincode::decode_from_slice(body, config).map_err(|error| fail(error.to_string()))?;
+    let (count, used): (u64, usize) =
+        bincode::decode_from_slice(rest(at)?, config).map_err(|error| fail(error.to_string()))?;
+    at += used;
+    let mut builder = CompactCensusBuilder::new(class_records(classes)?);
+    for _ in 0..count {
+        let (sector, used): (SectorRecord, usize) = bincode::decode_from_slice(rest(at)?, config)
+            .map_err(|error| fail(error.to_string()))?;
+        at += used;
+        let fate = sector.route.map(|route| {
+            (
+                OwnerClassId(route.class),
+                SignedAffineLoopMap {
+                    loops_in: route.loops_in,
+                    loops_out: route.loops_out,
+                    loop_linear: route.loop_linear.into(),
+                    loop_external: route.loop_external.into(),
+                    external_sign: route.external_sign,
+                },
+            )
+        });
+        if !builder.push(PresentationId(sector.presentation), sector.support, fate)? {
+            return CompactCensus::new(decode_census(bytes)?);
+        }
+    }
+    if at != body.len() {
+        return Err(fail("trailing bytes".to_owned()));
+    }
+    Ok(builder.finish())
+}
+
+/// Inverse of [`encode_census`]: every class under the id of its canonical
+/// bytes, no class or sector twice.
+pub fn decode_census(bytes: &[u8]) -> Result<PCensus, PError> {
+    let parts = sections(bytes, CENSUS_MAGIC, 1, CENSUS_FILE)?;
+    let record: CensusRecord = bincode_decode(parts[0], CENSUS_FILE)?;
+    let fail = |detail: String| malformed(format!("{CENSUS_FILE}: {detail}"));
+    let mut census = PCensus {
+        classes: class_records(record.classes)?,
+        ..PCensus::default()
+    };
     for sector in record.sectors {
         let fate = match sector.route {
             None => PSectorFate::Zero,

@@ -51,7 +51,10 @@ use crate::sector::symmetry::integral_transport::{self, ExpansionLimits, Prepare
 use crate::sector::symmetry::{self, CoefficientMatrix, MomentumMap};
 use crate::solver::{CandidateOrderedPhaseKind, CandidateOrderedReductionProgress};
 
-use super::census::{PSectorFate, SignedAffineLoopMap};
+#[cfg(test)]
+use super::census::PSectorFate;
+use super::census::SignedAffineLoopMap;
+use super::census_compact::{CensusFate, CompactCensus};
 use super::error::PError;
 use super::lane::{LaneRoles, OwnerLane};
 use super::library::{OwnerProgram, PInspector, PLibrary, POwner};
@@ -544,17 +547,18 @@ pub(crate) struct PEngine {
     phases: PhasePlan,
     owners: FastMap<OwnerClassId, OwnerSlot>,
     owner_sectors: FastMap<(PresentationId, u64), OwnerClassId>,
-    /// fwd-opt: the census fate of every sector, indexed (`None`: zero;
-    /// `Some(i)`: routed onto `routed[i]`), so that the per-child sector
-    /// tests need no ordered-map search.
-    fates: FastMap<(PresentationId, u64), Option<u32>>,
-    routed: Vec<(OwnerClassId, SignedAffineLoopMap)>,
-    routes: FastMap<(PresentationId, u64), super::memo::Memo<Prepared>>,
+    /// memlow2: the library's census in its compact form: the fate of a
+    /// sector by a table lookup (`None`: zero; `Some(i)`: routed by the owner
+    /// fate `i`), with no map over every sector.
+    census: Arc<CompactCensus>,
+    /// The compiled route of every non-zero sector, by its owner fate index.
+    routes: Vec<super::memo::Memo<Prepared>>,
     /// The verified automorphisms of each owner sector, found on the owner's
     /// first canonicalised key (M5 R0 A2).
     orbits: FastMap<OwnerClassId, OrbitCell>,
-    /// The same for every routed sector, carried over from its owner.
-    route_orbits: FastMap<(PresentationId, u64), OrbitCell>,
+    /// The same for every routed sector, carried over from its owner, by its
+    /// owner fate index (the cells of owner sectors are not used).
+    route_orbits: Vec<OrbitCell>,
     /// The verified automorphisms of the whole line set of each presentation
     /// (indexed by presentation id): they move a Route key across the
     /// subsectors of its presentation, as the vacuum reducer's one family
@@ -619,9 +623,7 @@ impl HereditaryZero {
 /// eng-stage: built in [`PEngine::new`] when the staged transport is
 /// requested; the cells and zero tables are filled on first use.
 struct StageTables {
-    /// The routed sector `(presentation, support)` of every cell, by the
-    /// index of its census fate in `PEngine::routed`.
-    sources: Vec<(PresentationId, u64)>,
+    /// By cell: the owner fate index of its routed sector in the census.
     cells: Vec<OnceLock<Arc<StageCell>>>,
     hereditary: FastMap<OwnerClassId, OnceLock<Option<Arc<HereditaryZero>>>>,
     /// The distinct coefficients of the cells' terms (light handles name
@@ -638,10 +640,10 @@ impl PEngine {
     pub(crate) fn retained(&self) -> serde_json::Value {
         let built = |cells: &mut dyn Iterator<Item = bool>| cells.filter(|b| *b).count();
         serde_json::json!({
-            "routes_prepared": built(&mut self.routes.values().map(|c| c.get().is_some())),
+            "routes_prepared": built(&mut self.routes.iter().map(|c| c.get().is_some())),
             "routes": self.routes.len(),
             "owner_orbits": built(&mut self.orbits.values().map(|c| c.get().is_some())),
-            "route_orbits": built(&mut self.route_orbits.values().map(|c| c.get().is_some())),
+            "route_orbits": built(&mut self.route_orbits.iter().map(|c| c.get().is_some())),
             "presentation_orbits": built(&mut self.presentation_orbits.iter().map(|c| c.get().is_some())),
         })
     }
@@ -650,13 +652,13 @@ impl PEngine {
     /// they are pure functions of the library). Returns the cells dropped.
     pub(crate) fn release(&mut self) -> usize {
         let mut dropped = 0;
-        for cell in self.routes.values_mut() {
+        for cell in &mut self.routes {
             dropped += usize::from(cell.take().is_some());
         }
         for cell in self.orbits.values_mut() {
             dropped += usize::from(cell.take().is_some());
         }
-        for cell in self.route_orbits.values_mut() {
+        for cell in &mut self.route_orbits {
             dropped += usize::from(cell.take().is_some());
         }
         for cell in &mut self.presentation_orbits {
@@ -695,8 +697,8 @@ impl PEngine {
         let max_arity = shapes.iter().map(|shape| shape.arity).max().unwrap_or(0);
         // Parents first: the DAG lists more lines and more loops first, and a
         // larger rank is reduced first. Rank ties cannot happen.
-        let census = library.census();
-        let mut order: Vec<_> = census.classes.iter().collect();
+        let census = Arc::clone(library.census_compact());
+        let mut order: Vec<_> = census.classes().iter().collect();
         order.sort_by_key(|(class, record)| (record.node.is_none(), record.node, **class));
         let count = u32::try_from(order.len()).unwrap_or(u32::MAX);
         let mut owners = FastMap::default();
@@ -721,46 +723,17 @@ impl PEngine {
                 )));
             }
         }
-        let routes = census
-            .sectors
-            .iter()
-            .filter(|(_, fate)| matches!(fate, PSectorFate::Owner { .. }))
-            .map(|(&sector, _)| (sector, super::memo::Memo::new()))
-            .collect();
+        // memlow2: the memos by owner fate index (every non-zero sector).
+        let routed = census.owner_count();
+        let routes = (0..routed).map(|_| super::memo::Memo::new()).collect();
         let orbits = owners
             .keys()
             .map(|&class| (class, super::memo::Memo::new()))
             .collect();
-        let route_orbits = census
-            .sectors
-            .iter()
-            .filter(|(sector, fate)| {
-                matches!(fate, PSectorFate::Owner { .. }) && !owner_sectors.contains_key(*sector)
-            })
-            .map(|(&sector, _)| (sector, super::memo::Memo::new()))
-            .collect();
+        let route_orbits = (0..routed).map(|_| super::memo::Memo::new()).collect();
         let presentation_orbits = shapes.iter().map(|_| super::memo::Memo::new()).collect();
-        let mut fates = FastMap::default();
-        let mut routed = Vec::new();
-        let mut sources = Vec::new();
-        for (&sector, fate) in &census.sectors {
-            let fate = match fate {
-                PSectorFate::Zero => None,
-                PSectorFate::Owner { class, map } => {
-                    routed.push((*class, map.clone()));
-                    if staged {
-                        sources.push(sector);
-                    }
-                    Some(u32::try_from(routed.len() - 1).map_err(|_| {
-                        PError::MalformedLibrary("too many routed sectors".to_owned())
-                    })?)
-                }
-            };
-            fates.insert(sector, fate);
-        }
         let stage = staged.then(|| StageTables {
-            cells: sources.iter().map(|_| OnceLock::new()).collect(),
-            sources,
+            cells: (0..routed).map(|_| OnceLock::new()).collect(),
             hereditary: owners
                 .keys()
                 .map(|&class| (class, OnceLock::new()))
@@ -770,8 +743,7 @@ impl PEngine {
         Ok(Self {
             orbits,
             route_orbits,
-            fates,
-            routed,
+            census,
             presentation_orbits,
             shapes,
             width: (max_arity + P_GAMMA_TAG_WIDTH).max(PTerminalCodec::KEY_SLOTS),
@@ -792,14 +764,34 @@ impl PEngine {
         if self.owner_sectors.contains_key(&(presentation, support)) {
             return None;
         }
-        self.fates.get(&(presentation, support)).copied().flatten()
+        self.census.index_of(presentation, support).flatten()
+    }
+
+    /// memlow2: the route memo of a non-zero sector (owner sectors included).
+    fn route_cell(
+        &self,
+        presentation: PresentationId,
+        support: u64,
+    ) -> Option<&super::memo::Memo<Prepared>> {
+        let index = self.census.index_of(presentation, support)??;
+        self.routes.get(index as usize)
+    }
+
+    /// memlow2: the orbit memo of a routed sector (not an owner sector).
+    fn route_orbit_cell(&self, presentation: PresentationId, support: u64) -> Option<&OrbitCell> {
+        if self.owner_sectors.contains_key(&(presentation, support)) {
+            return None;
+        }
+        let index = self.census.index_of(presentation, support)??;
+        self.route_orbits.get(index as usize)
     }
 
     /// eng-stage: the routed sector of `cell`.
     fn stage_source(&self, cell: u32) -> Result<(PresentationId, u64), PError> {
         self.stage
             .as_ref()
-            .and_then(|stage| stage.sources.get(cell as usize).copied())
+            .and_then(|_| self.census.owner(cell))
+            .map(|(sector, _, _)| sector)
             .ok_or_else(|| {
                 PError::MalformedLibrary(format!(
                     "a staged Route key names the unknown cell {cell} (staged transport off?)"
@@ -1016,7 +1008,7 @@ impl PEngine {
                 .first()
                 .is_none_or(|known| support.count_ones() <= known.count_ones());
             let known = self.owner_sectors.contains_key(&sector)
-                || matches!(self.fates.get(&sector), Some(Some(_)));
+                || matches!(self.census.index_of(sector.0, sector.1), Some(Some(_)));
             if fewer && known {
                 if sectors
                     .first()
@@ -1061,9 +1053,12 @@ impl PEngine {
             if seen.insert(sector, ()).is_some() {
                 continue;
             }
-            let class = match (self.owner_sectors.get(&sector), self.fates.get(&sector)) {
+            let class = match (
+                self.owner_sectors.get(&sector),
+                self.census.fate(sector.0, sector.1),
+            ) {
                 (Some(class), _) => *class,
-                (None, Some(Some(index))) => self.routed[*index as usize].0,
+                (None, Some(CensusFate::Owner { class, .. })) => class,
                 (None, _) => continue,
             };
             let (at, support) = sector;
@@ -1149,12 +1144,9 @@ impl PEngine {
         if let Some(&class) = self.owner_sectors.get(&sector) {
             return Ok(Sector::Owner(class));
         }
-        match self.fates.get(&sector) {
-            Some(None) => Ok(Sector::Zero),
-            Some(Some(index)) => {
-                let (class, map) = &self.routed[*index as usize];
-                Ok(Sector::Routed { class: *class, map })
-            }
+        match self.census.fate(presentation, support) {
+            Some(CensusFate::Zero) => Ok(Sector::Zero),
+            Some(CensusFate::Owner { class, map, .. }) => Ok(Sector::Routed { class, map }),
             None => Err(PError::MalformedLibrary(format!(
                 "sector {support:#x} of presentation {} is not in the census",
                 presentation.0
@@ -1229,11 +1221,10 @@ impl PEngine {
         let mut reached: std::collections::BTreeSet<PresentationId> = inputs.collect();
         loop {
             let before = reached.len();
-            for (&(presentation, _), fate) in &self.fates {
-                if let Some(at) = fate
+            for index in 0..self.census.owner_count() as u32 {
+                if let Some(((presentation, _), class, _)) = self.census.owner(index)
                     && reached.contains(&presentation)
-                    && let Some((class, _)) = self.routed.get(*at as usize)
-                    && let Ok(slot) = self.owner(*class)
+                    && let Ok(slot) = self.owner(class)
                 {
                     reached.insert(slot.presentation);
                 }
@@ -1255,8 +1246,8 @@ impl PEngine {
                 tasks.push((slot.t, WarmTask::OwnerOrbit(class)));
             }
         }
-        for (&(presentation, support), fate) in &self.fates {
-            if fate.is_some()
+        for index in 0..self.census.owner_count() as u32 {
+            if let Some(((presentation, support), _, _)) = self.census.owner(index)
                 && reached.contains(&presentation)
                 && let Ok(shape) = self.shape(presentation)
             {
@@ -2243,25 +2234,22 @@ pub(crate) fn routed_sectors(
     u64,
     &SignedAffineLoopMap,
 )> {
-    let census = library.census();
+    let census = library.census_compact();
     let owners: BTreeMap<OwnerClassId, (PresentationId, u64)> = census
-        .classes
+        .classes()
         .iter()
         .map(|(class, record)| (*class, record.owner))
         .collect();
     let owner_sectors: std::collections::BTreeSet<(PresentationId, u64)> =
         owners.values().copied().collect();
-    census
-        .sectors
-        .iter()
-        .filter_map(|(&(presentation, support), fate)| match fate {
-            PSectorFate::Owner { class, map }
-                if !owner_sectors.contains(&(presentation, support)) =>
-            {
-                let &(target, target_support) = owners.get(class)?;
-                Some((presentation, support, target, target_support, map))
+    (0..census.owner_count() as u32)
+        .filter_map(|index| {
+            let ((presentation, support), class, map) = census.owner(index)?;
+            if owner_sectors.contains(&(presentation, support)) {
+                return None;
             }
-            _ => None,
+            let &(target, target_support) = owners.get(&class)?;
+            Some((presentation, support, target, target_support, map))
         })
         .collect()
 }
@@ -2735,8 +2723,7 @@ impl<'l> PStepper<'l> {
         let source = self.library.presentation(presentation);
         let target = self.library.presentation(owner.presentation);
         engine
-            .routes
-            .get(&(presentation, support))
+            .route_cell(presentation, support)
             .ok_or_else(|| {
                 PError::MalformedLibrary(format!(
                     "sector {support:#x} of presentation {} has no route cell",
@@ -3136,8 +3123,7 @@ impl<'l> PStepper<'l> {
         let source = self.library.presentation(presentation);
         let target = self.library.presentation(owner.presentation);
         let prepared = engine
-            .routes
-            .get(&(presentation, support))
+            .route_cell(presentation, support)
             .ok_or_else(|| {
                 PError::MalformedLibrary(format!(
                     "sector {support:#x} of presentation {} has no route cell",
@@ -3653,7 +3639,7 @@ impl<'l> PStepper<'l> {
         if orbit.actions.is_empty() {
             return Ok(None);
         }
-        let fates = &self.engine.fates;
+        let census = &self.engine.census;
         // Images stay in the key's own sector (orbitsw, scope -sector-domain): an
         // image on another subsector lands on another route / owner and stops
         // merging with the unmoved keys there (R1, T278: 13.0 instead of 5.5
@@ -3664,7 +3650,7 @@ impl<'l> PStepper<'l> {
         Ok(orbit.least_image(powers, self.prefer_high, |image| {
             let image_support = shape.support(image);
             if across {
-                fates.contains_key(&(presentation, image_support))
+                census.index_of(presentation, image_support).is_some()
             } else {
                 image_support == support
             }
@@ -3727,7 +3713,7 @@ impl<'l> PStepper<'l> {
         support: u64,
     ) -> Result<Option<&Arc<OwnerOrbit>>, PError> {
         let engine = self.engine;
-        let Some(cell) = engine.route_orbits.get(&(presentation, support)) else {
+        let Some(cell) = engine.route_orbit_cell(presentation, support) else {
             return Ok(None);
         };
         let orbit = cell.get_or_init(|| {
@@ -3746,7 +3732,7 @@ impl<'l> PStepper<'l> {
             // The route must compile (and so be verified) before it is used.
             let source = self.library.presentation(presentation);
             let target = self.library.presentation(owner.presentation);
-            let compiled = engine.routes.get(&(presentation, support)).map(|route| {
+            let compiled = engine.route_cell(presentation, support).map(|route| {
                 route
                     .get_or_init(|| {
                         restored_route(self.library, source, target, map, support, owner.support)
@@ -3813,7 +3799,7 @@ impl<'l> PStepper<'l> {
         let Ok(owner) = engine.owner(class) else {
             return;
         };
-        if let Some(route) = engine.routes.get(&(presentation, support)) {
+        if let Some(route) = engine.route_cell(presentation, support) {
             let source = self.library.presentation(presentation);
             let target = self.library.presentation(owner.presentation);
             let _ = route.get_or_init(|| {
@@ -5142,8 +5128,9 @@ mod interruption_tests {
     fn a_route_cut_off_by_an_interruption_is_prepared_again() {
         let library = crate::propagator::testing::boxed_kite_library().unwrap();
         let engine = library.started_engine().unwrap();
-        let mut sectors: Vec<_> = engine.routes.keys().copied().collect();
-        sectors.sort();
+        let sectors: Vec<_> = (0..engine.census.owner_count() as u32)
+            .filter_map(|index| engine.census.owner(index).map(|(sector, _, _)| sector))
+            .collect();
         let (presentation, support, class, map) = sectors
             .into_iter()
             .find_map(|(presentation, support)| {
@@ -5157,7 +5144,7 @@ mod interruption_tests {
         let source = library.presentation(presentation);
         let target = library.presentation(owner.presentation);
         let compile = || compile_route(source, target, map, support, owner.support);
-        let cell = &engine.routes[&(presentation, support)];
+        let cell = engine.route_cell(presentation, support).unwrap();
         let exhausted = ResourceBudget::new(ResourceLimits {
             max_process_rss_bytes: None,
             max_elapsed: Some(std::time::Duration::ZERO),
@@ -5200,8 +5187,15 @@ mod interruption_tests {
         let fresh = crate::propagator::testing::boxed_kite_library().unwrap();
         let fresh_engine = fresh.started_engine().unwrap();
         let fresh_stepper = stepper(&fresh, fresh_engine);
-        let mut sectors: Vec<_> = fresh_engine.route_orbits.keys().copied().collect();
-        sectors.sort();
+        let sectors: Vec<_> = (0..fresh_engine.census.owner_count() as u32)
+            .filter_map(|index| {
+                fresh_engine
+                    .census
+                    .owner(index)
+                    .map(|(sector, _, _)| sector)
+            })
+            .filter(|sector| !fresh_engine.owner_sectors.contains_key(sector))
+            .collect();
         let (presentation, support, group) = sectors
             .into_iter()
             .find_map(|(presentation, support)| {
@@ -5224,11 +5218,19 @@ mod interruption_tests {
         let error = cut.expect_err("the exhausted budget cuts the route off");
         assert!(error.is_interruption(), "{error}");
         assert!(
-            engine.route_orbits[&(presentation, support)]
+            engine
+                .route_orbit_cell(presentation, support)
+                .unwrap()
                 .get()
                 .is_none()
         );
-        assert!(engine.routes[&(presentation, support)].get().is_none());
+        assert!(
+            engine
+                .route_cell(presentation, support)
+                .unwrap()
+                .get()
+                .is_none()
+        );
         let orbit = stepper
             .route_orbit(presentation, support)
             .unwrap()

@@ -17,7 +17,8 @@ use crate::reduction::{
 };
 use crate::solver::{CandidateOrderedReductionProgress, UnresolvedPolicy};
 
-use super::census::{PCensus, PSectorFate};
+use super::census::{PCensus, PClassRecord, PSectorFate};
+use super::census_compact::{CensusFate, CompactCensus};
 use super::custom::PRuleOrder;
 use super::engine::{PEngine, merge};
 use super::error::{PError, PRequestContext, PRequestInput};
@@ -626,7 +627,10 @@ pub struct PLibrary {
     presentations: Vec<Arc<Presentation>>,
     tops: BTreeMap<String, PresentationId>,
     owners: BTreeMap<OwnerClassId, POwner>,
-    census: PCensus,
+    /// memlow2: the census in its compact form ([`CompactCensus`]); the full
+    /// [`PCensus`] is built from it on the first [`PLibrary::census`] call.
+    census: Arc<CompactCensus>,
+    census_full: std::sync::OnceLock<PCensus>,
     topology: Option<Arc<Dag>>,
     edge_maps: Vec<EdgeMap>,
     terminals: Vec<PTerminal>,
@@ -1119,8 +1123,22 @@ impl PLibrary {
         self.owners.values()
     }
 
+    /// The census. memlow2: built from the compact form on the first call
+    /// and kept (about 150 bytes per sector: tools, tests, the verified
+    /// load); a request reads [`Self::census_compact`] and
+    /// [`Self::census_classes`] instead.
     pub fn census(&self) -> &PCensus {
+        self.census_full.get_or_init(|| self.census.to_census())
+    }
+
+    /// memlow2: the census in its compact form.
+    pub fn census_compact(&self) -> &Arc<CompactCensus> {
         &self.census
+    }
+
+    /// memlow2: the census's class records.
+    pub fn census_classes(&self) -> &BTreeMap<OwnerClassId, PClassRecord> {
+        self.census.classes()
     }
 
     pub fn topology(&self) -> Option<&Arc<Dag>> {
@@ -2582,7 +2600,7 @@ pub struct PLibraryBuilder {
     scope: RangeInclusive<u8>,
     presentations: Vec<Arc<Presentation>>,
     topology: Option<Arc<Dag>>,
-    census: Option<PCensus>,
+    census: Option<CompactCensus>,
     owners: BTreeMap<OwnerClassId, POwner>,
     edge_maps: Vec<EdgeMap>,
     terminals: Vec<PTerminal>,
@@ -2665,6 +2683,12 @@ impl PLibraryBuilder {
     }
 
     pub fn set_census(&mut self, census: PCensus) -> Result<(), PError> {
+        self.set_census_compact(CompactCensus::new(census)?)
+    }
+
+    /// memlow2: [`Self::set_census`] of a census already in its compact form
+    /// (the loader decodes `census.rrbin` straight into it).
+    pub fn set_census_compact(&mut self, census: CompactCensus) -> Result<(), PError> {
         if self.census.replace(census).is_some() {
             return Err(malformed("the census is set twice"));
         }
@@ -2909,7 +2933,8 @@ impl PLibraryBuilder {
             presentations: self.presentations,
             tops,
             owners: self.owners,
-            census,
+            census: Arc::new(census),
+            census_full: std::sync::OnceLock::new(),
             topology: self.topology,
             edge_maps: self.edge_maps,
             terminals: self.terminals,
@@ -2996,8 +3021,8 @@ impl PLibraryBuilder {
         Ok(())
     }
 
-    fn check_classes(&self, census: &PCensus) -> Result<(), PError> {
-        for (class, record) in &census.classes {
+    fn check_classes(&self, census: &CompactCensus) -> Result<(), PError> {
+        for (class, record) in census.classes() {
             let label = record.key.label();
             let owner = self
                 .owners
@@ -3031,10 +3056,17 @@ impl PLibraryBuilder {
                     record.node, owner.spec.node
                 )));
             }
-            match census.sectors.get(&record.owner) {
+            match census.fate(record.owner.0, record.owner.1) {
                 None => {}
-                Some(PSectorFate::Owner { class: routed, .. }) if routed == class => {}
+                Some(CensusFate::Owner { class: routed, .. }) if routed == *class => {}
                 Some(fate) => {
+                    let fate = match fate {
+                        CensusFate::Zero => PSectorFate::Zero,
+                        CensusFate::Owner { class, map, .. } => PSectorFate::Owner {
+                            class,
+                            map: map.clone(),
+                        },
+                    };
                     return Err(malformed(format!(
                         "the owner sector of class {label} has the fate {fate:?}"
                     )));
@@ -3045,13 +3077,14 @@ impl PLibraryBuilder {
     }
 
     /// After [`Self::check_classes`]: class owners exist.
-    fn check_sectors(&self, census: &PCensus) -> Result<(), PError> {
-        for (&(id, support), fate) in &census.sectors {
+    fn check_sectors(&self, census: &CompactCensus) -> Result<(), PError> {
+        for ((id, support), index) in census.iter() {
             let source = self.sector_presentation(id, support)?;
-            let PSectorFate::Owner { class, map } = fate else {
+            let Some((_, class, map)) = index.and_then(|index| census.owner(index)) else {
                 continue;
             };
-            let record = census.classes.get(class).ok_or_else(|| {
+            let class = &class;
+            let record = census.classes().get(class).ok_or_else(|| {
                 malformed(format!(
                     "sector ({}, {support:#x}) routes to the unknown class {:016x}",
                     id.0, class.0
@@ -3075,10 +3108,10 @@ impl PLibraryBuilder {
     }
 
     /// After [`Self::check_classes`]: an owner's node is its class's, which exists.
-    fn check_owners(&self, census: &PCensus) -> Result<(), PError> {
+    fn check_owners(&self, census: &CompactCensus) -> Result<(), PError> {
         for (class, owner) in &self.owners {
             let spec = &owner.spec;
-            if !census.classes.contains_key(class) {
+            if !census.classes().contains_key(class) {
                 return Err(malformed(format!(
                     "owner of class {:016x} outside the census",
                     class.0
@@ -3115,12 +3148,12 @@ impl PLibraryBuilder {
     }
 
     /// After [`Self::check_classes`]: class owners exist.
-    fn check_terminals(&self, census: &PCensus) -> Result<(), PError> {
+    fn check_terminals(&self, census: &CompactCensus) -> Result<(), PError> {
         for terminal in &self.terminals {
             let PTerminal::Residual { owner, key } = terminal else {
                 continue;
             };
-            let record = census.classes.get(owner).ok_or_else(|| {
+            let record = census.classes().get(owner).ok_or_else(|| {
                 malformed(format!(
                     "a residual terminal of the unknown class {:016x}",
                     owner.0
