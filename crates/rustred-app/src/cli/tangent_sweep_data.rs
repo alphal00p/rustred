@@ -263,8 +263,13 @@ fn masters(options: &Options) -> Result<String, CliError> {
         Some(text) => text
             .parse::<usize>()
             .ok()
-            .filter(|&threads| threads > 0)
-            .ok_or_else(|| input("--threads needs a positive number"))?,
+            .filter(|&threads| threads > 0 && threads <= PTerminalOptions::MAX_THREADS)
+            .ok_or_else(|| {
+                input(format!(
+                    "--threads needs a positive number up to {}",
+                    PTerminalOptions::MAX_THREADS
+                ))
+            })?,
         None => 1,
     };
     let replay_memory_gb = match options.values.get("--replay-memory-gb") {

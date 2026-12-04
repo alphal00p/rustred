@@ -50,7 +50,8 @@ pub struct PTerminalOptions<'a> {
     /// alone: the caller answers for an identity that changes with the tables.
     pub trust_identity: bool,
     /// Threads of each key's request: its forward walk (from 2 on the journaled
-    /// pass) and its replay modulo primes. 0 and 1 (the default): one thread.
+    /// pass) and its replay modulo primes. 0 and 1 (the default): one thread;
+    /// at most [`Self::MAX_THREADS`] (a larger value is taken as that).
     /// Results are the same for every value; the memory of the requests that run
     /// side by side is budgeted as for one thread.
     pub threads: usize,
@@ -71,6 +72,18 @@ pub struct PTerminalOptions<'a> {
     /// (a group whose channel replay fails is reduced key by key). A group is
     /// budgeted at the largest expected memory of its keys.
     pub group: usize,
+}
+
+impl PTerminalOptions<'_> {
+    /// The most threads of one key's request (`threads`): far above the cores
+    /// of any node we run on; a value beyond it is a mistake, not a request.
+    pub const MAX_THREADS: usize = 1024;
+
+    /// The threads of each key's request: `threads` between 1 and
+    /// [`Self::MAX_THREADS`].
+    fn request_threads(&self) -> usize {
+        self.threads.clamp(1, Self::MAX_THREADS)
+    }
 }
 
 /// The memory that the tables are expected to need for a key, in gigabytes, beyond
@@ -522,7 +535,7 @@ impl PLibrary {
         // requests, each of `threads` threads (not one key per pool thread,
         // which with `threads` above 1 ran threads x pool threads at once).
         let workers = match options.workers {
-            0 => (rayon::current_num_threads() / options.threads.max(1)).max(1),
+            0 => (rayon::current_num_threads() / options.request_threads()).max(1),
             workers => workers,
         }
         .clamp(1, tasks.len().max(1));
@@ -603,7 +616,7 @@ impl PLibrary {
         keys: &[&IntegralKey],
         options: &PTerminalOptions<'_>,
     ) -> Result<Vec<PReduction>, PError> {
-        let threads = options.threads.max(1);
+        let threads = options.request_threads();
         let one = self.coefficient_context().one();
         let channels = keys
             .iter()
@@ -647,7 +660,7 @@ impl PLibrary {
         key: &IntegralKey,
         options: &PTerminalOptions<'_>,
     ) -> Result<PReduction, PError> {
-        let threads = options.threads.max(1);
+        let threads = options.request_threads();
         self.reduce(PReductionRequest {
             inputs: vec![(presentation, key.clone(), self.coefficient_context().one())],
             // One recording, replayed modulo primes: exact frontier weights cost
@@ -680,6 +693,22 @@ impl PLibrary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn request_threads_are_between_one_and_the_bound() {
+        let threads = |threads| {
+            PTerminalOptions {
+                threads,
+                ..PTerminalOptions::default()
+            }
+            .request_threads()
+        };
+        assert_eq!(threads(0), 1);
+        assert_eq!(threads(1), 1);
+        assert_eq!(threads(8), 8);
+        assert_eq!(threads(PTerminalOptions::MAX_THREADS), PTerminalOptions::MAX_THREADS);
+        assert_eq!(threads(usize::MAX), PTerminalOptions::MAX_THREADS);
+    }
 
     #[test]
     fn heavy_keys_are_expected_to_need_more() {
