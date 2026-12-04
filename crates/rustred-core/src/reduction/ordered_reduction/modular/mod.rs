@@ -3378,6 +3378,15 @@ fn slice_channel(
                 pops += 1;
                 if active {
                     out.push(Op::bare(OpTag::Pop, slot_map[slot]));
+                } else if slot_live[slot] {
+                    // opcount1 (review SF-1): a live slot whose step the
+                    // channel does not expand (its weight is zero at the probe
+                    // points: `channel_guards`) is an erasure for the channel,
+                    // as a request of its inputs alone records it: a `Cancel`
+                    // that every replay point checks, then the slot is free.
+                    out.push(Op::bare(OpTag::Cancel, slot_map[slot]));
+                    release(slot, &mut slot_map, &mut free);
+                    slot_live[slot] = false;
                 }
             }
             OpTag::New => {
@@ -3502,4 +3511,50 @@ mod channel_slice_tests {
         assert_eq!(sliced.term_map[0], u32::MAX);
         assert!(sliced.slots <= 2);
     }
+
+    /// opcount1 (review SF-1): numeric slicing. Both inputs are live for the
+    /// channel, but it does not expand the first popped key (its weight is
+    /// zero at the probe points: bit 0 of `expands` is 0): the slice records
+    /// that erasure as a `Cancel` of the key's slot, which every replay point
+    /// checks (as a request of the channel's inputs alone records it), drops
+    /// the key's step, and keeps the second key's.
+    #[test]
+    fn an_unexpanded_live_key_is_an_erasure_check_of_the_channel() {
+        let c = CoefRef(0);
+        let ops = vec![
+            Op::new(OpTag::Init, 0, c),
+            Op::new(OpTag::Init, 1, c),
+            Op::bare(OpTag::Pop, 0),
+            Op::new(OpTag::New, 2, c),
+            Op::new(OpTag::TermNew, 0, c),
+            Op::bare(OpTag::Pop, 1),
+            Op::new(OpTag::TermAdd, 1, c),
+        ];
+        // pop 0: not expanded; pop 1: expanded.
+        let expands = [0b10u64];
+        let sliced = slice_channel(&ops, &[true, true], 3, 2, Some(&expands)).unwrap();
+        let tags: Vec<OpTag> = sliced.ops.iter().map(|op| op.tag()).collect();
+        assert_eq!(
+            tags,
+            vec![
+                OpTag::Init,
+                OpTag::Init,
+                OpTag::Cancel,
+                OpTag::Pop,
+                OpTag::TermNew
+            ]
+        );
+        // The Cancel names the first key's (channel) slot, the Pop the second's.
+        assert_eq!(sliced.ops[2].slot(), sliced.ops[0].slot());
+        assert_eq!(sliced.ops[3].slot(), sliced.ops[1].slot());
+        assert_ne!(sliced.ops[2].slot(), sliced.ops[3].slot());
+        // The first key's step (a child and a terminal) is gone.
+        assert_eq!(sliced.terminal_slots, 1);
+        assert_eq!(sliced.term_map[0], u32::MAX);
+        assert_eq!(sliced.term_map[1], 0);
+        // Structural slicing alone (no probe verdicts) keeps both steps.
+        let structural = slice_channel(&ops, &[true, true], 3, 2, None).unwrap();
+        assert!(structural.ops.iter().all(|op| op.tag() != OpTag::Cancel));
+    }
+
 }
