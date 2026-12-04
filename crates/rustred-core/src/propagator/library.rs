@@ -448,6 +448,9 @@ pub struct PLibrary {
     /// record of `p-content.json`), see [`Self::content_digest`].
     content: OnceLock<PContentDigest>,
     engine: super::memo::Memo<PEngine>,
+    /// owner1 (r5): the test-only control of the terminal map (`true`: the
+    /// map is NOT applied and the identity carries the control suffix).
+    terminal_map_off: AtomicBool,
     /// Orbit canonicalisation of Apply keys (M5 R0 A2); off by default
     /// (M5 batch 2: opt-in until the coordinator switches it on).
     orbit_canonicalization: AtomicBool,
@@ -533,7 +536,21 @@ impl PLibrary {
     /// count, no digest. It names the
     /// library content (`library.json` records it); reduction settings such as
     /// orbit canonicalisation are not part of it, see [`Self::step_identity`].
+    /// A library whose terminal map is switched off by the test-only control
+    /// carries `,P_TERMINAL_MAP_CONTROL=off` after it (owner1, r5): every row,
+    /// store, cache or index named by it then differs from the package's;
+    /// [`Self::package_identity`] is the identity `library.json` records.
     pub fn identity(&self) -> String {
+        let mut identity = self.package_identity();
+        if self.terminal_map.is_some() && self.terminal_map_off.load(Ordering::Relaxed) {
+            identity.push_str(super::terminal_map::P_TERMINAL_MAP_CONTROL_SUFFIX);
+        }
+        identity
+    }
+
+    /// The identity of the package (what `library.json` records and the loader
+    /// checks): [`Self::identity`] without the test-only control's suffix.
+    pub fn package_identity(&self) -> String {
         let versions: Vec<String> = p_versions()
             .into_iter()
             .map(|(name, value)| format!("{name}={value}"))
@@ -921,6 +938,23 @@ impl PLibrary {
         Some((self.presentation(owner.spec.presentation).family.name(), key))
     }
 
+    /// owner1 (r5): the TEST-ONLY control of the terminal map: `off = true`
+    /// leaves the extra terminals in the results and adds
+    /// `,P_TERMINAL_MAP_CONTROL=off` to [`Self::identity`] (so nothing written
+    /// under it carries the package's identity); no effect without a map.
+    /// Also set by `RUSTRED_P_TERMINAL_MAP_CONTROL=off` when the library is built.
+    pub fn set_terminal_map_control(&self, off: bool) {
+        if self.terminal_map.is_some() {
+            self.terminal_map_off.store(off, Ordering::Relaxed);
+        }
+    }
+
+    /// owner1 (r5): whether the library's terminal map is applied (a map and
+    /// the test-only control not set).
+    pub fn terminal_map_applied(&self) -> bool {
+        self.terminal_map.is_some() && !self.terminal_map_off.load(Ordering::Relaxed)
+    }
+
     /// owner1 (r5): the loop count of the presentation of the owner of the
     /// residual terminal `id` (`None` for `Unit` or an unknown id).
     pub(crate) fn residual_loops(&self, id: PTerminalId) -> Option<u8> {
@@ -943,7 +977,7 @@ impl PLibrary {
         let Some(map) = self
             .terminal_map
             .as_ref()
-            .filter(|_| super::terminal_map::maps_applied())
+            .filter(|_| !self.terminal_map_off.load(Ordering::Relaxed))
         else {
             return Ok(raw);
         };
@@ -974,7 +1008,7 @@ impl PLibrary {
         if self
             .terminal_map
             .as_ref()
-            .is_some_and(|map| super::terminal_map::maps_applied() && map.row(terminal).is_some())
+            .is_some_and(|map| !self.terminal_map_off.load(Ordering::Relaxed) && map.row(terminal).is_some())
         {
             return Err(PError::Unsupported(format!(
                 "a t-adic request reached the extra terminal {} of the terminal map; use the exact path",
@@ -2480,6 +2514,8 @@ impl PLibraryBuilder {
                 return Err(malformed(format!("two top presentations named {name}")));
             }
         }
+        // owner1 (r5): the terminal map's test-only control is read here.
+        let has_terminal_map = self.terminal_map.is_some();
         // Default on when the groups are saved (P_ORBIT_CANON_WITH_SAVED_ORBITS).
         let orbit_default = if self.saved_orbits.is_some() {
             P_ORBIT_CANON_WITH_SAVED_ORBITS
@@ -2511,6 +2547,9 @@ impl PLibraryBuilder {
             source: OnceLock::new(),
             content: OnceLock::new(),
             engine: super::memo::Memo::new(),
+            terminal_map_off: AtomicBool::new(
+                has_terminal_map && super::terminal_map::control_off_from_env(),
+            ),
             orbit_canonicalization: AtomicBool::new(orbit_default),
             route_canonicalization: AtomicBool::new(route_canonicalization_default()),
             orbit_prefer_high: AtomicBool::new(true),

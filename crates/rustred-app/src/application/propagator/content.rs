@@ -252,7 +252,8 @@ fn listed_files(library: &[u8]) -> Result<Vec<String>, PError> {
     for what in ["families", "topology", "census"] {
         out.push(text(&files[what], what)?);
     }
-    for what in ["layer", "ordering", "routes", "orbits"] {
+    // owner1 (r5): the terminal map of a package with extra terminals.
+    for what in ["layer", "ordering", "routes", "orbits", "terminal_map"] {
         match files.get(what) {
             None | Some(Value::Null) => {}
             Some(file) => out.push(text(file, what)?),

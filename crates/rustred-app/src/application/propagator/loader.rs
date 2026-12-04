@@ -1193,11 +1193,13 @@ fn load_unchecked(
         }
     }
 
-    if library.identity() != manifest.identity {
+    // owner1 (r5): the package's identity, without the terminal map's
+    // test-only control suffix (a controlled library names its stores apart).
+    if library.package_identity() != manifest.identity {
         return Err(malformed(format!(
             "{LIBRARY_FILE} records the identity {}, the library is {}",
             manifest.identity,
-            library.identity()
+            library.package_identity()
         )));
     }
     // b7-schemeload: the identity equals this binary's (checked above); a

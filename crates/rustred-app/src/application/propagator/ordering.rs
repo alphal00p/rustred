@@ -294,8 +294,14 @@ pub fn compute_ordering(directory: &Path, heuristic: &str) -> Result<OrderingFil
 /// batch 6), which `PLibrary::identity` writes last.
 pub fn ordered_identity(base: &str, heuristic: &str) -> String {
     let ordering = format!(",P_ORDERING_VERSION={P_ORDERING_VERSION}:{heuristic}");
+    // PLibrary::identity writes ... ordering, terminal map (owner1, r5),
+    // revision: the ordering goes before the first of the two that is present.
+    let terminal_map = format!(
+        ",{}=",
+        rustred::propagator::terminal_map::P_TERMINAL_MAP_VERSION_KEY
+    );
     let revision = format!(",{}=", rustred::propagator::library::P_PACKAGE_REVISION_KEY);
-    match base.rfind(&revision) {
+    match base.rfind(&terminal_map).or_else(|| base.rfind(&revision)) {
         Some(at) => format!("{}{ordering}{}", &base[..at], &base[at..]),
         None => format!("{base}{ordering}"),
     }

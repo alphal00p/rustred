@@ -54,13 +54,31 @@
 //! `>= original_terminals` has exactly one entry and every entry names such a
 //! terminal (a residual of the library with that node and key); every term
 //! names `Unit` or an ORIGINAL residual with its node and key; `dimension` is
-//! the loop count of the owner's presentation.
+//! the loop count of the owner's presentation; and `original_terminals` is
+//! BOUND by the library itself: each owner's original residual terminals
+//! (ids below `original_terminals`) form ONE contiguous block of ids, as the
+//! package writer assigns them (every owner of the published r2 / r3c1 / r4c1
+//! packages), and its extra terminals come after the whole original set. A map
+//! that calls an appended terminal original (e.g. `original_terminals` 233 with
+//! one entry where 232 is appended too) splits that owner's block and is
+//! refused. A later revision that appends terminals to an owner keeps this
+//! rule: original ids stay where they are, appended ids go after the original
+//! set, and the map lists every appended id.
 //!
-//! Test-only control: `RUSTRED_P_TERMINAL_MAP_CONTROL=off` leaves the extra
-//! terminals in the results (a warning on stderr once per process). Never in
-//! production: results then name terminals that no consumer maps.
+//! Names: a term or entry names a residual by id, node and key; the id and key
+//! decide, and the node may be spelled either as the family name of the owner's
+//! presentation or, for a BOXED owner, as its box's node (the name results
+//! carry): both spellings are accepted ([`names_terminal`]). The family name is
+//! read from the library's records; a payload is read only to learn a box's
+//! node when the family spelling does not match.
+//!
+//! Test-only control ([`TERMINAL_MAP_CONTROL_ENV`]`=off` read when the library
+//! is built, or [`PLibrary::set_terminal_map_control`]): the extra terminals
+//! stay in the results. The library's identity then gains
+//! `,P_TERMINAL_MAP_CONTROL=off` (after the revision), so a row, store, cache
+//! or index written under control never carries the production identity; the
+//! loader checks the package's identity without it. Never in production.
 use std::collections::BTreeMap;
-use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -80,8 +98,11 @@ pub const P_TERMINAL_MAP_SCHEMA: &str = "rustred.p-terminal-map.v1";
 pub const P_TERMINAL_MAP_VERSION: u32 = 1;
 /// The identity key of [`P_TERMINAL_MAP_VERSION`].
 pub const P_TERMINAL_MAP_VERSION_KEY: &str = "P_TERMINAL_MAP_VERSION";
-/// The test-only switch (`off`: the map is not applied).
+/// The test-only switch (`off`: the map is not applied), read when a library
+/// with a map is built.
 pub const TERMINAL_MAP_CONTROL_ENV: &str = "RUSTRED_P_TERMINAL_MAP_CONTROL";
+/// The identity suffix of a library whose map is switched off (test-only).
+pub const P_TERMINAL_MAP_CONTROL_SUFFIX: &str = ",P_TERMINAL_MAP_CONTROL=off";
 
 /// The file record (field order = serialisation order = digest order).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -267,6 +288,15 @@ impl PTerminalMap {
                 total - original
             )));
         }
+        // original_terminals bound by the library: each owner's original
+        // residual terminals are one contiguous block (module documentation).
+        let mut by_owner = BTreeMap::new();
+        for (id, terminal) in library.terminals().iter().enumerate() {
+            if let PTerminal::Residual { owner, .. } = terminal {
+                by_owner.entry(owner).or_insert_with(Vec::new).push(id as u32);
+            }
+        }
+        check_original_blocks(by_owner.into_values(), self.file.original_terminals).map_err(malformed)?;
         let named = |name: &PTerminalName, what: &str| -> Result<(), PError> {
             let id = PTerminalId(name.id);
             if !matches!(library.terminals().get(name.id as usize), Some(PTerminal::Residual { .. })) {
@@ -274,18 +304,19 @@ impl PTerminalMap {
             }
             // From the library's records (the family name of the owner's
             // presentation): no payload is read. Only a name that differs (a
-            // boxed owner names its residuals by its box's node) is checked
-            // through the payload's provenance prefix.
-            if let Some((family, key)) = library.residual_family_and_key(id)
-                && family == name.node
-                && key.powers() == name.key.as_slice()
-            {
+            // boxed owner may be named by its box's node) is checked through
+            // the payload's provenance prefix; both spellings are accepted.
+            let (family, key) = library
+                .residual_family_and_key(id)
+                .ok_or_else(|| malformed(format!("terminal map: {what} {} has no owner", name.id)))?;
+            if names_terminal(name, family, key.powers(), None) {
                 return Ok(());
             }
             let residual = library
                 .residual_terminal(id)?
                 .ok_or_else(|| malformed(format!("terminal map: {what} {} is unknown", name.id)))?;
-            if residual.node != name.node || residual.key.powers() != name.key.as_slice() {
+            let boxed = residual.boxed.then_some(residual.node.as_str());
+            if !names_terminal(name, family, key.powers(), boxed) {
                 return Err(malformed(format!(
                     "terminal map: {what} {} is {} {:?} in the library, the map says {} {:?}",
                     name.id,
@@ -338,22 +369,49 @@ impl PTerminalMap {
     }
 }
 
-/// Whether the maps are applied in this process (the test-only control
-/// [`TERMINAL_MAP_CONTROL_ENV`]`=off` disables them, with a warning).
-pub(crate) fn maps_applied() -> bool {
-    static APPLIED: OnceLock<bool> = OnceLock::new();
-    *APPLIED.get_or_init(|| {
-        let off = matches!(
-            std::env::var(TERMINAL_MAP_CONTROL_ENV).as_deref().map(str::trim),
-            Ok("off")
-        );
-        if off {
-            eprintln!(
-                "rustred: {TERMINAL_MAP_CONTROL_ENV}=off: the terminal map is NOT applied; results name extra terminals (test-only control)"
-            );
+/// Whether `name` names the residual whose owner presentation's family is
+/// `family`, whose key is `key` and, for a boxed owner, whose box's node is
+/// `box_node`: the keys agree and the node is either spelling.
+pub fn names_terminal(name: &PTerminalName, family: &str, key: &[i64], box_node: Option<&str>) -> bool {
+    name.key.as_slice() == key && (name.node == family || box_node == Some(name.node.as_str()))
+}
+
+/// The binding of `original_terminals` (module documentation): in every
+/// group (the residual terminal ids of one owner) the ids below `original`
+/// form one contiguous block.
+pub fn check_original_blocks(
+    groups: impl IntoIterator<Item = Vec<u32>>,
+    original: u32,
+) -> Result<(), String> {
+    for mut ids in groups {
+        ids.sort_unstable();
+        let originals: Vec<u32> = ids.iter().copied().filter(|&id| id < original).collect();
+        if let (Some(&first), Some(&last)) = (originals.first(), originals.last())
+            && (last - first) as usize + 1 != originals.len()
+        {
+            return Err(format!(
+                "terminal map: the original terminals {originals:?} of one owner are not one contiguous block: \
+                 a terminal appended to that owner lies below original_terminals {original}"
+            ));
         }
-        !off
-    })
+    }
+    Ok(())
+}
+
+/// Whether the environment asks for the test-only control
+/// ([`TERMINAL_MAP_CONTROL_ENV`]`=off`); warns on stderr when it does.
+pub(crate) fn control_off_from_env() -> bool {
+    let off = matches!(
+        std::env::var(TERMINAL_MAP_CONTROL_ENV).as_deref().map(str::trim),
+        Ok("off")
+    );
+    if off {
+        eprintln!(
+            "rustred: {TERMINAL_MAP_CONTROL_ENV}=off: the terminal map is NOT applied; results name extra terminals \
+             and the identity carries {P_TERMINAL_MAP_CONTROL_SUFFIX} (test-only control)"
+        );
+    }
+    off
 }
 
 #[cfg(test)]
@@ -426,6 +484,30 @@ mod tests {
         let mut digest = sealed.clone();
         digest.digest = "0".repeat(64);
         assert!(PTerminalMap::from_json(&serde_json::to_string(&digest).unwrap(), &context).is_err());
+    }
+
+    #[test]
+    fn original_terminals_are_bound_by_each_owners_block() {
+        // r5: T241 [133, 134, +232], T269 [24, 25, +233], others contiguous.
+        let groups = || vec![vec![24, 25, 233], vec![133, 134, 232], vec![1, 2, 3]];
+        assert!(check_original_blocks(groups(), 232).is_ok());
+        // A map calling 232 original (original_terminals 233, one entry): T241's block splits.
+        let error = check_original_blocks(groups(), 233).unwrap_err();
+        assert!(error.contains("[133, 134, 232]"), "{error}");
+        // Unsorted ids are sorted first; a single original or none is a block.
+        assert!(check_original_blocks(vec![vec![134, 232, 133], vec![7], vec![300]], 232).is_ok());
+        assert!(check_original_blocks(vec![vec![10, 12]], 232).is_err());
+    }
+
+    #[test]
+    fn a_boxed_owner_is_named_by_either_spelling() {
+        let name = |node: &str| PTerminalName { id: 160, node: node.to_owned(), key: vec![1, 1, 0] };
+        assert!(names_terminal(&name("T162e"), "T162e", &[1, 1, 0], None));
+        assert!(!names_terminal(&name("T162"), "T162e", &[1, 1, 0], None));
+        assert!(names_terminal(&name("T162"), "T162e", &[1, 1, 0], Some("T162")));
+        assert!(names_terminal(&name("T162e"), "T162e", &[1, 1, 0], Some("T162")));
+        assert!(!names_terminal(&name("T163"), "T162e", &[1, 1, 0], Some("T162")));
+        assert!(!names_terminal(&name("T162"), "T162e", &[1, 1, 1], Some("T162")));
     }
 
     #[test]
