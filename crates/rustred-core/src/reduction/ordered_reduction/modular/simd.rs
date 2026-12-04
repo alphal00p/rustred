@@ -15,11 +15,15 @@
 //! processed per step. Montgomery reduction has a unique result in `[0, p)`,
 //! so every element equals the scalar `Zp64` operation bit for bit (checked by
 //! the tests). Primes must lie below 2⁶³ (the replay's primes lie in
-//! [2⁶², 2⁶² + 2⁶¹ + 2⁵⁹)); larger primes and other targets take the scalar
-//! path. `RUSTRED_REPLAY_SIMD=off` forces the scalar reference path (Symbolica's
-//! `Zp64` operations); `=avx2` the AVX2 kernels where AVX-512 would be chosen
-//! (tests, measurements); `=mont` a branch-free scalar Montgomery kernel
-//! (measurements).
+//! [2⁶², 2⁶² + 2⁶¹ + 2⁵⁹)); larger primes take the scalar reference path.
+//!
+//! Without AVX-512 the default is a branch-free scalar Montgomery kernel
+//! (u128 products, reductions by the sign of `u − p`): measured on the EPYC
+//! 7742 (p55 trace, 1 to 16 batches at once) it costs 0.45-0.6 of Symbolica's
+//! `Zp64` loop per op and point, whose data-dependent branches dominated, and
+//! as much as or less than the AVX2 kernels, so these are opt-in
+//! (`RUSTRED_REPLAY_SIMD=avx2`). `RUSTRED_REPLAY_SIMD=off` forces the scalar
+//! reference (Symbolica's `Zp64` operations), `=mont` the branch-free kernel.
 use symbolica::domains::RingOps;
 use symbolica::domains::finite_field::{FiniteFieldCore, Zp64};
 
@@ -30,20 +34,25 @@ use super::field::Fe;
 pub(super) enum Path {
     /// Symbolica's `Zp64` operations, one point at a time (the reference).
     Scalar,
-    /// Branch-free u128 Montgomery, one point at a time (measurements).
+    /// Branch-free u128 Montgomery, one point at a time: the default
+    /// without AVX-512, and the vector paths' tails.
     Montgomery,
-    /// AVX2: four points per 256-bit vector, two vectors per step.
+    /// AVX2: four points per 256-bit vector, two vectors per step (opt-in:
+    /// no faster than `Montgomery` on the EPYC 7742).
     Avx2,
     /// AVX-512 F + DQ: eight points per 512-bit vector.
     Avx512,
 }
 
 impl Path {
-    /// Points of one vector instruction (1: scalar).
+    /// The points the batch-width schedule keeps whole (`Schedule::width`):
+    /// the AVX-512 packet (a 9-15-point batch pays a scalar tail at 3-4 times
+    /// the vector cost), else 1. The AVX2 kernels' tails cost what their
+    /// vectors do (measured), so their widths are not rounded (rounding a
+    /// 139-point round of 16 lanes to 4-point multiples cost a second wave).
     pub(super) fn packet(self) -> usize {
         match self {
-            Path::Scalar | Path::Montgomery => 1,
-            Path::Avx2 => 4,
+            Path::Scalar | Path::Montgomery | Path::Avx2 => 1,
             Path::Avx512 => 8,
         }
     }
@@ -79,7 +88,7 @@ impl Path {
 
 /// The path of this process: `RUSTRED_REPLAY_SIMD` (`off` / `0`, `mont`,
 /// `avx2`, `avx512`; an unsupported request falls back to the detection),
-/// else the widest the CPU supports (AVX-512, then AVX2, then scalar).
+/// else AVX-512 where the CPU has it, else the branch-free scalar kernel.
 pub(super) fn path() -> Path {
     static PATH: std::sync::LazyLock<Path> = std::sync::LazyLock::new(|| {
         let requested = match std::env::var("RUSTRED_REPLAY_SIMD").as_deref() {
@@ -92,14 +101,14 @@ pub(super) fn path() -> Path {
         let chosen = requested
             .filter(|path| path.supported())
             .or_else(|| {
-                [Path::Avx512, Path::Avx2]
+                [Path::Avx512, Path::Montgomery]
                     .into_iter()
                     .find(|path| path.supported())
             })
             .unwrap_or(Path::Scalar);
         if std::env::var("RUSTRED_REPLAY_ROUND_LOG").is_ok_and(|v| v == "1") {
             eprintln!(
-                "rustred replay: kernel path {} ({} points per vector{})",
+                "rustred replay: kernel path {} (schedule packet {}{})",
                 chosen.name(),
                 chosen.packet(),
                 requested.map_or(String::new(), |r| format!(", requested {}", r.name())),
@@ -119,9 +128,9 @@ pub(super) struct Kernel {
     path: Path,
 }
 
-/// memlow3: points of one vector instruction of this process's path (8 with
-/// AVX-512, 4 with AVX2, else 1). A batch narrower than this takes the scalar
-/// tail of its path (`Kernel::apply`).
+/// memlow3: the schedule packet of this process's path (8 with AVX-512,
+/// else 1; see `Path::packet`). A batch narrower than a vector takes the
+/// branch-free scalar kernel (`Kernel::apply`).
 pub(super) fn packet_points() -> usize {
     path().packet()
 }
@@ -868,15 +877,15 @@ mod tests {
     }
 
     /// memlow3: the process path follows the detection (or the request) and
-    /// its packet is the vector's points.
+    /// its packet is the schedule's (8 with AVX-512, else 1).
     #[test]
-    fn the_process_path_is_supported_and_its_packet_is_the_vectors_points() {
+    fn the_process_path_is_supported_and_its_packet_is_the_schedules() {
         let path = path();
         assert!(path.supported());
         assert_eq!(packet_points(), path.packet());
         assert_eq!(
             [Path::Scalar, Path::Montgomery, Path::Avx2, Path::Avx512].map(Path::packet),
-            [1, 1, 4, 8]
+            [1, 1, 1, 8]
         );
     }
 }
