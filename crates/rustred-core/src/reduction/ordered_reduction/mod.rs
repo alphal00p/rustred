@@ -1456,42 +1456,20 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
         // the trace per channel with its own inputs.
         if let Some((channels, lambdas)) = modular::channels::take::<K::Key>() {
             let mut weights = recorder;
-            weights.set_multi();
-            // opcount1 grouped rows: each channel's own nonzero conditions.
-            let per_input = modular::channels::per_input_conditions();
-            // opcount1 (review SF-2): the adjoint tail rewrites the recorded
-            // Pops, which the step guard log indexes: refused before the walk
-            // (the caller reduces the channels one by one), and the tail's
-            // `rewrite_tail` refuses a guard log as well.
-            if per_input && tail.enabled {
-                kernel.set_light(false);
-                return Err(modular::error(
-                    "per-channel conditions with the adjoint tail (RUSTRED_ORDERED_ADJOINT_TAIL)",
-                )
-                .into());
-            }
-            if per_input {
-                weights.set_step_guard_log();
-            }
-            let initial_conditions = per_input.then(|| nonzero_conditions.clone());
-            let order: Vec<K::Key> = initial
-                .iter()
-                .filter(|(_, coefficient)| !coefficient.is_zero())
-                .map(|(key, _)| key.clone())
-                .collect();
-            for channel in &channels {
-                if channel
-                    .iter()
-                    .any(|(key, value)| !value.is_zero() && order.binary_search(key).is_err())
-                {
+            let plan = match channel_plan(
+                &mut weights,
+                &initial,
+                &nonzero_conditions,
+                channels,
+                lambdas,
+                tail.enabled,
+            ) {
+                Ok(plan) => plan,
+                Err(error) => {
                     kernel.set_light(false);
-                    return Err(modular::error("a channel input vanished in the mix").into());
+                    return Err(error.into());
                 }
-            }
-            if !weights.set_multi_probes(&order, &channels, &lambdas)? {
-                kernel.set_light(false);
-                return Err(modular::error("a mixed input vanishes at every probe point").into());
-            }
+            };
             let output = run_inner(
                 kernel,
                 &mut weights,
@@ -1509,62 +1487,7 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
                 kernel.forward_joined();
             }
             let zero = kernel.context().zero();
-            let patches = channels
-                .iter()
-                .map(|channel| {
-                    order
-                        .iter()
-                        .map(|key| channel.get(key).cloned().unwrap_or_else(|| zero.clone()))
-                        .collect()
-                })
-                .collect();
-            let (finished, channel_guards) = weights.finish_channels(output.terms, patches)?;
-            let mut per_channel = Vec::with_capacity(finished.len());
-            for (finished, statistics) in finished {
-                modular::report_statistics(&statistics);
-                let modular::Finished::Terminals(terms) = finished else {
-                    return Err(modular::error("a channel replay composed its terminals").into());
-                };
-                per_channel.push(terms);
-            }
-            // opcount1 grouped rows: per channel, the request's initial
-            // conditions (merged first, as in any request), then the guards
-            // of the steps the channel expands, in pop order.
-            let conditions = match (channel_guards, initial_conditions) {
-                (Some(guards), Some(initial)) => {
-                    let merged = &output.nonzero_conditions;
-                    let mut lists = Vec::with_capacity(guards.len());
-                    for steps in guards {
-                        let mut seen = vec![false; merged.len()];
-                        let mut list = Vec::new();
-                        let first = initial
-                            .iter()
-                            .filter_map(|condition| merged.iter().position(|c| c == condition));
-                        for index in first.chain(steps.into_iter().map(|g| g as usize)) {
-                            let condition = merged.get(index).ok_or_else(|| {
-                                modular::error("a channel guard outside the merged conditions")
-                            })?;
-                            if !seen[index] {
-                                seen[index] = true;
-                                list.push(condition.clone());
-                            }
-                        }
-                        lists.push(list);
-                    }
-                    Some(lists)
-                }
-                _ => None,
-            };
-            let first = per_channel.first().cloned().unwrap_or_default();
-            modular::channels::put_out(per_channel, conditions);
-            return Ok(OrderedOutput {
-                terms: first,
-                composed: None,
-                nonzero_conditions: output.nonzero_conditions,
-                work: output.work,
-                progress: output.progress,
-                tadic: None,
-            });
+            return channel_output(weights, output, plan, &zero).map_err(Into::into);
         }
         let mut weights = recorder;
         if tail.prestage
@@ -1599,6 +1522,152 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
             modular_output(weights, output, composer.as_deref(), targets).map_err(Into::into)
         })
     }
+}
+
+/// vk5l-physrun channel replay (opcount1: shared by the sequential /
+/// pipelined pass in `run_modular` and by the journaled pass): what a channel
+/// request keeps from its set-up to its per-channel output.
+struct ChannelPlan<Q> {
+    /// The channels' inputs (keys of the mixed request).
+    channels: Vec<BTreeMap<Q, Coefficient>>,
+    /// The mixed request's nonzero input keys, in admission (key) order.
+    order: Vec<Q>,
+    /// opcount1 grouped rows: the request's initial nonzero conditions when
+    /// each channel gets its own conditions (`None`: the joint ones).
+    initial_conditions: Option<Vec<Coefficient>>,
+}
+
+/// vk5l-physrun channel replay: set the recorder up for a channel request
+/// (several inputs mixed with `lambdas` into `initial`): a multi-input
+/// recording, its admission probes, and (opcount1 grouped rows) the step
+/// guard log when each channel gets its own conditions. Refuses a channel
+/// input that vanished in the mix, or a mixed input that vanishes at every
+/// probe point (the caller falls back to one request per channel).
+fn channel_plan<Q: Ord + Clone>(
+    weights: &mut ModularRecorder,
+    initial: &BTreeMap<Q, Coefficient>,
+    nonzero_conditions: &[Coefficient],
+    channels: Vec<BTreeMap<Q, Coefficient>>,
+    lambdas: Vec<u64>,
+    // The request runs the adjoint tail (`TailOptions::enabled`).
+    tail_enabled: bool,
+) -> Result<ChannelPlan<Q>, ReductionError> {
+    weights.set_multi();
+    // opcount1 grouped rows: each channel's own nonzero conditions.
+    let per_input = modular::channels::per_input_conditions();
+    // opcount1 (review SF-2): the adjoint tail rewrites the recorded Pops,
+    // which the step guard log indexes: refused before the walk (the caller
+    // reduces the channels one by one), and the tail's `rewrite_tail` refuses
+    // a guard log as well. The journaled pass never runs the tail (its
+    // `eligible`), so there this is always false.
+    if per_input && tail_enabled {
+        return Err(modular::error(
+            "per-channel conditions with the adjoint tail (RUSTRED_ORDERED_ADJOINT_TAIL)",
+        ));
+    }
+    if per_input {
+        weights.set_step_guard_log();
+    }
+    let initial_conditions = per_input.then(|| nonzero_conditions.to_vec());
+    let order: Vec<Q> = initial
+        .iter()
+        .filter(|(_, coefficient)| !coefficient.is_zero())
+        .map(|(key, _)| key.clone())
+        .collect();
+    for channel in &channels {
+        if channel
+            .iter()
+            .any(|(key, value)| !value.is_zero() && order.binary_search(key).is_err())
+        {
+            return Err(modular::error("a channel input vanished in the mix"));
+        }
+    }
+    if !weights.set_multi_probes(&order, &channels, &lambdas)? {
+        return Err(modular::error(
+            "a mixed input vanishes at every probe point",
+        ));
+    }
+    Ok(ChannelPlan {
+        channels,
+        order,
+        initial_conditions,
+    })
+}
+
+/// vk5l-physrun channel replay: after the forward pass of a channel request
+/// (the caller has already run `forward_finished`, and `forward_joined` where
+/// every step task has joined), replay the trace per channel with its own
+/// inputs, hand the per-channel terminals (and, opcount1 grouped rows, the
+/// per-channel conditions) over through `channels::put_out`, and return the
+/// first channel's terminals with the joint conditions and counters.
+fn channel_output<Q: Ord>(
+    weights: ModularRecorder,
+    output: RawOutput<modular::ModularWeight>,
+    plan: ChannelPlan<Q>,
+    zero: &Coefficient,
+) -> Result<OrderedOutput, ReductionError> {
+    let ChannelPlan {
+        channels,
+        order,
+        initial_conditions,
+    } = plan;
+    let patches = channels
+        .iter()
+        .map(|channel| {
+            order
+                .iter()
+                .map(|key| channel.get(key).cloned().unwrap_or_else(|| zero.clone()))
+                .collect()
+        })
+        .collect();
+    drop(channels);
+    let (finished, channel_guards) = weights.finish_channels(output.terms, patches)?;
+    let mut per_channel = Vec::with_capacity(finished.len());
+    for (finished, statistics) in finished {
+        modular::report_statistics(&statistics);
+        let modular::Finished::Terminals(terms) = finished else {
+            return Err(modular::error("a channel replay composed its terminals"));
+        };
+        per_channel.push(terms);
+    }
+    // opcount1 grouped rows: per channel, the request's initial conditions
+    // (merged first, as in any request), then the guards of the steps the
+    // channel expands, in pop order.
+    let conditions = match (channel_guards, initial_conditions) {
+        (Some(guards), Some(initial)) => {
+            let merged = &output.nonzero_conditions;
+            let mut lists = Vec::with_capacity(guards.len());
+            for steps in guards {
+                let mut seen = vec![false; merged.len()];
+                let mut list = Vec::new();
+                let first = initial
+                    .iter()
+                    .filter_map(|condition| merged.iter().position(|c| c == condition));
+                for index in first.chain(steps.into_iter().map(|g| g as usize)) {
+                    let condition = merged.get(index).ok_or_else(|| {
+                        modular::error("a channel guard outside the merged conditions")
+                    })?;
+                    if !seen[index] {
+                        seen[index] = true;
+                        list.push(condition.clone());
+                    }
+                }
+                lists.push(list);
+            }
+            Some(lists)
+        }
+        _ => None,
+    };
+    let first = per_channel.first().cloned().unwrap_or_default();
+    modular::channels::put_out(per_channel, conditions);
+    Ok(OrderedOutput {
+        terms: first,
+        composed: None,
+        nonzero_conditions: output.nonzero_conditions,
+        work: output.work,
+        progress: output.progress,
+        tadic: None,
+    })
 }
 
 /// memlow1 (review should-fix 1, tests only): the shared light handles that

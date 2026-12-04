@@ -1354,6 +1354,24 @@ impl ModularRecorder {
             entry_of.insert(reference.0, index as u32);
         }
         let all = self.take_op_store()?;
+        if statistics_requested() {
+            // opcount1 (piece 8): the joint program of a channel request (the
+            // mixed recording every channel is sliced from), as one line of
+            // the modular statistics: op count, slots, dictionary entries and
+            // an FNV-1a digest of the op words, so that recordings through the
+            // journaled and the pipelined pass can be compared.
+            let mut digest: u64 = 0xcbf2_9ce4_8422_2325;
+            for op in all.iter() {
+                digest = (digest ^ ((u64::from(op.word) << 32) | u64::from(op.coefficient.0)))
+                    .wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            report_line(&format!(
+                "{{\"stage\":\"joint\",\"ops\":{},\"peak_slots\":{},\"entries\":{},\"ops_digest\":\"{digest:016x}\"}}",
+                all.len(),
+                self.next_slot,
+                self.entry_refs.len(),
+            ));
+        }
         let (guards, expands) = match self.guard_log.take() {
             Some(log) => {
                 let (guards, expands) = self.channel_guards(&all, &patches, &log)?;
@@ -1361,6 +1379,23 @@ impl ModularRecorder {
             }
             None => (None, None),
         };
+        // opcount1 (piece 8): what only the forward pass and the guard pass
+        // above read goes before the channel replays, as `finish` drops it
+        // before a request's replay: the handle on the workers' shared
+        // coefficient table and its id map, the interning table and hashes,
+        // the probe values of every coefficient, the free slots, the light
+        // handles. The channel copies are compacted from `entries` and
+        // `entry_refs` (kept; a shared entry holds its own `Arc`). Nothing
+        // else reads these fields: the workers hold their own handles on the
+        // table, never the recorder.
+        self.shared = None;
+        self.shared_refs = Vec::new();
+        self.table = HashTable::new();
+        self.entry_hashes = Vec::new();
+        self.polynomial_probe = Vec::new();
+        self.constant_probe = Vec::new();
+        self.free_slots = Vec::new();
+        self.handles = Default::default();
         let mut out = Vec::with_capacity(patches.len());
         for (channel, patch) in patches.into_iter().enumerate() {
             if patch.len() != inputs.len() {
@@ -3277,11 +3312,6 @@ pub(crate) mod channels {
     /// channel request left (`None`: not derived).
     pub(crate) fn take_out_conditions() -> Option<Vec<Vec<Coefficient>>> {
         OUT_CONDITIONS.with(|cell| cell.borrow_mut().take())
-    }
-
-    /// par-merge: whether channels are set for the next request (not taken).
-    pub(crate) fn pending() -> bool {
-        IN.with(|cell| cell.borrow().is_some())
     }
 
     #[allow(clippy::type_complexity)]

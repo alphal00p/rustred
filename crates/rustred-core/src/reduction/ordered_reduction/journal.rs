@@ -115,6 +115,13 @@ thread_local! {
 }
 
 #[cfg(test)]
+thread_local! {
+    /// opcount1 (piece 8) tests: channel requests that ran the journaled
+    /// pass on this thread.
+    pub(super) static CHANNEL_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 fn test_sizes() -> (usize, usize) {
     TEST.with(std::cell::Cell::get)
         .map_or((0, 0), |test| (test.1, test.2))
@@ -198,7 +205,11 @@ pub(super) fn eligible<K: ConcurrentOrderedKernel>(
         && tail.frontier.fx_hash
         && tail.frontier.mode != super::frontier::FrontierMode::Classic
         && !kernel.limits().diagnostics_enabled
-        && !modular::channels::pending()
+        // opcount1 (piece 8): a channel request (grouped rows, channel
+        // replay) records through the journaled pass too: `run` sets its
+        // multi-input recorder up and logs every step's guards as the
+        // sequential scheduler does, then replays the channels after the
+        // pass has joined.
         && super::resume::dir().is_none()
         && std::env::var_os("RUSTRED_ORDERED_FRONTIER_MEMSTATS").is_none()
         && kernel.detached_stepper().is_some()
@@ -434,6 +445,24 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
     recorder.set_modular_round(tail.modular_round);
     recorder.set_par_replay(tail.par_replay);
     recorder.set_prestage(true);
+    // opcount1 (piece 8): a channel request (several inputs mixed into
+    // `initial`) records once here and replays per channel at the end, as in
+    // `run_modular`.
+    let channels = match modular::channels::take::<K::Key>() {
+        Some((channels, lambdas)) => Some(super::channel_plan(
+            &mut recorder,
+            &initial,
+            &nonzero_conditions,
+            channels,
+            lambdas,
+            tail.enabled,
+        )?),
+        None => None,
+    };
+    #[cfg(test)]
+    if channels.is_some() {
+        CHANNEL_RUNS.with(|runs| runs.set(runs.get() + 1));
+    }
     let table = recorder
         .shared_intern()
         .ok_or_else(|| invariant("journaled forward pass without its coefficient table"))?;
@@ -479,6 +508,14 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
     // memlow1 (review fix 1): every step task of this pass has joined (the
     // scope above has ended and the workers were released).
     kernel.forward_joined();
+    // opcount1 (piece 8): a channel request replays its channels only now,
+    // after the releases of `forward_finished` and `forward_joined` (shared
+    // step memo, kernel memos where requested): the channel replays read the
+    // recorder alone.
+    if let Some(plan) = channels {
+        let zero = kernel.context().zero();
+        return super::channel_output(recorder, output, plan, &zero).map_err(Into::into);
+    }
     let targets = tadic_targets(&*kernel, &arithmetic, &output)?;
     recorder.set_tadic_variants(kernel.tadic_variants());
     modular_output(recorder, output, composer.as_deref(), targets).map_err(Into::into)
@@ -1093,8 +1130,19 @@ impl<K: ConcurrentOrderedKernel> Journal<'_, K> {
                 return Err(invariant("a journaled step was consumed twice").into());
             };
             lap(0, split);
-            for condition in &step.conditions {
-                guards.intern(nonzero_conditions, condition, |_| Ok(()))?;
+            if weights.logs_step_guards() {
+                // opcount1 (piece 8): a channel recording with per-channel
+                // conditions logs the step's guard indices, in pop order, as
+                // `run_inner` does.
+                let mut indices = Vec::with_capacity(step.conditions.len());
+                for condition in &step.conditions {
+                    indices.push(guards.intern(nonzero_conditions, condition, |_| Ok(()))?);
+                }
+                weights.note_step_guards(&indices);
+            } else {
+                for condition in &step.conditions {
+                    guards.intern(nonzero_conditions, condition, |_| Ok(()))?;
+                }
             }
             lap(1, split);
             let parent_slot = resolve(record.weight.slot, &new_slots)?;

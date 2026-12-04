@@ -12,9 +12,9 @@
 //!                                                           --trust-identity for DIR; N threads per terminal,
 //!                                                           1 to 1024, default 1: from 2 on the forward walk
 //!                                                           is the journaled pass, but with RUSTRED_RESUME_DIR
-//!                                                           set (also RUSTRED_ORDERED_JOURNAL=off,
-//!                                                           RUSTRED_ORDERED_FRONTIER_MEMSTATS, or --group K
-//!                                                           from 2 on) it is the pipelined one, same rows;
+//!                                                           set (also RUSTRED_ORDERED_JOURNAL=off or
+//!                                                           RUSTRED_ORDERED_FRONTIER_MEMSTATS) it is the
+//!                                                           pipelined one, same rows (--group K too);
 //!                                                           --workers 0 shares the CPUs out among terminals;
 //!                                                           K terminals per request, each with its own row;
 //!                                                           the replay's batches running together
@@ -328,7 +328,12 @@ fn masters(options: &Options) -> Result<String, CliError> {
     // memlow1 (review): a one-terminal basis is the process's whole run, so
     // the kernel memos go at the end of its forward pass (nothing later
     // rebuilds them); RUSTRED_P_RELEASE_KERNEL_MEMOS=0 keeps them.
-    if keys.len() == 1 {
+    // opcount1 (piece 8): so is a basis that is ONE grouped request
+    // (--group >= the terminal count): its joined forward pass releases them
+    // before the channel replays. Should the channel replay fail, the
+    // terminals are reduced one by one and rebuild what they use (time only:
+    // the memo values are pure functions of their keys).
+    if keys.len() == 1 || (group >= 2 && keys.len() <= group) {
         rustred::propagator::cache_budget::set_release_kernel_memos_default(true);
     }
     let reductions = library
