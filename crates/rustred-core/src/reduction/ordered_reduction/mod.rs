@@ -30,6 +30,9 @@ pub use composition::{
 };
 use frontier::{Child, ChildAction, Frontier, FrontierLayout, FrontierMode};
 pub(crate) use frontier::{CompactPowers, FrontierKey, StoredKey};
+pub(crate) use modular::channels::{
+    ChannelOut as ModularChannelOut, Decline as ModularChannelDecline,
+};
 pub(crate) use modular::tadic::coefficient_valuation;
 pub use modular::tadic::{
     TADIC_PRECISION_FAILURE, TadicImage, TadicSeries, TadicTerminals, TadicVariants, add_series,
@@ -1537,6 +1540,10 @@ struct ChannelPlan<Q> {
     /// opcount1 grouped rows: the request's initial nonzero conditions when
     /// each channel gets its own conditions (`None`: the joint ones).
     initial_conditions: Option<Vec<Coefficient>>,
+    /// pbatch1 R1: the caller's echo per channel (returned with its terms)
+    /// and the start of the walk (the set-up of the recording).
+    echoes: Vec<[u8; 32]>,
+    started: std::time::Instant,
 }
 
 /// vk5l-physrun channel replay: set the recorder up for a channel request
@@ -1544,7 +1551,8 @@ struct ChannelPlan<Q> {
 /// recording, its admission probes, and (opcount1 grouped rows) the step
 /// guard log when each channel gets its own conditions. Refuses a channel
 /// input that vanished in the mix, or a mixed input that vanishes at every
-/// probe point (the caller falls back to one request per channel).
+/// probe point (the caller falls back to one request per channel; pbatch1 R1:
+/// each refusal is recorded as a typed decline, `channels::declined`).
 fn channel_plan<Q: Ord + Clone>(
     weights: &mut ModularRecorder,
     initial: &BTreeMap<Q, Coefficient>,
@@ -1554,6 +1562,10 @@ fn channel_plan<Q: Ord + Clone>(
     // The request runs the adjoint tail (`TailOptions::enabled`).
     tail_enabled: bool,
 ) -> Result<ChannelPlan<Q>, ReductionError> {
+    use modular::channels::{Decline, declined};
+    let started = std::time::Instant::now();
+    let echoes =
+        modular::channels::take_echoes().unwrap_or_else(|| vec![[0u8; 32]; channels.len()]);
     weights.set_multi();
     // opcount1 grouped rows: each channel's own nonzero conditions.
     let per_input = modular::channels::per_input_conditions();
@@ -1563,8 +1575,12 @@ fn channel_plan<Q: Ord + Clone>(
     // a guard log as well. The journaled pass never runs the tail (its
     // `eligible`), so there this is always false.
     if per_input && tail_enabled {
-        return Err(modular::error(
-            "per-channel conditions with the adjoint tail (RUSTRED_ORDERED_ADJOINT_TAIL)",
+        return Err(declined(
+            Decline::AdjointTail,
+            None,
+            modular::error(
+                "per-channel conditions with the adjoint tail (RUSTRED_ORDERED_ADJOINT_TAIL)",
+            ),
         ));
     }
     if per_input {
@@ -1576,23 +1592,31 @@ fn channel_plan<Q: Ord + Clone>(
         .filter(|(_, coefficient)| !coefficient.is_zero())
         .map(|(key, _)| key.clone())
         .collect();
-    for channel in &channels {
+    for (index, channel) in channels.iter().enumerate() {
         if channel
             .iter()
             .any(|(key, value)| !value.is_zero() && order.binary_search(key).is_err())
         {
-            return Err(modular::error("a channel input vanished in the mix"));
+            return Err(declined(
+                Decline::InputVanishedInMix,
+                Some(index),
+                modular::error("a channel input vanished in the mix"),
+            ));
         }
     }
     if !weights.set_multi_probes(&order, &channels, &lambdas)? {
-        return Err(modular::error(
-            "a mixed input vanishes at every probe point",
+        return Err(declined(
+            Decline::MixVanishesAtProbes,
+            None,
+            modular::error("a mixed input vanishes at every probe point"),
         ));
     }
     Ok(ChannelPlan {
         channels,
         order,
         initial_conditions,
+        echoes,
+        started,
     })
 }
 
@@ -1612,7 +1636,11 @@ fn channel_output<Q: Ord>(
         channels,
         order,
         initial_conditions,
+        echoes,
+        started,
     } = plan;
+    // pbatch1 R1: the walk ends here (the forward pass has finished).
+    let walk_seconds = started.elapsed().as_secs_f64();
     let patches = channels
         .iter()
         .map(|channel| {
@@ -1623,14 +1651,24 @@ fn channel_output<Q: Ord>(
         })
         .collect();
     drop(channels);
-    let (finished, channel_guards) = weights.finish_channels(output.terms, patches)?;
+    let (finished, channel_guards, guard_seconds) =
+        weights.finish_channels(output.terms, patches, echoes)?;
+    modular::channels::set_seconds(walk_seconds, guard_seconds);
     let mut per_channel = Vec::with_capacity(finished.len());
-    for (finished, statistics) in finished {
-        modular::report_statistics(&statistics);
-        let modular::Finished::Terminals(terms) = finished else {
+    for channel in finished {
+        modular::report_statistics(&channel.statistics);
+        let modular::Finished::Terminals(terms) = channel.finished else {
             return Err(modular::error("a channel replay composed its terminals"));
         };
-        per_channel.push(terms);
+        // pbatch1 R1: the echo stays with the channel's terms.
+        per_channel.push(modular::channels::ChannelOut {
+            echo: channel.echo,
+            terms,
+            replay_seconds: channel.seconds,
+            points: channel.statistics.points_replayed,
+            ops: channel.statistics.ops,
+            primes: channel.statistics.primes,
+        });
     }
     // opcount1 grouped rows: per channel, the request's initial conditions
     // (merged first, as in any request), then the guards of the steps the
@@ -1660,7 +1698,10 @@ fn channel_output<Q: Ord>(
         }
         _ => None,
     };
-    let first = per_channel.first().cloned().unwrap_or_default();
+    let first = per_channel
+        .first()
+        .map(|channel| channel.terms.clone())
+        .unwrap_or_default();
     modular::channels::put_out(per_channel, conditions);
     Ok(OrderedOutput {
         terms: first,
@@ -3008,17 +3049,32 @@ fn merge_terminal_contribution<A: OrderedWeights>(
     Ok(())
 }
 
-/// vk5l-physrun channel replay (see `PLibrary::reduce_channels`).
+/// vk5l-physrun channel replay (see `PLibrary::reduce_channels`). pbatch1 R1:
+/// `echoes[c]` comes back with channel `c`'s output.
 pub(crate) fn modular_channels_set<K: FrontierKey>(
     channels: Vec<BTreeMap<K, Coefficient>>,
     lambdas: Vec<u64>,
+    echoes: Vec<[u8; 32]>,
 ) {
-    modular::channels::set(channels, lambdas);
+    modular::channels::set(channels, lambdas, echoes);
 }
 
-/// The per-channel terminals the last channel replay left on this thread.
-pub(crate) fn modular_channels_take_out() -> Option<Vec<BTreeMap<IntegralKey, Coefficient>>> {
+/// The per-channel outputs (echo, terminals, replay figures) the last
+/// channel replay left on this thread.
+pub(crate) fn modular_channels_take_out() -> Option<Vec<ModularChannelOut>> {
     modular::channels::take_out()
+}
+
+/// pbatch1 R1: the decline of the joint route in the last channel request on
+/// this thread, with its channel when known.
+pub(crate) fn modular_channels_take_declined() -> Option<(ModularChannelDecline, Option<usize>)> {
+    modular::channels::take_declined()
+}
+
+/// pbatch1 R1: the wall seconds of the walk and of the per-input guard pass
+/// of the last channel request on this thread.
+pub(crate) fn modular_channels_take_seconds() -> (f64, f64) {
+    modular::channels::take_seconds()
 }
 
 /// opcount1 grouped rows: the next channel request on this thread derives

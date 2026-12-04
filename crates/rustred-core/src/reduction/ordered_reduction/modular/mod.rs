@@ -1363,16 +1363,25 @@ impl ModularRecorder {
     /// of the steps that channel really expands, deduplicated in pop order:
     /// exactly the conditions a reduction of the channel's inputs alone
     /// merges (see [`Self::channel_guards`]).
+    ///
+    /// pbatch1 R1: `echoes[c]` (one per patch) comes back with channel `c`'s
+    /// output; also returns the wall seconds of the per-input guard pass. An
+    /// erasure of the mix that fails for channel `c` (guard pass or replay) is
+    /// a decline of the joint route ([`channels::declined`]).
     #[allow(clippy::type_complexity)]
     pub(crate) fn finish_channels(
         mut self,
         terms: BTreeMap<IntegralKey, ModularWeight>,
         patches: Vec<Vec<Coefficient>>,
-    ) -> Result<(Vec<(Finished, ModularStatistics)>, Option<Vec<Vec<u32>>>), ReductionError> {
+        echoes: Vec<[u8; 32]>,
+    ) -> Result<(Vec<ChannelFinished>, Option<Vec<Vec<u32>>>, f64), ReductionError> {
         let inputs = self
             .multi_inputs
             .take()
             .ok_or_else(|| error("channel replay without channel inputs"))?;
+        if echoes.len() != patches.len() {
+            return Err(error("channel replay: echoes of another count"));
+        }
         // reference -> entry index (constants and polynomials apart).
         let mut entry_of =
             std::collections::HashMap::<u32, u32>::with_capacity(self.entry_refs.len());
@@ -1398,6 +1407,7 @@ impl ModularRecorder {
                 self.entry_refs.len(),
             ));
         }
+        let guards_started = std::time::Instant::now();
         let (guards, expands) = match self.guard_log.take() {
             Some(log) => {
                 let (guards, expands) = self.channel_guards(&all, &patches, &log)?;
@@ -1405,6 +1415,7 @@ impl ModularRecorder {
             }
             None => (None, None),
         };
+        let guard_seconds = guards_started.elapsed().as_secs_f64();
         // opcount1 (piece 8): what only the forward pass and the guard pass
         // above read goes before the channel replays, as `finish` drops it
         // before a request's replay: the handle on the workers' shared
@@ -1423,7 +1434,8 @@ impl ModularRecorder {
         self.free_slots = Vec::new();
         self.handles = Default::default();
         let mut out = Vec::with_capacity(patches.len());
-        for (channel, patch) in patches.into_iter().enumerate() {
+        for (channel, (patch, echo)) in patches.into_iter().zip(echoes).enumerate() {
+            let started = std::time::Instant::now();
             if patch.len() != inputs.len() {
                 return Err(error("a channel patch of another length"));
             }
@@ -1474,9 +1486,32 @@ impl ModularRecorder {
                     })
                 })
                 .collect();
-            out.push(copy.finish(channel_terms, None, None)?);
+            // pbatch1 R1: an erasure of the mix that does not hold for this
+            // channel at a replay point (its `Cancel` check) declines the
+            // joint route; every other failure stays an error.
+            let (finished, statistics) =
+                copy.finish(channel_terms, None, None)
+                    .map_err(|failure| match &failure {
+                        ReductionError::ModularWeights { detail }
+                            if detail == ZERO_DECISION_REPLAY
+                                || detail == ZERO_DECISION_POLYNOMIAL =>
+                        {
+                            channels::declined(
+                                channels::Decline::MixErasureFails { replay: true },
+                                Some(channel),
+                                failure,
+                            )
+                        }
+                        _ => failure,
+                    })?;
+            out.push(ChannelFinished {
+                echo,
+                finished,
+                statistics,
+                seconds: started.elapsed().as_secs_f64(),
+            });
         }
-        Ok((out, guards))
+        Ok((out, guards, guard_seconds))
     }
 
     /// opcount1 grouped rows: which popped steps each channel really expands,
@@ -1565,12 +1600,16 @@ impl ModularRecorder {
                     }
                 }
                 OpTag::Cancel => {
-                    if weights[slot * lanes..(slot + 1) * lanes]
+                    if let Some(lane) = weights[slot * lanes..(slot + 1) * lanes]
                         .iter()
-                        .any(|value| !field.is_zero(value))
+                        .position(|value| !field.is_zero(value))
                     {
-                        return Err(error(
-                            "channel guards: an erasure of the mix does not hold for a channel",
+                        return Err(channels::declined(
+                            channels::Decline::MixErasureFails { replay: false },
+                            Some(lane / PROBES),
+                            error(
+                                "channel guards: an erasure of the mix does not hold for a channel",
+                            ),
                         ));
                     }
                 }
@@ -2361,6 +2400,16 @@ pub(crate) enum Finished {
     Composed(ComposedTerminals),
     /// helper-vh2: the series of the live terminals (`Tadic`).
     Tadic(tadic::TadicTerminals),
+}
+
+/// pbatch1 R1: one channel's result of [`ModularRecorder::finish_channels`]:
+/// the caller's echo (carried with the result), the replay's result and
+/// statistics, and the wall seconds of its slice, compaction and replay.
+pub(crate) struct ChannelFinished {
+    pub echo: [u8; 32],
+    pub finished: Finished,
+    pub statistics: ModularStatistics,
+    pub seconds: f64,
 }
 
 /// fwd-opt: the probe values of one weight or coefficient (layered mode).
@@ -3333,25 +3382,111 @@ pub(crate) fn take_reported_statistics() -> Vec<ModularStatistics> {
 /// and the per-channel terminal maps it leaves behind.
 pub(crate) mod channels {
     use std::any::Any;
-    use std::cell::RefCell;
+    use std::cell::{Cell, RefCell};
     use std::collections::BTreeMap;
 
     use crate::algebra::Coefficient;
     use crate::family::IntegralKey;
+    use crate::reduction::ReductionError;
+
+    /// pbatch1 R1: why a channel request declined: the joint route cannot
+    /// give this call's results, a reduction of each channel alone can (or
+    /// meets that channel's own error). Recorded where the joint route refuses
+    /// ([`declined`]) and read by the typed entry
+    /// (`PLibrary::try_reduce_channels`); the error itself is unchanged, so
+    /// the existing entries see the same error as before.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(crate) enum Decline {
+        /// Per-channel conditions with the adjoint tail on.
+        AdjointTail,
+        /// A channel's nonzero input is not an input of the mixed recording.
+        InputVanishedInMix,
+        /// A mixed input vanishes at both probe points of the recording.
+        MixVanishesAtProbes,
+        /// An erasure of the mixed recording does not hold for a channel: in
+        /// the per-input guard pass, or (`replay`) at a point of the
+        /// channel's replay (its `Cancel` check).
+        MixErasureFails { replay: bool },
+    }
+
+    /// pbatch1 R1: one channel's output of a channel replay. The echo travels
+    /// with the channel's terms from the replay loop to the caller, so that a
+    /// result filed under another channel is caught.
+    pub(crate) struct ChannelOut {
+        pub echo: [u8; 32],
+        pub terms: BTreeMap<IntegralKey, Coefficient>,
+        /// Wall seconds of the channel's slice, compaction and replay.
+        pub replay_seconds: f64,
+        /// Its replayed points, trace operations and lifted primes.
+        pub points: usize,
+        pub ops: usize,
+        pub primes: usize,
+    }
 
     thread_local! {
         static IN: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
-        static OUT: RefCell<Option<Vec<BTreeMap<IntegralKey, Coefficient>>>> = const { RefCell::new(None) };
+        static OUT: RefCell<Option<Vec<ChannelOut>>> = const { RefCell::new(None) };
         /// opcount1 grouped rows: the next channel request derives each
         /// channel's own nonzero conditions ([`set_per_input_conditions`]).
         static PER_INPUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static OUT_CONDITIONS: RefCell<Option<Vec<Vec<Coefficient>>>> = const { RefCell::new(None) };
+        /// pbatch1 R1: the caller's echo per channel, the decline of the
+        /// last channel request (with its channel when known), and its walk
+        /// and guard-pass seconds.
+        static ECHOES: RefCell<Option<Vec<[u8; 32]>>> = const { RefCell::new(None) };
+        static DECLINED: Cell<Option<(Decline, Option<usize>)>> = const { Cell::new(None) };
+        static SECONDS: Cell<(f64, f64)> = const { Cell::new((0.0, 0.0)) };
     }
 
-    pub(crate) fn set<K: 'static>(channels: Vec<BTreeMap<K, Coefficient>>, lambdas: Vec<u64>) {
+    /// The channels of the next modular request on this thread, their mix
+    /// weights and one echo per channel (pbatch1 R1: returned with the
+    /// channel's terms; any value, e.g. zeros, when the caller checks none).
+    pub(crate) fn set<K: 'static>(
+        channels: Vec<BTreeMap<K, Coefficient>>,
+        lambdas: Vec<u64>,
+        echoes: Vec<[u8; 32]>,
+    ) {
         IN.with(|cell| *cell.borrow_mut() = Some(Box::new((channels, lambdas))));
         OUT.with(|cell| *cell.borrow_mut() = None);
         OUT_CONDITIONS.with(|cell| *cell.borrow_mut() = None);
+        ECHOES.with(|cell| *cell.borrow_mut() = Some(echoes));
+        DECLINED.with(|cell| cell.set(None));
+        SECONDS.with(|cell| cell.set((0.0, 0.0)));
+    }
+
+    /// pbatch1 R1: the echoes [`set`] stored (taken by the channel replay).
+    pub(crate) fn take_echoes() -> Option<Vec<[u8; 32]>> {
+        ECHOES.with(|cell| cell.borrow_mut().take())
+    }
+
+    /// pbatch1 R1: record that the joint route declined (the first decline
+    /// of a request wins) and return `error` unchanged.
+    pub(crate) fn declined(
+        decline: Decline,
+        channel: Option<usize>,
+        error: ReductionError,
+    ) -> ReductionError {
+        DECLINED.with(|cell| {
+            if cell.get().is_none() {
+                cell.set(Some((decline, channel)));
+            }
+        });
+        error
+    }
+
+    /// pbatch1 R1: the decline of the last channel request on this thread.
+    pub(crate) fn take_declined() -> Option<(Decline, Option<usize>)> {
+        DECLINED.with(|cell| cell.take())
+    }
+
+    /// pbatch1 R1: the wall seconds of the joint walk and of the per-input
+    /// guard pass of the last channel request on this thread.
+    pub(crate) fn set_seconds(walk: f64, guards: f64) {
+        SECONDS.with(|cell| cell.set((walk, guards)));
+    }
+
+    pub(crate) fn take_seconds() -> (f64, f64) {
+        SECONDS.with(|cell| cell.replace((0.0, 0.0)))
     }
 
     /// opcount1 grouped rows: whether the next channel request on this thread
@@ -3382,20 +3517,27 @@ pub(crate) mod channels {
             .map(|boxed| *boxed)
     }
 
-    pub(crate) fn put_out(
-        out: Vec<BTreeMap<IntegralKey, Coefficient>>,
-        conditions: Option<Vec<Vec<Coefficient>>>,
-    ) {
+    pub(crate) fn put_out(out: Vec<ChannelOut>, conditions: Option<Vec<Vec<Coefficient>>>) {
         OUT.with(|cell| *cell.borrow_mut() = Some(out));
         OUT_CONDITIONS.with(|cell| *cell.borrow_mut() = conditions);
     }
 
-    pub(crate) fn take_out() -> Option<Vec<BTreeMap<IntegralKey, Coefficient>>> {
+    /// The per-channel outputs of the last channel request on this thread;
+    /// clears its inputs, echoes and per-input switch.
+    pub(crate) fn take_out() -> Option<Vec<ChannelOut>> {
         IN.with(|cell| cell.borrow_mut().take());
+        ECHOES.with(|cell| cell.borrow_mut().take());
         PER_INPUT.with(|cell| cell.set(false));
         OUT.with(|cell| cell.borrow_mut().take())
     }
 }
+
+/// pbatch1 R1: the zero-decision refusals of the sampled and polynomial
+/// replays (shared with the channel replay, which declines on them).
+pub(super) const ZERO_DECISION_REPLAY: &str =
+    "a key erased as exactly zero in the recording pass is nonzero in a replay";
+pub(super) const ZERO_DECISION_POLYNOMIAL: &str =
+    "a key erased as exactly zero in the recording pass is nonzero in a polynomial replay";
 
 /// vk5l-physrun channel replay: the ops of a trace recorded over mixed inputs
 /// that one channel needs: `live[k]` tells whether the k-th admitted input

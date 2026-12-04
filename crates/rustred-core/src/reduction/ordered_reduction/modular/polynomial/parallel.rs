@@ -219,10 +219,7 @@ where
                 let zero = local.representation.is_zero(&weight);
                 local.representation.recycle(weight);
                 if !zero {
-                    self.fail(error(
-                        "a key erased as exactly zero in the recording pass is nonzero \
-                         in a polynomial replay",
-                    ));
+                    self.fail(error(super::super::ZERO_DECISION_POLYNOMIAL));
                 }
             }
             step => scope.spawn(move |scope| {
@@ -396,10 +393,7 @@ where
     }
     for (slot, cancelled) in flow.terminal_cancelled.iter().enumerate() {
         if *cancelled && !first.representation.is_zero(&first.terminals[slot]) {
-            return Some(Err(error(
-                "a key erased as exactly zero in the recording pass is nonzero \
-                 in a polynomial replay",
-            )));
+            return Some(Err(error(super::super::ZERO_DECISION_POLYNOMIAL)));
         }
     }
     let images = (0..lanes)

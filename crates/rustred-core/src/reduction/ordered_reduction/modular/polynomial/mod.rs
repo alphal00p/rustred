@@ -162,10 +162,7 @@ fn replay<R: Representation>(
             OpTag::Cancel | OpTag::TermCancel => {
                 cancel_checks += 1;
                 if !representation.is_zero(target) {
-                    return Err(error(
-                        "a key erased as exactly zero in the recording pass is nonzero \
-                         in a polynomial replay",
-                    ));
+                    return Err(error(super::ZERO_DECISION_POLYNOMIAL));
                 }
                 let spent = std::mem::take(target);
                 representation.recycle(spent);

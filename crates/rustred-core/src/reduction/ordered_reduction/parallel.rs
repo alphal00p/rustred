@@ -4684,7 +4684,9 @@ mod tests {
         let lambdas = (0..channels.len() as u64)
             .map(|k| 1 + mix(0xc4a7 ^ k) % 1_000_003)
             .collect();
-        super::super::modular_channels_set(channels.to_vec(), lambdas);
+        // pbatch1 R1: one distinct echo per channel, returned with its terms.
+        let echoes: Vec<[u8; 32]> = (0..channels.len()).map(|k| [k as u8 + 1; 32]).collect();
+        super::super::modular_channels_set(channels.to_vec(), lambdas, echoes.clone());
         super::super::modular_channels_set_per_input(true);
         let before = super::super::journal::CHANNEL_RUNS.with(std::cell::Cell::get);
         let (record, _, traces) =
@@ -4693,16 +4695,23 @@ mod tests {
         let conditions = super::super::modular_channels_take_out_conditions();
         let terms = super::super::modular_channels_take_out();
         assert!(record.output.is_ok(), "{:?}", record.output);
+        assert_eq!(super::super::modular_channels_take_declined(), None);
         let (terms, conditions) = (
             terms.expect("per-channel terminals"),
             conditions.expect("per-channel conditions"),
         );
         assert_eq!(terms.len(), channels.len());
+        assert_eq!(
+            terms.iter().map(|channel| channel.echo).collect::<Vec<_>>(),
+            echoes,
+            "each channel's echo comes back with its terms"
+        );
         let out = terms
             .into_iter()
             .zip(conditions)
-            .map(|(terms, conditions)| {
-                let terms = terms
+            .map(|(channel, conditions)| {
+                let terms = channel
+                    .terms
                     .into_iter()
                     .filter(|(_, value)| !value.is_zero())
                     .collect();
@@ -4807,6 +4816,159 @@ mod tests {
             }
         }
         assert!(journaled > 0);
+    }
+
+    /// pbatch1 R1: a channel request whose joint route cannot serve it fails
+    /// with the decline recorded, typed (`modular_channels_take_declined`),
+    /// on the sequential, pipelined and journaled passes, and leaves nothing
+    /// on the thread. Explicit lattice steps: keys A = [0,40] and B = [0,39]
+    /// each step to C = [0,30] (coefficient 1) and to a terminal of their
+    /// own; C steps to a third terminal.
+    #[test]
+    fn channel_declines_are_typed_and_leave_no_state() {
+        use super::super::ModularChannelDecline as Decline;
+        let mut lattice = Lattice::new(60, 0);
+        lattice
+            .explicit
+            .insert([0, 40], vec![([0, 30], 1), ([-1, 0], 1)]);
+        lattice
+            .explicit
+            .insert([0, 39], vec![([0, 30], 1), ([-1, 1], 1)]);
+        lattice.explicit.insert([0, 30], vec![([-1, 2], 1)]);
+        let a = Lattice::key(0, 40);
+        let b = Lattice::key(0, 39);
+        let one = lattice.context.integer(1);
+        let minus = lattice.context.integer(-1);
+        let tail_on = OrderedSchedulerOptions {
+            threads: 1,
+            window_keys: 4096,
+            profile: OrderedProfile::Generic,
+            adjoint_tail: true,
+            ..Default::default()
+        };
+        // (case, mixed keys, channels, per input, schedulers, expected decline)
+        #[allow(clippy::type_complexity)]
+        let cases: Vec<(
+            &str,
+            Vec<IntegralKey>,
+            Vec<BTreeMap<IntegralKey, Coefficient>>,
+            bool,
+            Vec<(OrderedSchedulerOptions, (bool, usize, usize))>,
+            (Decline, Option<usize>),
+        )> = vec![
+            (
+                // A cancels in the mix: 1 * 1 + 1 * (-1).
+                "mix vanishes at the probes",
+                vec![a.clone()],
+                vec![
+                    BTreeMap::from([(a.clone(), one.clone())]),
+                    BTreeMap::from([(a.clone(), minus.clone())]),
+                ],
+                true,
+                vec![
+                    (p_tuned(1, 4096), (false, 0, 0)),
+                    (p_tuned(4, 3), (false, 0, 0)),
+                    (p_tuned(3, 5), (true, 0, 1)),
+                ],
+                (Decline::MixVanishesAtProbes, None),
+            ),
+            (
+                // B is no key of the mixed recording.
+                "a channel input vanished in the mix",
+                vec![a.clone()],
+                vec![
+                    BTreeMap::from([(a.clone(), one.clone())]),
+                    BTreeMap::from([(b.clone(), one.clone())]),
+                ],
+                true,
+                vec![
+                    (p_tuned(1, 4096), (false, 0, 0)),
+                    (p_tuned(3, 5), (true, 0, 1)),
+                ],
+                (Decline::InputVanishedInMix, Some(1)),
+            ),
+            (
+                // C's mixed weight 1 * 1 + 1 * (-1) is erased; channel 0's
+                // own weight at C is 1: the per-input guard pass refuses.
+                "the mix's erasure fails (guard pass)",
+                vec![a.clone(), b.clone()],
+                vec![
+                    BTreeMap::from([(a.clone(), one.clone())]),
+                    BTreeMap::from([(b.clone(), minus.clone())]),
+                ],
+                true,
+                vec![
+                    (p_tuned(1, 4096), (false, 0, 0)),
+                    (p_tuned(4, 3), (false, 0, 0)),
+                    (p_tuned(3, 5), (true, 0, 1)),
+                ],
+                (Decline::MixErasureFails { replay: false }, Some(0)),
+            ),
+            (
+                // The same with joint guards: channel 0's replay checks C.
+                "the mix's erasure fails (replay)",
+                vec![a.clone(), b.clone()],
+                vec![
+                    BTreeMap::from([(a.clone(), one.clone())]),
+                    BTreeMap::from([(b.clone(), minus.clone())]),
+                ],
+                false,
+                vec![(p_tuned(1, 4096), (false, 0, 0))],
+                (Decline::MixErasureFails { replay: true }, Some(0)),
+            ),
+            (
+                "per-channel conditions with the adjoint tail",
+                vec![a.clone(), b.clone()],
+                vec![
+                    BTreeMap::from([(a.clone(), one.clone())]),
+                    BTreeMap::from([(b.clone(), one.clone())]),
+                ],
+                true,
+                vec![(tail_on, (false, 0, 0))],
+                (Decline::AdjointTail, None),
+            ),
+        ];
+        for (case, mixed, channels, per_input, schedulers, expected) in cases {
+            let mixed: BTreeMap<_, _> = mixed.into_iter().map(|key| (key, one.clone())).collect();
+            for arithmetic in recorded() {
+                for &(scheduler, journal) in &schedulers {
+                    let context = format!("{case}: {arithmetic:?} {scheduler:?} {journal:?}");
+                    super::super::modular_channels_set(
+                        channels.clone(),
+                        vec![1, 1],
+                        vec![[7u8; 32]; channels.len()],
+                    );
+                    super::super::modular_channels_set_per_input(per_input);
+                    let (record, _, _) =
+                        run_journal(&lattice, &mixed, arithmetic, scheduler, journal, None);
+                    let declined = super::super::modular_channels_take_declined();
+                    let (walk, guards) = super::super::modular_channels_take_seconds();
+                    let conditions = super::super::modular_channels_take_out_conditions();
+                    let out = super::super::modular_channels_take_out();
+                    assert!(record.output.is_err(), "{context}: {:?}", record.output);
+                    assert_eq!(declined, Some(expected), "{context}");
+                    assert!(out.is_none() && conditions.is_none(), "{context}");
+                    assert_eq!((walk, guards), (0.0, 0.0), "{context}");
+                    // Nothing is left on the thread for the next request.
+                    assert!(super::super::modular::channels::take::<IntegralKey>().is_none());
+                    assert_eq!(super::super::modular_channels_take_declined(), None);
+                }
+            }
+        }
+        // A good channel request on the same thread right after: replayed,
+        // no decline recorded.
+        let good = vec![
+            BTreeMap::from([(a.clone(), one.clone())]),
+            BTreeMap::from([(b.clone(), one.clone())]),
+        ];
+        let (out, _, _) = run_channels(
+            &lattice,
+            &good,
+            recorded()[0],
+            p_tuned(1, 4096),
+            (false, 0, 0),
+        );
+        assert_eq!(out.len(), 2);
     }
 
     /// memlow2: with the workers' shared table writing every value to its

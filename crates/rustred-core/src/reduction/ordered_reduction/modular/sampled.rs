@@ -834,9 +834,7 @@ impl<'a> SampledSource<'a> {
                 }
                 Err(ReplayError::BadPrime) => output.push((owner, points, None)),
                 Err(ReplayError::ZeroDecision) => {
-                    return Err(error(
-                        "a key erased as exactly zero in the recording pass is nonzero in a replay",
-                    ));
+                    return Err(error(super::ZERO_DECISION_REPLAY));
                 }
                 Err(ReplayError::Stopped(stopped)) => return Err(stopped.into()),
             }

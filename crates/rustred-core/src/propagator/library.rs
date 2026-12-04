@@ -399,6 +399,224 @@ pub struct POutsideKey {
     pub powers: Vec<i64>,
 }
 
+/// pbatch1 R1: the outcome of [`PLibrary::try_reduce_channels`]: ONE joint
+/// run of the channel replay, never a retry.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PChannelOutcome {
+    /// The joint run gave every channel's result.
+    Replayed(PChannelReplay),
+    /// The joint route cannot give this call's results; a reduction of each
+    /// channel alone can (or meets that channel's own error). Nothing of the
+    /// call is kept.
+    Declined { reason: PChannelDecline },
+}
+
+/// pbatch1 R1: the results of a joint run, one per channel in the call's
+/// order, and the figures of the run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PChannelReplay {
+    pub results: Vec<PChannelResult>,
+    /// Keys of the mixed recording: the union of the channels' nonzero keys
+    /// after the engine's merge of their inputs.
+    pub union_keys: usize,
+    /// Wall seconds of the joint walk (the recording over the mix) and of
+    /// the per-input probe pass that derives each channel's guards (0 without
+    /// `per_input`).
+    pub walk_seconds: f64,
+    pub guard_seconds: f64,
+}
+
+/// pbatch1 R1: one channel's result of a joint run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PChannelResult {
+    /// Echo: the channel's position in the call.
+    pub channel: usize,
+    /// Echo: [`p_inputs_digest`] of the channel's inputs, computed when they
+    /// were taken in and carried with the channel's terms through the replay.
+    pub inputs_digest: PInputsDigest,
+    /// Its terms, its conditions (its own with `per_input`, else the joint
+    /// ones); work counters, outside keys and relation-cache figures are the
+    /// joint run's (as [`PLibrary::reduce_channels`] gives them).
+    pub reduction: PReduction,
+    /// Wall seconds of its slice, compaction and replay; its replayed points,
+    /// trace operations and lifted primes.
+    pub replay_seconds: f64,
+    pub points: usize,
+    pub ops: usize,
+    pub primes: usize,
+}
+
+/// pbatch1 R1: why a joint run declined, exactly these five (BUILD_SPEC §3
+/// R1 (2)); every other failure of [`PLibrary::try_reduce_channels`] is an
+/// `Err`. `channel`: the channel it was met in, when one is known.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum PChannelDecline {
+    /// A channel's nonzero input is not an input of the mixed recording.
+    InputVanishedInMix { channel: Option<usize> },
+    /// A mixed input vanishes at both probe points of the recording: the
+    /// channels cancel there (exactly, or by the mix weights).
+    MixVanishesAtProbes,
+    /// Per-channel conditions (`per_input`) with the adjoint tail
+    /// (`RUSTRED_ORDERED_ADJOINT_TAIL`) on.
+    AdjointTail,
+    /// Per-input mode met keys of boxed nodes outside their certified sets:
+    /// the joint run cannot tell their channels (each channel alone can).
+    OutsideCertified { keys: Vec<POutsideKey> },
+    /// An erasure of the mixed recording does not hold for a channel: found
+    /// by the per-input guard pass, or (`replay`) at a point of the channel's
+    /// replay (its `Cancel` check).
+    MixErasureFails {
+        channel: Option<usize>,
+        replay: bool,
+    },
+}
+
+impl PChannelDecline {
+    fn from_modular(
+        decline: crate::reduction::ordered_reduction::ModularChannelDecline,
+        channel: Option<usize>,
+    ) -> Self {
+        use crate::reduction::ordered_reduction::ModularChannelDecline as M;
+        match decline {
+            M::AdjointTail => Self::AdjointTail,
+            M::InputVanishedInMix => Self::InputVanishedInMix { channel },
+            M::MixVanishesAtProbes => Self::MixVanishesAtProbes,
+            M::MixErasureFails { replay } => Self::MixErasureFails { channel, replay },
+        }
+    }
+
+    /// A stable short name (logs, census details).
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::InputVanishedInMix { .. } => "input_vanished_in_mix",
+            Self::MixVanishesAtProbes => "mix_vanishes_at_probes",
+            Self::AdjointTail => "adjoint_tail",
+            Self::OutsideCertified { .. } => "outside_certified",
+            Self::MixErasureFails { .. } => "mix_erasure_fails",
+        }
+    }
+
+    /// The channel the decline was met in, when one is known.
+    pub fn channel(&self) -> Option<usize> {
+        match self {
+            Self::InputVanishedInMix { channel } | Self::MixErasureFails { channel, .. } => {
+                *channel
+            }
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for PChannelDecline {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = match self {
+            Self::InputVanishedInMix { .. } => "a channel input vanished in the mix".to_owned(),
+            Self::MixVanishesAtProbes => "a mixed input vanishes at every probe point".to_owned(),
+            Self::AdjointTail => "per-channel conditions with the adjoint tail".to_owned(),
+            Self::OutsideCertified { keys } => format!(
+                "{} key(s) outside a certified set were met in per-input mode",
+                keys.len()
+            ),
+            Self::MixErasureFails { replay: false, .. } => {
+                "an erasure of the mix does not hold for a channel (guard pass)".to_owned()
+            }
+            Self::MixErasureFails { replay: true, .. } => {
+                "an erasure of the mix does not hold for a channel (replay)".to_owned()
+            }
+        };
+        match self.channel() {
+            Some(channel) => write!(f, "{} ({what}; channel {channel})", self.code()),
+            None => write!(f, "{} ({what})", self.code()),
+        }
+    }
+}
+
+/// A failure of the joint run: the error, and the decline it is (if any).
+struct PJointFailure {
+    error: PError,
+    decline: Option<PChannelDecline>,
+}
+
+impl From<PError> for PJointFailure {
+    fn from(error: PError) -> Self {
+        Self {
+            error,
+            decline: None,
+        }
+    }
+}
+
+/// pbatch1 R1: the version line that opens every [`p_inputs_digest`].
+pub const P_INPUTS_DIGEST_VERSION: &str = "rustred.p-inputs-digest.v1";
+
+/// pbatch1 R1: a blake3 digest of one right-hand side's inputs.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct PInputsDigest(pub [u8; 32]);
+
+impl PInputsDigest {
+    /// Lowercase hexadecimal, 64 characters.
+    pub fn to_hex(&self) -> String {
+        blake3::Hash::from_bytes(self.0).to_hex().to_string()
+    }
+}
+
+impl fmt::Display for PInputsDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.to_hex())
+    }
+}
+
+impl fmt::Debug for PInputsDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "PInputsDigest({})", self.to_hex())
+    }
+}
+
+/// pbatch1 R1: blake3 of one right-hand side's inputs IN ORDER. Bytes:
+/// [`P_INPUTS_DIGEST_VERSION`], `\n`, the input count (u64 LE); per input the
+/// presentation id (u32 LE), the power count (u32 LE) and each power (i64
+/// LE), then the coefficient's numerator and denominator, each as its
+/// variable count (u32 LE), term count (u64 LE), every exponent (u16 LE, in
+/// the polynomial's term order) and every integer coefficient as signed
+/// decimal text with its length (u32 LE). The same inputs in another order,
+/// or with another coefficient, give another digest. This is the echo of
+/// [`PLibrary::try_reduce_channels`]: a caller computes it over the inputs it
+/// puts in channel `j` and compares it with result `j`'s.
+pub fn p_inputs_digest(inputs: &[(PresentationId, IntegralKey, Coefficient)]) -> PInputsDigest {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(P_INPUTS_DIGEST_VERSION.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(&(inputs.len() as u64).to_le_bytes());
+    let mut text = String::new();
+    let mut polynomial =
+        |hasher: &mut blake3::Hasher, polynomial: &crate::algebra::CoefficientPolynomial| {
+            hasher.update(&(polynomial.nvars() as u32).to_le_bytes());
+            hasher.update(&(polynomial.coefficients.len() as u64).to_le_bytes());
+            for exponent in &polynomial.exponents {
+                hasher.update(&exponent.to_le_bytes());
+            }
+            for coefficient in &polynomial.coefficients {
+                use std::fmt::Write as _;
+                text.clear();
+                let _ = write!(text, "{coefficient}");
+                hasher.update(&(text.len() as u32).to_le_bytes());
+                hasher.update(text.as_bytes());
+            }
+        };
+    for (presentation, key, coefficient) in inputs {
+        hasher.update(&presentation.0.to_le_bytes());
+        let powers = key.powers();
+        hasher.update(&(powers.len() as u32).to_le_bytes());
+        for power in powers {
+            hasher.update(&power.to_le_bytes());
+        }
+        polynomial(&mut hasher, &coefficient.numerator);
+        polynomial(&mut hasher, &coefficient.denominator);
+    }
+    PInputsDigest(*hasher.finalize().as_bytes())
+}
+
 /// One library program: presentations, census, owners, edge maps and
 /// terminals of one release scope. Non-generic: keys have the presentation's
 /// own arity (plan M2 section 3.6).
@@ -1165,10 +1383,17 @@ impl PLibrary {
         &self,
         inputs: &[(PresentationId, IntegralKey, Coefficient)],
     ) -> PRequestContext {
-        let inputs: Vec<PRequestInput> = inputs
-            .iter()
-            .map(|(id, key, _)| PRequestInput {
-                presentation: *id,
+        self.request_context_of(inputs.iter().map(|(id, key, _)| (*id, key)))
+    }
+
+    /// [`Self::request_context`] of the keys of a request, in order.
+    fn request_context_of<'k>(
+        &self,
+        keys: impl Iterator<Item = (PresentationId, &'k IntegralKey)>,
+    ) -> PRequestContext {
+        let inputs: Vec<PRequestInput> = keys
+            .map(|(id, key)| PRequestInput {
+                presentation: id,
                 family: self
                     .presentations
                     .get(id.0 as usize)
@@ -1820,6 +2045,92 @@ impl PLibrary {
         self.reduce_channels_with(channels, template, true)
     }
 
+    /// pbatch1 R1: ONE joint run of the channel replay, typed, WITHOUT the
+    /// one-by-one retry of [`Self::reduce_channels`] /
+    /// [`Self::reduce_channels_per_input`] (and without their `eprintln`): the
+    /// caller decides what follows a decline. `per_input` chooses the guards:
+    /// each channel's OWN nonzero conditions in its single run's order (as
+    /// [`Self::reduce_channels_per_input`]) or the joint ones (as
+    /// [`Self::reduce_channels`]).
+    ///
+    /// - [`PChannelOutcome::Replayed`]: result `j` is that of `channels[j]`
+    ///   alone (its terms; with `per_input` also its conditions, in order),
+    ///   with its echo: the position `j` and [`p_inputs_digest`] of
+    ///   `channels[j]`, computed where the channel's input map is built and
+    ///   carried with its terms through the replay (a mismatch is an error).
+    ///   Work counters, outside keys and relation-cache figures are the joint
+    ///   run's, copied into every result (as the existing entries do); the
+    ///   walk and guard-pass seconds, and per channel the replay seconds,
+    ///   points, operations and primes, are reported beside.
+    /// - [`PChannelOutcome::Declined`]: the joint route cannot give this
+    ///   call's results, a reduction of each channel alone can (or meets that
+    ///   channel's own error): exactly the five reasons of [`PChannelDecline`].
+    ///   Nothing of the call is kept: no partial result, no state on the
+    ///   thread.
+    /// - `Err`: every other failure (engine and resource errors, refusals met
+    ///   in the walk, `MalformedLibrary`, internal errors); nothing is kept.
+    ///
+    /// Refused before any work (`Err(PError::Unsupported)`): fewer than two
+    /// channels; an arithmetic other than `ModularSampled` /
+    /// `ModularPolynomial` (exact or t-adic); a template with inputs or an
+    /// inspector. It does not read `RUSTRED_P_CHANNEL_REPLAY`. The template's
+    /// step cache is not used: the joint walk takes none. The channels are
+    /// moved into the engine one by one: no copy of the caller's inputs and no
+    /// union of them is kept; the error context (every channel's keys, for a
+    /// typed refusal) is built before they move.
+    #[allow(clippy::mutable_key_type)]
+    pub fn try_reduce_channels(
+        &self,
+        channels: Vec<Vec<(PresentationId, IntegralKey, Coefficient)>>,
+        template: PReductionRequest<'_>,
+        per_input: bool,
+    ) -> Result<PChannelOutcome, PError> {
+        let PReductionRequest {
+            inputs,
+            arithmetic,
+            scheduler,
+            step_cache: _,
+            uncovered,
+            onto_masters,
+            limits,
+            inspector,
+        } = template;
+        let refuse = |why: &str| Err(PError::Unsupported(format!("try_reduce_channels: {why}")));
+        if !matches!(
+            arithmetic,
+            OrderedWeightArithmetic::ModularSampled(..)
+                | OrderedWeightArithmetic::ModularPolynomial(..)
+        ) {
+            return refuse("the channel replay needs ModularSampled or ModularPolynomial");
+        }
+        if channels.len() < 2 {
+            return refuse("fewer than two channels (reduce one channel with PLibrary::reduce)");
+        }
+        if !inputs.is_empty() {
+            return refuse("the template has inputs (the channels are the inputs)");
+        }
+        if inspector.is_some() {
+            return refuse("a channel call takes no inspector");
+        }
+        match self.reduce_channels_joint(
+            channels,
+            arithmetic,
+            scheduler,
+            uncovered,
+            onto_masters,
+            limits,
+            per_input,
+            true,
+        ) {
+            Ok(replay) => Ok(PChannelOutcome::Replayed(replay)),
+            Err(PJointFailure {
+                decline: Some(reason),
+                ..
+            }) => Ok(PChannelOutcome::Declined { reason }),
+            Err(PJointFailure { error, .. }) => Err(error),
+        }
+    }
+
     #[allow(clippy::mutable_key_type)]
     fn reduce_channels_with(
         &self,
@@ -1860,17 +2171,24 @@ impl PLibrary {
         if !enabled || channels.len() < 2 || arithmetic == OrderedWeightArithmetic::Exact {
             return one_by_one(channels);
         }
-        match self.reduce_channels_once(
-            &channels,
+        // pbatch1 R1: the joint run (the core of `try_reduce_channels`) takes
+        // a copy: these entries keep the channels for their one-by-one retry.
+        match self.reduce_channels_joint(
+            channels.clone(),
             arithmetic,
             scheduler,
             uncovered,
             onto_masters,
             limits,
             per_input,
+            false,
         ) {
-            Ok(reductions) => Ok(reductions),
-            Err(error) => {
+            Ok(replay) => Ok(replay
+                .results
+                .into_iter()
+                .map(|result| result.reduction)
+                .collect()),
+            Err(PJointFailure { error, .. }) => {
                 eprintln!(
                     "rustred channel replay: falling back to one reduction per channel ({error})"
                 );
@@ -1879,38 +2197,60 @@ impl PLibrary {
         }
     }
 
-    #[allow(clippy::mutable_key_type)]
-    fn reduce_channels_once(
+    /// The joint run of the channel replay, shared by the entries above: one
+    /// recording over the mix, one replay per channel. `echo`: digest each
+    /// channel's inputs ([`p_inputs_digest`]) and check that result `j` comes
+    /// back with channel `j`'s digest (otherwise the echoes are zeros and
+    /// unchecked). Takes the channels by value: each is moved into the engine;
+    /// no union of them is collected. A failure says which decline it is, if
+    /// any. Its checks, in order, and its errors are those of the joint run
+    /// before pbatch1 R1.
+    #[allow(clippy::mutable_key_type, clippy::too_many_arguments)]
+    fn reduce_channels_joint(
         &self,
-        channels: &[Vec<(PresentationId, IntegralKey, Coefficient)>],
+        channels: Vec<Vec<(PresentationId, IntegralKey, Coefficient)>>,
         arithmetic: OrderedWeightArithmetic,
         scheduler: OrderedSchedulerOptions,
         uncovered: PUncoveredPolicy,
         onto_masters: bool,
         limits: ReductionLimits,
         per_input: bool,
-    ) -> Result<Vec<PReduction>, PError> {
+        echo: bool,
+    ) -> Result<PChannelReplay, PJointFailure> {
         let retain = uncovered == PUncoveredPolicy::Retain;
-        let union: Vec<_> = channels.iter().flatten().cloned().collect();
-        let loops = self.request_loops(&union)?;
-        let context = Arc::new(self.request_context(&union));
+        let loops = self.loops_of(channels.iter().flatten().map(|(id, ..)| *id))?;
+        // vk5l WP1: the original request (every channel's keys, in order),
+        // recorded on a typed refusal; built before the inputs move.
+        let context = Arc::new(
+            self.request_context_of(channels.iter().flatten().map(|(id, key, _)| (*id, key))),
+        );
         let with_request = |error: PError| error.with_request(&context);
         let engine = self.engine.get_or_init(|| PEngine::new(self))?;
         if !retain {
-            self.check_boxed_inputs(engine, &union)
-                .map_err(with_request)?;
+            // The first refusal of the channels' inputs in order.
+            for inputs in &channels {
+                self.check_boxed_inputs(engine, inputs)
+                    .map_err(with_request)?;
+            }
         }
         // The mix only decides the recording's zero tests (probe values,
         // formed by the recorder from the channels and these weights); the
         // admitted values are placeholders, replaced per channel at replay.
-        let mut initials = Vec::with_capacity(channels.len());
-        let mut lambdas = Vec::with_capacity(channels.len());
+        let count = channels.len();
+        let mut initials = Vec::with_capacity(count);
+        let mut lambdas = Vec::with_capacity(count);
+        let mut echoes = Vec::with_capacity(count);
         let mut mixed = BTreeMap::<super::engine::PKey, Coefficient>::new();
         let one = self.context.one();
         // A fixed LCG: random-looking, reproducible integer weights.
         let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
         for inputs in channels {
-            let initial = engine.initial(self, inputs.clone(), &limits)?;
+            echoes.push(if echo {
+                p_inputs_digest(&inputs).0
+            } else {
+                [0u8; 32]
+            });
+            let initial = engine.initial(self, inputs, &limits)?;
             state = state
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
@@ -1922,7 +2262,9 @@ impl PLibrary {
             }
             initials.push(initial);
         }
-        crate::reduction::ordered_reduction::modular_channels_set(initials, lambdas);
+        let union_keys = mixed.len();
+        let expected = echoes.clone();
+        crate::reduction::ordered_reduction::modular_channels_set(initials, lambdas, echoes);
         crate::reduction::ordered_reduction::modular_channels_set_per_input(per_input);
         let cache_before = super::relation_entries::relation_cache_statistics();
         let mut outside = BTreeSet::new();
@@ -1940,45 +2282,64 @@ impl PLibrary {
             None,
             None,
         );
+        // Everything the run left on this thread is taken, whatever its end.
+        let declined = crate::reduction::ordered_reduction::modular_channels_take_declined();
+        let (walk_seconds, guard_seconds) =
+            crate::reduction::ordered_reduction::modular_channels_take_seconds();
         let per_channel_conditions =
             crate::reduction::ordered_reduction::modular_channels_take_out_conditions();
         let per_channel = crate::reduction::ordered_reduction::modular_channels_take_out();
-        let output = run.map_err(with_request)?;
+        let output = run.map_err(|error| PJointFailure {
+            error: with_request(error),
+            decline: declined
+                .map(|(decline, channel)| PChannelDecline::from_modular(decline, channel)),
+        })?;
         let per_channel = per_channel.ok_or_else(|| {
             PError::MalformedLibrary("channel replay left no per-channel output".to_owned())
         })?;
-        if per_channel.len() != channels.len() {
-            return Err(PError::MalformedLibrary(
-                "channel replay: wrong channel count".to_owned(),
-            ));
+        if per_channel.len() != count {
+            return Err(
+                PError::MalformedLibrary("channel replay: wrong channel count".to_owned()).into(),
+            );
         }
         let relation_cache =
             super::relation_entries::relation_cache_statistics().since(&cache_before);
         let outside: Vec<_> = outside.into_iter().collect();
         // opcount1 grouped rows: each channel's own conditions; keys outside a
         // certified set cannot be told apart per channel here, so such a
-        // request falls back (the caller reduces the channels one by one).
+        // request is declined (each channel alone names its own).
         let mut own_conditions = match (per_input, per_channel_conditions) {
             (false, _) => None,
             (true, Some(lists)) if lists.len() == per_channel.len() => {
                 if !outside.is_empty() {
-                    return Err(PError::Unsupported(
-                        "per-input channel replay: keys outside a certified set were met"
-                            .to_owned(),
-                    ));
+                    return Err(PJointFailure {
+                        error: PError::Unsupported(
+                            "per-input channel replay: keys outside a certified set were met"
+                                .to_owned(),
+                        ),
+                        decline: Some(PChannelDecline::OutsideCertified { keys: outside }),
+                    });
                 }
                 Some(lists.into_iter())
             }
             (true, _) => {
                 return Err(PError::MalformedLibrary(
                     "per-input channel replay: no per-channel conditions".to_owned(),
-                ));
+                )
+                .into());
             }
         };
-        let mut reductions = Vec::with_capacity(per_channel.len());
-        for terms_c in per_channel {
+        let mut results = Vec::with_capacity(per_channel.len());
+        for (index, (channel, expected)) in per_channel.into_iter().zip(expected).enumerate() {
+            if echo && channel.echo != expected {
+                return Err(PError::MalformedLibrary(format!(
+                    "channel replay: result {index} carries the echo of another channel"
+                ))
+                .into());
+            }
             let mut terms = PTermSum::default();
-            let raw = terms_c
+            let raw = channel
+                .terms
                 .iter()
                 // A terminal zero for this channel (live only through other
                 // channels' inputs) is not a term of its own reduction.
@@ -2004,19 +2365,32 @@ impl PLibrary {
                 })?,
                 None => output.nonzero_conditions.clone(),
             };
-            reductions.push(PReduction {
-                dimension: i64::from(loops),
-                terms: terms.into_terms(),
-                nonzero_conditions,
-                statistics: PStatistics {
-                    work: output.work,
-                    progress: output.progress,
+            results.push(PChannelResult {
+                channel: index,
+                inputs_digest: PInputsDigest(channel.echo),
+                reduction: PReduction {
+                    dimension: i64::from(loops),
+                    terms: terms.into_terms(),
+                    nonzero_conditions,
+                    statistics: PStatistics {
+                        work: output.work,
+                        progress: output.progress,
+                    },
+                    outside_certified: outside.clone(),
+                    relation_cache,
                 },
-                outside_certified: outside.clone(),
-                relation_cache,
+                replay_seconds: channel.replay_seconds,
+                points: channel.points,
+                ops: channel.ops,
+                primes: channel.primes,
             });
         }
-        Ok(reductions)
+        Ok(PChannelReplay {
+            results,
+            union_keys,
+            walk_seconds,
+            guard_seconds,
+        })
     }
 
     /// The one loop count of a request; `0` for no input.
@@ -2024,8 +2398,14 @@ impl PLibrary {
         &self,
         inputs: &[(PresentationId, IntegralKey, Coefficient)],
     ) -> Result<u8, PError> {
+        self.loops_of(inputs.iter().map(|(id, ..)| *id))
+    }
+
+    /// The one loop count of the inputs on these presentations (`0` for
+    /// none).
+    fn loops_of(&self, ids: impl Iterator<Item = PresentationId>) -> Result<u8, PError> {
         let mut loops = None;
-        for (id, ..) in inputs {
+        for id in ids {
             let presentation = self.presentations.get(id.0 as usize).ok_or_else(|| {
                 PError::Unsupported(format!(
                     "input on presentation {}, which this library does not have",

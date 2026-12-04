@@ -6585,7 +6585,11 @@ mod tests {
                 }
                 initials.push(initial);
             }
-            crate::reduction::ordered_reduction::modular_channels_set(initials, vec![7, 1_000_003]);
+            crate::reduction::ordered_reduction::modular_channels_set(
+                initials,
+                vec![7, 1_000_003],
+                vec![[0u8; 32]; 2],
+            );
             crate::reduction::ordered_reduction::modular_channels_set_per_input(true);
             engine
                 .run_reporting(
@@ -6608,7 +6612,11 @@ mod tests {
             let conditions =
                 crate::reduction::ordered_reduction::modular_channels_take_out_conditions()
                     .unwrap();
-            let terms = crate::reduction::ordered_reduction::modular_channels_take_out().unwrap();
+            let terms: Vec<_> = crate::reduction::ordered_reduction::modular_channels_take_out()
+                .unwrap()
+                .into_iter()
+                .map(|channel| channel.terms)
+                .collect();
             (terms, conditions)
         };
         let one = grouped(1);
