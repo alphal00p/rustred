@@ -37,6 +37,7 @@ mod entries;
 mod field;
 mod lift;
 mod polynomial;
+mod reorder;
 mod replay;
 mod sampled;
 mod simd;
@@ -1859,6 +1860,38 @@ impl ModularRecorder {
                 finished(vec![self.context.zero(); outputs], labels),
                 statistics,
             ));
+        }
+        // memlow2 (B): the sampled replay runs the steps in the order that
+        // needs the fewest live slots (same values); the trace digest above
+        // is the recorded program's.
+        if matches!(lifter, Lifter::Sampled(_))
+            && let Some(found) = reorder::reorder_for_replay(&mut trace)?
+        {
+            #[cfg(debug_assertions)]
+            if let Err(violation) = trace.slot_discipline(&slots) {
+                panic!("reordered trace slot discipline violated: {violation}");
+            }
+            if replay::progress_enabled() {
+                let candidates: Vec<String> = found
+                    .candidates
+                    .iter()
+                    .map(|(policy, peak)| format!("{} {peak}", policy.name()))
+                    .collect();
+                eprintln!(
+                    "rustred replay: step order {} ({} steps, {} key instances; peak live slots: recorded {}, {}); \
+                     slots {} -> {}, {:.1} s",
+                    found
+                        .chosen
+                        .map_or("recorded (kept)", reorder::Policy::name),
+                    found.steps,
+                    found.instances,
+                    found.recorded,
+                    candidates.join(", "),
+                    found.slots_before,
+                    found.slots_after,
+                    found.seconds
+                );
+            }
         }
         // memlow3: the bound on the sampled replay's points in flight.
         let replay_bound = match lifter {
