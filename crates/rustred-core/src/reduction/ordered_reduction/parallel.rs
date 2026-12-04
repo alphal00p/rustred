@@ -1148,7 +1148,10 @@ where
     S::Key: super::FrontierKey,
 {
     use std::hash::BuildHasher;
-    let mut light = stepper.take_light().into_iter().peekable();
+    let taken = stepper.take_light();
+    #[cfg(test)]
+    super::light_capture::took(taken.iter().map(|(_, handle)| *handle));
+    let mut light = taken.into_iter().peekable();
     let mut materialised = std::mem::take(&mut step.terms).into_iter().peekable();
     let count = materialised.len() + light.len();
     let mut below = Vec::new();

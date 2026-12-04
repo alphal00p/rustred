@@ -1547,6 +1547,87 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
     }
 }
 
+/// memlow1 (review should-fix 1, tests only): the shared light handles that
+/// light prestaging took during a forward pass, resolved again by the kernel
+/// right after `forward_finished`, as a stray speculative window of the
+/// pipelined source would resolve them late. `old` emulates the release point
+/// before review fix 1 (the shared step memo ends in `forward_finished`).
+#[cfg(test)]
+pub(crate) mod light_capture {
+    use std::sync::{Mutex, MutexGuard};
+
+    struct State {
+        armed: bool,
+        old: bool,
+        handles: Vec<u64>,
+        resolved: usize,
+        unresolved: usize,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        armed: false,
+        old: false,
+        handles: Vec::new(),
+        resolved: 0,
+        unresolved: 0,
+    });
+
+    fn state() -> MutexGuard<'static, State> {
+        STATE.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Capture from now on; `old`: the release point before review fix 1.
+    pub(crate) fn arm(old: bool) {
+        *state() = State {
+            armed: true,
+            old,
+            handles: Vec::new(),
+            resolved: 0,
+            unresolved: 0,
+        };
+    }
+
+    /// Stop; (handles captured, resolved after forward_finished, not resolved).
+    pub(crate) fn disarm() -> (usize, usize, usize) {
+        let mut state = state();
+        state.armed = false;
+        (state.handles.len(), state.resolved, state.unresolved)
+    }
+
+    pub(crate) fn old_release_point() -> bool {
+        let state = state();
+        state.armed && state.old
+    }
+
+    /// Light prestaging took these handles (shared ones are kept, up to 64).
+    pub(crate) fn took(handles: impl Iterator<Item = u64>) {
+        let mut state = state();
+        if !state.armed || state.handles.len() >= 64 {
+            return;
+        }
+        for handle in handles {
+            if !crate::propagator::engine::light::is_local(handle)
+                && !crate::propagator::engine::light::is_stage(handle)
+                && state.handles.len() < 64
+            {
+                state.handles.push(handle);
+            }
+        }
+    }
+
+    /// The handles to resolve after `forward_finished` (armed only).
+    pub(crate) fn to_resolve() -> Vec<u64> {
+        let state = state();
+        if state.armed { state.handles.clone() } else { Vec::new() }
+    }
+
+    pub(crate) fn resolved(ok: usize, failed: usize) {
+        let mut state = state();
+        state.resolved += ok;
+        state.unresolved += failed;
+    }
+}
+
 /// Tests: the journaled forward pass on (Some(true)), off (Some(false)) or as
 /// the environment says (None), on this thread.
 #[cfg(test)]

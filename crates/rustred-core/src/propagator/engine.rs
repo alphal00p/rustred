@@ -4691,6 +4691,29 @@ impl OrderedKernel for PKernel<'_, '_> {
         self.release_step_caches();
         #[cfg(test)]
         FORWARD_LOG.with(|log| log.borrow_mut().push(("finished", self.stepper.counted)));
+        #[cfg(test)]
+        {
+            // memlow1 (should-fix 1): the release point before review fix 1 on
+            // request, then the captured light handles resolved now, as a stray
+            // speculative window of the pipelined source would resolve them.
+            use crate::reduction::light_capture;
+            if light_capture::old_release_point() {
+                self.stepper.counted = super::step_memo::forward_finished(self.stepper.counted);
+            }
+            let (mut ok, mut failed) = (0, 0);
+            for handle in light_capture::to_resolve() {
+                let stepper = &self.stepper;
+                let resolved = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    OrderedStepper::light_value(stepper, handle).is_some()
+                }));
+                if resolved.unwrap_or(false) {
+                    ok += 1;
+                } else {
+                    failed += 1;
+                }
+            }
+            light_capture::resolved(ok, failed);
+        }
     }
 
     /// memlow1 (review fix 1): every step task of the forward pass has joined
@@ -6329,6 +6352,65 @@ mod tests {
             let log = FORWARD_LOG.with(|log| std::mem::take(&mut *log.borrow_mut()));
             assert_eq!(two.terms, one.terms, "journal {journal}");
             assert_eq!(log, expected, "journal {journal}");
+        }
+    }
+
+    /// memlow1 (review should-fix 1): on the pipelined source (journal off) a
+    /// speculative window that took shared-memo light handles may resolve them
+    /// after `forward_finished` (a stray the scheduler never waits for). The
+    /// handles light prestaging took are resolved again right after
+    /// `forward_finished`: with review fix 1 the request stays counted until its
+    /// end, so every one resolves and the terminals equal the one-thread ones;
+    /// with the release point before the fix (the memo ends in
+    /// `forward_finished`) handles no longer resolve, which in a real stray
+    /// panics ("a light handle names a memo coefficient"). Ignored by default
+    /// (the shared memo is process-wide): run alone, as
+    /// `the_shared_memo_tests_pass_alone` does.
+    #[test]
+    #[ignore]
+    #[allow(clippy::mutable_key_type)]
+    fn a_light_handle_held_across_forward_finished_still_resolves() {
+        use crate::reduction::light_capture;
+        if !super::super::step_memo::shared_enabled_by_default() {
+            return;
+        }
+        let (library, _) = staged_library();
+        let one = threaded_reduction(&library, 1);
+        assert!(!one.terms.is_empty());
+        crate::reduction::test_set_journal(Some(false));
+        light_capture::arm(false);
+        let two = threaded_reduction(&library, 2);
+        let (captured, resolved, unresolved) = light_capture::disarm();
+        assert_eq!(two.terms, one.terms);
+        assert!(captured > 0, "no shared light handle was taken by light prestaging");
+        assert_eq!((resolved, unresolved), (captured, 0), "fixed release point");
+        light_capture::arm(true);
+        let old = threaded_reduction(&library, 2);
+        let (captured_old, _, unresolved_old) = light_capture::disarm();
+        crate::reduction::test_set_journal(None);
+        assert_eq!(old.terms, one.terms);
+        assert!(captured_old > 0);
+        assert!(unresolved_old > 0, "the release point before fix 1 kept every handle valid");
+    }
+
+    /// The process-wide shared-memo tests, each run alone in a child process
+    /// of this test binary (so that they run in the default test run).
+    #[test]
+    fn the_shared_memo_tests_pass_alone() {
+        for name in [
+            "propagator::engine::tests::only_a_joined_forward_pass_releases_the_shared_step_memo_early",
+            "propagator::engine::tests::a_light_handle_held_across_forward_finished_still_resolves",
+        ] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", name, "--test-threads", "1"])
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{name}: {stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 
