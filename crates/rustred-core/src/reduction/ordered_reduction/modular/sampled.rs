@@ -277,9 +277,10 @@ struct Job<'p> {
 /// whole-trace batch is 7.6-9.3 ns at 16-64 points, 9.7-10.5 at 8, 10.8-13.9
 /// at 4 and 13.7-16.6 at 2: 4 points cost about an eighth more than 8 for
 /// twice the threads under the same points; 2 points cost half as much
-/// again. Where the vector kernels run (AVX-512), a batch narrower than
-/// their 8-point packet takes the scalar path, so the narrowest batch is the
-/// packet there (`simd::packet_points`). `RUSTRED_SAMPLED_MIN_WIDTH=<points>`
+/// again. Where the vector kernels run (AVX-512: 8-point packets; AVX2:
+/// 4-point packets), a batch narrower than the packet takes the scalar path,
+/// so the narrowest batch is at least the packet there
+/// (`simd::packet_points`). `RUSTRED_SAMPLED_MIN_WIDTH=<points>`
 /// overrides both (measurement).
 const MIN_BATCH_POINTS: usize = 4;
 
