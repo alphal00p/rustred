@@ -307,9 +307,10 @@ struct JWeight {
     slot: SlotRef,
 }
 
-/// One nonzero child of a prepared step.
+/// One nonzero child of a prepared step. memlow2: its key is held packed
+/// only (unpacked where needed: a tie with the threshold's priority, a
+/// vacant frontier slot, the error path).
 struct JChild<K: FrontierKey, P> {
-    key: K,
     packed: K::Packed,
     hash: u64,
     position: Option<OrderedPosition<P>>,
@@ -880,6 +881,7 @@ where
                 .collect()
         });
         let threshold_ref = &threshold;
+        let threshold_packed = &threshold.key.pack();
         let steps: Vec<&JStep<S::Key, S::Priority>> = keys
             .iter()
             .filter_map(|key| match &key.step {
@@ -895,8 +897,13 @@ where
                     step.children.iter().filter_map(|child| {
                         let position = child.position.as_ref()?;
                         (position.phase == phase
-                            && !at_or_above(position, &child.key, threshold_ref))
-                        .then(|| (child.key.clone(), position.clone()))
+                            && !packed_at_or_above(
+                                position,
+                                &child.packed,
+                                threshold_ref,
+                                threshold_packed,
+                            ))
+                        .then(|| (S::Key::unpack(&child.packed), position.clone()))
                     })
                 })
                 .collect();
@@ -958,6 +965,7 @@ where
         let phase = self.phase;
         let field = self.field;
         let total_phases = self.total_phases;
+        let threshold_packed = threshold.key.pack();
         let mut pops: Vec<PopRecord> = Vec::new();
         let mut outcomes: Vec<ChildOutcome> = Vec::new();
         let mut queues: Vec<Vec<Queued>> = (0..self.shard_count).map(|_| Vec::new()).collect();
@@ -989,10 +997,9 @@ where
             for (child_at, child) in step.children.iter().enumerate() {
                 let event = outcomes.len() as u32;
                 let contribution = field.scale(&parent_probe, &child.probe);
-                let in_window = child
-                    .position
-                    .as_ref()
-                    .is_some_and(|position| at_or_above(position, &child.key, &threshold));
+                let in_window = child.position.as_ref().is_some_and(|position| {
+                    packed_at_or_above(position, &child.packed, &threshold, &threshold_packed)
+                });
                 if !in_window {
                     let shard = shard_of(child.hash, self.shard_count);
                     queues[shard].push(Queued {
@@ -1243,7 +1250,7 @@ impl<K: ConcurrentOrderedKernel> Journal<'_, K> {
                 match outcome {
                     Outcome::Fail(error) => return Err(error.into()),
                     Outcome::NeedsPosition => {
-                        kernel.position(&child.key)?;
+                        kernel.position(&K::Key::unpack(&child.packed))?;
                         return Err(
                             invariant("a journaled child position differs on the workers").into(),
                         );
@@ -1674,6 +1681,26 @@ fn forward<K: ConcurrentOrderedKernel>(
     })
 }
 
+/// memlow2: [`at_or_above`] of a child held packed (`threshold_packed` is
+/// `threshold.key` packed): the keys are compared, packed, only when the
+/// priorities are equal; the same order as the unpacked comparison
+/// ([`FrontierKey::cmp_packed`] is the key order).
+fn packed_at_or_above<K: FrontierKey, P: Ord>(
+    position: &OrderedPosition<P>,
+    packed: &K::Packed,
+    threshold: &Scheduled<K, P>,
+    threshold_packed: &K::Packed,
+) -> bool {
+    position.phase == threshold.phase.0
+        && match position.priority.cmp(&threshold.priority) {
+            std::cmp::Ordering::Greater => true,
+            std::cmp::Ordering::Less => false,
+            std::cmp::Ordering::Equal => {
+                K::cmp_packed(packed, threshold_packed) != std::cmp::Ordering::Less
+            }
+        }
+}
+
 /// The step of `parent` prepared on its worker: nonzero children with their
 /// packed keys, frontier hashes, positions, coefficient ids and probe values
 /// (the coefficients are dropped here), the terminals with their ids, and
@@ -1714,7 +1741,6 @@ where
         let packed = child.pack();
         let hash = FrontierHash::Fx.hash_one(&packed);
         children.push(JChild {
-            key: child,
             packed,
             hash,
             position,
@@ -1759,7 +1785,7 @@ fn merge_shard<Q: FrontierKey, P: Clone + Ord + std::hash::Hash>(
         };
         let child = &step.children[item.child as usize];
         let mut outcome = Outcome::NeedsPosition;
-        let decided = shard.shard_child(&child.key, child.hash, &child.packed, |found| {
+        let decided = shard.shard_child(child.hash, &child.packed, |found| {
             Ok::<_, std::convert::Infallible>(match found {
                 Child::Occupied {
                     phase: entered,

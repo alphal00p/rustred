@@ -1883,10 +1883,10 @@ impl<K: FrontierKey, P: Clone + Ord + Hash, W> Packed<K, P, W> {
     }
 
     /// [`Frontier::child_packed_ref`] on this shard; also returns the slot id
-    /// of an admitted key.
+    /// of an admitted key. memlow2: the key is unpacked only for a vacant
+    /// slot (the caller holds it packed).
     pub(crate) fn shard_child<E>(
         &mut self,
-        key: &K,
         hash: u64,
         packed: &K::Packed,
         f: impl FnOnce(Child<'_, K, P, W>) -> Result<ChildAction<P, W>, E>,
@@ -1921,7 +1921,8 @@ impl<K: FrontierKey, P: Clone + Ord + Hash, W> Packed<K, P, W> {
                 }
             });
         }
-        if let ChildAction::Insert(pending) = f(Child::Vacant(key))? {
+        let key = K::unpack(packed);
+        if let ChildAction::Insert(pending) = f(Child::Vacant(&key))? {
             return Ok((None, Some(self.insert(hash, packed.clone(), pending))));
         }
         Ok((None, None))
