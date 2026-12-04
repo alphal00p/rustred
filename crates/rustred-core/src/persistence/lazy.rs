@@ -43,7 +43,7 @@ fn factored_eager() -> bool {
 }
 
 struct Imported {
-    state: Option<StateMap>,
+    state: Option<Arc<StateMap>>,
     coefficients: BTreeMap<usize, Arc<Coefficient>>,
 }
 
@@ -141,7 +141,7 @@ impl LazyDecodedCoefficientTable {
                 frames: Vec::new(),
                 limits,
                 imported: Mutex::new(Imported {
-                    state: Some(state_map),
+                    state: Some(Arc::new(state_map)),
                     coefficients: BTreeMap::new(),
                 }),
                 factored: Some(access),
@@ -303,62 +303,261 @@ impl LazyDecodedCoefficientTable {
                 admit(&value)?;
                 return Ok(value);
             }
-            let mut imported = self
-                .imported
-                .lock()
-                .map_err(|_| BinaryIoError::Native("lazy coefficient lock poisoned".into()))?;
-            if let Some(value) = imported.coefficients.get(&id.index()) {
+            if let Some(value) = self.lock_imported()?.coefficients.get(&id.index()) {
                 return Ok(value.clone());
             }
+            // The decode runs without the table lock: other entries of the
+            // table (other rule bodies of the owner) decode meanwhile.
+            #[cfg(test)]
+            decode_pause::before_decode(self as *const Self as usize, id.index());
             let value = Arc::new(factored.get(id.index())?);
-            admit(&value)?;
-            if self.retain {
-                super::resource_array::<(usize, Arc<Coefficient>)>(1)?;
-                imported.coefficients.insert(id.index(), value.clone());
-            }
-            return Ok(value);
+            return self.retain_once(id, value, admit);
         }
         let frame = self
             .frames
             .get(id.index())
             .ok_or(BinaryIoError::Invalid("coefficient ID is outside table"))?;
-        let mut imported = self
-            .imported
-            .lock()
-            .map_err(|_| BinaryIoError::Native("lazy coefficient lock poisoned".into()))?;
-        if let Some(value) = imported.coefficients.get(&id.index()) {
-            return Ok(value.clone());
-        }
-        if imported.state.is_none() {
-            super::resource_allocation(self.state.len())?;
-            imported.state = Some(
-                catch_unwind(AssertUnwindSafe(|| {
-                    let state = self.state.read()?;
-                    let mut source = super::structure::ResourceReader::new(state.as_ref());
-                    let map = State::import(&mut source, None).map_err(super::native_io_error)?;
-                    if source.remaining() != 0 {
-                        return Err(BinaryIoError::Invalid("trailing Symbolica state bytes"));
-                    }
-                    Ok(map)
-                }))
-                .map_err(|_| {
-                    BinaryIoError::Native("native Symbolica state import panicked".into())
-                })??,
-            );
-        }
+        let state = {
+            let mut imported = self.lock_imported()?;
+            if let Some(value) = imported.coefficients.get(&id.index()) {
+                return Ok(value.clone());
+            }
+            if imported.state.is_none() {
+                super::resource_allocation(self.state.len())?;
+                imported.state = Some(Arc::new(
+                    catch_unwind(AssertUnwindSafe(|| {
+                        let state = self.state.read()?;
+                        let mut source = super::structure::ResourceReader::new(state.as_ref());
+                        let map =
+                            State::import(&mut source, None).map_err(super::native_io_error)?;
+                        if source.remaining() != 0 {
+                            return Err(BinaryIoError::Invalid("trailing Symbolica state bytes"));
+                        }
+                        Ok(map)
+                    }))
+                    .map_err(|_| {
+                        BinaryIoError::Native("native Symbolica state import panicked".into())
+                    })??,
+                ));
+            }
+            Arc::clone(imported.state.as_ref().expect("imported"))
+        };
+        // The decode runs without the table lock: other entries of the table
+        // (other rule bodies of the owner) decode meanwhile.
+        #[cfg(test)]
+        decode_pause::before_decode(self as *const Self as usize, id.index());
         let frame_range = self.atoms.slice(frame.clone())?;
         let frame = frame_range.read()?;
         let value = Arc::new(super::atoms::decode_generated_frame(
             frame.as_ref(),
-            imported.state.as_ref().expect("imported"),
+            &state,
             self.limits,
             false,
         )?);
+        self.retain_once(id, value, admit)
+    }
+
+    fn lock_imported(&self) -> Result<std::sync::MutexGuard<'_, Imported>, BinaryIoError> {
+        self.imported
+            .lock()
+            .map_err(|_| BinaryIoError::Native("lazy coefficient lock poisoned".into()))
+    }
+
+    /// A value decoded without the lock: returned as retained by a racing
+    /// thread if one inserted it meanwhile, else admitted and (when the
+    /// table retains) inserted, so `admit` runs once per retained entry.
+    fn retain_once(
+        &self,
+        id: CoefficientId,
+        value: Arc<Coefficient>,
+        admit: impl FnOnce(&Coefficient) -> Result<(), BinaryIoError>,
+    ) -> Result<Arc<Coefficient>, BinaryIoError> {
+        let mut imported = self.lock_imported()?;
+        if let Some(existing) = imported.coefficients.get(&id.index()) {
+            return Ok(existing.clone());
+        }
         admit(&value)?;
         if self.retain {
             super::resource_array::<(usize, Arc<Coefficient>)>(1)?;
             imported.coefficients.insert(id.index(), value.clone());
         }
         Ok(value)
+    }
+}
+
+/// Test hook: pauses the first-use decode of one entry of one table until the
+/// test releases it (tests only; one armed entry at a time, see the tests).
+#[cfg(test)]
+pub(crate) mod decode_pause {
+    use std::sync::{Condvar, Mutex};
+    use std::time::Duration;
+
+    struct State {
+        armed: Option<(usize, usize)>,
+        entered: bool,
+        released: bool,
+    }
+
+    static STATE: Mutex<State> = Mutex::new(State {
+        armed: None,
+        entered: false,
+        released: false,
+    });
+    static CHANGED: Condvar = Condvar::new();
+
+    fn state() -> std::sync::MutexGuard<'static, State> {
+        STATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Pause the next decode of entry `index` of the table at `table`.
+    pub(crate) fn arm(table: usize, index: usize) {
+        *state() = State {
+            armed: Some((table, index)),
+            entered: false,
+            released: false,
+        };
+    }
+
+    /// Whether the armed decode was entered within `timeout`.
+    pub(crate) fn wait_entered(timeout: Duration) -> bool {
+        let guard = state();
+        let (guard, _) = CHANGED
+            .wait_timeout_while(guard, timeout, |s| !s.entered)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.entered
+    }
+
+    /// Let the paused decode go on (and disarm).
+    pub(crate) fn release() {
+        let mut guard = state();
+        guard.released = true;
+        guard.armed = None;
+        CHANGED.notify_all();
+    }
+
+    /// Called right before the first-use decode of entry `index` of `table`.
+    pub(super) fn before_decode(table: usize, index: usize) {
+        let mut guard = state();
+        if guard.armed != Some((table, index)) || guard.entered {
+            return;
+        }
+        guard.entered = true;
+        CHANGED.notify_all();
+        // Bounded: a test that never releases cannot hang the run.
+        let _ = CHANGED
+            .wait_timeout_while(guard, Duration::from_secs(60), |s| !s.released)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+    }
+}
+
+#[cfg(test)]
+mod decode_concurrency_tests {
+    use super::*;
+    use crate::persistence::{CoefficientId, CoefficientTableBuilder, DecodedCoefficientTable};
+    use std::time::Duration;
+    use symbolica::atom::AtomCore;
+    use symbolica::prelude::{PolyVariable, Z};
+
+    /// The two tests arm the one global pause hook: one at a time.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    /// A lazy table of three coefficients (frame or factored form) and the
+    /// eagerly decoded values.
+    fn table(factored: bool) -> (LazyDecodedCoefficientTable, Vec<Coefficient>) {
+        let vars: Arc<Vec<PolyVariable>> = Arc::new(
+            ["d", "n0", "n1"]
+                .iter()
+                .map(|s| PolyVariable::Symbol(symbolica::symbol!(*s)))
+                .collect(),
+        );
+        let mut builder = CoefficientTableBuilder::new(BinaryIoLimits::default());
+        for text in ["(d-4)*n0/(2*d-7)", "n1^2*(n0-1)/((d-3)*(d-5))", "-5"] {
+            let value = symbolica::parse!(text).to_rational_polynomial(&Z, &Z, Some(vars.clone()));
+            builder.intern(&value).unwrap();
+        }
+        let encoded = builder.finish().unwrap();
+        let eager = DecodedCoefficientTable::import_generated(
+            &encoded.state,
+            &encoded.atoms,
+            BinaryIoLimits::default(),
+        )
+        .unwrap();
+        let values: Vec<Coefficient> = (0..eager.len())
+            .map(|i| {
+                eager
+                    .coefficient(CoefficientId::try_from_index(i).unwrap())
+                    .unwrap()
+                    .clone()
+            })
+            .collect();
+        let atoms = if factored {
+            crate::persistence::encode_factored_table(&values).unwrap()
+        } else {
+            encoded.atoms.clone()
+        };
+        let lazy = LazyDecodedCoefficientTable::new(
+            encoded.state.clone().into(),
+            atoms.into(),
+            BinaryIoLimits::default(),
+        )
+        .unwrap();
+        (lazy, values)
+    }
+
+    /// While one thread decodes an entry of a table, another thread decodes
+    /// another entry of the same table: the first-use decode does not hold
+    /// the table's lock (rule bodies of one owner load in parallel).
+    fn a_second_entry_decodes_while_the_first_is_decoding(factored: bool) {
+        let _serial = SERIAL
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (lazy, values) = table(factored);
+        let lazy = Arc::new(lazy);
+        decode_pause::arm(Arc::as_ptr(&lazy) as usize, 0);
+        let first = {
+            let lazy = Arc::clone(&lazy);
+            std::thread::spawn(move || lazy.coefficient(CoefficientId::try_from_index(0).unwrap()))
+        };
+        assert!(
+            decode_pause::wait_entered(Duration::from_secs(10)),
+            "the decode of entry 0 was not reached"
+        );
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let second = {
+            let lazy = Arc::clone(&lazy);
+            std::thread::spawn(move || {
+                let value = lazy.coefficient(CoefficientId::try_from_index(1).unwrap());
+                let _ = sender.send(());
+                value
+            })
+        };
+        let second_done = receiver.recv_timeout(Duration::from_secs(5)).is_ok();
+        decode_pause::release();
+        let first = first.join().unwrap().unwrap();
+        let second = second.join().unwrap().unwrap();
+        assert!(
+            second_done,
+            "entry 1 waited for the decode of entry 0: the table lock is held while decoding"
+        );
+        assert_eq!(*first, values[0]);
+        assert_eq!(*second, values[1]);
+        // Retained once: a later access returns the same value.
+        let again = lazy
+            .coefficient(CoefficientId::try_from_index(0).unwrap())
+            .unwrap();
+        assert!(Arc::ptr_eq(&again, &first));
+        assert_eq!(lazy.decoded_count().unwrap(), 2);
+    }
+
+    #[test]
+    fn a_frame_table_decodes_a_second_entry_while_the_first_is_decoding() {
+        a_second_entry_decodes_while_the_first_is_decoding(false);
+    }
+
+    #[test]
+    fn a_factored_table_decodes_a_second_entry_while_the_first_is_decoding() {
+        a_second_entry_decodes_while_the_first_is_decoding(true);
     }
 }
