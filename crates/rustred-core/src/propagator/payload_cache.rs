@@ -526,7 +526,9 @@ impl PEvictableStep {
         {
             *slot = None;
             drop(slot);
-            self.budget.resident.fetch_sub(self.weight, Ordering::Relaxed);
+            self.budget
+                .resident
+                .fetch_sub(self.weight, Ordering::Relaxed);
             self.budget.evictions.fetch_add(1, Ordering::Relaxed);
             return self.weight;
         }

@@ -1309,9 +1309,8 @@ impl PEngine {
         // The same process-wide snapshot appends the pruning marker to the
         // library's step identity, so persistent pruned/unpruned records cannot
         // be attached or reopened across modes.
-        let zero_pruning = super::library::prune_zero_children_enabled().then(|| {
-            ZeroPruningCounters::new(super::library::prune_zero_children_reported())
-        });
+        let zero_pruning = super::library::prune_zero_children_enabled()
+            .then(|| ZeroPruningCounters::new(super::library::prune_zero_children_reported()));
         if let Some(refusal) = library.orbit_requirement_refusal() {
             return Err(refusal);
         }
@@ -4842,7 +4841,13 @@ impl PKernel<'_, '_> {
         let Some(budget) = library.program_budget() else {
             return;
         };
-        let lines = self.stepper.engine.phases.describe(phase).support.unwrap_or(0);
+        let lines = self
+            .stepper
+            .engine
+            .phases
+            .describe(phase)
+            .support
+            .unwrap_or(0);
         let apply = !phase.is_multiple_of(2);
         let (mut released, mut bytes) = (0usize, 0u64);
         if release && apply {
@@ -4850,8 +4855,9 @@ impl PKernel<'_, '_> {
                 if slot.t < lines {
                     continue;
                 }
-                if let Some(super::library::OwnerProgram::Lane(step)) =
-                    library.owner(*class).and_then(|owner| owner.loaded_program())
+                if let Some(super::library::OwnerProgram::Lane(step)) = library
+                    .owner(*class)
+                    .and_then(|owner| owner.loaded_program())
                 {
                     let freed = step.release_program();
                     if freed > 0 {
@@ -6500,7 +6506,10 @@ mod tests {
         let two = threaded_reduction(&library, 2);
         let (captured, resolved, unresolved) = light_capture::disarm();
         assert_eq!(two.terms, one.terms);
-        assert!(captured > 0, "no shared light handle was taken by light prestaging");
+        assert!(
+            captured > 0,
+            "no shared light handle was taken by light prestaging"
+        );
         assert_eq!((resolved, unresolved), (captured, 0), "fixed release point");
         light_capture::arm(true);
         let old = threaded_reduction(&library, 2);
@@ -6508,7 +6517,10 @@ mod tests {
         crate::reduction::test_set_journal(None);
         assert_eq!(old.terms, one.terms);
         assert!(captured_old > 0);
-        assert!(unresolved_old > 0, "the release point before fix 1 kept every handle valid");
+        assert!(
+            unresolved_old > 0,
+            "the release point before fix 1 kept every handle valid"
+        );
     }
 
     /// The process-wide shared-memo tests, each run alone in a child process

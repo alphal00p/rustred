@@ -708,7 +708,10 @@ mod tests {
         assert_eq!(threads(0), 1);
         assert_eq!(threads(1), 1);
         assert_eq!(threads(8), 8);
-        assert_eq!(threads(PTerminalOptions::MAX_THREADS), PTerminalOptions::MAX_THREADS);
+        assert_eq!(
+            threads(PTerminalOptions::MAX_THREADS),
+            PTerminalOptions::MAX_THREADS
+        );
         assert_eq!(threads(usize::MAX), PTerminalOptions::MAX_THREADS);
     }
 

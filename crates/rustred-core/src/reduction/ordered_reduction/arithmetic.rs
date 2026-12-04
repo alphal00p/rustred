@@ -1034,7 +1034,10 @@ mod tests {
         assert_eq!(parse_replay_environment(None, None), Ok((0, 0)));
         assert_eq!(parse_replay_environment(Some(""), Some(" ")), Ok((0, 0)));
         assert_eq!(parse_replay_environment(Some("0"), Some("0")), Ok((0, 0)));
-        assert_eq!(parse_replay_environment(Some("12"), Some("48")), Ok((12, 48 * 1024)));
+        assert_eq!(
+            parse_replay_environment(Some("12"), Some("48")),
+            Ok((12, 48 * 1024))
+        );
         assert_eq!(parse_replay_environment(None, Some("0.5")), Ok((0, 512)));
         for (points, memory, name) in [
             (None, Some("48G"), "RUSTRED_REPLAY_MEMORY_GB"),

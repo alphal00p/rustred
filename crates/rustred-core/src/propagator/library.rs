@@ -1825,7 +1825,8 @@ impl PLibrary {
             (true, Some(lists)) if lists.len() == per_channel.len() => {
                 if !outside.is_empty() {
                     return Err(PError::Unsupported(
-                        "per-input channel replay: keys outside a certified set were met".to_owned(),
+                        "per-input channel replay: keys outside a certified set were met"
+                            .to_owned(),
                     ));
                 }
                 Some(lists.into_iter())
@@ -1858,7 +1859,9 @@ impl PLibrary {
             }
             let nonzero_conditions = match own_conditions.as_mut() {
                 Some(lists) => lists.next().ok_or_else(|| {
-                    PError::MalformedLibrary("per-input channel replay: a channel without conditions".to_owned())
+                    PError::MalformedLibrary(
+                        "per-input channel replay: a channel without conditions".to_owned(),
+                    )
                 })?,
                 None => output.nonzero_conditions.clone(),
             };

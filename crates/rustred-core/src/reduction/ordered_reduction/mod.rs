@@ -1672,7 +1672,11 @@ pub(crate) mod light_capture {
     /// The handles to resolve after `forward_finished` (armed only).
     pub(crate) fn to_resolve() -> Vec<u64> {
         let state = state();
-        if state.armed { state.handles.clone() } else { Vec::new() }
+        if state.armed {
+            state.handles.clone()
+        } else {
+            Vec::new()
+        }
     }
 
     pub(crate) fn resolved(ok: usize, failed: usize) {

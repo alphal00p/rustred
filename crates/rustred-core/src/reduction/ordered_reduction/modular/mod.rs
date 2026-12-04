@@ -1519,7 +1519,11 @@ impl ModularRecorder {
         if pop != pops {
             return Err(error("channel guards: Pop ops and popped steps differ"));
         }
-        let guards = log.iter().map(|&(_, guard)| guard as usize + 1).max().unwrap_or(0);
+        let guards = log
+            .iter()
+            .map(|&(_, guard)| guard as usize + 1)
+            .max()
+            .unwrap_or(0);
         let mut out = Vec::with_capacity(channels);
         for channel in 0..channels {
             let mut seen = vec![false; guards];

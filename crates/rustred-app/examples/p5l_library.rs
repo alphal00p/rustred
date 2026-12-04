@@ -1043,7 +1043,9 @@ fn replay_options(rest: &[String]) -> (usize, u64) {
                     .expect("--replay-memory-gb needs a positive number");
                 memory_mb = ((gb * 1024.0) as u64).max(1);
             }
-            other => panic!("unknown option {other} (reduce-file / reduce-files take --replay-memory-gb G, --replay-points P)"),
+            other => panic!(
+                "unknown option {other} (reduce-file / reduce-files take --replay-memory-gb G, --replay-points P)"
+            ),
         }
     }
     (points, memory_mb)
