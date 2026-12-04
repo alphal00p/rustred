@@ -161,6 +161,17 @@ impl<'t> Polynomials<'t> {
         Ok(&self.values[row..row + width])
     }
 
+    /// memlow3: prefetch the value row `polynomial` occupies in the window (a
+    /// hint only: the row may not be evaluated yet, or still hold an earlier
+    /// polynomial of the same row).
+    #[inline(always)]
+    fn prefetch(&self, polynomial: usize, width: usize) {
+        let row = self.window.row(polynomial);
+        if let Some(values) = self.values.get(row * width..(row + 1) * width) {
+            prefetch_row(values);
+        }
+    }
+
     /// Evaluate the polynomials at `positions` of the evaluation order into
     /// their rows (`store`), or only mark the points where a denominator
     /// vanishes (`!store`: polynomials no op references). The coefficients
@@ -301,6 +312,75 @@ impl Progress {
     }
 }
 
+/// memlow3: how many ops ahead the replay's pass prefetches the rows the op
+/// will touch (its weight or terminal row and its coefficient's window row):
+/// `RUSTRED_REPLAY_PREFETCH=<ops>`, 0 = off. A narrow batch's rows are one or
+/// two cache lines scattered over a frontier far larger than the caches, so
+/// each op otherwise waits for memory. Measured (memlow3, d5 / L6d1 at 16
+/// threads, the two arms side by side): replay -12 % on an EPYC 9654, -3 to
+/// -4 % on an EPYC 7742. A prefetch is only a hint: values and rows are
+/// unchanged.
+fn prefetch_distance() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("RUSTRED_REPLAY_PREFETCH")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(PREFETCH_DEFAULT)
+    })
+}
+
+/// The default prefetch distance (ops ahead).
+const PREFETCH_DEFAULT: usize = 8;
+
+/// Ask the CPU to bring every cache line of `row` towards L1.
+#[inline(always)]
+fn prefetch_row(row: &[Fe]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        let start = row.as_ptr() as *const i8;
+        let bytes = std::mem::size_of_val(row);
+        let mut offset = 0;
+        while offset < bytes {
+            // SAFETY: a prefetch is a hint that never faults; the address lies
+            // inside `row` (SSE is part of the x86-64 baseline).
+            unsafe {
+                std::arch::x86_64::_mm_prefetch::<{ std::arch::x86_64::_MM_HINT_T0 }>(
+                    start.add(offset),
+                )
+            };
+            offset += 64;
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    let _ = row;
+}
+
+/// Prefetch the rows `op` will read or write: its weight row (or terminal
+/// row) and, for a product, its coefficient's window row.
+#[inline(always)]
+fn prefetch_op(
+    op: super::Op,
+    weights: &[Fe],
+    terminals: &[Fe],
+    polynomials: &Polynomials<'_>,
+    width: usize,
+) {
+    let slot = op.slot();
+    let tag = op.tag();
+    let rows = match tag {
+        OpTag::TermNew | OpTag::TermAdd | OpTag::TermCancel => terminals,
+        _ => weights,
+    };
+    if let Some(row) = rows.get(slot * width..(slot + 1) * width) {
+        prefetch_row(row);
+    }
+    let product = !matches!(tag, OpTag::Pop | OpTag::Cancel | OpTag::TermCancel);
+    if product && !op.coefficient.is_constant() {
+        polynomials.prefetch(op.coefficient.index(), width);
+    }
+}
+
 /// Astra proposal 3: `RUSTRED_REPLAY_PRODUCT_CACHE` entries (0 = off).
 fn product_cache_entries() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -348,7 +428,14 @@ pub(super) fn replay(
     let mut cache_values: Vec<Fe> = vec![zero; cache_entries * width];
     let mut cache_next = 0usize;
     let (mut cache_hits, mut cache_misses) = (0u64, 0u64);
-    for (index, op) in trace.ops.iter().enumerate() {
+    let ops: &[super::Op] = &trace.ops;
+    let ahead = prefetch_distance();
+    for (index, op) in ops.iter().enumerate() {
+        if ahead > 0
+            && let Some(next) = ops.get(index + ahead)
+        {
+            prefetch_op(*next, &weights, &terminals, &polynomials, width);
+        }
         countdown -= 1;
         if countdown == 0 {
             countdown = interval;
