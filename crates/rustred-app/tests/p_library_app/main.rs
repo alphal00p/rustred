@@ -4,6 +4,7 @@ mod assemble;
 mod assemble4;
 mod basis;
 mod basis4;
+mod channels_reference;
 mod cli;
 mod content;
 mod custom;
