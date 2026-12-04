@@ -550,13 +550,57 @@ impl<'a, const N: usize> IntoIterator for &'a RuleBody<N> {
 #[derive(Debug)]
 pub(crate) struct PreparedTerm<const N: usize> {
     pub shift: [i8; N],
-    pub numerator: Arc<IndexedPolynomial>,
-    pub coefficient_denominator: Arc<IndexedPolynomial>,
+    pub numerator: Arc<PreparedPolynomial>,
+    pub coefficient_denominator: Arc<PreparedPolynomial>,
     pub denominator: Arc<IndexedPolynomial>,
+}
+
+/// memlow1 (with walk1): an interned polynomial of a prepared coefficient and,
+/// when `RUSTRED_P_COMPACT_TERMS=1`, its compact stored form (compiled once
+/// per distinct polynomial of a chart; walk1's evaluation reads it). Equality
+/// and hashing are the raw polynomial's; it dereferences to it.
+#[derive(Debug)]
+pub(crate) struct PreparedPolynomial {
+    pub raw: IndexedPolynomial,
+    pub compact: Option<crate::algebra::indexed::compact::CompactPoly>,
+}
+
+impl PreparedPolynomial {
+    pub fn new(raw: IndexedPolynomial) -> Self {
+        Self { raw, compact: None }
+    }
+
+    /// `raw` with its compact form (None when the form refuses it).
+    pub fn compiled(raw: IndexedPolynomial) -> Self {
+        let compact = crate::algebra::indexed::compact::CompactPoly::compile(raw.raw(), 1);
+        Self { raw, compact }
+    }
+}
+
+impl std::ops::Deref for PreparedPolynomial {
+    type Target = IndexedPolynomial;
+    fn deref(&self) -> &IndexedPolynomial {
+        &self.raw
+    }
+}
+
+impl PartialEq for PreparedPolynomial {
+    fn eq(&self, other: &Self) -> bool {
+        self.raw == other.raw
+    }
+}
+
+impl Eq for PreparedPolynomial {}
+
+impl std::hash::Hash for PreparedPolynomial {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.raw.hash(state);
+    }
 }
 
 impl<const N: usize> PreparedTerm<N> {
     /// A term of `coefficient` (split into its parts, not interned).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         shift: [i8; N],
         coefficient: Arc<IndexedCoefficient>,
@@ -565,10 +609,22 @@ impl<const N: usize> PreparedTerm<N> {
         let (numerator, coefficient_denominator) = coefficient.split_sealed();
         Self {
             shift,
-            numerator: Arc::new(numerator),
-            coefficient_denominator: Arc::new(coefficient_denominator),
+            numerator: Arc::new(PreparedPolynomial::new(numerator)),
+            coefficient_denominator: Arc::new(PreparedPolynomial::new(coefficient_denominator)),
             denominator,
         }
+    }
+
+    /// memlow1 (for walk1's evaluation; unused until it lands): the compact forms of the numerator
+    /// and of the coefficient denominator, when both were compiled.
+    #[allow(dead_code)]
+    pub fn compact_parts(
+        &self,
+    ) -> Option<(
+        &crate::algebra::indexed::compact::CompactPoly,
+        &crate::algebra::indexed::compact::CompactPoly,
+    )> {
+        Some((self.numerator.compact.as_ref()?, self.coefficient_denominator.compact.as_ref()?))
     }
 
     /// The coefficient, rebuilt from its parts (for readers outside the walk).
@@ -577,10 +633,11 @@ impl<const N: usize> PreparedTerm<N> {
     }
 
     /// Replace the coefficient (tests and overlays).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_coefficient(&mut self, coefficient: impl Into<Arc<IndexedCoefficient>>) {
         let (numerator, denominator) = coefficient.into().split_sealed();
-        self.numerator = Arc::new(numerator);
-        self.coefficient_denominator = Arc::new(denominator);
+        self.numerator = Arc::new(PreparedPolynomial::new(numerator));
+        self.coefficient_denominator = Arc::new(PreparedPolynomial::new(denominator));
     }
 
     /// The shift widened to `i64` (the arithmetic type of keys).

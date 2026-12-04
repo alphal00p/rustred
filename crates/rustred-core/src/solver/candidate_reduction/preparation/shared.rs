@@ -1,6 +1,6 @@
 //! Common admission for legacy single-owner and immutable owner-library users.
 use super::super::model::{
-    CandidateFamilyAdmission, CandidateReductionError, LazyRuleBody, PreparedRule, PreparedTerm,
+    CandidateFamilyAdmission, CandidateReductionError, LazyRuleBody, PreparedPolynomial, PreparedRule, PreparedTerm,
     RuleBody, RuleBodyLoader,
 };
 use crate::algebra::{IndexedCoefficientContext, IndexedPolynomial};
@@ -335,15 +335,53 @@ pub(in crate::solver::candidate_reduction) fn prepare_records<const N: usize>(
 /// bodies ([`TermInterner::canonicalize`]).
 #[derive(Default)]
 pub(crate) struct TermInterner {
+    /// Term (dispatch) denominators.
     polynomials: HashSet<Arc<IndexedPolynomial>>,
+    /// Coefficient numerators and denominators.
+    parts: HashSet<Arc<PreparedPolynomial>>,
 }
 
 /// memlow1: the polynomials shared by the bodies of one lazy chart, without a
-/// global lock: 64 shards keyed by a hash computed outside any lock; a shard
-/// is locked only to read the candidates of a hash and to insert, and the
-/// candidates are compared outside it.
+/// global lock: one [`Shards`] per kind (term denominators, coefficient parts);
+/// with `RUSTRED_P_COMPACT_TERMS=1` a coefficient part is compiled to its compact
+/// form once, when it is first inserted.
 pub(crate) struct SharedPolynomials {
-    shards: Box<[std::sync::Mutex<std::collections::HashMap<u64, Vec<Arc<IndexedPolynomial>>>>]>,
+    denominators: Shards<IndexedPolynomial>,
+    parts: Shards<PreparedPolynomial>,
+    /// Compile the coefficient parts (default: `RUSTRED_P_COMPACT_TERMS`).
+    compact: bool,
+}
+
+impl Default for SharedPolynomials {
+    fn default() -> Self {
+        Self::with_compact(compact_terms())
+    }
+}
+
+impl SharedPolynomials {
+    /// An empty interner that compiles the coefficient parts when `compact`.
+    pub(crate) fn with_compact(compact: bool) -> Self {
+        Self {
+            denominators: Shards::default(),
+            parts: Shards::default(),
+            compact,
+        }
+    }
+}
+
+/// 64 shards keyed by a hash computed outside any lock; a shard is locked only
+/// to read the candidates of a hash and to insert, candidates are compared
+/// outside it.
+pub(crate) struct Shards<T> {
+    shards: Box<[std::sync::Mutex<std::collections::HashMap<u64, Vec<Arc<T>>>>]>,
+}
+
+impl<T> Default for Shards<T> {
+    fn default() -> Self {
+        Self {
+            shards: (0..64).map(|_| Default::default()).collect(),
+        }
+    }
 }
 
 /// A small Fx-style hasher for [`SharedPolynomials`] (hashing whole polynomials
@@ -390,22 +428,27 @@ impl std::hash::Hasher for PolyHasher {
     }
 }
 
-impl Default for SharedPolynomials {
-    fn default() -> Self {
-        Self {
-            shards: (0..64).map(|_| Default::default()).collect(),
-        }
-    }
+/// memlow1: `RUSTRED_P_COMPACT_TERMS=1` (with walk1's evaluation).
+pub(crate) fn compact_terms() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("RUSTRED_P_COMPACT_TERMS").as_deref(),
+            Ok("1" | "on" | "true")
+        )
+    })
 }
 
-impl SharedPolynomials {
-    fn share(&self, slot: &mut Arc<IndexedPolynomial>) {
+impl<T: Hash + Eq> Shards<T> {
+    /// Replace `slot` by the shard's equal value; a new value is inserted
+    /// (through `prepare`, which may build a replacement of the same value).
+    fn share(&self, slot: &mut Arc<T>, prepare: impl FnOnce(&Arc<T>) -> Option<Arc<T>>) {
         use std::hash::{Hash, Hasher};
         let mut hasher = PolyHasher::default();
         slot.hash(&mut hasher);
         let hash = hasher.finish();
         let shard = &self.shards[(hash >> 58) as usize];
-        let candidates: Vec<Arc<IndexedPolynomial>> = shard
+        let candidates: Vec<Arc<T>> = shard
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&hash)
@@ -424,18 +467,29 @@ impl SharedPolynomials {
         if let Some(found) = entry[candidates.len()..].iter().find(|c| ***c == **slot) {
             *slot = Arc::clone(found);
         } else {
+            if let Some(prepared) = prepare(slot) {
+                *slot = prepared;
+            }
             entry.push(Arc::clone(slot));
         }
     }
+}
+
+impl SharedPolynomials {
 
     /// memlow1: replace the polynomials of `terms` (prepared with a body's own
     /// interner) by the chart's equal ones, adding the new values: the bodies
     /// of one chart then share every repeated polynomial.
     pub(crate) fn canonicalize<const N: usize>(&self, terms: &mut [PreparedTerm<N>]) {
+        let compact = self.compact;
+        let compile = |part: &Arc<PreparedPolynomial>| {
+            (compact && part.compact.is_none())
+                .then(|| Arc::new(PreparedPolynomial::compiled(part.raw.clone())))
+        };
         for term in terms {
-            self.share(&mut term.numerator);
-            self.share(&mut term.coefficient_denominator);
-            self.share(&mut term.denominator);
+            self.parts.share(&mut term.numerator, compile);
+            self.parts.share(&mut term.coefficient_denominator, compile);
+            self.denominators.share(&mut term.denominator, |_| None);
         }
     }
 }
@@ -515,8 +569,11 @@ pub(crate) fn prepare_terms<const N: usize>(
         }
         rhs.push(PreparedTerm {
             shift,
-            numerator: intern(&mut interner.polynomials, numerator),
-            coefficient_denominator: intern(&mut interner.polynomials, coefficient_denominator),
+            numerator: intern(&mut interner.parts, PreparedPolynomial::new(numerator)),
+            coefficient_denominator: intern(
+                &mut interner.parts,
+                PreparedPolynomial::new(coefficient_denominator),
+            ),
             denominator: intern(&mut interner.polynomials, denominator),
         });
     }
@@ -529,6 +586,7 @@ pub(crate) fn prepare_terms<const N: usize>(
 pub(crate) fn term_interner_with(denominators: &[Arc<IndexedPolynomial>]) -> TermInterner {
     TermInterner {
         polynomials: denominators.iter().cloned().collect(),
+        parts: HashSet::new(),
     }
 }
 
@@ -691,4 +749,48 @@ pub(in crate::solver::candidate_reduction) fn prepare_batch_from<
         })?;
     }
     Ok((prepared, terminals))
+}
+
+#[cfg(test)]
+mod shared_polynomials_tests {
+    use std::sync::Arc;
+
+    use super::{PreparedTerm, SharedPolynomials};
+    use crate::algebra::{CoefficientContext, IndexedCoefficientContext};
+
+    /// memlow1: the bodies of one chart share equal parts, and with the
+    /// compact form on, each shared part carries a form that rebuilds to it.
+    #[test]
+    fn shared_parts_are_interned_and_compiled_once() {
+        let base = CoefficientContext::new(["d"]);
+        let c = IndexedCoefficientContext::try_new(&base, "shared-parts", 2).unwrap();
+        let n0 = c.index(0).unwrap();
+        let num = c.add(&n0, &c.integer(3)).unwrap();
+        let den = c.add(&c.index(1).unwrap(), &c.integer(2)).unwrap();
+        let coefficient = c.div(&num, &den).unwrap();
+        let denominator = c.numerator_condition_with_limits(&den, Default::default()).unwrap();
+        let term = || PreparedTerm::<2>::new([0, 0], Arc::new(coefficient.clone()), Arc::new(denominator.clone()));
+        let mut first = vec![term()];
+        let mut second = vec![term()];
+        assert!(!Arc::ptr_eq(&first[0].coefficient_denominator, &second[0].coefficient_denominator));
+        for compact in [false, true] {
+            let shared = SharedPolynomials::with_compact(compact);
+            shared.canonicalize(&mut first);
+            shared.canonicalize(&mut second);
+            assert!(Arc::ptr_eq(&first[0].numerator, &second[0].numerator));
+            assert!(Arc::ptr_eq(&first[0].coefficient_denominator, &second[0].coefficient_denominator));
+            assert!(Arc::ptr_eq(&first[0].denominator, &second[0].denominator));
+            assert_eq!(first[0].coefficient(), coefficient);
+            match first[0].compact_parts() {
+                Some((n, d)) => {
+                    assert!(compact);
+                    assert_eq!(&n.rebuild(first[0].numerator.raw()), first[0].numerator.raw());
+                    assert_eq!(&d.rebuild(first[0].coefficient_denominator.raw()), first[0].coefficient_denominator.raw());
+                }
+                None => assert!(!compact),
+            }
+            first = vec![term()];
+            second = vec![term()];
+        }
+    }
 }
