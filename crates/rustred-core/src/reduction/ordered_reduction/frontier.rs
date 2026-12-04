@@ -401,7 +401,12 @@ impl<T> std::ops::IndexMut<usize> for Slab<T> {
 /// `Hash`); comparisons stay `Ord` on the values, so nothing is reordered.
 #[derive(Clone)]
 struct Priorities<P> {
-    values: Vec<Option<(P, u32)>>,
+    /// walk1 (W1 b): each live value with its reference count behind a box,
+    /// so that a dead entry (kept for reuse by `free`) holds 8 bytes, not a
+    /// whole priority: the vector keeps the length of the largest number of
+    /// priorities ever live at once (15.4 M at the end of Route 10 on the
+    /// T266 two-dot, against 2 M live in Route 9).
+    values: Vec<Option<Box<(P, u32)>>>,
     free: Vec<u32>,
     index: HashTable<u32>,
     /// fwd-opt: the priority id of every slot, by slot id (a dense copy of
@@ -441,18 +446,18 @@ impl<P: Clone + Ord + Hash> Priorities<P> {
         if let Some(&id) = self.index.find(hash, |&id| {
             values[id as usize]
                 .as_ref()
-                .is_some_and(|(p, _)| *p == priority)
+                .is_some_and(|entry| entry.0 == priority)
         }) {
             self.values[id as usize].as_mut().expect("live priority").1 += 1;
             return id;
         }
         let id = match self.free.pop() {
             Some(id) => {
-                self.values[id as usize] = Some((priority, 1));
+                self.values[id as usize] = Some(Box::new((priority, 1)));
                 id
             }
             None => {
-                self.values.push(Some((priority, 1)));
+                self.values.push(Some(Box::new((priority, 1))));
                 (self.values.len() - 1) as u32
             }
         };
@@ -489,7 +494,7 @@ impl<P: Clone + Ord + Hash> Priorities<P> {
         if let Ok(found) = self.index.find_entry(hash, |&x| x == id) {
             found.remove();
         }
-        let (value, _) = self.values[id as usize].take().expect("live priority");
+        let (value, _) = *self.values[id as usize].take().expect("live priority");
         self.free.push(id);
         value
     }
@@ -1695,6 +1700,32 @@ mod tests {
             }
             assert!(classic.is_empty() && packed.is_empty());
         }
+    }
+
+    /// walk1 (W1 b): a dead priority entry holds a pointer (8 bytes), not a
+    /// value; interning, reference counts, comparisons and the reuse of a
+    /// freed id are those of the unboxed store.
+    #[test]
+    fn a_dead_priority_holds_a_pointer_and_its_id_is_reused() {
+        assert_eq!(std::mem::size_of::<Option<Box<([u64; 18], u32)>>>(), 8);
+        let hasher = FrontierHash::new(true);
+        let mut p: Priorities<Vec<u64>> = Priorities::new();
+        let a = p.intern(&hasher, vec![1, 2]);
+        let b = p.intern(&hasher, vec![3]);
+        assert_eq!(p.intern(&hasher, vec![1, 2]), a);
+        assert_eq!(p.live(), 2);
+        assert_eq!(p.cmp(a, b), vec![1_u64, 2].cmp(&vec![3]));
+        p.release(&hasher, a);
+        assert_eq!(p.live(), 2, "one reference left");
+        assert_eq!(p.release_value(&hasher, a), vec![1, 2]);
+        assert_eq!(p.live(), 1);
+        let c = p.intern(&hasher, vec![5]);
+        assert_eq!(c, a, "the freed id is reused");
+        assert_eq!(p.get(c), &vec![5]);
+        assert_eq!(p.intern(&hasher, vec![3]), b);
+        assert_eq!(p.release_value(&hasher, b), vec![3], "cloned while referenced");
+        assert_eq!(p.release_value(&hasher, b), vec![3], "moved out at the last reference");
+        assert_eq!(p.live(), 1);
     }
 }
 
