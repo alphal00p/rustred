@@ -472,18 +472,19 @@ impl PLibrary {
         };
         let mut cuts: BTreeMap<String, String> = BTreeMap::new();
         #[allow(clippy::type_complexity)]
-        let alone = |rhs: usize| -> Result<(Result<PReduction, PError>, (bool, Option<String>)), PError> {
-            let (contribution_options, inputs, _) = Self::batch_rhs_inputs(plan, rhs);
-            let _ = take_resume_storage_stop();
-            let reduction = self.reduce(PReductionRequest {
-                inputs: inputs.to_vec(),
-                ..Self::batch_template(contribution_options)
-            });
-            storage_stop_of(call, &reduction)?;
-            binary_refusal_of(call, &reduction)?;
-            let split = chunked(0);
-            Ok((reduction, split))
-        };
+        let alone =
+            |rhs: usize| -> Result<(Result<PReduction, PError>, (bool, Option<String>)), PError> {
+                let (contribution_options, inputs, _) = Self::batch_rhs_inputs(plan, rhs);
+                let _ = take_resume_storage_stop();
+                let reduction = self.reduce(PReductionRequest {
+                    inputs: inputs.to_vec(),
+                    ..Self::batch_template(contribution_options)
+                });
+                storage_stop_of(call, &reduction)?;
+                binary_refusal_of(call, &reduction)?;
+                let split = chunked(0);
+                Ok((reduction, split))
+            };
         let mut entries = Vec::with_capacity(rhs_list.len());
         let mut outcome = String::from("alone");
         let (mut walk_seconds, mut guard_seconds) = (0.0, 0.0);
@@ -533,7 +534,8 @@ impl PLibrary {
             );
             storage_stop_of(call, &joint)?;
             binary_refusal_of(call, &joint)?;
-            let joint_split: Vec<(bool, Option<String>)> = (0..rhs_list.len()).map(&chunked).collect();
+            let joint_split: Vec<(bool, Option<String>)> =
+                (0..rhs_list.len()).map(&chunked).collect();
             let one_by_one: Option<String> =
                 match joint {
                     Ok(PChannelOutcome::Replayed(replay)) => {
@@ -738,14 +740,10 @@ impl PLibrary {
                 match self.batch_read_spool(&directory, digest, options)? {
                     Some((mut result, route, reason, call)) => {
                         result.tag = rhs.tag.clone();
-                        // The figures of the call that produced the entry: this run's, else its sidecar `.s`
-                        // (written by the `--calls` process; absent: unknown, 0).
-                        let ran = report
-                            .calls
-                            .iter()
-                            .find(|c| c.id == call)
-                            .cloned()
-                            .or_else(|| read_call_stats(&directory, digest));
+                        // The figures of the call that produced THIS entry: its sidecar `.s` only (written by that
+                        // call's process, this run's or an earlier one; absent: unknown, 0). Never this run's figures
+                        // of a call with the same id: a rerun of a call reduces only its RHS without an entry.
+                        let ran = read_call_stats(&directory, digest);
                         if let Some(figures) = &ran
                             && !own_calls.contains(figures)
                         {

@@ -1290,3 +1290,57 @@ fn the_runner_hash_is_the_running_programs_whatever_argv0_names() {
     assert_eq!(printed.last().unwrap()["runner_sha256"], own);
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// FORMAT_GATE2 "RERUNS": an entry keeps the figures of the call that produced it. Here call 0 (A's two right-hand
+/// sides) runs, then one entry is removed (it is reduced again by a rerun of call 0) and the other loses its `.s` (as if
+/// its process had died between `.r` and `.s`): the assembling run's rerun of call 0 reduces only the missing one; the
+/// other keeps unknown figures (members 0) instead of the rerun's.
+#[test]
+fn an_entry_keeps_the_figures_of_the_call_that_produced_it() {
+    let root = scratch("rerun-figures");
+    let four = four_channels();
+    let contributions = [contribution("A", vec![four[0].clone(), four[1].clone()])];
+    let (_, package, pool_file) = own_pool(&root, &contributions);
+    if dirty_binary(&package, &pool_file) {
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    let (package_arg, pool_arg) = (
+        package.display().to_string(),
+        pool_file.display().to_string(),
+    );
+    let (code, _, stderr) = cli_with(&["run", &package_arg, &pool_arg, "--calls", "0"], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let mut results: Vec<PathBuf> = spool_entries(&root)
+        .into_iter()
+        .filter(|path| path.extension().is_some_and(|e| e == "r"))
+        .collect();
+    results.sort();
+    assert_eq!(results.len(), 2);
+    let (rerun, kept) = (&results[0], &results[1]);
+    std::fs::remove_file(rerun).unwrap();
+    std::fs::remove_file(rerun.with_extension("s")).unwrap();
+    std::fs::remove_file(kept.with_extension("s")).unwrap();
+    let (code, _, stderr) = cli_with(&["run", &package_arg, &pool_arg], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let stats =
+        batch_read_stats(&root.join(format!("3L-pbatch-0/outcome-1/{STATS_FILE}"))).unwrap();
+    let digest = |path: &PathBuf| path.file_stem().unwrap().to_string_lossy().into_owned();
+    let of = |path: &PathBuf| {
+        stats
+            .rhs
+            .iter()
+            .find(|rhs| rhs.rhs_digest == digest(path))
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(of(kept).members, 0, "unknown, not the rerun's figures");
+    assert_eq!(of(kept).union_keys, 0);
+    assert_eq!(
+        of(rerun).members,
+        1,
+        "the rerun reduced one right-hand side"
+    );
+    assert_eq!(stats.calls.len(), 1);
+    std::fs::remove_dir_all(&root).unwrap();
+}
