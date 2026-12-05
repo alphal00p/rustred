@@ -28,6 +28,8 @@
 //! p5l_library reduce-files <package dir> <list.tsv> <exact|modular> <threads> [--replay-memory-gb G] [--replay-points P]
 //!     (both: the sampled replay's bound on the points in flight, as `rustred tangent-sweep-data masters`; without them the
 //!     process default RUSTRED_REPLAY_MEMORY_GB=<G> / RUSTRED_REPLAY_POINTS=<P> applies; schedule only, same results)
+//!     (both: <threads> is the modular replay's; P5L_WALK_THREADS=<N> (default 1) runs the forward walk on N threads:
+//!     without RUSTRED_RESUME_DIR that is the journaled pass, with it the pipelined one; schedule only, same results)
 //!     needs-compose: one process, the package loaded once, the list's chunks `<inputs.tsv> TAB <output.txt>` reduced in order
 //!     (each one request, as reduce-file), one shared step cache (P_STEP_CACHE=<dir>: opened, populated and saved after each
 //!     chunk; unset = in memory). A chunk's output is written when it finishes (`.tmp` then renamed); a refusal is written as
@@ -665,7 +667,7 @@ fn reduce_files_cli(args: &[String]) {
         let result = library.reduce(PReductionRequest {
             inputs,
             arithmetic,
-            scheduler: OrderedSchedulerOptions::default(),
+            scheduler: walk_scheduler(),
             step_cache: if pruning {
                 None
             } else {
@@ -874,7 +876,7 @@ fn reduce_file_cli(args: &[String]) {
     let result = library.reduce(PReductionRequest {
         inputs,
         arithmetic,
-        scheduler: OrderedSchedulerOptions::default(),
+        scheduler: walk_scheduler(),
         step_cache: None,
         uncovered,
         onto_masters: false,
@@ -1013,6 +1015,20 @@ fn encoding(args: &[String]) {
 
 fn exact() -> ExactAlgebraLimits {
     ExactAlgebraLimits::default()
+}
+
+/// blowup1: the scheduler of reduce-file / reduce-files. Their THREADS argument
+/// sets the modular replay only; `P5L_WALK_THREADS=N` (default 1, the old
+/// behaviour) runs the forward walk on N threads, so that a walk without
+/// `RUSTRED_RESUME_DIR` takes the journaled pass (journal window, closure byte
+/// bound) instead of the one-thread sequential scheduler.
+fn walk_scheduler() -> OrderedSchedulerOptions {
+    let threads = std::env::var("P5L_WALK_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(1)
+        .max(1);
+    OrderedSchedulerOptions::with_threads(threads)
 }
 
 /// sampled-replay: the bounded-memory replay of the same recorded trace at
