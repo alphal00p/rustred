@@ -1101,6 +1101,18 @@ impl PLibrary {
             .unwrap_or_else(PChunking::from_environment)
     }
 
+    /// [`Self::chunking`] for a call: a setting made with
+    /// [`Self::set_chunking`] wins; otherwise the environment's, and a
+    /// malformed `RUSTRED_P_CHUNK_*` value refuses the call (R-N12,
+    /// [`PChunking::environment_check`]).
+    fn chunking_checked(&self) -> Result<Option<PChunking>, PError> {
+        match *self.chunking.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            Some(setting) => Ok(setting),
+            None => PChunking::environment_check()
+                .map_err(|error| PError::Unsupported(format!("chunked call: {error}"))),
+        }
+    }
+
     /// With orbit canonicalisation on, canonicalise the Route keys of routed
     /// sectors as well (under the owner's automorphisms carried over by the
     /// route); default from `RUSTRED_P_ORBIT_ROUTES` (on unless `off`). Off,
@@ -1670,7 +1682,7 @@ impl PLibrary {
         // chunk1: a memory-bounded split when chunking is on (not for the
         // t-adic arithmetic, refused below, nor under a path census).
         super::chunking::clear_last_report();
-        if let Some(chunking) = self.chunking()
+        if let Some(chunking) = self.chunking_checked()?
             && !request.inputs.is_empty()
             && !matches!(request.arithmetic, OrderedWeightArithmetic::Tadic(..))
             && request
@@ -2161,7 +2173,7 @@ impl PLibrary {
         template: PReductionRequest<'_>,
         per_input: bool,
     ) -> Result<PChannelOutcome, PError> {
-        self.try_reduce_channels_with(channels, template, per_input, self.chunking())
+        self.try_reduce_channels_with(channels, template, per_input, self.chunking_checked()?)
     }
 
     /// chunk1: [`Self::try_reduce_channels`] split into memory-bounded chunks
@@ -2268,8 +2280,9 @@ impl PLibrary {
     ) -> Result<Vec<PReduction>, PError> {
         // chunk1: one plan over the union of the channels' keys.
         super::chunking::clear_last_report();
+        let chunking = self.chunking_checked()?;
         if channels.len() >= 2
-            && let Some(chunking) = self.chunking()
+            && let Some(chunking) = chunking
             && !matches!(template.arithmetic, OrderedWeightArithmetic::Tadic(..))
         {
             return self.reduce_channels_chunked(channels, template, per_input, chunking);

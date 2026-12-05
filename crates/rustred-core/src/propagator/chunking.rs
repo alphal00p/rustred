@@ -188,63 +188,69 @@ impl PChunking {
         }
     }
 
-    /// The environment default, read once: `RUSTRED_P_CHUNK_MEMORY_GB=<G>`
-    /// (positive GiB; unset, empty, `0` or `off`: no chunking),
-    /// `RUSTRED_P_CHUNK_MAX_KEYS=<N>` (default [`Self::DEFAULT_MAX_KEYS`]),
-    /// `RUSTRED_P_CHUNK_GUARDS=chunk|sorted` (default `chunk`). A value that
-    /// does not parse is said once on stderr and the setting stays off (bound)
-    /// or default (others).
+    /// The environment default, read once (`None`: off, or a malformed
+    /// value, which [`Self::environment_check`] refuses): see there.
     pub fn from_environment() -> Option<Self> {
-        static SETTING: OnceLock<Option<PChunking>> = OnceLock::new();
-        *SETTING.get_or_init(|| {
-            let read = |name: &str| {
-                std::env::var(name)
-                    .ok()
-                    .map(|text| text.trim().to_owned())
-                    .filter(|text| !text.is_empty())
-            };
-            let bound = read("RUSTRED_P_CHUNK_MEMORY_GB")?;
-            if matches!(bound.as_str(), "0" | "off" | "false") {
-                return None;
-            }
-            let gib = match bound.parse::<f64>() {
-                Ok(gib) if gib.is_finite() && gib > 0.0 => gib,
+        Self::environment_check().ok().flatten()
+    }
+
+    /// The environment setting, read and checked once (R-N12: a malformed
+    /// value is REFUSED, never read as off or as a default):
+    /// `RUSTRED_P_CHUNK_MEMORY_GB=<G>` (positive GiB; unset, empty, `0`,
+    /// `off` or `false`: no chunking), `RUSTRED_P_CHUNK_MAX_KEYS=<N>`
+    /// (positive; default [`Self::DEFAULT_MAX_KEYS`]),
+    /// `RUSTRED_P_CHUNK_MAX_WEIGHT=<w>` (finite, >= 0; default 0 = no cap),
+    /// `RUSTRED_P_CHUNK_GUARDS=chunk|sorted` (default `chunk`). Every set
+    /// variable is checked, also with chunking off. The library's entries
+    /// refuse a call while the environment is malformed and no setting was
+    /// made with [`super::library::PLibrary::set_chunking`].
+    pub fn environment_check() -> Result<Option<Self>, String> {
+        static SETTING: OnceLock<Result<Option<PChunking>, String>> = OnceLock::new();
+        SETTING
+            .get_or_init(|| Self::parse_environment(|name| std::env::var(name).ok()))
+            .clone()
+    }
+
+    /// [`Self::environment_check`] over a variable lookup (tests).
+    pub fn parse_environment(read: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
+        let read = |name: &str| read(name).map(|text| text.trim().to_owned()).filter(|text| !text.is_empty());
+        let bound = match read("RUSTRED_P_CHUNK_MEMORY_GB") {
+            None => None,
+            Some(text) if matches!(text.as_str(), "0" | "off" | "false") => None,
+            Some(text) => match text.parse::<f64>() {
+                Ok(gib) if gib.is_finite() && gib > 0.0 => Some(gib),
                 _ => {
-                    eprintln!(
-                        "rustred p-chunk: RUSTRED_P_CHUNK_MEMORY_GB={bound:?} is not a positive number of GiB: chunking off"
-                    );
-                    return None;
+                    return Err(format!(
+                        "RUSTRED_P_CHUNK_MEMORY_GB={text:?} is not a positive number of GiB (or 0 / off)"
+                    ));
                 }
-            };
-            let mut chunking = Self::with_bound_gib(gib);
-            if let Some(text) = read("RUSTRED_P_CHUNK_MAX_KEYS") {
-                match text.parse::<usize>() {
-                    Ok(keys) if keys > 0 => chunking.max_keys = keys,
-                    _ => eprintln!(
-                        "rustred p-chunk: RUSTRED_P_CHUNK_MAX_KEYS={text:?} is not a positive number: default {}",
-                        Self::DEFAULT_MAX_KEYS
-                    ),
-                }
-            }
-            if let Some(text) = read("RUSTRED_P_CHUNK_MAX_WEIGHT") {
-                match text.parse::<f64>() {
-                    Ok(weight) if weight.is_finite() && weight >= 0.0 => chunking.max_weight = weight,
-                    _ => eprintln!(
-                        "rustred p-chunk: RUSTRED_P_CHUNK_MAX_WEIGHT={text:?} is not a weight: no weight cap"
-                    ),
-                }
-            }
-            if let Some(text) = read("RUSTRED_P_CHUNK_GUARDS") {
-                match text.as_str() {
-                    "chunk" => chunking.guards = PChunkGuards::ChunkOrder,
-                    "sorted" => chunking.guards = PChunkGuards::Sorted,
-                    _ => eprintln!(
-                        "rustred p-chunk: RUSTRED_P_CHUNK_GUARDS={text:?} is not chunk|sorted: chunk"
-                    ),
-                }
-            }
-            Some(chunking)
-        })
+            },
+        };
+        let max_keys = match read("RUSTRED_P_CHUNK_MAX_KEYS") {
+            None => Self::DEFAULT_MAX_KEYS,
+            Some(text) => match text.parse::<usize>() {
+                Ok(keys) if keys > 0 => keys,
+                _ => return Err(format!("RUSTRED_P_CHUNK_MAX_KEYS={text:?} is not a positive number")),
+            },
+        };
+        let max_weight = match read("RUSTRED_P_CHUNK_MAX_WEIGHT") {
+            None => 0.0,
+            Some(text) => match text.parse::<f64>() {
+                Ok(weight) if weight.is_finite() && weight >= 0.0 => weight,
+                _ => return Err(format!("RUSTRED_P_CHUNK_MAX_WEIGHT={text:?} is not a weight (finite, >= 0)")),
+            },
+        };
+        let guards = match read("RUSTRED_P_CHUNK_GUARDS").as_deref() {
+            None | Some("chunk") => PChunkGuards::ChunkOrder,
+            Some("sorted") => PChunkGuards::Sorted,
+            Some(text) => return Err(format!("RUSTRED_P_CHUNK_GUARDS={text:?} is not chunk or sorted")),
+        };
+        Ok(bound.map(|gib| Self {
+            max_keys,
+            max_weight,
+            guards,
+            ..Self::with_bound_gib(gib)
+        }))
     }
 }
 
@@ -1213,6 +1219,43 @@ mod tests {
             libc::close(fds[0]);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// R-N12: malformed chunk variables are refused, not read as off.
+    #[test]
+    fn malformed_chunk_variables_are_refused() {
+        let parse = |pairs: &[(&str, &str)]| {
+            let map: BTreeMap<String, String> =
+                pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            PChunking::parse_environment(|name| map.get(name).cloned())
+        };
+        assert_eq!(parse(&[]), Ok(None));
+        assert_eq!(parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "off")]), Ok(None));
+        assert_eq!(parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", " 0 ")]), Ok(None));
+        let on = parse(&[
+            ("RUSTRED_P_CHUNK_MEMORY_GB", "48"),
+            ("RUSTRED_P_CHUNK_MAX_KEYS", "100"),
+            ("RUSTRED_P_CHUNK_MAX_WEIGHT", "1e4"),
+            ("RUSTRED_P_CHUNK_GUARDS", "sorted"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(on.memory_bound_bytes, 48 << 30);
+        assert_eq!((on.max_keys, on.max_weight, on.guards), (100, 1e4, PChunkGuards::Sorted));
+        for (name, value) in [
+            ("RUSTRED_P_CHUNK_MEMORY_GB", "48G"),
+            ("RUSTRED_P_CHUNK_MEMORY_GB", "-1"),
+            ("RUSTRED_P_CHUNK_MEMORY_GB", "inf"),
+            ("RUSTRED_P_CHUNK_MAX_KEYS", "0"),
+            ("RUSTRED_P_CHUNK_MAX_KEYS", "4k"),
+            ("RUSTRED_P_CHUNK_MAX_WEIGHT", "-2"),
+            ("RUSTRED_P_CHUNK_GUARDS", "sort"),
+        ] {
+            let error = parse(&[(name, value)]).unwrap_err();
+            assert!(error.contains(name), "{error}");
+        }
+        // Checked also with chunking off.
+        assert!(parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "off"), ("RUSTRED_P_CHUNK_GUARDS", "x")]).is_err());
     }
 
     #[test]
