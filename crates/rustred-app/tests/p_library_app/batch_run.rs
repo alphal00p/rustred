@@ -711,3 +711,97 @@ fn chunking_from_the_environment_does_not_reach_the_cli_runner() {
     assert_eq!(runs[0], runs[1]);
 }
 
+/// The files of the spool under `root/spool` (none when it does not exist).
+fn spool_entries(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![root.join("spool")];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+/// Review B2: a storage stop inside a call (here the trace spill directory cannot be created: its parent is a file)
+/// writes nothing for the call (no spool entry, so no `.e`; no outcome) and stops the run with exit 4, for a
+/// `--calls` run and for an assembling run; the same pool then runs with a writable spill directory.
+#[test]
+fn a_storage_stop_inside_a_call_writes_nothing_and_exits_4() {
+    let root = scratch("storage-stop");
+    let four = four_channels();
+    let contributions = [
+        contribution("A", vec![four[0].clone(), four[1].clone()]),
+        contribution("B", vec![four[3].clone()]),
+    ];
+    let (_, package, pool_file) = own_pool(&root, &contributions);
+    if dirty_binary(&package, &pool_file) {
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    let (package_arg, pool_arg) = (
+        package.display().to_string(),
+        pool_file.display().to_string(),
+    );
+    let blocker = root.join("not-a-directory");
+    std::fs::write(&blocker, b"").unwrap();
+    let bad = blocker.join("spill").display().to_string();
+    // Every recorded op goes to the spill file at once (tests only), so these small calls spill too.
+    let spill_at_once = [("RUSTRED_TRACE_SPILL_BLOCK_OPS", "1")];
+    for arguments in [
+        vec![
+            "run",
+            &package_arg,
+            &pool_arg,
+            "--calls",
+            "0",
+            "--spill-dir",
+            &bad,
+        ],
+        vec![
+            "run",
+            &package_arg,
+            &pool_arg,
+            "--calls",
+            "1",
+            "--spill-dir",
+            &bad,
+        ],
+        vec!["run", &package_arg, &pool_arg, "--spill-dir", &bad],
+    ] {
+        let (code, _, stderr) = cli_with(&arguments, &spill_at_once);
+        assert_eq!(code, Some(4), "{arguments:?}: {stderr}");
+        assert!(stderr.contains("storage stop"), "{stderr}");
+        assert_eq!(spool_entries(&root), Vec::<PathBuf>::new(), "{arguments:?}");
+        for index in 0..contributions.len() {
+            assert!(!root.join(format!("3L-pbatch-{index}/outcome-1")).exists());
+        }
+    }
+    let good = root.join("spill").display().to_string();
+    let (code, _, stderr) = cli_with(
+        &["run", &package_arg, &pool_arg, "--spill-dir", &good],
+        &spill_at_once,
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    for index in 0..contributions.len() {
+        assert!(
+            root.join(format!("3L-pbatch-{index}/outcome-1/{RESULT_FILE}"))
+                .exists()
+        );
+    }
+    assert!(
+        spool_entries(&root)
+            .iter()
+            .all(|path| path.extension().is_some_and(|e| e == "r"))
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+

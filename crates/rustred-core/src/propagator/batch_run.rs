@@ -12,7 +12,7 @@ use crate::algebra::Coefficient;
 use crate::family::IntegralKey;
 use crate::reduction::{
     ModularCommon, OrderedSchedulerOptions, OrderedWeightArithmetic, PolynomialOptions,
-    ReductionLimits, SampledOptions,
+    ReductionLimits, SampledOptions, take_resume_storage_stop,
 };
 
 use super::PresentationId;
@@ -126,6 +126,18 @@ fn spool(options: &PBatchRunOptions, loops: u8) -> PathBuf {
 
 fn refused(detail: impl Into<String>) -> PError {
     PError::Unsupported(format!("p-batch: {}", detail.into()))
+}
+
+/// Review B2: after a reduction of `call`, the storage stop the engine marked for it (cleared) as the call's `Err`
+/// when the reduction failed: its error is not a result of the right-hand side (F§5: "NOT an error.json ... a storage
+/// stop"). A stop marked under a reduction that succeeded is dropped with the next clear.
+fn storage_stop_of<T>(call: &PBatchPlanCall, reduction: &Result<T, PError>) -> Result<(), PError> {
+    if reduction.is_err()
+        && let Some(stop) = take_resume_storage_stop()
+    {
+        return Err(refused(format!("call {}: storage stop: {stop}", call.id)));
+    }
+    Ok(())
 }
 
 /// `resource` for every refusal of resources ([`PError::is_resource`]: budget and memory stops, a Symbolica resource
@@ -394,23 +406,29 @@ impl PLibrary {
 
     /// One call over `rhs` (the call's right-hand sides still to reduce): ONE joint `try_reduce_channels` (K >= 2)
     /// or one `reduce` (K = 1); after a decline or a failed joint call each right-hand side alone (route
-    /// one_by_one). Never fails as a whole: every right-hand side gets its end.
+    /// one_by_one). Every right-hand side gets its end, except on a storage stop inside the call (review B2: a failed
+    /// spill directory, file, write, sync or map, or any other stop the engine marks for batch callers,
+    /// [`take_resume_storage_stop`]): then `Err` before anything of the call is written; the call stays pending and
+    /// the run stops (exit 4, F§8).
     fn batch_call(
         &self,
         plan: &PBatchPlan,
         call: &PBatchPlanCall,
         rhs_list: &[usize],
         options: &PBatchRunOptions,
-    ) -> (Vec<(usize, Entry)>, PBatchStatsCall) {
+    ) -> Result<(Vec<(usize, Entry)>, PBatchStatsCall), PError> {
         let started = std::time::Instant::now();
         let cpu_started = process_cpu_seconds();
         let sampler = AnonSampler::start();
-        let alone = |rhs: usize| -> Result<PReduction, PError> {
+        let alone = |rhs: usize| -> Result<Result<PReduction, PError>, PError> {
             let (contribution_options, inputs, _) = Self::batch_rhs_inputs(plan, rhs);
-            self.reduce(PReductionRequest {
+            let _ = take_resume_storage_stop();
+            let reduction = self.reduce(PReductionRequest {
                 inputs: inputs.to_vec(),
                 ..Self::batch_template(contribution_options)
-            })
+            });
+            storage_stop_of(call, &reduction)?;
+            Ok(reduction)
         };
         let mut entries = Vec::with_capacity(rhs_list.len());
         let mut outcome = String::from("alone");
@@ -420,7 +438,7 @@ impl PLibrary {
             let entry = self.batch_entry_of(
                 plan,
                 rhs,
-                alone(rhs),
+                alone(rhs)?,
                 PBatchRoute::Alone,
                 None,
                 call.id,
@@ -437,11 +455,13 @@ impl PLibrary {
                 .iter()
                 .map(|inputs| p_inputs_digest(inputs))
                 .collect();
+            let _ = take_resume_storage_stop();
             let joint = self.try_reduce_channels(
                 channels,
                 Self::batch_template(contribution_options),
                 true,
             );
+            storage_stop_of(call, &joint)?;
             let one_by_one: Option<String> =
                 match joint {
                     Ok(PChannelOutcome::Replayed(replay)) => {
@@ -479,7 +499,7 @@ impl PLibrary {
                     let entry = self.batch_entry_of(
                         plan,
                         rhs,
-                        alone(rhs),
+                        alone(rhs)?,
                         PBatchRoute::OneByOne,
                         Some(reason.clone()),
                         call.id,
@@ -513,7 +533,7 @@ impl PLibrary {
             outside: outside.into_iter().collect(),
             split: false,
         };
-        (entries, stats)
+        Ok((entries, stats))
     }
 
     /// Runs the plan's calls (all, or the ids in `only`) on their right-hand sides without a spool entry, into the
@@ -547,7 +567,8 @@ impl PLibrary {
             if pending.is_empty() {
                 continue;
             }
-            let (entries, stats) = self.batch_call(plan, call, &pending, options);
+            // A storage stop inside the call: nothing of it is written, the run stops (review B2).
+            let (entries, stats) = self.batch_call(plan, call, &pending, options)?;
             for (rhs, entry) in entries {
                 let directory = spool(options, plan.rhs[rhs].loops);
                 std::fs::create_dir_all(&directory)
@@ -830,5 +851,12 @@ impl AnonSampler {
         }
         self.peak.fetch_max(rss_anon_bytes(), Ordering::Relaxed);
         self.peak.load(Ordering::Relaxed)
+    }
+}
+
+impl Drop for AnonSampler {
+    /// A call left early (a storage stop) ends its sampling thread too.
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 }

@@ -12,6 +12,15 @@ use std::path::PathBuf;
 use super::{Op, error};
 use crate::reduction::ReductionError;
 
+/// Review B2: an I/O failure of the trace spill (directory, file, flush, open, map; write and sync go through
+/// [`Spill::fail`]) is a storage stop for batch callers ([`super::super::resume::storage_stop`]), which leave the
+/// request retryable instead of recording its error; the error itself is unchanged.
+fn storage(detail: impl Into<String>) -> ReductionError {
+    let detail = detail.into();
+    super::super::resume::storage_stop(&detail);
+    error(detail)
+}
+
 /// Ops flushed per block (64 MB; `RUSTRED_TRACE_SPILL_BLOCK_OPS` for tests).
 pub(super) fn block_ops() -> usize {
     static BLOCK: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
@@ -293,11 +302,12 @@ impl Spill {
         }
         if self.file.is_none() {
             std::fs::create_dir_all(&self.dir)
-                .map_err(|e| error(format!("trace spill directory: {e}")))?;
+                .map_err(|e| storage(format!("trace spill directory: {e}")))?;
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let path = self.dir.join(format!("ops-{}-{n}.bin", std::process::id()));
-            let file = File::create(&path).map_err(|e| error(format!("trace spill file: {e}")))?;
+            let file =
+                File::create(&path).map_err(|e| storage(format!("trace spill file: {e}")))?;
             self.file = Some((file, path));
         }
         let (file, _) = self.file.as_mut().expect("spill file");
@@ -359,7 +369,7 @@ impl Spill {
         *rest = Vec::new();
         let (mut file, path) = self.file.take().expect("spill file");
         file.flush()
-            .map_err(|e| error(format!("trace spill flush: {e}")))?;
+            .map_err(|e| storage(format!("trace spill flush: {e}")))?;
         drop(file);
         OpStore::map(path, self.flushed, self.keep)
     }
@@ -401,7 +411,7 @@ impl OpStore {
             }
             return Ok(Self::Memory(Vec::new()));
         }
-        let file = File::open(&path).map_err(|e| error(format!("trace spill open: {e}")))?;
+        let file = File::open(&path).map_err(|e| storage(format!("trace spill open: {e}")))?;
         let bytes = len * std::mem::size_of::<Op>();
         use std::os::fd::AsRawFd;
         // SAFETY: a fresh read-only private mapping of a file we wrote.
@@ -416,7 +426,7 @@ impl OpStore {
             )
         };
         if ptr == libc::MAP_FAILED {
-            return Err(error("trace spill mmap failed"));
+            return Err(storage("trace spill mmap failed"));
         }
         unsafe { libc::madvise(ptr, bytes, libc::MADV_SEQUENTIAL) };
         Ok(Self::Mapped {
