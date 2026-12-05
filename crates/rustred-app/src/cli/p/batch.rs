@@ -152,6 +152,17 @@ fn load(directory: &Path) -> Arc<PLibrary> {
             // with --memory-gb and takes `split` from the chunk report (a split result must never be written with
             // split=0).
             library.set_chunking(None);
+            // chunk1 (batch 4): say so once when the environment asks for chunking.
+            let set: Vec<String> = std::env::vars_os()
+                .filter_map(|(name, _)| name.into_string().ok())
+                .filter(|name| name.starts_with("RUSTRED_P_CHUNK_"))
+                .collect();
+            if !set.is_empty() {
+                eprintln!(
+                    "rustred p-batch: chunking stays off in the runner (gate 2 bounds calls with --memory-gb); ignored: {}",
+                    set.join(", ")
+                );
+            }
             library
         }
         Err(error) => refuse(format!(

@@ -689,6 +689,14 @@ fn chunking_from_the_environment_does_not_reach_the_cli_runner() {
             environment,
         );
         assert_eq!(code, Some(0), "{name}: {stderr}");
+        // chunk1 (batch 4): one stderr line names the ignored variables.
+        if !std::env::vars().any(|(variable, _)| variable.starts_with("RUSTRED_P_CHUNK_")) {
+            let said = stderr.contains("chunking stays off in the runner");
+            assert_eq!(said, !environment.is_empty(), "{name}: {stderr}");
+            if said {
+                assert!(stderr.contains("RUSTRED_P_CHUNK_MEMORY_GB"), "{name}: {stderr}");
+            }
+        }
         let mut files = std::collections::BTreeMap::new();
         for index in 0..contributions.len() {
             let result = root.join(format!("3L-pbatch-{index}/outcome-1/{RESULT_FILE}"));
