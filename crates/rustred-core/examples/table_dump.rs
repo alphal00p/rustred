@@ -29,6 +29,13 @@
 //! `--exact-backend sparse|factorized|targetonly|targetonlyfactorized` (default sparse): the
 //! symbolic exact backend of the lift (p5l-repair td_r9). With `--case-gsplit` every search event
 //! but ExactProgress is logged on stderr (`[gsplit-progress]`).
+//! `--exact-backend sampled:<min_rows>[:<threads>]` (feature `reconstruction`): the engine's
+//! modular-sampled lift (solver/discovery/sampled.rs, p5l-lift-sampled) for traces of at least
+//! `min_rows` source rows (default 0 = every trace; threads default 2, seed fixed): the normalized
+//! target row is reconstructed from modular replays of the fixed trace and accepted only after the
+//! fresh verification prime with its mutation control (`SAMPLED verify ... mutation_caught=` on
+//! stderr). Shorter traces, and rows whose dense box exceeds the sampler's limit (recon::MAX_BOX,
+//! `SAMPLED fallback` on stderr), keep the targetonlyfactorized exact lift.
 //!
 //! Case-level re-entry of the engine queue (rr-5l-api, all require `--case-gsplit` and are off by
 //! default; the solve is then `SectorSolver::solve_case_queue_deferring`, which with no option is
@@ -1095,6 +1102,23 @@ fn run<const N: usize>(cli: &Cli, fam: &IntegralFamily) -> i32 {
         "factorized" => rustred::solver::SymbolicExactBackend::SparseFactorized,
         "targetonly" => rustred::solver::SymbolicExactBackend::SparseTargetOnly,
         "targetonlyfactorized" => rustred::solver::SymbolicExactBackend::SparseTargetOnlyFactorized,
+        // The engine's modular-sampled lift behind `sampled:<min_rows>[:<threads>]` (see the module docs).
+        #[cfg(feature = "reconstruction")]
+        s if s == "sampled" || s.starts_with("sampled:") => {
+            let mut fields = s.split(':').skip(1);
+            let mut field = |default: usize| {
+                fields.next().map_or(default, |x| {
+                    x.parse().expect("--exact-backend sampled:<min_rows>[:<threads>]")
+                })
+            };
+            let min_rows = field(0);
+            let threads = field(2);
+            rustred::solver::SymbolicExactBackend::Sampled {
+                threads,
+                seed: 20261205,
+                min_rows,
+            }
+        }
         other => panic!("exact backend {other}"),
     };
     eprintln!("EXACT_BACKEND {exact_backend:?}");
