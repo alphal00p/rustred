@@ -507,7 +507,20 @@ impl PLibrary {
                 )))
             };
         }
-        write_once(&path, &encode_frame(&header, &body, &digest)?)?;
+        if let Err(error) = write_once(&path, &encode_frame(&header, &body, &digest)?) {
+            // F9: a simultaneous writer of the same package won the race: its file stands; an equal digest is
+            // this writer's success, another digest a refusal.
+            if !path.exists() {
+                return Err(error);
+            }
+            let (_, existing) = self.batch_read_contribution(&path)?;
+            if existing != digest {
+                return Err(refused(format!(
+                    "{} holds contribution {existing}, not {digest}",
+                    path.display()
+                )));
+            }
+        }
         Ok(digest)
     }
 

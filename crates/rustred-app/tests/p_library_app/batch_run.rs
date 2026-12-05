@@ -166,6 +166,11 @@ fn the_runner_gives_each_contribution_its_singles_dedupes_and_resumes() {
     // The assembling run reduces the rest and writes every outcome.
     let report = library().batch_run(&replanned, None, &options).unwrap();
     assert_eq!(report.results.len(), 3);
+    // The calls' figures are measured.
+    assert!(!report.calls.is_empty());
+    assert!(report.calls.iter().all(|call| call.cpu_seconds >= 0.0));
+    assert!(report.calls.iter().any(|call| call.anon_peak_bytes > 0));
+    assert_eq!(report.resource_stops, 0);
     assert!(report.refused.is_empty() && report.waiting.is_empty());
     for (index, contribution) in plan.contributions.iter().enumerate() {
         let outcome = plan.directories[index].join("outcome-1");
@@ -446,6 +451,10 @@ fn the_cli_plans_runs_and_checks_a_pool() {
             .iter()
             .all(|call| call["pending_rhs"].as_u64().unwrap() > 0)
     );
+    eprintln!(
+        "p-batch cli test: dirty {} runner {}",
+        summary["dirty"], summary["runner"]
+    );
     if summary["dirty"] == true {
         let run = cli(&["run", &package_arg, &pool_arg]);
         assert_eq!(run.status.code(), Some(6));
@@ -499,10 +508,18 @@ fn the_cli_plans_runs_and_checks_a_pool() {
         );
         assert_eq!(objects(&check)[0]["runner"], summary["runner"]);
     }
-    // A second assembling run writes nothing new and still exits 0.
+    // An outcome without its stats.json is an integrity fault for check.
+    let stripped = root.join("3L-pbatch-1");
+    std::fs::remove_file(stripped.join("outcome-1").join(STATS_FILE)).unwrap();
+    let fault = cli(&["check", &package_arg, &stripped.display().to_string()]);
+    assert_eq!(fault.status.code(), Some(1));
+    // A second assembling run writes nothing new.
     let again = cli(&["run", &package_arg, &pool_arg]);
-    assert_eq!(again.status.code(), Some(0));
-    assert_eq!(objects(&again)[0]["calls_run"], 0);
+    assert_eq!(
+        again.status.code(),
+        Some(6),
+        "the stripped package is an integrity fault for the run too"
+    );
     assert!(!root.join("3L-pbatch-0/outcome-2").exists());
     std::fs::remove_dir_all(&root).unwrap();
 }

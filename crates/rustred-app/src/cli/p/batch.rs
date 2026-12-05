@@ -18,10 +18,12 @@
 //! ```
 //! Exit codes. run: 0 every contribution of the pool has a result (assembling run) / the listed calls are in the spool
 //! (--calls); 3 some contributions are refused (their error.json); 4 a storage stop (nothing written for the running
-//! call; rerun), or a contribution still without an outcome; 6 the library, the pool or a contribution was refused, or
-//! the binary was built from a dirty or unknown tree (no error.json anywhere). plan: 0, or 6 as run. check: 0 the
+//! call; rerun), a contribution still without an outcome, or (--calls) a listed call stopped by a resource limit (no
+//! spool entry; rerun it); 6 the library, the pool or a contribution was refused, a package is in an INTEGRITY state,
+//! or the binary was built from a dirty or unknown tree (no error.json anywhere). plan: 0, or 6 as run. check: 0 the
 //! highest outcome is a verified result.rpb; 3 it is an error.json; 4 MISSING (no outcome, or an empty highest one);
-//! 1 any fault (integrity: two files in one outcome, a result followed by a higher outcome, a digest or echo
+//! 1 any fault (integrity: two files in one outcome, a result followed by a higher outcome, a result or error
+//! without its stats.json, a stats.json that does not list the result's right-hand sides in order, a digest or echo
 //! mismatch); 6 the library was refused. `--memory-gb` and `--node-class` are echoed in error.json (the in-call bound
 //! comes with chunk1); `--spill-dir` sets the trace spill directory of this process.
 use std::collections::{BTreeMap, BTreeSet};
@@ -30,8 +32,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rustred::propagator::batch::{
-    CONTRIBUTION_FILE, ERROR_FILE, PBatchErrorReason, RESULT_FILE, batch_read_error,
-    batch_read_pool,
+    CONTRIBUTION_FILE, ERROR_FILE, PBatchErrorReason, RESULT_FILE, STATS_FILE, batch_read_error,
+    batch_read_pool, batch_read_stats,
 };
 use rustred::propagator::batch_run::{PBatchMode, PBatchPlan, PBatchRunOptions};
 use rustred::propagator::library::PLibrary;
@@ -200,6 +202,13 @@ fn package_state(package: &Path) -> Result<Option<bool>, String> {
                 outcome.display()
             ));
         }
+        // The runner writes stats.json first: a result or refusal without it is not its doing.
+        if (result || error) && !outcome.join(STATS_FILE).exists() {
+            return Err(format!(
+                "{} holds an outcome without stats.json",
+                outcome.display()
+            ));
+        }
         if result_at.is_some() {
             return Err(format!("a result.rpb is followed by {}", outcome.display()));
         }
@@ -281,14 +290,16 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
     }
     pretty(
         &serde_json::json!({"pool": plan.pool_digest, "assembling": assembling,
-        "calls_run": report.calls.len(), "written_results": report.results.len(),
+        "calls_run": report.calls.len(), "resource_stops": report.resource_stops,
+        "written_results": report.results.len(),
         "written_refusals": report.refused.len(), "results": results, "refused": refused, "missing": missing,
         "runner": options.runner, "runner_sha256": options.runner_sha256}),
     );
     if refused > 0 {
         std::process::exit(3);
     }
-    if missing > 0 {
+    // A listed call stopped by a resource limit left no spool entry: rerun it (larger bound or node class).
+    if missing > 0 || (!assembling && report.resource_stops > 0) {
         std::process::exit(4);
     }
     Ok(())
@@ -384,6 +395,19 @@ fn check(arguments: &Arguments) -> Result<(), CliError> {
         fault(
             package,
             "result.rpb has another number of right-hand sides".to_owned(),
+        );
+    }
+    // stats.json beside the result: one entry per RHS, in contribution order, with the result's tag and rhs_digest.
+    let stats = batch_read_stats(&highest.join(STATS_FILE))
+        .unwrap_or_else(|error| fault(package, format!("stats.json: {error}")));
+    if stats.rhs.len() != result.rhs.len()
+        || stats.rhs.iter().zip(&result.rhs).any(|(entry, reduced)| {
+            entry.tag != reduced.tag || entry.rhs_digest != reduced.rhs_digest
+        })
+    {
+        fault(
+            package,
+            "stats.json does not list the result's right-hand sides in order".to_owned(),
         );
     }
     for (rhs, reduced) in contribution.rhs.iter().zip(&result.rhs) {

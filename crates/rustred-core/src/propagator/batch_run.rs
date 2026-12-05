@@ -99,6 +99,8 @@ pub struct PBatchRunReport {
     pub waiting: Vec<usize>,
     /// The calls this run reduced (calls whose right-hand sides were all in the spool are not run).
     pub calls: Vec<PBatchStatsCall>,
+    /// Right-hand sides stopped by a resource limit in this run (no spool entry: a rerun reduces them again).
+    pub resource_stops: usize,
 }
 
 /// A right-hand side's end: its result and route, or its own failure.
@@ -402,6 +404,8 @@ impl PLibrary {
         options: &PBatchRunOptions,
     ) -> (Vec<(usize, Entry)>, PBatchStatsCall) {
         let started = std::time::Instant::now();
+        let cpu_started = process_cpu_seconds();
+        let sampler = AnonSampler::start();
         let alone = |rhs: usize| -> Result<PReduction, PError> {
             let (contribution_options, inputs, _) = Self::batch_rhs_inputs(plan, rhs);
             self.reduce(PReductionRequest {
@@ -486,6 +490,15 @@ impl PLibrary {
                 }
             }
         }
+        let mut outside = BTreeSet::new();
+        for (_, entry) in &entries {
+            if let Entry::Done { result, .. } = entry {
+                outside.extend(result.outside.iter().map(|key| {
+                    let powers: Vec<String> = key.powers.iter().map(i64::to_string).collect();
+                    format!("{} p{}:{}", key.node, key.presentation.0, powers.join(","))
+                }));
+            }
+        }
         let stats = PBatchStatsCall {
             id: call.id,
             loops: call.loops,
@@ -494,11 +507,11 @@ impl PLibrary {
             input_pairs: rhs_list.iter().map(|&r| plan.rhs[r].inputs as u64).sum(),
             outcome,
             seconds: started.elapsed().as_secs_f64(),
-            cpu_seconds: 0.0,
-            anon_peak_bytes: 0,
+            cpu_seconds: (process_cpu_seconds() - cpu_started).max(0.0),
+            anon_peak_bytes: sampler.finish(),
             walk_seconds,
             guard_seconds,
-            outside: Vec::new(),
+            outside: outside.into_iter().collect(),
             split: false,
         };
         (entries, stats)
@@ -550,6 +563,7 @@ impl PLibrary {
                     }
                     Entry::Failed(error) => {
                         resource.insert(rhs, error);
+                        report.resource_stops += 1;
                     }
                 }
             }
@@ -740,4 +754,73 @@ fn read_failure(directory: &Path, digest: &str) -> Result<Option<PBatchError>, P
     serde_json::from_str(&text)
         .map(Some)
         .map_err(|e| refused(format!("{}: {e}", path.display())))
+}
+
+/// The process's user + system CPU seconds (0 where unknown).
+fn process_cpu_seconds() -> f64 {
+    #[cfg(unix)]
+    {
+        // SAFETY: getrusage writes the struct it is given.
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
+            let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
+            return seconds(usage.ru_utime) + seconds(usage.ru_stime);
+        }
+    }
+    0.0
+}
+
+/// The process's anonymous resident memory (`RssAnon` of /proc/self/status) in bytes (0 where unknown).
+fn rss_anon_bytes() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("RssAnon:")?
+                    .trim()
+                    .strip_suffix("kB")?
+                    .trim()
+                    .parse::<u64>()
+                    .ok()
+            })
+        })
+        .map_or(0, |kib| kib * 1024)
+}
+
+/// The peak of `RssAnon` during a call, sampled every 200 ms by a thread of its own.
+struct AnonSampler {
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    peak: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AnonSampler {
+    fn start() -> Self {
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let peak = std::sync::Arc::new(AtomicU64::new(rss_anon_bytes()));
+        let thread = {
+            let (stop, peak) = (stop.clone(), peak.clone());
+            std::thread::Builder::new()
+                .name("p-batch-anon".to_owned())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        peak.fetch_max(rss_anon_bytes(), Ordering::Relaxed);
+                    }
+                })
+                .ok()
+        };
+        Self { stop, peak, thread }
+    }
+
+    fn finish(mut self) -> u64 {
+        use std::sync::atomic::Ordering;
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+        self.peak.fetch_max(rss_anon_bytes(), Ordering::Relaxed);
+        self.peak.load(Ordering::Relaxed)
+    }
 }
