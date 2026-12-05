@@ -805,3 +805,53 @@ fn a_storage_stop_inside_a_call_writes_nothing_and_exits_4() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Review B3: two contributions of one pool that differ only in `onto_masters` (same level, same presentation) never
+/// share a call: each right-hand side is reduced with its own options, its result equals its reduction alone with
+/// them. Without the options in the planner's group both would go into one joint call with the first one's template.
+#[test]
+fn right_hand_sides_of_different_options_never_share_a_call() {
+    use rustred::propagator::library::PReductionRequest;
+    let root = scratch("options");
+    let four = four_channels();
+    let onto = contribution("onto", vec![four[0].clone()]);
+    let mut raw = contribution("raw", vec![four[1].clone()]);
+    raw.options.onto_masters = false;
+    let reduced = |inputs: &Inputs, onto_masters: bool| {
+        library()
+            .reduce(PReductionRequest {
+                inputs: inputs.clone(),
+                onto_masters,
+                ..super::channels::template(modular_sampled())
+            })
+            .unwrap()
+    };
+    // The test shows something: on these inputs the two options give different terms.
+    assert_ne!(
+        reduced(&four[1], false).terms,
+        reduced(&four[1], true).terms
+    );
+    let pool = pool(&root, &[onto, raw]);
+    let options = options(&root);
+    let plan = library().batch_plan(&pool, &root, &options).unwrap();
+    assert_eq!(plan.rhs.len(), 2);
+    assert_eq!(plan.rhs[0].presentations, plan.rhs[1].presentations);
+    assert_eq!(plan.calls.len(), 2, "one call per options line");
+    let report = library().batch_run(&plan, None, &options).unwrap();
+    assert_eq!(report.results.len(), 2);
+    for (index, contribution) in plan.contributions.iter().enumerate() {
+        let (result, _) = library()
+            .batch_read_result(&plan.directories[index].join("outcome-1").join(RESULT_FILE))
+            .unwrap();
+        let alone = reduced(
+            &contribution.rhs[0].inputs,
+            contribution.options.onto_masters,
+        );
+        assert_eq!(result.rhs[0].terms, alone.terms, "{}", contribution.name);
+        assert_eq!(
+            result.rhs[0].guards, alone.nonzero_conditions,
+            "{}",
+            contribution.name
+        );
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}

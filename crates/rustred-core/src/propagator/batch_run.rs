@@ -235,15 +235,21 @@ impl PLibrary {
             plan.contributions.push(contribution);
             plan.digests.push(digest);
         }
-        // Every right-hand side, grouped and ordered deterministically.
-        let mut groups: BTreeMap<(u8, Vec<u32>, Option<usize>), Vec<usize>> = BTreeMap::new();
+        // Every right-hand side, grouped and ordered deterministically. Review B3: the options line is part of the
+        // group (a call reduces all its right-hand sides with ONE template, so it never mixes options; every holder
+        // of an RHS has its options, which its rhs_digest binds). In a pool of one options line the groups, their
+        // order and so the call ids are those without it.
+        let mut groups: BTreeMap<(u8, String, Vec<u32>, Option<usize>), Vec<usize>> =
+            BTreeMap::new();
         for (index, rhs) in plan.rhs.iter().enumerate() {
+            let holder = rhs.holders[0].0;
             let contribution = match options.mode {
                 PBatchMode::Across => None,
-                PBatchMode::Within => Some(rhs.holders[0].0),
+                PBatchMode::Within => Some(holder),
             };
+            let line = plan.contributions[holder].options.line();
             groups
-                .entry((rhs.loops, rhs.presentations.clone(), contribution))
+                .entry((rhs.loops, line, rhs.presentations.clone(), contribution))
                 .or_default()
                 .push(index);
         }
@@ -256,7 +262,7 @@ impl PLibrary {
                 .map(|(p, key, _)| (p.0, key.powers().to_vec()))
                 .collect()
         };
-        for ((loops, _, _), mut members) in groups {
+        for ((loops, _, _, _), mut members) in groups {
             members.sort_by(|&a, &b| {
                 plan.rhs[b]
                     .inputs
@@ -447,6 +453,17 @@ impl PLibrary {
             entries.push((rhs, entry));
         } else {
             let (contribution_options, ..) = Self::batch_rhs_inputs(plan, rhs_list[0]);
+            // Review B3: the template is the first right-hand side's; the planner never puts two options lines in
+            // one call, and a plan built otherwise is refused here before anything is reduced or written.
+            if rhs_list
+                .iter()
+                .any(|&rhs| Self::batch_rhs_inputs(plan, rhs).0 != contribution_options)
+            {
+                return Err(refused(format!(
+                    "call {}: right-hand sides of different options in one call",
+                    call.id
+                )));
+            }
             let channels: Vec<_> = rhs_list
                 .iter()
                 .map(|&rhs| Self::batch_rhs_inputs(plan, rhs).1.to_vec())
