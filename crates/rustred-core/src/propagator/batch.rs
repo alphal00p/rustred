@@ -24,6 +24,7 @@ pub const P_BATCH_RHS_SCHEMA: &str = "rustred.p-batch-rhs.v1";
 pub const P_BATCH_ERROR_SCHEMA: &str = "rustred.p-batch-error.v1";
 pub const P_BATCH_STATS_SCHEMA: &str = "rustred.p-batch-stats.v1";
 pub const P_BATCH_POOL_SCHEMA: &str = "rustred.p-batch-pool.v1";
+pub const P_BATCH_SPOOL_SCHEMA: &str = "rustred.p-batch-spool.v1";
 
 pub const CONTRIBUTION_FILE: &str = "contribution.rpb";
 pub const RESULT_FILE: &str = "result.rpb";
@@ -811,13 +812,29 @@ impl PLibrary {
             runner_sha256: field(4, "runner_sha256 ")?.to_owned(),
             rhs: Vec::new(),
         };
-        let mut lines = frame.body.lines();
+        result.rhs = self.parse_result_body(&frame.body)?;
+        // Counts, residual names, the `d` digests and the canonical form are checked by re-encoding.
+        if self.result_header(&result)? != frame.header || self.result_body(&result)? != frame.body
+        {
+            return Err(refused(format!(
+                "{}: a digest line or the encoding does not match",
+                path.display()
+            )));
+        }
+        Ok((result, frame.digest))
+    }
+
+    /// The right-hand sides of a result body (`r` line, terms, guards, outside keys, `d` line), not yet checked
+    /// against their re-encoding.
+    fn parse_result_body(&self, body: &str) -> Result<Vec<PBatchRhsResult>, PError> {
+        let mut out = Vec::new();
+        let mut lines = body.lines();
         let mut next = |what: &str| {
             lines
                 .next()
                 .ok_or_else(|| refused(format!("result cut short at {what}")))
         };
-        while let Some(line) = next("r").ok() {
+        while let Ok(line) = next("r") {
             let fields: Vec<&str> = line
                 .strip_prefix("r ")
                 .ok_or_else(|| refused(format!("result line '{line}'")))?
@@ -880,17 +897,150 @@ impl PLibrary {
                 });
             }
             next("the d line")?;
-            result.rhs.push(rhs);
+            out.push(rhs);
         }
-        // Counts, residual names, the `d` digests and the canonical form are checked by re-encoding.
-        if self.result_header(&result)? != frame.header || self.result_body(&result)? != frame.body
+        Ok(out)
+    }
+
+    /// pbatch1 B4: writes one right-hand side's spool entry `<directory>/<rhs_digest>.r` (FORMAT.md §8): its result
+    /// (as in result.rpb, without a tag: an entry serves every contribution that holds the RHS), its ORIGINAL route
+    /// and call, bound to the content digest and the runner binary. An entry already there is kept (another job wrote
+    /// the same RHS).
+    pub(crate) fn batch_write_spool(
+        &self,
+        directory: &Path,
+        result: &PBatchRhsResult,
+        route: PBatchRoute,
+        reason: Option<&str>,
+        call: u64,
+        options: &super::batch_run::PBatchRunOptions,
+    ) -> Result<(), PError> {
+        let path = directory.join(format!("{}.r", result.rhs_digest));
+        if path.exists() {
+            return Ok(());
+        }
+        let (header, body) =
+            self.spool_parts(result, route, reason, call, &options.runner_sha256)?;
+        let digest = frame_digest(&header, &body, None);
+        match write_once(&path, &encode_frame(&header, &body, &digest)?) {
+            Err(_) if path.exists() => Ok(()),
+            other => other,
+        }
+    }
+
+    fn spool_parts(
+        &self,
+        result: &PBatchRhsResult,
+        route: PBatchRoute,
+        reason: Option<&str>,
+        call: u64,
+        runner_sha256: &str,
+    ) -> Result<(Vec<String>, String), PError> {
+        let route = match (route, reason) {
+            (PBatchRoute::Joint, _) => "joint".to_owned(),
+            (PBatchRoute::Alone, _) => "alone".to_owned(),
+            (PBatchRoute::OneByOne, None) => "one_by_one".to_owned(),
+            (PBatchRoute::OneByOne, Some(reason)) => format!("one_by_one {}", escape(reason)),
+        };
+        let header = vec![
+            P_BATCH_SPOOL_SCHEMA.to_owned(),
+            format!("rhs {}", result.rhs_digest),
+            format!("content {}", self.batch_content()?),
+            format!("runner_sha256 {runner_sha256}"),
+            format!("route {route}"),
+            format!("call {call}"),
+        ];
+        let untagged = PBatchRhsResult {
+            tag: String::new(),
+            ..result.clone()
+        };
+        let body = self.result_body(&PBatchResult {
+            contribution: String::new(),
+            runner: String::new(),
+            runner_sha256: String::new(),
+            rhs: vec![untagged],
+        })?;
+        Ok((header, body))
+    }
+
+    /// pbatch1 B4: reads `<directory>/<rhs_digest>.r` when it exists: `None` without an entry; refused when the entry
+    /// is not of this content digest and runner binary, or does not re-encode byte for byte.
+    #[allow(clippy::type_complexity)]
+    pub(crate) fn batch_read_spool(
+        &self,
+        directory: &Path,
+        rhs_digest: &str,
+        options: &super::batch_run::PBatchRunOptions,
+    ) -> Result<Option<(PBatchRhsResult, PBatchRoute, Option<String>, u64)>, PError> {
+        let path = directory.join(format!("{rhs_digest}.r"));
+        if !path.exists() {
+            return Ok(None);
+        }
+        let bytes = std::fs::read(&path).map_err(|error| io(&path, error))?;
+        let frame = decode_frame(&bytes, None)?;
+        let field = |at: usize, key: &str| -> Result<&str, PError> {
+            frame
+                .header
+                .get(at)
+                .and_then(|line| line.strip_prefix(key))
+                .ok_or_else(|| {
+                    refused(format!(
+                        "{}: header line {at} is not '{key}'",
+                        path.display()
+                    ))
+                })
+        };
+        if frame.header.first().map(String::as_str) != Some(P_BATCH_SPOOL_SCHEMA)
+            || frame.header.len() != 6
         {
             return Err(refused(format!(
-                "{}: a digest line or the encoding does not match",
+                "{}: not a {P_BATCH_SPOOL_SCHEMA}",
                 path.display()
             )));
         }
-        Ok((result, frame.digest))
+        if field(1, "rhs ")? != rhs_digest || field(2, "content ")? != self.batch_content()? {
+            return Err(refused(format!(
+                "{}: another right-hand side or library content",
+                path.display()
+            )));
+        }
+        if field(3, "runner_sha256 ")? != options.runner_sha256 {
+            return Err(refused(format!(
+                "{}: written by another runner binary",
+                path.display()
+            )));
+        }
+        let (route, reason) = match field(4, "route ")?.split_once(' ') {
+            None => (field(4, "route ")?, None),
+            Some((route, reason)) => (route, Some(unescape(reason)?)),
+        };
+        let route = match route {
+            "joint" => PBatchRoute::Joint,
+            "alone" => PBatchRoute::Alone,
+            "one_by_one" => PBatchRoute::OneByOne,
+            other => return Err(refused(format!("{}: route '{other}'", path.display()))),
+        };
+        let call: u64 = field(5, "call ")?
+            .parse()
+            .map_err(|_| refused(format!("{}: call line", path.display())))?;
+        let mut rhs = self.parse_result_body(&frame.body)?;
+        let (Some(result), true) = (rhs.pop(), rhs.is_empty()) else {
+            return Err(refused(format!(
+                "{}: not one right-hand side",
+                path.display()
+            )));
+        };
+        let (header, body) = self.spool_parts(
+            &result,
+            route,
+            reason.as_deref(),
+            call,
+            &options.runner_sha256,
+        )?;
+        if header != frame.header || body != frame.body {
+            return Err(refused(format!("{}: does not re-encode", path.display())));
+        }
+        Ok(Some((result, route, reason, call)))
     }
 
     fn parse_term(&self, line: &str) -> Result<PTerm, PError> {

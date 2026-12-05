@@ -81,6 +81,8 @@ pub mod descent;
 pub mod basis;
 // pbatch1 B2: the files of route (B) (pooled stage d).
 pub mod batch;
+// pbatch1 B3 / B4: the route (B) runner (plan, spool, outcomes).
+pub mod batch_run;
 
 // Extra residual terminals mapped onto the original ones (owner1, r5).
 pub mod terminal_map;

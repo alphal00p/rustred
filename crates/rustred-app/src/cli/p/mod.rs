@@ -6,6 +6,7 @@ use std::io::Write;
 use super::error::CliError;
 
 mod basis;
+mod batch;
 mod canary;
 mod census;
 mod certify;
@@ -30,6 +31,7 @@ pub(crate) enum PSubcommand {
     Recipes,
     EpsCensus,
     Content,
+    Batch,
 }
 
 pub(super) fn run(subcommand: PSubcommand, arguments: Vec<OsString>) -> Result<(), CliError> {
@@ -45,6 +47,7 @@ pub(super) fn run(subcommand: PSubcommand, arguments: Vec<OsString>) -> Result<(
         PSubcommand::Recipes => recipes::run(arguments),
         PSubcommand::EpsCensus => eps_census::run(arguments),
         PSubcommand::Content => content::run(arguments),
+        PSubcommand::Batch => batch::run(arguments),
     }
 }
 

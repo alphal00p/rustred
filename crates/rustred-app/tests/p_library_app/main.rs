@@ -5,6 +5,7 @@ mod assemble4;
 mod basis;
 mod basis4;
 mod batch_format;
+mod batch_run;
 mod channels;
 mod channels_reference;
 mod cli;

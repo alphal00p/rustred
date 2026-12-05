@@ -306,6 +306,7 @@ pub(crate) fn parse_args(
         "p-recipes" => Ok(Command::P(PSubcommand::Recipes, arguments.collect())),
         "p-eps-census" => Ok(Command::P(PSubcommand::EpsCensus, arguments.collect())),
         "p-content" => Ok(Command::P(PSubcommand::Content, arguments.collect())),
+        "p-batch" => Ok(Command::P(PSubcommand::Batch, arguments.collect())),
         "litered-reduce" => Ok(Command::LiteRedReduce(arguments.collect())),
         "sector-box-reduce" => Ok(Command::SectorBoxReduce(arguments.collect())),
         "tangent-sweep" => Ok(Command::TangentSweep(arguments.collect())),
