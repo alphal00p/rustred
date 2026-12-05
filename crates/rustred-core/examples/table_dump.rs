@@ -35,7 +35,11 @@
 //! target row is reconstructed from modular replays of the fixed trace and accepted only after the
 //! fresh verification prime with its mutation control (`SAMPLED verify ... mutation_caught=` on
 //! stderr). Shorter traces, and rows whose dense box exceeds the sampler's limit (recon::MAX_BOX,
-//! `SAMPLED fallback` on stderr), keep the targetonlyfactorized exact lift.
+//! `SAMPLED fallback` on stderr), are lifted by targetonlyfactorized (NOT the default sparse: the
+//! same row, but the witness representation and so the table bytes may differ from a default run).
+//! The value is checked before any output is written (`sampled`, `sampled:<min_rows>` or
+//! `sampled:<min_rows>:<threads>`, threads >= 1; anything else exits 2), and a table made with a
+//! non-default backend carries `"exact_backend":"<value>"` in its header (absent = sparse).
 //!
 //! Case-level re-entry of the engine queue (rr-5l-api, all require `--case-gsplit` and are off by
 //! default; the solve is then `SectorSolver::solve_case_queue_deferring`, which with no option is
@@ -189,6 +193,43 @@ impl Cli {
     }
 }
 
+/// The symbolic exact backend named by `--exact-backend` (see the module docs), or why the value is refused.
+fn exact_backend_of(value: &str) -> Result<rustred::solver::SymbolicExactBackend, String> {
+    match value {
+        "sparse" => Ok(rustred::solver::SymbolicExactBackend::Sparse),
+        "factorized" => Ok(rustred::solver::SymbolicExactBackend::SparseFactorized),
+        "targetonly" => Ok(rustred::solver::SymbolicExactBackend::SparseTargetOnly),
+        "targetonlyfactorized" => Ok(rustred::solver::SymbolicExactBackend::SparseTargetOnlyFactorized),
+        // The engine's modular-sampled lift behind `sampled[:<min_rows>[:<threads>]]` (see the module docs).
+        #[cfg(feature = "reconstruction")]
+        s if s == "sampled" || s.starts_with("sampled:") => {
+            let fields: Vec<&str> = s.split(':').skip(1).collect();
+            if fields.len() > 2 {
+                return Err(format!(
+                    "--exact-backend {s}: at most sampled:<min_rows>:<threads>"
+                ));
+            }
+            let number = |i: usize, default: usize| -> Result<usize, String> {
+                fields.get(i).map_or(Ok(default), |x| {
+                    x.parse()
+                        .map_err(|_| format!("--exact-backend {s}: {x:?} is not a number"))
+                })
+            };
+            let min_rows = number(0, 0)?;
+            let threads = number(1, 2)?;
+            if threads == 0 {
+                return Err(format!("--exact-backend {s}: threads must be at least 1"));
+            }
+            Ok(rustred::solver::SymbolicExactBackend::Sampled {
+                threads,
+                seed: 20261205,
+                min_rows,
+            })
+        }
+        other => Err(format!("unknown exact backend {other:?}")),
+    }
+}
+
 fn cli() -> (Cli, IntegralFamily) {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
@@ -254,6 +295,11 @@ fn cli() -> (Cli, IntegralFamily) {
         if args[i] == "--exact-backend" {
             // [p5l-repair td_r9] R1: the symbolic exact backend of the lift (default sparse = B8 unchanged)
             c.exact_backend = args[i + 1].clone();
+            // checked here, before any output file is written
+            if let Err(why) = exact_backend_of(&c.exact_backend) {
+                eprintln!("table_dump: {why}");
+                std::process::exit(2);
+            }
             i += 2;
             continue;
         }
@@ -1043,6 +1089,11 @@ fn run<const N: usize>(cli: &Cli, fam: &IntegralFamily) -> i32 {
             .map(|b| format!("{b:02x}"))
             .collect()
     });
+    let backend_field = if cli.exact_backend == "sparse" {
+        String::new()
+    } else {
+        format!(",\"exact_backend\":{}", q(&cli.exact_backend))
+    };
     let defer_field = if cli.case_gsplit {
         ",\"defer_unsupported\":true,\"case_gsplit\":true"
     } else if cli.defer_unsupported {
@@ -1052,7 +1103,7 @@ fn run<const N: usize>(cli: &Cli, fam: &IntegralFamily) -> i32 {
     };
     writeln!(
         out,
-        "{{\"type\":\"header\",\"schema\":{},\"source_base\":{},\"family\":{},\"family_file\":{},\"family_source\":{},\"loops\":{},\"externals\":{},\"denominators\":{n},\"parameters\":{},\"power_shifts\":{},\"mask\":{},\"order_name\":{},\"order_is_program\":{},\"order\":{},\"order_bytes\":{},\"two_sided_axes\":{:?},\"charts\":{},\"numerical_depth\":{},\"max_numerator_rank\":null,\"source_conditions\":{},\"zero_scope\":{},\"zero_seconds\":{zero_seconds:.3}{defer_field}}}",
+        "{{\"type\":\"header\",\"schema\":{},\"source_base\":{},\"family\":{},\"family_file\":{},\"family_source\":{},\"loops\":{},\"externals\":{},\"denominators\":{n},\"parameters\":{},\"power_shifts\":{},\"mask\":{},\"order_name\":{},\"order_is_program\":{},\"order\":{},\"order_bytes\":{},\"two_sided_axes\":{:?},\"charts\":{},\"numerical_depth\":{},\"max_numerator_rank\":null,\"source_conditions\":{},\"zero_scope\":{},\"zero_seconds\":{zero_seconds:.3}{defer_field}{backend_field}}}",
         q(if cli.case_gsplit {
             SCHEMA_DEFER_GSPLIT
         } else if cli.defer_unsupported {
@@ -1097,31 +1148,8 @@ fn run<const N: usize>(cli: &Cli, fam: &IntegralFamily) -> i32 {
         w
     });
 
-    let exact_backend = match cli.exact_backend.as_str() {
-        "sparse" => rustred::solver::SymbolicExactBackend::Sparse,
-        "factorized" => rustred::solver::SymbolicExactBackend::SparseFactorized,
-        "targetonly" => rustred::solver::SymbolicExactBackend::SparseTargetOnly,
-        "targetonlyfactorized" => rustred::solver::SymbolicExactBackend::SparseTargetOnlyFactorized,
-        // The engine's modular-sampled lift behind `sampled:<min_rows>[:<threads>]` (see the module docs).
-        #[cfg(feature = "reconstruction")]
-        s if s == "sampled" || s.starts_with("sampled:") => {
-            let mut fields = s.split(':').skip(1);
-            let mut field = |default: usize| {
-                fields.next().map_or(default, |x| {
-                    x.parse()
-                        .expect("--exact-backend sampled:<min_rows>[:<threads>]")
-                })
-            };
-            let min_rows = field(0);
-            let threads = field(2);
-            rustred::solver::SymbolicExactBackend::Sampled {
-                threads,
-                seed: 20261205,
-                min_rows,
-            }
-        }
-        other => panic!("exact backend {other}"),
-    };
+    // checked in cli() before any output was written
+    let exact_backend = exact_backend_of(&cli.exact_backend).expect("exact backend checked in cli()");
     eprintln!("EXACT_BACKEND {exact_backend:?}");
     let config = SectorConfig {
         zero_sectors: Arc::from(zeros.clone()),
