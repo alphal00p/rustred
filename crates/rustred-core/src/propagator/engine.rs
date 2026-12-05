@@ -349,6 +349,19 @@ fn release_programs_by_phase() -> bool {
     })
 }
 
+/// walk1 (lever A): release the memo state of each finished Apply phase
+/// (`PKernel::memos_at_phase_end`); `RUSTRED_P_RELEASE_MEMOS_BY_PHASE=0|off|false`:
+/// not (the memos then live until the forward end, as before).
+fn release_memos_by_phase() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("RUSTRED_P_RELEASE_MEMOS_BY_PHASE").as_deref(),
+            Ok("0" | "off" | "false")
+        )
+    })
+}
+
 /// `Route(t)` and `Apply(t)` of `t` lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PhasePlan {
@@ -4870,11 +4883,13 @@ impl PKernel<'_, '_> {
     fn programs_at_phase_end(&mut self, phase: usize) {
         let release = release_programs_by_phase();
         let report = super::cache_budget::report_requested();
-        if !release && !report {
+        let memos = release_memos_by_phase();
+        if !release && !report && !memos {
             return;
         }
         let library = self.stepper.library;
         let Some(budget) = library.program_budget() else {
+            self.memos_at_phase_end(phase, memos, report, false);
             return;
         };
         let lines = self
@@ -4926,6 +4941,44 @@ impl PKernel<'_, '_> {
                 },
                 stats.builds,
                 stats.rebuilds,
+            );
+        }
+        self.memos_at_phase_end(phase, memos, report, shared);
+    }
+
+    /// walk1 (lever A): at the end of an Apply phase (with the programs of
+    /// [`Self::programs_at_phase_end`]), the memo state of the finished phase
+    /// goes: the step memos' Insertion entries
+    /// ([`super::step_memo::release_insertion_entries`]), which hold their
+    /// numerator tables, then every kernel-memo slot nothing else holds
+    /// ([`super::cache_budget::release_kernel_memos`]: numerator tables,
+    /// bubble ratios, carpet weights). Value-neutral: each entry is a pure
+    /// function of its key and is computed again on a later miss (counted:
+    /// `re-insertions` of the cache report for kernel memos). Not when
+    /// another request of the process is in its forward pass (`shared`) or
+    /// keeps its memos for a next request (no forward-end release), and only
+    /// where the forward end releases the kernel memos too
+    /// ([`super::cache_budget::release_kernel_memos_requested`]: a process
+    /// whose whole run is one terminal reduction, or
+    /// `RUSTRED_P_RELEASE_KERNEL_MEMOS=1`), since the kernel memos are
+    /// process-wide; off with `RUSTRED_P_RELEASE_MEMOS_BY_PHASE=0|off|false`.
+    fn memos_at_phase_end(&mut self, phase: usize, memos: bool, report: bool, shared: bool) {
+        let apply = !phase.is_multiple_of(2);
+        if !(memos && apply)
+            || shared
+            || !self.forward_end_release
+            || !super::cache_budget::release_kernel_memos_requested()
+        {
+            return;
+        }
+        let (insertion, insertion_bytes) = super::step_memo::release_insertion_entries();
+        let (kernel, kernel_bytes) = super::cache_budget::release_kernel_memos();
+        if report {
+            eprintln!(
+                "rustred memos at the end of phase {phase}: released {insertion} step-memo Insertion entries / {:.3} GB \
+                 and {kernel} kernel-memo entries / {:.3} GB (their numerator tables included)",
+                insertion_bytes as f64 / 1e9,
+                kernel_bytes as f64 / 1e9,
             );
         }
     }

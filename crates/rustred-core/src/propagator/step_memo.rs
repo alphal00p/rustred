@@ -870,6 +870,58 @@ pub(crate) fn clear() {
     });
 }
 
+/// walk1 (lever A): drop the Insertion entries of the step memos at the end
+/// of an Apply phase: those of the shared memo (when no other request uses
+/// it) and those of the calling thread's own memo. Each entry holds its
+/// numerator table alive ([`InsertionWeights::table`]), so without this the
+/// kernel memos could never give the tables of a finished phase back
+/// ([`super::cache_budget::release_kernel_memos`] skips a table held
+/// elsewhere). Values are pure functions of their keys: a later step of the
+/// same key computes the same weights again. The Route entries and the
+/// coefficient tables stay (light handles name coefficients by index for the
+/// whole request); a step that holds an entry keeps its own `Arc` / `Rc`.
+/// Returns (entries dropped, bytes discharged).
+pub(crate) fn release_insertion_entries() -> (u64, u64) {
+    let mut released = (0u64, 0u64);
+    // The shared memo only when no OTHER request uses it: the calling
+    // request counts in `SHARED_ACTIVE` when it runs on several threads.
+    let shared = {
+        let memo = SHARED_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+        let mine = u64::from(shared_requested() && !single_thread());
+        if SHARED_ACTIVE.load(Ordering::Acquire) <= mine {
+            memo.clone()
+        } else {
+            None
+        }
+    };
+    if let Some(memo) = shared {
+        let (entries, bytes) = memo.release_insertion();
+        released.0 += entries;
+        released.1 += bytes;
+    }
+    STATE.with(|state| {
+        let Ok(mut state) = state.try_borrow_mut() else {
+            return;
+        };
+        let state = &mut *state;
+        if state.insertion.entries.is_empty() {
+            return;
+        }
+        let mut bytes = state.insertion.table;
+        let entries = state.insertion.entries.len() as u64;
+        for (key, value) in std::mem::take(&mut state.insertion.entries) {
+            bytes += (Size::vec::<i64>(key.len()) + insertion_size(&value)).charge();
+        }
+        state.insertion.table = 0;
+        let bytes = bytes.min(state.bytes);
+        state.bytes -= bytes;
+        account(&STEP_BYTES, -(bytes as i64));
+        released.0 += entries;
+        released.1 += bytes;
+    });
+    released
+}
+
 /// `(insertion hits, misses, entries, route hits, misses, entries,
 /// distinct coefficients)` of this thread's memos (diagnostics and tests).
 pub(crate) fn counters() -> [u64; 7] {
@@ -1082,6 +1134,25 @@ impl SharedMemo {
             self.entries.fetch_add(1, Ordering::Relaxed);
             self.charge(Size::vec::<i64>(key.len()) + size);
         }
+    }
+
+    /// walk1 (lever A, [`release_insertion_entries`]): drop every Insertion
+    /// entry (their tables' buckets too); returns (entries, bytes
+    /// discharged: the charges of their `put`).
+    fn release_insertion(&self) -> (u64, u64) {
+        let (mut entries, mut bytes) = (0u64, 0u64);
+        for shard in self.shards.iter() {
+            let mut shard = shard.write().unwrap_or_else(|e| e.into_inner());
+            for (key, value) in std::mem::take(&mut shard.insertion) {
+                entries += 1;
+                bytes += (Size::vec::<i64>(key.len()) + insertion_size(&value)).charge();
+            }
+        }
+        self.entries.fetch_sub(entries, Ordering::Relaxed);
+        let bytes = bytes.min(self.bytes.load(Ordering::Relaxed));
+        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        account(&SHARED_STEP_BYTES, -(bytes as i64));
+        (entries, bytes)
     }
 
     /// The index of `coefficient` in the table; `None` when it is full.
@@ -1868,5 +1939,97 @@ mod tests {
             .unwrap();
         assert_eq!(again.coefficients[0], index);
         end(counted);
+    }
+
+    /// walk1 (lever A): the Insertion entries of this thread's memo go at a
+    /// phase end with exactly what they charged; their numerator tables are
+    /// then held by nothing else; a later step of the same key computes again.
+    #[test]
+    fn released_insertion_entries_give_their_tables_back() {
+        std::thread::spawn(|| {
+            use crate::propagator::cache_budget::alloc_count::{charge, net};
+            let counted = begin(1);
+            assert!(!counted);
+            let context = CoefficientContext::try_new(["d"]).unwrap();
+            let limits = ExactAlgebraLimits::default();
+            let d = context.parameter("d").unwrap();
+            let weight = context.try_add(&d, &context.integer(3), limits).unwrap();
+            let table = std::sync::Arc::new(super::super::kernel::NumeratorTable::for_test(vec![
+                (vec![1, 0, 0], vec![(0, symbolica::prelude::Rational::from(2))]),
+                (vec![0, 1, 0], vec![(0, symbolica::prelude::Rational::from(3))]),
+            ]));
+            let _ = rehome(&weight);
+            let owner = next_uid() as i64;
+            let start = net();
+            for i in 0..5_i64 {
+                drop(
+                    insertion(&[owner, 3, i], limits, || {
+                        Ok((std::sync::Arc::clone(&table), vec![Some(weight.clone()), None]))
+                    })
+                    .unwrap(),
+                );
+            }
+            assert_eq!(std::sync::Arc::strong_count(&table), 6);
+            assert_eq!(STATE.with(|state| state.borrow().insertion.entries.len()), 5);
+            let filled = local_bytes();
+            assert_eq!(charge(start, net()), filled as i64);
+            let (entries, bytes) = release_insertion_entries();
+            assert_eq!(entries, 5);
+            assert!(bytes > 0);
+            assert_eq!(local_bytes(), filled - bytes);
+            assert_eq!(std::sync::Arc::strong_count(&table), 1);
+            assert_eq!(STATE.with(|state| state.borrow().insertion.entries.len()), 0);
+            assert_eq!(charge(start, net()), local_bytes() as i64, "the release frees what it discharged");
+            let mut computed = false;
+            drop(
+                insertion(&[owner, 3, 0], limits, || {
+                    computed = true;
+                    Ok((std::sync::Arc::clone(&table), vec![Some(weight.clone()), None]))
+                })
+                .unwrap(),
+            );
+            assert!(computed, "a released key is computed again");
+            assert_eq!(STATE.with(|state| state.borrow().insertion.entries.len()), 1);
+            assert_eq!(release_insertion_entries().0, 1);
+            clear();
+            end(counted);
+        })
+        .join()
+        .unwrap();
+    }
+
+    /// walk1 (lever A): a shared memo drops its Insertion entries (with their
+    /// charge and their entry count) and keeps its Route entries.
+    #[test]
+    fn a_shared_memo_releases_its_insertion_entries_only() {
+        let memo = SharedMemo::new();
+        let limits = ExactAlgebraLimits::default();
+        let table = std::sync::Arc::new(super::super::kernel::NumeratorTable::for_test(vec![(
+            vec![2, 0, 1],
+            vec![(1, symbolica::prelude::Rational::from(5))],
+        )]));
+        for i in 0..4_i64 {
+            let value = std::sync::Arc::new(InsertionWeights {
+                table: std::sync::Arc::clone(&table),
+                weights: vec![Some(0), None],
+            });
+            memo.put(&[7, i], limits, |shard| &mut shard.insertion, &value, insertion_size(&value));
+        }
+        let route = std::sync::Arc::new(RouteExpansion {
+            arity: 2,
+            offsets: vec![1, 0],
+            coefficients: vec![0],
+        });
+        memo.put(&[8], limits, |shard| &mut shard.route, &route, route_size(&route));
+        assert_eq!(std::sync::Arc::strong_count(&table), 5);
+        let charged = memo.bytes.load(Ordering::Relaxed);
+        let (entries, bytes) = memo.release_insertion();
+        assert_eq!(entries, 4);
+        assert!(bytes > 0);
+        assert_eq!(std::sync::Arc::strong_count(&table), 1);
+        assert_eq!(memo.entries.load(Ordering::Relaxed), 1);
+        assert_eq!(memo.bytes.load(Ordering::Relaxed), charged - bytes);
+        assert!(memo.get(&[7, 0], true, limits, |shard| &shard.insertion).is_none());
+        assert!(memo.get(&[8], false, limits, |shard| &shard.route).is_some());
     }
 }
