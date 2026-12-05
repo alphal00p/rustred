@@ -554,6 +554,7 @@ environment:
 | `RUSTRED_P_CHUNK_REPEAT_SPLIT=4` | a node stopped again is cut in four (default two) |
 | `RUSTRED_P_CHUNK_GUARDS=chunk\|sorted` | order of the united nonzero conditions (default: chunk order) |
 | `RUSTRED_P_CHUNK_ISOLATE=off` | run the chunks in the calling process (default: each in a forked child) |
+| `RUSTRED_P_CHUNK_PROBE_HARDEST=off` | no probe of a stopped node's most complex key (default: probe, below) |
 | `RUSTRED_P_CHUNK_STALL_SECONDS=<s>` | a child whose CPU time does not move for s seconds (default 1800) is stopped and its chunk runs in the calling process |
 
 - Plan: keys grouped by the owner class of their sector (the library node); a node that lies below another node of the
@@ -561,7 +562,9 @@ environment:
   node above the caps is cut by complexity (dots + rank).
 - Bound: checked in the walk every 1,024 popped keys and inside window closures, and by the replay, whose point budget is cut
   to 0.8 of the room left. A stopped chunk is dropped and halved; one key that exceeds the bound alone fails the request with
-  `PError::ChunkOverBound` naming it.
+  `PError::ChunkOverBound` naming it. Fail fast: the first time a chunk of one node is stopped, its most complex key (dots +
+  rank) runs ALONE first, so that a key that cannot fit fails the call after two attempts instead of at the end of the
+  halving (a probe that fits counts as a finished chunk).
 - Isolation: each chunk runs in a forked child (copy-on-write of the library) that returns its reduction through a pipe in
   the step cache's exact polynomial codec. In one process a stopped chunk leaves most of its peak resident (pages pinned by
   caches made during its walk), which starves the chunks after it. The fork requires that no other thread of the process is

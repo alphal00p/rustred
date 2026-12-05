@@ -2734,6 +2734,7 @@ impl PLibrary {
         let mut queue: std::collections::VecDeque<(Chunk, bool)> =
             chunks.into_iter().map(|chunk| (chunk, false)).collect();
         let mut caps: BTreeMap<u64, f64> = BTreeMap::new();
+        let mut probed_groups: BTreeSet<u64> = BTreeSet::new();
         let all = std::time::Instant::now();
         enum Outcome<T> {
             Done(T),
@@ -2878,6 +2879,39 @@ impl PLibrary {
                         let cap = caps.entry(group).or_insert(f64::INFINITY);
                         *cap = cap.min(weight / parts as f64);
                     }
+                    // Fail fast: the first stop of a chunk of one node runs
+                    // its most complex key (the last in plan order) alone
+                    // first; the rest is cut as below.
+                    let mut chunk = chunk;
+                    let mut probe = None;
+                    if chunk.groups() == 1
+                        && chunk.keys.len() > 1
+                        && super::chunking::probe_hardest()
+                        && probed_groups.insert(group)
+                    {
+                        let hardest = chunk.keys.pop().map(|key| Chunk {
+                            keys: vec![key],
+                            depth: chunk.depth + 1,
+                        });
+                        report.probes += 1;
+                        probe = hardest;
+                    }
+                    if let Some(probe) = &probe {
+                        let (presentation, key, _) = &inputs[probe.keys[0].input];
+                        let powers: Vec<String> = key.powers().iter().map(i64::to_string).collect();
+                        eprintln!(
+                            "rustred p-chunk {ran} over-bound {describe}: the node's most complex key p{}:{} runs alone first",
+                            presentation.0,
+                            powers.join(","),
+                        );
+                    }
+                    if chunk.keys.len() == 1 && probe.is_some() {
+                        queue.push_front((chunk, false));
+                        if let Some(probe) = probe {
+                            queue.push_front((probe, false));
+                        }
+                        continue;
+                    }
                     if let Some((left, right)) = chunk.halves() {
                         let mut pieces = vec![left, right];
                         if parts == 4 {
@@ -2899,6 +2933,9 @@ impl PLibrary {
                         );
                         for piece in pieces.into_iter().rev() {
                             queue.push_front((piece, false));
+                        }
+                        if let Some(probe) = probe {
+                            queue.push_front((probe, false));
                         }
                         continue;
                     }
@@ -2948,13 +2985,14 @@ impl PLibrary {
         super::chunking::set_last_report(&report);
         eprintln!(
             "rustred p-chunk done: {} chunks run, {} stopped by the bound ({:.1} s lost), {} split before running, \
-             {} evictions, {} retries; anon peak {:.2} GiB, largest excess over the bound {:.2} GiB; {:.1} s",
+             {} evictions, {} retries, {} probes; anon peak {:.2} GiB, largest excess over the bound {:.2} GiB; {:.1} s",
             report.ran,
             report.stopped,
             report.lost_millis as f64 / 1000.0,
             report.presplit,
             report.evictions,
             report.retries,
+            report.probes,
             gib(report.anon_peak_bytes),
             gib(report.over_bound_bytes),
             all.elapsed().as_secs_f64()

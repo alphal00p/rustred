@@ -4039,6 +4039,50 @@ mod chunked {
         }
     }
 
+    /// Fail fast: the first stop of a chunk of ONE node runs its most
+    /// complex key alone first. Every chunk above the (simulated) bound: the
+    /// call fails after the whole chunk, the probe and its one retry (in
+    /// process), naming the most complex key, not after halving down to
+    /// single keys. A probe that fits counts: the sum stays exact.
+    #[test]
+    fn the_most_complex_key_of_a_stopped_node_runs_alone_first() {
+        let assembled = scope_three();
+        let library = &assembled.library;
+        let (presentation, key, coefficient) = crossing_request(assembled, 3, 1, 0xC4_8003).remove(0);
+        // Five keys of one sector (one node): the key and four with more dots.
+        let lines: Vec<usize> = key.powers().iter().enumerate().filter(|(_, p)| **p > 0).map(|(i, _)| i).collect();
+        let mut inputs = vec![(presentation, key.clone(), coefficient.clone())];
+        for (slot, extra) in [(0, 1), (1, 1), (2, 1), (0, 2)] {
+            let mut powers = key.powers().to_vec();
+            powers[lines[slot % lines.len()]] += extra;
+            inputs.push((presentation, IntegralKey::try_new(powers).unwrap(), coefficient.clone()));
+        }
+        let complexity = |powers: &[i64]| -> i64 {
+            powers.iter().map(|&p| if p > 0 { p - 1 } else { -p }).sum()
+        };
+        let most = inputs.iter().map(|(_, key, _)| complexity(key.powers())).max().unwrap();
+        let error = library
+            .reduce_chunked(with(&inputs, OrderedWeightArithmetic::Exact, 1), chunking(4096, Some(0), PChunkGuards::ChunkOrder))
+            .unwrap_err();
+        let report = last_report().unwrap();
+        let PError::ChunkOverBound(refusal) = &error else {
+            panic!("not a chunk refusal: {error}");
+        };
+        assert_eq!(report.groups, 1, "{report:?}");
+        assert_eq!(report.probes, 1, "{report:?}");
+        assert_eq!(report.ran, 3, "the whole chunk, the probe and its retry: {report:?}");
+        assert_eq!(complexity(&refusal.powers), most, "the refusal names the most complex key");
+        // A probe that fits: its result is part of the exact sum.
+        let whole = library.reduce(with(&inputs, OrderedWeightArithmetic::Exact, 1)).unwrap();
+        let chunked = library
+            .reduce_chunked(with(&inputs, OrderedWeightArithmetic::Exact, 1), chunking(4096, Some(1), PChunkGuards::ChunkOrder))
+            .unwrap();
+        let report = last_report().unwrap();
+        assert_eq!(report.probes, 1, "{report:?}");
+        assert!(report.finished >= 2 && report.is_split(0), "{report:?}");
+        same_terms(&whole, &chunked, "probe that fits");
+    }
+
     /// A chunked call's single key above the bound is a resource refusal.
     #[test]
     fn a_key_above_the_bound_is_a_resource_refusal() {

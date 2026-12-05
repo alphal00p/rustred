@@ -101,6 +101,9 @@ pub struct PChunkReport {
     pub evictions: usize,
     /// Single keys retried after an eviction.
     pub retries: usize,
+    /// Most complex keys run alone after the first stop of their node
+    /// (`RUSTRED_P_CHUNK_PROBE_HARDEST`).
+    pub probes: usize,
     /// Chunks whose results were added (stopped ones excluded).
     pub finished: usize,
     /// The results that are SUMS of more than one chunk: positions of the
@@ -779,6 +782,22 @@ pub(crate) fn repeat_split() -> usize {
             Some("4") => 4,
             _ => 2,
         }
+    })
+}
+
+/// `RUSTRED_P_CHUNK_PROBE_HARDEST` (default on; `0|off|false`: off): the
+/// first time a chunk of one node is stopped by the bound, its most complex
+/// key runs ALONE first, so that a key that alone exceeds the bound fails the
+/// call at once instead of at the end of the halving (measured: the light
+/// half runs first and each stopped attempt of a template top's node costs
+/// about an hour at one core). A probe that fits counts as a finished chunk.
+pub(crate) fn probe_hardest() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("RUSTRED_P_CHUNK_PROBE_HARDEST").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false")
+        )
     })
 }
 
