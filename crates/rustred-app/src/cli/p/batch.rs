@@ -150,10 +150,18 @@ fn load(directory: &Path) -> Arc<PLibrary> {
     }
 }
 
-/// The sha256 of this binary file (bound in every result and spool entry, F8).
+/// The sha256 of this binary file (bound in every result and spool entry, F8). Started through an explicit loader
+/// (`ld-linux-x86-64.so.2 --library-path <glibc> <path>/rustred`, as on the cluster with a shipped glibc) the process
+/// image is the loader: the program path it was given (argv[0], when it names a file by a path) is hashed then; a bare
+/// command name (found on PATH) falls back to the process image.
 fn binary_sha256() -> String {
-    let path =
-        std::env::current_exe().unwrap_or_else(|error| refuse(format!("own binary: {error}")));
+    let given = std::env::args_os()
+        .next()
+        .map(PathBuf::from)
+        .filter(|path| path.components().count() > 1 && path.is_file());
+    let path = given.unwrap_or_else(|| {
+        std::env::current_exe().unwrap_or_else(|error| refuse(format!("own binary: {error}")))
+    });
     let bytes =
         std::fs::read(&path).unwrap_or_else(|error| refuse(format!("{}: {error}", path.display())));
     rustred::propagator::relation_entries::sha256_hex(&bytes)
