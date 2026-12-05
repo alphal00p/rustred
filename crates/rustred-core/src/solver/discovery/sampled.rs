@@ -540,8 +540,11 @@ fn weight_denominator<const N: usize>(
     seed: u64,
 ) -> Result<WitnessPoles, String> {
     let mut rng = Rng(seed | 1);
+    // 62-bit multipliers (batch-3 review note N8): a weight pole whose principal part cancels in the random combination
+    // escapes the witness with probability <= 2^-62 per pole factor instead of 1/(2^31 - 1). Every multiplier is
+    // reduced mod p (< 2^62) in the oracle, as before.
     let multipliers: Vec<u64> = (0..frame.rows.len())
-        .map(|_| 1 + rng.next() % ((1 << 31) - 1))
+        .map(|_| 1 + rng.next() % ((1 << 62) - 1))
         .collect();
     let oracle = WeightOracle {
         frame,
