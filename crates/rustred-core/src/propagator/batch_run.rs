@@ -1,9 +1,10 @@
-//! pbatch1 B3 / B4: the route (B) runner (WS/notes/pbatch1/FORMAT.md, RUNNER_PLAN.md): a plan of joint calls over the
-//! right-hand sides of a pool's contributions, deterministic from the contributions alone; a spool of finished
-//! right-hand sides, content-addressed by `rhs_digest` and bound to the runner binary (resume, and an identical RHS
-//! reduced once); the calls, each ONE `try_reduce_channels` (per-input guards) with a visible one-by-one route after a
-//! decline or a failed joint call; and the outcomes: per contribution a new `outcome-<k>/` with `stats.json` and exactly
-//! one of `result.rpb` / `error.json`, written only when every right-hand side has its end.
+//! pbatch1 B3 / B4: the route (B) runner (WS/notes/pbatch1/FORMAT.md §1, §8): a plan of joint calls over the
+//! right-hand sides of a pool's contributions, fixed by the pool, the options and the binary (not by the spool); a
+//! spool of finished right-hand sides, content-addressed by `rhs_digest` and bound to the runner binary (resume, and an
+//! identical RHS reduced once); the calls, each ONE `try_reduce_channels` (per-input guards) with a visible
+//! one-by-one route after a decline or a failed joint call; and, in an assembling run only (no `--calls` subset), the
+//! outcomes: per contribution a NEW `outcome-<k>/` (claimed by an exclusive mkdir, never reused) with `stats.json`
+//! and then exactly one of `result.rpb` / `error.json`, written only when every right-hand side has its end.
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -19,7 +20,7 @@ use super::batch::{
     CONTRIBUTION_FILE, ERROR_FILE, P_BATCH_ERROR_SCHEMA, P_BATCH_STATS_SCHEMA, PBatchArithmetic,
     PBatchContribution, PBatchError, PBatchErrorReason, PBatchErrorRhs, PBatchOptions, PBatchPool,
     PBatchResult, PBatchRhsResult, PBatchRoute, PBatchStats, PBatchStatsCall, PBatchStatsRhs,
-    RESULT_FILE, batch_write_error, batch_write_stats,
+    RESULT_FILE, batch_read_error, batch_write_error, batch_write_stats,
 };
 use super::error::PError;
 use super::library::{
@@ -34,19 +35,23 @@ pub enum PBatchMode {
     Within,
 }
 
-/// The schedule of a run: never changes a result's bytes.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// The schedule and identity of a run: never changes a result's bytes (except the runner identity it binds).
+#[derive(Clone, Debug, PartialEq)]
 pub struct PBatchRunOptions {
     /// Right-hand sides per joint call (K cap, default 16).
     pub max_rhs: usize,
     /// Union keys per joint call (`None`: no cap); an RHS above it alone is a call of its own.
     pub max_keys: Option<usize>,
     pub mode: PBatchMode,
-    /// The runner's revision and binary sha256 (bound in every result and spool entry).
+    /// The runner's identity: the full 40-hex commit it was built from and the sha256 of its binary file (F8).
     pub runner: String,
     pub runner_sha256: String,
     /// The spool root (`pool.json`'s `work` unless overridden).
     pub work: PathBuf,
+    /// Echoed verbatim in error.json (`run --node-class`, F5; e.g. itphlies-64) and the run's memory bound
+    /// (`run --memory-gb`).
+    pub node_class: Option<String>,
+    pub memory_gb: Option<f64>,
 }
 
 /// One distinct right-hand side of a plan and the contributions that hold it.
@@ -54,7 +59,7 @@ pub struct PBatchRunOptions {
 pub struct PBatchPlanRhs {
     pub rhs_digest: String,
     pub loops: u8,
-    /// Its top presentations (the presentations of its inputs), sorted.
+    /// Its presentations (of its inputs), sorted.
     pub presentations: Vec<u32>,
     pub inputs: usize,
     /// Its distinct (presentation, powers) keys.
@@ -73,8 +78,8 @@ pub struct PBatchPlanCall {
     pub input_pairs: usize,
 }
 
-/// A pool's plan: its contributions (read and verified), the distinct right-hand sides and the calls over those
-/// without a spool entry.
+/// A pool's plan: its contributions (read and verified), the distinct right-hand sides and the calls over ALL of
+/// them (call ids do not depend on the spool, F3).
 pub struct PBatchPlan {
     pub pool_digest: String,
     pub directories: Vec<PathBuf>,
@@ -84,17 +89,19 @@ pub struct PBatchPlan {
     pub calls: Vec<PBatchPlanCall>,
 }
 
-/// What a run did, per contribution and per call.
+/// What a run did.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PBatchRunReport {
-    /// Contributions that got a `result.rpb` / an `error.json` in this run, and those still waiting for right-hand sides.
+    /// Contributions that got a `result.rpb` / an `error.json` in this (assembling) run, and those whose right-hand
+    /// sides do not all have their end yet.
     pub results: Vec<usize>,
     pub refused: Vec<usize>,
     pub waiting: Vec<usize>,
+    /// The calls this run reduced (calls whose right-hand sides were all in the spool are not run).
     pub calls: Vec<PBatchStatsCall>,
 }
 
-/// A right-hand side's end in the spool: its result and route, or its own failure.
+/// A right-hand side's end: its result and route, or its own failure.
 enum Entry {
     Done {
         result: PBatchRhsResult,
@@ -105,7 +112,7 @@ enum Entry {
     Failed(PBatchError),
 }
 
-/// The spool directory of a loop count and runner binary.
+/// The spool directory of a level and runner binary (F10).
 fn spool(options: &PBatchRunOptions, loops: u8) -> PathBuf {
     let binary: String = options.runner_sha256.chars().take(16).collect();
     options
@@ -140,10 +147,17 @@ fn error_kind(error: &PError) -> String {
         .to_owned()
 }
 
+fn has_entry(options: &PBatchRunOptions, rhs: &PBatchPlanRhs) -> bool {
+    let directory = spool(options, rhs.loops);
+    directory.join(format!("{}.r", rhs.rhs_digest)).exists()
+        || directory.join(format!("{}.e", rhs.rhs_digest)).exists()
+}
+
 impl PLibrary {
-    /// The plan of a pool: reads every contribution (`<root>/<directory>/contribution.rpb`, its digest checked
-    /// against the pool's), dedupes the right-hand sides by `rhs_digest`, and cuts those without a spool entry into
-    /// calls. Deterministic from the contributions and the options alone.
+    /// The plan of a pool: reads every contribution (`<directory>/contribution.rpb`, a relative directory taken from
+    /// `root`, the directory of pool.json; F6), checks its digest against the pool's and its loop count against the
+    /// pool's `level` (F4), dedupes the right-hand sides by `rhs_digest`, and cuts ALL of them into calls (ids fixed
+    /// by the pool, the options and the binary; the spool decides only what a run still reduces, F3).
     pub fn batch_plan(
         &self,
         pool: &PBatchPool,
@@ -173,6 +187,14 @@ impl PLibrary {
                     member.digest
                 )));
             }
+            if contribution.options.loops != pool.level {
+                return Err(refused(format!(
+                    "{}: a contribution of {} loops in a pool of level {}",
+                    directory.display(),
+                    contribution.options.loops,
+                    pool.level
+                )));
+            }
             let index = plan.contributions.len();
             for (position, rhs) in contribution.rhs.iter().enumerate() {
                 let rhs_digest = self.batch_rhs_digest(&contribution.options, &rhs.inputs)?;
@@ -200,18 +222,9 @@ impl PLibrary {
             plan.contributions.push(contribution);
             plan.digests.push(digest);
         }
-        // The right-hand sides still to reduce, grouped and ordered deterministically.
+        // Every right-hand side, grouped and ordered deterministically.
         let mut groups: BTreeMap<(u8, Vec<u32>, Option<usize>), Vec<usize>> = BTreeMap::new();
         for (index, rhs) in plan.rhs.iter().enumerate() {
-            if spool(options, rhs.loops)
-                .join(format!("{}.r", rhs.rhs_digest))
-                .exists()
-                || spool(options, rhs.loops)
-                    .join(format!("{}.e", rhs.rhs_digest))
-                    .exists()
-            {
-                continue;
-            }
             let contribution = match options.mode {
                 PBatchMode::Across => None,
                 PBatchMode::Within => Some(rhs.holders[0].0),
@@ -222,6 +235,14 @@ impl PLibrary {
                 .push(index);
         }
         let max_rhs = options.max_rhs.max(1);
+        let keys_of = |plan: &PBatchPlan, rhs: usize| -> BTreeSet<(u32, Vec<i64>)> {
+            let (contribution, position) = plan.rhs[rhs].holders[0];
+            plan.contributions[contribution].rhs[position]
+                .inputs
+                .iter()
+                .map(|(p, key, _)| (p.0, key.powers().to_vec()))
+                .collect()
+        };
         for ((loops, _, _), mut members) in groups {
             members.sort_by(|&a, &b| {
                 plan.rhs[b]
@@ -231,29 +252,22 @@ impl PLibrary {
             });
             let mut current: Vec<usize> = Vec::new();
             let mut union: BTreeSet<(u32, Vec<i64>)> = BTreeSet::new();
-            let keys_of = |plan: &PBatchPlan, rhs: usize| -> BTreeSet<(u32, Vec<i64>)> {
-                let (contribution, position) = plan.rhs[rhs].holders[0];
-                plan.contributions[contribution].rhs[position]
-                    .inputs
-                    .iter()
-                    .map(|(p, key, _)| (p.0, key.powers().to_vec()))
-                    .collect()
+            let flush = |plan: &mut PBatchPlan,
+                         current: &mut Vec<usize>,
+                         union: &mut BTreeSet<(u32, Vec<i64>)>| {
+                if current.is_empty() {
+                    return;
+                }
+                let input_pairs = current.iter().map(|&r| plan.rhs[r].inputs).sum();
+                plan.calls.push(PBatchPlanCall {
+                    id: plan.calls.len() as u64,
+                    loops,
+                    rhs: std::mem::take(current),
+                    union_keys: union.len(),
+                    input_pairs,
+                });
+                union.clear();
             };
-            let flush =
-                |plan: &mut PBatchPlan, current: &mut Vec<usize>, union: &mut BTreeSet<_>| {
-                    if current.is_empty() {
-                        return;
-                    }
-                    let input_pairs = current.iter().map(|&r| plan.rhs[r].inputs).sum();
-                    plan.calls.push(PBatchPlanCall {
-                        id: plan.calls.len() as u64,
-                        loops,
-                        rhs: std::mem::take(current),
-                        union_keys: union.len(),
-                        input_pairs,
-                    });
-                    union.clear();
-                };
             for member in members {
                 let keys = keys_of(&plan, member);
                 let over_alone = options.max_keys.is_some_and(|cap| keys.len() > cap);
@@ -264,18 +278,29 @@ impl PLibrary {
                 {
                     flush(&mut plan, &mut current, &mut union);
                 }
+                current.push(member);
+                union.extend(keys);
                 if over_alone {
-                    current.push(member);
-                    union.extend(keys);
                     flush(&mut plan, &mut current, &mut union);
-                } else {
-                    current.push(member);
-                    union.extend(keys);
                 }
             }
             flush(&mut plan, &mut current, &mut union);
         }
         Ok(plan)
+    }
+
+    /// The right-hand sides of a planned call without a spool entry (what a run still reduces).
+    pub fn batch_pending(
+        &self,
+        plan: &PBatchPlan,
+        call: &PBatchPlanCall,
+        options: &PBatchRunOptions,
+    ) -> Vec<usize> {
+        call.rhs
+            .iter()
+            .copied()
+            .filter(|&rhs| !has_entry(options, &plan.rhs[rhs]))
+            .collect()
     }
 
     /// The template of a contribution's options: the stand-alone request's, one core, no inputs.
@@ -313,10 +338,11 @@ impl PLibrary {
     ) {
         let (contribution, position) = plan.rhs[rhs].holders[0];
         let contribution = &plan.contributions[contribution];
-        let rhs_entry = &contribution.rhs[position];
-        (&contribution.options, &rhs_entry.inputs, &rhs_entry.tag)
+        let entry = &contribution.rhs[position];
+        (&contribution.options, &entry.inputs, &entry.tag)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn batch_entry_of(
         &self,
         plan: &PBatchPlan,
@@ -343,20 +369,21 @@ impl PLibrary {
                 call,
             },
             Err(error) => {
-                let (_, inputs, tag) = Self::batch_rhs_inputs(plan, rhs);
+                let (_, inputs, _) = Self::batch_rhs_inputs(plan, rhs);
+                // The tag and contribution are set per contribution when its error.json is written (C6).
                 Entry::Failed(PBatchError {
                     schema: P_BATCH_ERROR_SCHEMA.to_owned(),
                     contribution: String::new(),
                     reason: batch_error_reason(&error),
                     rhs: PBatchErrorRhs {
-                        tag: tag.to_owned(),
+                        tag: String::new(),
                         rhs_digest: digest,
                     },
                     kind: error_kind(&error),
                     text: error.to_string(),
                     reproduce: self.request_context(inputs).reproduce,
-                    bound_gib: None,
-                    node_class: None,
+                    bound_gib: options.memory_gb,
+                    node_class: options.node_class.clone(),
                     runner: options.runner.clone(),
                     runner_sha256: options.runner_sha256.clone(),
                 })
@@ -364,12 +391,14 @@ impl PLibrary {
         }
     }
 
-    /// One call: ONE joint `try_reduce_channels` (K >= 2) or one `reduce` (K = 1); after a decline or a failed joint
-    /// call each right-hand side alone (route one_by_one). Never fails as a whole: every right-hand side gets its end.
+    /// One call over `rhs` (the call's right-hand sides still to reduce): ONE joint `try_reduce_channels` (K >= 2)
+    /// or one `reduce` (K = 1); after a decline or a failed joint call each right-hand side alone (route
+    /// one_by_one). Never fails as a whole: every right-hand side gets its end.
     fn batch_call(
         &self,
         plan: &PBatchPlan,
         call: &PBatchPlanCall,
+        rhs_list: &[usize],
         options: &PBatchRunOptions,
     ) -> (Vec<(usize, Entry)>, PBatchStatsCall) {
         let started = std::time::Instant::now();
@@ -380,27 +409,24 @@ impl PLibrary {
                 ..Self::batch_template(contribution_options)
             })
         };
-        let mut entries = Vec::with_capacity(call.rhs.len());
+        let mut entries = Vec::with_capacity(rhs_list.len());
         let mut outcome = String::from("alone");
         let (mut walk_seconds, mut guard_seconds) = (0.0, 0.0);
-        if call.rhs.len() == 1 {
-            let rhs = call.rhs[0];
-            entries.push((
+        if rhs_list.len() == 1 {
+            let rhs = rhs_list[0];
+            let entry = self.batch_entry_of(
+                plan,
                 rhs,
-                self.batch_entry_of(
-                    plan,
-                    rhs,
-                    alone(rhs),
-                    PBatchRoute::Alone,
-                    None,
-                    call.id,
-                    options,
-                ),
-            ));
+                alone(rhs),
+                PBatchRoute::Alone,
+                None,
+                call.id,
+                options,
+            );
+            entries.push((rhs, entry));
         } else {
-            let (contribution_options, ..) = Self::batch_rhs_inputs(plan, call.rhs[0]);
-            let channels: Vec<_> = call
-                .rhs
+            let (contribution_options, ..) = Self::batch_rhs_inputs(plan, rhs_list[0]);
+            let channels: Vec<_> = rhs_list
                 .iter()
                 .map(|&rhs| Self::batch_rhs_inputs(plan, rhs).1.to_vec())
                 .collect();
@@ -426,19 +452,17 @@ impl PLibrary {
                             Some("echo_mismatch".to_owned())
                         } else {
                             outcome = "joint".to_owned();
-                            for (&rhs, result) in call.rhs.iter().zip(replay.results) {
-                                entries.push((
+                            for (&rhs, result) in rhs_list.iter().zip(replay.results) {
+                                let entry = self.batch_entry_of(
+                                    plan,
                                     rhs,
-                                    self.batch_entry_of(
-                                        plan,
-                                        rhs,
-                                        Ok(result.reduction),
-                                        PBatchRoute::Joint,
-                                        None,
-                                        call.id,
-                                        options,
-                                    ),
-                                ));
+                                    Ok(result.reduction),
+                                    PBatchRoute::Joint,
+                                    None,
+                                    call.id,
+                                    options,
+                                );
+                                entries.push((rhs, entry));
                             }
                             None
                         }
@@ -448,28 +472,26 @@ impl PLibrary {
                 };
             if let Some(reason) = one_by_one {
                 outcome = format!("one_by_one:{reason}");
-                for &rhs in &call.rhs {
-                    entries.push((
+                for &rhs in rhs_list {
+                    let entry = self.batch_entry_of(
+                        plan,
                         rhs,
-                        self.batch_entry_of(
-                            plan,
-                            rhs,
-                            alone(rhs),
-                            PBatchRoute::OneByOne,
-                            Some(reason.clone()),
-                            call.id,
-                            options,
-                        ),
-                    ));
+                        alone(rhs),
+                        PBatchRoute::OneByOne,
+                        Some(reason.clone()),
+                        call.id,
+                        options,
+                    );
+                    entries.push((rhs, entry));
                 }
             }
         }
         let stats = PBatchStatsCall {
             id: call.id,
             loops: call.loops,
-            rhs: call.rhs.len() as u64,
+            rhs: rhs_list.len() as u64,
             union_keys: call.union_keys as u64,
-            input_pairs: call.input_pairs as u64,
+            input_pairs: rhs_list.iter().map(|&r| plan.rhs[r].inputs as u64).sum(),
             outcome,
             seconds: started.elapsed().as_secs_f64(),
             cpu_seconds: 0.0,
@@ -482,9 +504,12 @@ impl PLibrary {
         (entries, stats)
     }
 
-    /// Runs the plan's calls (all, or the ids in `only`) into the spool, then writes the outcomes of every
-    /// contribution whose right-hand sides all have their end. A deterministic failure of an RHS alone is kept in the
-    /// spool (`.e`); a resource failure is not (a retry with more memory may pass).
+    /// Runs the plan's calls (all, or the ids in `only`) on their right-hand sides without a spool entry, into the
+    /// spool. A deterministic failure of an RHS alone is kept in the spool (`.e`); a resource failure is not (a
+    /// retry with more memory may pass), it refuses its contributions in THIS run's outcomes only. With `only`
+    /// (`run --calls`) nothing else is written (F2); without it, the run assembles: every contribution without a
+    /// result.rpb and without a deterministic error.json in its highest outcome, whose right-hand sides all have their
+    /// end, gets a new `outcome-<k>/` (F1).
     pub fn batch_run(
         &self,
         plan: &PBatchPlan,
@@ -497,7 +522,11 @@ impl PLibrary {
             if only.is_some_and(|ids| !ids.contains(&call.id)) {
                 continue;
             }
-            let (entries, stats) = self.batch_call(plan, call, options);
+            let pending = self.batch_pending(plan, call, options);
+            if pending.is_empty() {
+                continue;
+            }
+            let (entries, stats) = self.batch_call(plan, call, &pending, options);
             for (rhs, entry) in entries {
                 let directory = spool(options, plan.rhs[rhs].loops);
                 std::fs::create_dir_all(&directory)
@@ -526,46 +555,58 @@ impl PLibrary {
             }
             report.calls.push(stats);
         }
-        // Outcomes.
+        if only.is_some() {
+            return Ok(report);
+        }
+        // Outcomes (an assembling run).
+        let holder_of: BTreeMap<(usize, usize), usize> = plan
+            .rhs
+            .iter()
+            .enumerate()
+            .flat_map(|(at, rhs)| rhs.holders.iter().map(move |&holder| (holder, at)))
+            .collect();
         for (index, contribution) in plan.contributions.iter().enumerate() {
-            let Some(outcome) = next_outcome(&plan.directories[index])? else {
-                continue; // a result exists already
-            };
+            if !needs_outcome(&plan.directories[index])? {
+                continue;
+            }
             let mut rhs_results = Vec::with_capacity(contribution.rhs.len());
             let mut stats_rhs = Vec::with_capacity(contribution.rhs.len());
             let mut failure: Option<PBatchError> = None;
             let mut waiting = false;
             for (position, rhs) in contribution.rhs.iter().enumerate() {
-                let at = plan
-                    .rhs
-                    .iter()
-                    .position(|r| r.holders.contains(&(index, position)))
-                    .ok_or_else(|| refused("a right-hand side outside the plan"))?;
+                let at = holder_of[&(index, position)];
                 let digest = &plan.rhs[at].rhs_digest;
                 let directory = spool(options, plan.rhs[at].loops);
+                let own = |mut error: PBatchError| {
+                    // The refusal names THIS contribution and its own tag (C6, F9).
+                    error.contribution = plan.digests[index].clone();
+                    error.rhs.tag = rhs.tag.clone();
+                    error
+                };
                 if let Some(error) = resource.get(&at) {
-                    failure.get_or_insert_with(|| error.clone());
+                    failure.get_or_insert_with(|| own(error.clone()));
                     continue;
                 }
                 if let Some(error) = read_failure(&directory, digest)? {
-                    failure.get_or_insert(error);
+                    failure.get_or_insert_with(|| own(error));
                     continue;
                 }
                 match self.batch_read_spool(&directory, digest, options)? {
                     Some((mut result, route, reason, call)) => {
                         result.tag = rhs.tag.clone();
-                        // The call's figures when it ran in this job (a spool hit of another job: 0).
+                        // The call's figures when it ran in this run (a spool hit: 0).
                         let ran = report.calls.iter().find(|c| c.id == call);
                         stats_rhs.push(PBatchStatsRhs {
                             tag: rhs.tag.clone(),
                             rhs_digest: digest.clone(),
+                            input_pairs: rhs.inputs.len() as u64,
                             route,
                             reason,
                             call,
                             members: ran.map_or(0, |c| c.rhs),
                             union_keys: ran.map_or(0, |c| c.union_keys),
                             share: ran.map_or(1.0, |c| {
-                                plan.rhs[at].inputs as f64 / (c.input_pairs.max(1) as f64)
+                                rhs.inputs.len() as f64 / (c.input_pairs.max(1) as f64)
                             }),
                         });
                         rhs_results.push(result);
@@ -577,8 +618,16 @@ impl PLibrary {
                 report.waiting.push(index);
                 continue;
             }
-            std::fs::create_dir_all(&outcome)
-                .map_err(|error| refused(format!("{}: {error}", outcome.display())))?;
+            let calls: Vec<PBatchStatsCall> = {
+                let own: BTreeSet<u64> = stats_rhs.iter().map(|rhs| rhs.call).collect();
+                report
+                    .calls
+                    .iter()
+                    .filter(|call| own.contains(&call.id))
+                    .cloned()
+                    .collect()
+            };
+            let outcome = claim_outcome(&plan.directories[index])?;
             batch_write_stats(
                 &outcome,
                 &PBatchStats {
@@ -587,12 +636,11 @@ impl PLibrary {
                     runner: options.runner.clone(),
                     runner_sha256: options.runner_sha256.clone(),
                     rhs: stats_rhs,
-                    calls: report.calls.clone(),
+                    calls,
                 },
             )?;
             match failure {
-                Some(mut error) => {
-                    error.contribution = plan.digests[index].clone();
+                Some(error) => {
                     batch_write_error(&outcome, &error)?;
                     report.refused.push(index);
                 }
@@ -614,40 +662,53 @@ impl PLibrary {
     }
 }
 
-/// The outcome directory a new end of the contribution goes to: `None` when an outcome holds a `result.rpb`
-/// already, or the highest outcome holds a deterministic refusal (a rerun would only repeat it); else the highest
-/// `outcome-<k>` when it holds neither file, or `outcome-<k+1>` (a retry after a resource refusal).
-fn next_outcome(package: &Path) -> Result<Option<PathBuf>, PError> {
-    let mut highest = 0u64;
+/// The `outcome-<k>` directories of a package, by k.
+fn outcomes(package: &Path) -> Result<BTreeMap<u64, PathBuf>, PError> {
+    let mut out = BTreeMap::new();
     let entries = std::fs::read_dir(package)
         .map_err(|error| refused(format!("{}: {error}", package.display())))?;
     for entry in entries {
         let entry = entry.map_err(|error| refused(format!("{}: {error}", package.display())))?;
         let name = entry.file_name();
-        let Some(k) = name
+        if let Some(k) = name
             .to_str()
             .and_then(|n| n.strip_prefix("outcome-"))
             .and_then(|k| k.parse::<u64>().ok())
-        else {
-            continue;
-        };
-        if entry.path().join(RESULT_FILE).exists() {
-            return Ok(None);
-        }
-        highest = highest.max(k);
-    }
-    if highest > 0 {
-        let last = package.join(format!("outcome-{highest}"));
-        let error = last.join(ERROR_FILE);
-        if error.exists() {
-            if super::batch::batch_read_error(&error)?.reason == PBatchErrorReason::Deterministic {
-                return Ok(None);
-            }
-        } else if !last.join(RESULT_FILE).exists() {
-            return Ok(Some(last));
+        {
+            out.insert(k, entry.path());
         }
     }
-    Ok(Some(package.join(format!("outcome-{}", highest + 1))))
+    Ok(out)
+}
+
+/// F1: a contribution gets a new outcome unless an outcome holds a result.rpb or its highest outcome holds a
+/// deterministic error.json (empty, absent or resource-refused highest outcomes are retried).
+fn needs_outcome(package: &Path) -> Result<bool, PError> {
+    let outcomes = outcomes(package)?;
+    if outcomes.values().any(|o| o.join(RESULT_FILE).exists()) {
+        return Ok(false);
+    }
+    if let Some(highest) = outcomes.values().next_back() {
+        let error = highest.join(ERROR_FILE);
+        if error.exists() && batch_read_error(&error)?.reason == PBatchErrorReason::Deterministic {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// C1: a NEW outcome directory above every existing one, claimed by an exclusive mkdir (never reused: an outcome
+/// left with stats.json alone by a stopped writer stays EMPTY).
+fn claim_outcome(package: &Path) -> Result<PathBuf, PError> {
+    let mut k = outcomes(package)?.keys().next_back().copied().unwrap_or(0) + 1;
+    loop {
+        let directory = package.join(format!("outcome-{k}"));
+        match std::fs::create_dir(&directory) {
+            Ok(()) => return Ok(directory),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => k += 1,
+            Err(error) => return Err(refused(format!("{}: {error}", directory.display()))),
+        }
+    }
 }
 
 fn write_failure(directory: &Path, digest: &str, error: &PBatchError) -> Result<(), PError> {
@@ -657,7 +718,7 @@ fn write_failure(directory: &Path, digest: &str, error: &PBatchError) -> Result<
     }
     let text =
         serde_json::to_string_pretty(error).map_err(|e| refused(format!("json: {e}")))? + "\n";
-    let temporary = directory.join(format!("{digest}.e.tmp"));
+    let temporary = directory.join(format!("{digest}.e.tmp.{}", std::process::id()));
     std::fs::write(&temporary, text)
         .map_err(|e| refused(format!("{}: {e}", temporary.display())))?;
     // Another job may have written the same entry meanwhile: then that one stays.

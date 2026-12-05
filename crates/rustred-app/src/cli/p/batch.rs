@@ -2,34 +2,46 @@
 //!
 //! ```text
 //! rustred p-batch plan  <library dir> <pool.json> [--max-rhs K] [--max-keys N] [--mode across|within] [--work DIR]
-//!     one JSON line per call of the plan (right-hand sides without a spool entry): id, loops, K, union keys, input
-//!     pairs, rhs digests; then a summary line. Nothing is reduced or written.
+//!     one pretty-printed JSON object per call (`call`, `loops`, `rhs`, `union_keys`, `input_pairs`, `rhs_digests`,
+//!     `pending_rhs`, `resident_floor_bytes`, `heavy`, `spill_bytes`, `core_seconds_estimate`; the last four null until
+//!     measured), then one summary object. Call ids are fixed by pool.json, the options and the binary, whatever the
+//!     spool holds. Nothing is reduced or written.
 //! rustred p-batch run   <library dir> <pool.json> [--calls ID,ID,...] [--max-rhs K] [--max-keys N]
-//!                       [--mode across|within] [--work DIR] [--spill-dir DIR] [--memory-gb B] [--revision REV]
-//!     reduces the planned calls (all, or the listed ids) into the spool, then writes the outcome of every
-//!     contribution whose right-hand sides all have their end: outcome-<k>/ with stats.json and result.rpb or
-//!     error.json. One core per call; run several jobs on disjoint --calls lists for parallelism.
+//!                       [--mode across|within] [--work DIR] [--spill-dir DIR] [--memory-gb B] [--node-class NAME]
+//!     with --calls (decimal ids, comma-separated): reduces those calls' right-hand sides without a spool entry into the
+//!     spool and writes NO outcome. Without --calls: reduces every right-hand side still missing, then writes the
+//!     outcomes (a new outcome-<k>/ with stats.json and result.rpb or error.json) of every contribution without a result
+//!     and without a deterministic refusal in its highest outcome. Run at most one such assembling run per pool at a
+//!     time, after the --calls jobs of that pool have ended. One core per call.
 //! rustred p-batch check <library dir> <package dir>
-//!     re-verifies the package's highest outcome against its contribution (digests, echoes, terms digests).
+//!     re-verifies the package's outcomes against its contribution (reading rule, digests, echoes, terms digests).
 //! ```
-//! Exit codes: 0 every contribution of the pool has a result (run) / the outcome verifies (check); 3 some
-//! contributions refused (their error.json written) / the outcome is an error.json; 4 a storage stop (nothing written
-//! for the running call; rerun) or, for run, contributions still waiting for right-hand sides of other jobs' calls;
-//! 6 the library or the pool was refused (no error.json anywhere). `--memory-gb` is recorded in v1 (the in-call
-//! bound comes with chunk1); `--spill-dir` sets the trace spill directory of this process.
-use std::collections::BTreeSet;
+//! Exit codes. run: 0 every contribution of the pool has a result (assembling run) / the listed calls are in the spool
+//! (--calls); 3 some contributions are refused (their error.json); 4 a storage stop (nothing written for the running
+//! call; rerun), or a contribution still without an outcome; 6 the library, the pool or a contribution was refused, or
+//! the binary was built from a dirty or unknown tree (no error.json anywhere). plan: 0, or 6 as run. check: 0 the
+//! highest outcome is a verified result.rpb; 3 it is an error.json; 4 MISSING (no outcome, or an empty highest one);
+//! 1 any fault (integrity: two files in one outcome, a result followed by a higher outcome, a digest or echo
+//! mismatch); 6 the library was refused. `--memory-gb` and `--node-class` are echoed in error.json (the in-call bound
+//! comes with chunk1); `--spill-dir` sets the trace spill directory of this process.
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rustred::propagator::batch::{
-    CONTRIBUTION_FILE, ERROR_FILE, RESULT_FILE, batch_read_error, batch_read_pool,
+    CONTRIBUTION_FILE, ERROR_FILE, PBatchErrorReason, RESULT_FILE, batch_read_error,
+    batch_read_pool,
 };
-use rustred::propagator::batch_run::{PBatchMode, PBatchRunOptions};
+use rustred::propagator::batch_run::{PBatchMode, PBatchPlan, PBatchRunOptions};
 use rustred::propagator::library::PLibrary;
 
 use super::super::error::CliError;
 use crate::propagator::{PLibraryOptions, PLibrarySource, load_p_library};
+
+/// The commit this binary was built from (build.rs) and whether tracked files differed from it.
+const BUILD_COMMIT: &str = env!("RUSTRED_BUILD_COMMIT");
+const BUILD_DIRTY: &str = env!("RUSTRED_BUILD_DIRTY");
 
 struct Arguments {
     action: String,
@@ -42,7 +54,7 @@ struct Arguments {
     work: Option<PathBuf>,
     spill_dir: Option<PathBuf>,
     memory_gb: Option<f64>,
-    revision: Option<String>,
+    node_class: Option<String>,
 }
 
 fn usage(detail: impl Into<String>) -> CliError {
@@ -79,7 +91,7 @@ fn parse(arguments: Vec<OsString>) -> Result<Arguments, CliError> {
         work: None,
         spill_dir: None,
         memory_gb: None,
-        revision: None,
+        node_class: None,
     };
     while let Ok(flag) = next("an option") {
         let mut value = || next(&format!("the value of {flag}"));
@@ -92,9 +104,7 @@ fn parse(arguments: Vec<OsString>) -> Result<Arguments, CliError> {
                         .collect::<Result<_, _>>()?,
                 );
             }
-            "--max-rhs" => {
-                parsed.max_rhs = value()?.parse().map_err(|_| usage("--max-rhs"))?;
-            }
+            "--max-rhs" => parsed.max_rhs = value()?.parse().map_err(|_| usage("--max-rhs"))?,
             "--max-keys" => {
                 parsed.max_keys = Some(value()?.parse().map_err(|_| usage("--max-keys"))?);
             }
@@ -110,11 +120,16 @@ fn parse(arguments: Vec<OsString>) -> Result<Arguments, CliError> {
             "--memory-gb" => {
                 parsed.memory_gb = Some(value()?.parse().map_err(|_| usage("--memory-gb"))?);
             }
-            "--revision" => parsed.revision = Some(value()?),
+            "--node-class" => parsed.node_class = Some(value()?),
             other => return Err(usage(format!("unknown option '{other}'"))),
         }
     }
     Ok(parsed)
+}
+
+fn refuse(detail: impl std::fmt::Display) -> ! {
+    eprintln!("rustred p-batch: {detail}");
+    std::process::exit(6);
 }
 
 fn load(directory: &Path) -> Arc<PLibrary> {
@@ -126,24 +141,82 @@ fn load(directory: &Path) -> Arc<PLibrary> {
         },
     ) {
         Ok(library) => library,
-        Err(error) => {
-            eprintln!(
-                "rustred p-batch: the package {} was refused at load: {error}",
-                directory.display()
-            );
-            std::process::exit(6);
-        }
+        Err(error) => refuse(format!(
+            "the package {} was refused at load: {error}",
+            directory.display()
+        )),
     }
 }
 
-/// The sha256 of this binary (bound in every result and spool entry).
-fn binary_sha256() -> Result<String, CliError> {
-    let path = std::env::current_exe()
-        .map_err(|error| CliError::Input(format!("rustred p-batch: own binary: {error}")))?;
-    let bytes = std::fs::read(&path).map_err(|error| {
-        CliError::Input(format!("rustred p-batch: {}: {error}", path.display()))
-    })?;
-    Ok(rustred::propagator::relation_entries::sha256_hex(&bytes))
+/// The sha256 of this binary file (bound in every result and spool entry, F8).
+fn binary_sha256() -> String {
+    let path =
+        std::env::current_exe().unwrap_or_else(|error| refuse(format!("own binary: {error}")));
+    let bytes =
+        std::fs::read(&path).unwrap_or_else(|error| refuse(format!("{}: {error}", path.display())));
+    rustred::propagator::relation_entries::sha256_hex(&bytes)
+}
+
+fn pretty(value: &serde_json::Value) {
+    println!(
+        "{}",
+        serde_json::to_string_pretty(value).unwrap_or_else(|_| value.to_string())
+    );
+}
+
+/// The `outcome-<k>` directories of a package by k (`*.tmp.*` files are never looked at).
+fn outcomes(package: &Path) -> BTreeMap<u64, PathBuf> {
+    std::fs::read_dir(package)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .filter_map(|entry| {
+                    let k: u64 = entry
+                        .file_name()
+                        .to_str()?
+                        .strip_prefix("outcome-")?
+                        .parse()
+                        .ok()?;
+                    Some((k, entry.path()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// The state of a package by FORMAT.md §1's reading rule: `Ok(Some(true))` result, `Ok(Some(false))` refused,
+/// `Ok(None)` MISSING, `Err` an integrity fault.
+fn package_state(package: &Path) -> Result<Option<bool>, String> {
+    let outcomes = outcomes(package);
+    let mut result_at = None;
+    for (&k, outcome) in &outcomes {
+        let (result, error) = (
+            outcome.join(RESULT_FILE).exists(),
+            outcome.join(ERROR_FILE).exists(),
+        );
+        if result && error {
+            return Err(format!(
+                "{} holds result.rpb AND error.json",
+                outcome.display()
+            ));
+        }
+        if result_at.is_some() {
+            return Err(format!("a result.rpb is followed by {}", outcome.display()));
+        }
+        if result {
+            result_at = Some(k);
+        }
+    }
+    let Some(highest) = outcomes.values().next_back() else {
+        return Ok(None);
+    };
+    if highest.join(RESULT_FILE).exists() {
+        Ok(Some(true))
+    } else if highest.join(ERROR_FILE).exists() {
+        Ok(Some(false))
+    } else {
+        Ok(None)
+    }
 }
 
 pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
@@ -152,13 +225,7 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
         return check(&arguments);
     }
     let library = load(&arguments.library);
-    let pool = match batch_read_pool(&arguments.target) {
-        Ok(pool) => pool,
-        Err(error) => {
-            eprintln!("rustred p-batch: {error}");
-            std::process::exit(6);
-        }
-    };
+    let pool = batch_read_pool(&arguments.target).unwrap_or_else(|error| refuse(error));
     let root = arguments
         .target
         .parent()
@@ -168,53 +235,30 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
         max_rhs: arguments.max_rhs,
         max_keys: arguments.max_keys,
         mode: arguments.mode,
-        runner: arguments
-            .revision
-            .clone()
-            .unwrap_or_else(|| format!("rustred-{}", env!("CARGO_PKG_VERSION"))),
-        runner_sha256: binary_sha256()?,
+        runner: BUILD_COMMIT.to_owned(),
+        runner_sha256: binary_sha256(),
         work: arguments
             .work
             .clone()
             .unwrap_or_else(|| PathBuf::from(&pool.work)),
+        node_class: arguments.node_class.clone(),
+        memory_gb: arguments.memory_gb,
     };
-    let plan = match library.batch_plan(&pool, &root, &options) {
-        Ok(plan) => plan,
-        Err(error) => {
-            eprintln!("rustred p-batch: the pool was refused: {error}");
-            std::process::exit(6);
-        }
-    };
+    let plan = library
+        .batch_plan(&pool, &root, &options)
+        .unwrap_or_else(|error| refuse(format!("the pool was refused: {error}")));
     if arguments.action == "plan" {
-        for call in &plan.calls {
-            let digests: Vec<&str> = call
-                .rhs
-                .iter()
-                .map(|&r| plan.rhs[r].rhs_digest.as_str())
-                .collect();
-            println!(
-                "{}",
-                serde_json::json!({"call": call.id, "loops": call.loops, "rhs": call.rhs.len(),
-                    "union_keys": call.union_keys, "input_pairs": call.input_pairs, "rhs_digests": digests,
-                    "resident_floor_bytes": null, "core_seconds_estimate": null, "heavy": null})
-            );
-        }
-        println!(
-            "{}",
-            serde_json::json!({"pool": plan.pool_digest, "contributions": plan.contributions.len(),
-                "distinct_rhs": plan.rhs.len(), "calls": plan.calls.len(), "runner": options.runner,
-                "runner_sha256": options.runner_sha256})
-        );
+        print_plan(&library, &plan, &options);
         return Ok(());
+    }
+    if BUILD_DIRTY != "0" || BUILD_COMMIT.len() != 40 {
+        refuse(
+            "this binary was built from a dirty or unknown tree: route (B) needs a clean commit (F8)",
+        );
     }
     if let Some(directory) = &arguments.spill_dir {
         // SAFETY: before this process starts any thread of its own.
         unsafe { std::env::set_var("RUSTRED_TRACE_SPILL_DIR", directory) };
-    }
-    if let Some(bound) = arguments.memory_gb {
-        eprintln!(
-            "rustred p-batch: --memory-gb {bound} recorded (the in-call bound comes with chunk1)"
-        );
     }
     let report = match library.batch_run(&plan, arguments.calls.as_ref(), &options) {
         Ok(report) => report,
@@ -223,119 +267,139 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
             std::process::exit(4);
         }
     };
-    println!(
-        "{}",
-        serde_json::json!({"pool": plan.pool_digest, "calls_run": report.calls.len(),
-            "results": report.results.len(), "refused": report.refused.len(), "waiting": report.waiting.len()})
+    let assembling = arguments.calls.is_none();
+    let (mut results, mut refused, mut missing) = (0usize, 0usize, 0usize);
+    if assembling {
+        for directory in &plan.directories {
+            match package_state(directory) {
+                Ok(Some(true)) => results += 1,
+                Ok(Some(false)) => refused += 1,
+                Ok(None) => missing += 1,
+                Err(fault) => refuse(format!("integrity: {fault}")),
+            }
+        }
+    }
+    pretty(
+        &serde_json::json!({"pool": plan.pool_digest, "assembling": assembling,
+        "calls_run": report.calls.len(), "written_results": report.results.len(),
+        "written_refusals": report.refused.len(), "results": results, "refused": refused, "missing": missing,
+        "runner": options.runner, "runner_sha256": options.runner_sha256}),
     );
-    if !report.refused.is_empty() {
+    if refused > 0 {
         std::process::exit(3);
     }
-    if !report.waiting.is_empty() {
+    if missing > 0 {
         std::process::exit(4);
     }
     Ok(())
 }
 
-/// The highest `outcome-<k>` of a package directory.
-fn highest_outcome(package: &Path) -> Option<PathBuf> {
-    std::fs::read_dir(package)
-        .ok()?
-        .filter_map(Result::ok)
-        .filter_map(|entry| {
-            let k: u64 = entry
-                .file_name()
-                .to_str()?
-                .strip_prefix("outcome-")?
-                .parse()
-                .ok()?;
-            Some((k, entry.path()))
-        })
-        .max_by_key(|(k, _)| *k)
-        .map(|(_, path)| path)
+fn print_plan(library: &PLibrary, plan: &PBatchPlan, options: &PBatchRunOptions) {
+    for call in &plan.calls {
+        let digests: Vec<&str> = call
+            .rhs
+            .iter()
+            .map(|&r| plan.rhs[r].rhs_digest.as_str())
+            .collect();
+        pretty(
+            &serde_json::json!({"call": call.id, "loops": call.loops, "rhs": call.rhs.len(),
+            "union_keys": call.union_keys, "input_pairs": call.input_pairs, "rhs_digests": digests,
+            "pending_rhs": library.batch_pending(plan, call, options).len(),
+            "resident_floor_bytes": null, "heavy": null, "spill_bytes": null, "core_seconds_estimate": null}),
+        );
+    }
+    pretty(
+        &serde_json::json!({"pool": plan.pool_digest, "contributions": plan.contributions.len(),
+        "distinct_rhs": plan.rhs.len(), "calls": plan.calls.len(), "runner": options.runner,
+        "runner_sha256": options.runner_sha256, "dirty": BUILD_DIRTY != "0"}),
+    );
+}
+
+/// `check`'s exit for a fault (status 1).
+fn fault(package: &Path, detail: String) -> ! {
+    eprintln!("rustred p-batch check: {}: {detail}", package.display());
+    std::process::exit(1);
 }
 
 fn check(arguments: &Arguments) -> Result<(), CliError> {
     let library = load(&arguments.library);
     let package = &arguments.target;
-    let fail = |detail: String| -> Result<(), CliError> {
-        eprintln!("rustred p-batch check: {}: {detail}", package.display());
-        std::process::exit(1);
-    };
-    let (contribution, digest) =
-        match library.batch_read_contribution(&package.join(CONTRIBUTION_FILE)) {
-            Ok(read) => read,
-            Err(error) => return fail(format!("contribution: {error}")),
-        };
-    let Some(outcome) = highest_outcome(package) else {
+    let (contribution, digest) = library
+        .batch_read_contribution(&package.join(CONTRIBUTION_FILE))
+        .unwrap_or_else(|error| fault(package, format!("contribution: {error}")));
+    let state = package_state(package)
+        .unwrap_or_else(|problem| fault(package, format!("integrity: {problem}")));
+    let Some(highest) = outcomes(package).into_values().next_back() else {
         eprintln!(
             "rustred p-batch check: {}: no outcome (MISSING)",
             package.display()
         );
         std::process::exit(4);
     };
-    let (result_path, error_path) = (outcome.join(RESULT_FILE), outcome.join(ERROR_FILE));
-    if result_path.exists() && error_path.exists() {
-        return fail(format!(
-            "{} holds result.rpb AND error.json",
-            outcome.display()
-        ));
-    }
-    if error_path.exists() {
-        match batch_read_error(&error_path) {
-            Ok(error) if error.contribution == digest => {
-                println!(
-                    "{}",
-                    serde_json::json!({"contribution": digest, "outcome": "refused",
-                    "reason": error.reason, "kind": error.kind, "rhs": error.rhs.tag})
-                );
-                std::process::exit(3);
-            }
-            Ok(error) => {
-                return fail(format!(
-                    "error.json names contribution {}",
-                    error.contribution
-                ));
-            }
-            Err(error) => return fail(format!("error.json: {error}")),
+    match state {
+        None => {
+            eprintln!(
+                "rustred p-batch check: {}: empty highest outcome (MISSING)",
+                package.display()
+            );
+            std::process::exit(4);
         }
+        Some(false) => {
+            let error = batch_read_error(&highest.join(ERROR_FILE))
+                .unwrap_or_else(|error| fault(package, format!("error.json: {error}")));
+            if error.contribution != digest {
+                fault(
+                    package,
+                    format!("error.json names contribution {}", error.contribution),
+                );
+            }
+            if !contribution.rhs.iter().any(|rhs| rhs.tag == error.rhs.tag) {
+                fault(
+                    package,
+                    format!(
+                        "error.json names tag '{}', not of this contribution",
+                        error.rhs.tag
+                    ),
+                );
+            }
+            pretty(
+                &serde_json::json!({"contribution": digest, "outcome": "refused",
+                "reason": error.reason, "kind": error.kind, "rhs": error.rhs.tag,
+                "retry": error.reason == PBatchErrorReason::Resource}),
+            );
+            std::process::exit(3);
+        }
+        Some(true) => {}
     }
-    if !result_path.exists() {
-        eprintln!(
-            "rustred p-batch check: {}: empty highest outcome (MISSING)",
-            package.display()
-        );
-        std::process::exit(4);
-    }
-    let (result, result_digest) = match library.batch_read_result(&result_path) {
-        Ok(read) => read,
-        Err(error) => return fail(format!("result: {error}")),
-    };
+    let (result, result_digest) = library
+        .batch_read_result(&highest.join(RESULT_FILE))
+        .unwrap_or_else(|error| fault(package, format!("result: {error}")));
     if result.contribution != digest {
-        return fail(format!(
-            "result.rpb names contribution {}",
-            result.contribution
-        ));
+        fault(
+            package,
+            format!("result.rpb names contribution {}", result.contribution),
+        );
     }
     if result.rhs.len() != contribution.rhs.len() {
-        return fail("result.rpb has another number of right-hand sides".to_owned());
+        fault(
+            package,
+            "result.rpb has another number of right-hand sides".to_owned(),
+        );
     }
     for (rhs, reduced) in contribution.rhs.iter().zip(&result.rhs) {
-        let expected = match library.batch_rhs_digest(&contribution.options, &rhs.inputs) {
-            Ok(expected) => expected,
-            Err(error) => return fail(format!("rhs digest: {error}")),
-        };
+        let expected = library
+            .batch_rhs_digest(&contribution.options, &rhs.inputs)
+            .unwrap_or_else(|error| fault(package, format!("rhs digest: {error}")));
         if reduced.tag != rhs.tag || reduced.rhs_digest != expected {
-            return fail(format!(
-                "the echo of right-hand side '{}' does not match",
-                rhs.tag
-            ));
+            fault(
+                package,
+                format!("the echo of right-hand side '{}' does not match", rhs.tag),
+            );
         }
     }
-    println!(
-        "{}",
-        serde_json::json!({"contribution": digest, "outcome": "result", "result": result_digest,
-            "rhs": result.rhs.len(), "runner": result.runner, "runner_sha256": result.runner_sha256})
+    pretty(
+        &serde_json::json!({"contribution": digest, "outcome": "result", "result": result_digest,
+        "rhs": result.rhs.len(), "runner": result.runner, "runner_sha256": result.runner_sha256}),
     );
     Ok(())
 }

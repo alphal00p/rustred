@@ -254,6 +254,7 @@ fn a_result_round_trips_and_an_outcome_holds_one_file() {
         rhs: vec![PBatchStatsRhs {
             tag: result.rhs[0].tag.clone(),
             rhs_digest: result.rhs[0].rhs_digest.clone(),
+            input_pairs: 3,
             route: PBatchRoute::OneByOne,
             reason: Some("mix_vanishes_at_probes".to_owned()),
             call: 3,

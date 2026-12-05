@@ -182,8 +182,11 @@ pub enum PBatchRoute {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PBatchStatsRhs {
+    /// The contribution's own tag, unescaped (one entry per RHS, in contribution order).
     pub tag: String,
     pub rhs_digest: String,
+    /// The RHS's input pairs (F11: their sink check reads them here).
+    pub input_pairs: u64,
     pub route: PBatchRoute,
     /// A decline code or an error kind, `one_by_one` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1228,17 +1231,25 @@ fn write_once(path: &Path, bytes: &[u8]) -> Result<(), PError> {
             path.display()
         )));
     }
+    // FORMAT.md (C2): a temporary name of this writer alone, created exclusively (`<name>.tmp.<pid>.<n>`; readers
+    // ignore `*.tmp.*`), then a hard link, which fails when `path` exists: no file is ever replaced or shared.
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let mut temporary = PathBuf::from(path);
-    temporary.as_mut_os_string().push(".tmp");
-    let mut file = std::fs::File::create(&temporary).map_err(|error| io(&temporary, error))?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
+    temporary.as_mut_os_string().push(format!(
+        ".tmp.{}.{}",
+        std::process::id(),
+        WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
         .map_err(|error| io(&temporary, error))?;
+    let written = file.write_all(bytes).and_then(|()| file.sync_all());
     drop(file);
-    // A hard link fails when `path` exists: no concurrent writer's file is replaced.
-    std::fs::hard_link(&temporary, path).map_err(|error| io(path, error))?;
-    std::fs::remove_file(&temporary).map_err(|error| io(&temporary, error))?;
-    Ok(())
+    let linked = written.and_then(|()| std::fs::hard_link(&temporary, path));
+    let _ = std::fs::remove_file(&temporary);
+    linked.map_err(|error| io(path, error))
 }
 
 /// An outcome directory holds at most one of `result.rpb` / `error.json`, written once.

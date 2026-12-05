@@ -1,7 +1,10 @@
-//! The route (B) runner (owner: pbatch1, B3 / B4; WS/notes/pbatch1/RUNNER_PLAN.md): a pool of contributions is planned,
-//! reduced into the spool and written as one outcome per contribution; every result equals the reductions of its
-//! right-hand sides alone; identical right-hand sides are reduced once; a second run resumes from the spool and writes
-//! nothing new; a declined call goes one by one; a right-hand side failing alone refuses only its own contribution.
+//! The route (B) runner (owner: pbatch1, B3 / B4; WS/notes/pbatch1/FORMAT.md §1, §8): a pool of contributions is
+//! planned, reduced into the spool and assembled into one outcome per contribution; every result equals the reductions
+//! of its right-hand sides alone; identical right-hand sides are reduced once; call ids do not depend on the spool;
+//! a `--calls` run writes no outcome; a second run resumes from the spool and writes nothing new; an EMPTY outcome is
+//! never reused; a declined call goes one by one; a right-hand side failing alone refuses only the contributions that
+//! hold it, each with its own tag, and is not rewritten on a rerun.
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use rustred::algebra::ExactAlgebraLimits;
@@ -10,7 +13,7 @@ use rustred::propagator::batch::{
     PBatchErrorReason, PBatchOptions, PBatchPool, PBatchPoolLibrary, PBatchPoolMember, PBatchRhs,
     PBatchRoute, RESULT_FILE, STATS_FILE, batch_read_error, batch_read_stats, batch_write_pool,
 };
-use rustred::propagator::batch_run::{PBatchMode, PBatchRunOptions};
+use rustred::propagator::batch_run::{PBatchMode, PBatchPlan, PBatchRunOptions};
 use rustred::propagator::library::PLibrary;
 use rustred::propagator::presentation::PresentationKind;
 
@@ -46,10 +49,9 @@ fn contribution(name: &str, rhs: Vec<Inputs>) -> PBatchContribution {
     }
 }
 
-/// Writes the contributions under `root` and their pool; returns the pool and each contribution's directory.
-fn pool(root: &Path, contributions: &[PBatchContribution]) -> (PBatchPool, Vec<PathBuf>) {
+/// Writes the contributions under `root` and their pool (directories relative to pool.json's directory).
+fn pool(root: &Path, contributions: &[PBatchContribution]) -> PBatchPool {
     let mut members = Vec::new();
-    let mut directories = Vec::new();
     for (index, contribution) in contributions.iter().enumerate() {
         let directory = root.join(format!("3L-pbatch-{index}"));
         std::fs::create_dir_all(&directory).unwrap();
@@ -60,7 +62,6 @@ fn pool(root: &Path, contributions: &[PBatchContribution]) -> (PBatchPool, Vec<P
             directory: format!("3L-pbatch-{index}"),
             digest,
         });
-        directories.push(directory);
     }
     members.sort_by(|a, b| a.digest.cmp(&b.digest));
     let pool = PBatchPool {
@@ -74,7 +75,7 @@ fn pool(root: &Path, contributions: &[PBatchContribution]) -> (PBatchPool, Vec<P
         work: root.join("spool").display().to_string(),
     };
     batch_write_pool(&root.join("pool.json"), &pool).unwrap();
-    (pool, directories)
+    pool
 }
 
 fn options(root: &Path) -> PBatchRunOptions {
@@ -82,16 +83,25 @@ fn options(root: &Path) -> PBatchRunOptions {
         max_rhs: 16,
         max_keys: None,
         mode: PBatchMode::Across,
-        runner: "test-revision".to_owned(),
+        runner: "a".repeat(40),
         runner_sha256: "a".repeat(64),
         work: root.join("spool"),
+        node_class: Some("itphlies-64".to_owned()),
+        memory_gb: Some(48.0),
     }
 }
 
-/// Each right-hand side of the result equals its reduction alone (terms, own guards in order).
-fn assert_singles(directory: &Path, contribution: &PBatchContribution) {
+fn pending(plan: &PBatchPlan, options: &PBatchRunOptions) -> usize {
+    plan.calls
+        .iter()
+        .map(|call| library().batch_pending(plan, call, options).len())
+        .sum()
+}
+
+/// Each right-hand side of the result in `outcome` equals its reduction alone (terms, own guards in order).
+fn assert_singles(outcome: &Path, contribution: &PBatchContribution) {
     let (result, _) = library()
-        .batch_read_result(&directory.join("outcome-1").join(RESULT_FILE))
+        .batch_read_result(&outcome.join(RESULT_FILE))
         .unwrap();
     assert_eq!(result.rhs.len(), contribution.rhs.len());
     for (rhs, reduced) in contribution.rhs.iter().zip(&result.rhs) {
@@ -100,6 +110,19 @@ fn assert_singles(directory: &Path, contribution: &PBatchContribution) {
         assert_eq!(reduced.terms, alone.terms, "{}", rhs.tag);
         assert_eq!(reduced.guards, alone.nonzero_conditions, "{}", rhs.tag);
     }
+    let stats = batch_read_stats(&outcome.join(STATS_FILE)).unwrap();
+    assert_eq!(
+        stats
+            .rhs
+            .iter()
+            .map(|r| (r.tag.as_str(), r.input_pairs))
+            .collect::<Vec<_>>(),
+        contribution
+            .rhs
+            .iter()
+            .map(|r| (r.tag.as_str(), r.inputs.len() as u64))
+            .collect::<Vec<_>>()
+    );
 }
 
 #[test]
@@ -112,7 +135,7 @@ fn the_runner_gives_each_contribution_its_singles_dedupes_and_resumes() {
         contribution("B", vec![four[2].clone(), four[1].clone()]),
         contribution("C", vec![four[3].clone()]),
     ];
-    let (pool, _) = pool(&root, &contributions);
+    let pool = pool(&root, &contributions);
     let options = options(&root);
     let plan = library().batch_plan(&pool, &root, &options).unwrap();
     assert_eq!(plan.contributions.len(), 3);
@@ -125,21 +148,29 @@ fn the_runner_gives_each_contribution_its_singles_dedupes_and_resumes() {
         plan.calls.iter().any(|call| call.rhs.len() >= 2),
         "a joint call"
     );
-    let report = library().batch_run(&plan, None, &options).unwrap();
+    assert_eq!(pending(&plan, &options), 4);
+    // A `--calls` run of the first call: spool entries, no outcome.
+    let first: BTreeSet<u64> = [plan.calls[0].id].into();
+    let report = library().batch_run(&plan, Some(&first), &options).unwrap();
+    assert_eq!(report.calls.len(), 1);
+    assert!(report.results.is_empty() && report.refused.is_empty());
+    assert!(
+        plan.directories
+            .iter()
+            .all(|d| !d.join("outcome-1").exists())
+    );
+    // The call ids do not depend on the spool.
+    let replanned = library().batch_plan(&pool, &root, &options).unwrap();
+    assert_eq!(replanned.calls, plan.calls);
+    assert_eq!(pending(&replanned, &options), 4 - plan.calls[0].rhs.len());
+    // The assembling run reduces the rest and writes every outcome.
+    let report = library().batch_run(&replanned, None, &options).unwrap();
     assert_eq!(report.results.len(), 3);
     assert!(report.refused.is_empty() && report.waiting.is_empty());
-    // The plan orders the pool by digest: map back by the contribution's name.
     for (index, contribution) in plan.contributions.iter().enumerate() {
-        assert_singles(&plan.directories[index], contribution);
-        let stats =
-            batch_read_stats(&plan.directories[index].join("outcome-1").join(STATS_FILE)).unwrap();
-        assert_eq!(stats.rhs.len(), contribution.rhs.len());
-        assert!(
-            !plan.directories[index]
-                .join("outcome-1")
-                .join(ERROR_FILE)
-                .exists()
-        );
+        let outcome = plan.directories[index].join("outcome-1");
+        assert_singles(&outcome, contribution);
+        assert!(!outcome.join(ERROR_FILE).exists());
     }
     let routes: Vec<PBatchRoute> = plan
         .directories
@@ -152,33 +183,46 @@ fn the_runner_gives_each_contribution_its_singles_dedupes_and_resumes() {
         .map(|rhs| rhs.route)
         .collect();
     assert!(routes.contains(&PBatchRoute::Joint));
-    // Resume: nothing left to plan, nothing new written.
+    // Resume: nothing left to reduce, nothing new written.
     let again = library().batch_plan(&pool, &root, &options).unwrap();
-    assert!(again.calls.is_empty());
+    assert_eq!(pending(&again, &options), 0);
     let report = library().batch_run(&again, None, &options).unwrap();
-    assert!(report.results.is_empty() && report.refused.is_empty() && report.waiting.is_empty());
-    for directory in &plan.directories {
-        assert!(!directory.join("outcome-2").exists());
-    }
-    // Another runner binary has its own spool: it plans every right-hand side again.
+    assert!(report.calls.is_empty() && report.results.is_empty() && report.refused.is_empty());
+    assert!(
+        plan.directories
+            .iter()
+            .all(|d| !d.join("outcome-2").exists())
+    );
+    // Another runner binary has its own spool: everything is pending again.
     let other = PBatchRunOptions {
         runner_sha256: "b".repeat(64),
         ..options.clone()
     };
     assert_eq!(
-        library()
-            .batch_plan(&pool, &root, &other)
-            .unwrap()
-            .rhs
-            .len(),
+        pending(&library().batch_plan(&pool, &root, &other).unwrap(), &other),
         4
     );
-    assert!(
-        !library()
-            .batch_plan(&pool, &root, &other)
-            .unwrap()
-            .calls
-            .is_empty()
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn an_empty_outcome_is_never_reused() {
+    let root = scratch("empty");
+    let four = four_channels();
+    let pool = pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let options = options(&root);
+    let plan = library().batch_plan(&pool, &root, &options).unwrap();
+    // A stopped writer left outcome-1 with stats.json alone (EMPTY) and a temporary file.
+    let stale = plan.directories[0].join("outcome-1");
+    std::fs::create_dir_all(&stale).unwrap();
+    std::fs::write(stale.join(STATS_FILE), "{}\n").unwrap();
+    std::fs::write(stale.join("result.rpb.tmp.1.0"), "partial").unwrap();
+    let report = library().batch_run(&plan, None, &options).unwrap();
+    assert_eq!(report.results, vec![0]);
+    assert!(!stale.join(RESULT_FILE).exists());
+    assert_singles(
+        &plan.directories[0].join("outcome-2"),
+        &plan.contributions[0],
     );
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -216,16 +260,16 @@ fn a_declined_call_goes_one_by_one() {
         ],
         vec![(presentation, key, cancelling), other[0].clone()],
     ];
-    let contributions = vec![contribution("P", pair)];
-    let (pool, _) = pool(&root, &contributions);
+    let pool = pool(&root, &[contribution("P", pair)]);
     let options = options(&root);
     let plan = library().batch_plan(&pool, &root, &options).unwrap();
     assert_eq!(plan.calls.len(), 1);
     let report = library().batch_run(&plan, None, &options).unwrap();
     assert_eq!(report.results.len(), 1);
     assert_eq!(report.calls[0].outcome, "one_by_one:mix_vanishes_at_probes");
-    assert_singles(&plan.directories[0], &plan.contributions[0]);
-    let stats = batch_read_stats(&plan.directories[0].join("outcome-1").join(STATS_FILE)).unwrap();
+    let outcome = plan.directories[0].join("outcome-1");
+    assert_singles(&outcome, &plan.contributions[0]);
+    let stats = batch_read_stats(&outcome.join(STATS_FILE)).unwrap();
     assert!(
         stats
             .rhs
@@ -237,7 +281,7 @@ fn a_declined_call_goes_one_by_one() {
 }
 
 #[test]
-fn a_right_hand_side_failing_alone_refuses_only_its_contribution() {
+fn a_right_hand_side_failing_alone_refuses_only_its_contributions() {
     let root = scratch("refused");
     let four = four_channels();
     let two = super::channels::library()
@@ -246,37 +290,73 @@ fn a_right_hand_side_failing_alone_refuses_only_its_contribution() {
         .find(|p| p.loops == 2 && matches!(p.kind, PresentationKind::Top { .. }))
         .map(|p| p.id)
         .unwrap();
-    // Inputs of two loop counts: MixedDimension when reduced alone (deterministic).
+    // Inputs of two loop counts: MixedDimension when reduced alone (deterministic). Held by two contributions at
+    // different positions (so with different tags).
     let mut bad = four[0].clone();
     bad.extend(sums(two)[0].clone());
     let contributions = vec![
         contribution("good", vec![four[0].clone(), four[1].clone()]),
-        contribution("bad", vec![four[2].clone(), bad]),
+        contribution("bad", vec![four[2].clone(), bad.clone()]),
+        contribution("bad too", vec![bad]),
         contribution("other", vec![four[3].clone()]),
     ];
-    let (pool, _) = pool(&root, &contributions);
+    let pool = pool(&root, &contributions);
     let options = options(&root);
     let plan = library().batch_plan(&pool, &root, &options).unwrap();
     let report = library().batch_run(&plan, None, &options).unwrap();
     assert_eq!(report.results.len(), 2);
-    assert_eq!(report.refused.len(), 1);
-    let refused = report.refused[0];
-    assert_eq!(plan.contributions[refused].name, "bad");
-    let outcome = plan.directories[refused].join("outcome-1");
-    assert!(!outcome.join(RESULT_FILE).exists());
-    let error = batch_read_error(&outcome.join(ERROR_FILE)).unwrap();
-    assert_eq!(error.reason, PBatchErrorReason::Deterministic);
-    assert_eq!(error.kind, "MixedDimension");
-    assert_eq!(error.contribution, plan.digests[refused]);
-    for &index in &report.results {
-        assert_singles(&plan.directories[index], &plan.contributions[index]);
+    assert_eq!(report.refused.len(), 2);
+    for &refused in &report.refused {
+        let contribution = &plan.contributions[refused];
+        assert!(contribution.name.starts_with("bad"));
+        let outcome = plan.directories[refused].join("outcome-1");
+        assert!(!outcome.join(RESULT_FILE).exists());
+        let error = batch_read_error(&outcome.join(ERROR_FILE)).unwrap();
+        assert_eq!(error.reason, PBatchErrorReason::Deterministic);
+        assert_eq!(error.kind, "MixedDimension");
+        assert_eq!(error.contribution, plan.digests[refused]);
+        assert_eq!(
+            &error.rhs.tag,
+            &contribution.rhs.last().unwrap().tag,
+            "its own tag"
+        );
+        assert_eq!(error.node_class.as_deref(), Some("itphlies-64"));
+        assert_eq!(error.bound_gib, Some(48.0));
     }
-    // The deterministic failure is kept: a second run plans nothing and writes nothing new.
+    for &index in &report.results {
+        assert_singles(
+            &plan.directories[index].join("outcome-1"),
+            &plan.contributions[index],
+        );
+    }
+    // The deterministic failure is kept: a rerun reduces nothing and writes nothing new.
     let again = library().batch_plan(&pool, &root, &options).unwrap();
-    assert!(again.calls.is_empty());
+    assert_eq!(pending(&again, &options), 0);
     let report = library().batch_run(&again, None, &options).unwrap();
     assert!(report.results.is_empty() && report.refused.is_empty() && report.waiting.is_empty());
-    assert!(!plan.directories[refused].join("outcome-2").exists());
-    assert!(plan.directories[refused].join(CONTRIBUTION_FILE).exists());
+    assert!(
+        plan.directories
+            .iter()
+            .all(|d| !d.join("outcome-2").exists())
+    );
+    assert!(
+        plan.directories
+            .iter()
+            .all(|d| d.join(CONTRIBUTION_FILE).exists())
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn a_pool_of_another_level_or_a_changed_contribution_is_refused() {
+    let root = scratch("level");
+    let four = four_channels();
+    let mut pool = pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let options = options(&root);
+    pool.level = 4;
+    assert!(library().batch_plan(&pool, &root, &options).is_err());
+    pool.level = 3;
+    pool.contributions[0].digest = "0".repeat(64);
+    assert!(library().batch_plan(&pool, &root, &options).is_err());
     std::fs::remove_dir_all(&root).unwrap();
 }
