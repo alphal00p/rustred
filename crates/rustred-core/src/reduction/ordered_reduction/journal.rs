@@ -338,6 +338,17 @@ where
     }
 }
 
+/// A window-local index as `u32`, checked (batch-2 review): the indices
+/// count the candidates, keys, pops and child outcomes of one window, which
+/// the frontier's slot limit (2^32 - 1 live slots) and the default closure
+/// byte bound keep far below 2^32; past it the walk stops here, loudly,
+/// instead of wrapping into another entry.
+#[inline]
+fn index32(at: usize, what: &str) -> u32 {
+    u32::try_from(at)
+        .unwrap_or_else(|_| panic!("journal: more than {} {what} in one window", u32::MAX))
+}
+
 /// order1: drop the later occurrences of every key (by frontier hash and
 /// key equality), keeping the first; the order of the rest is kept.
 fn dedup_by_hash<K: std::hash::Hash + Eq + Sync, V: Sync>(items: &mut Vec<(K, V)>) {
@@ -352,7 +363,9 @@ fn dedup_by_hash<K: std::hash::Hash + Eq + Sync, V: Sync>(items: &mut Vec<(K, V)
             .find(hash, |&other| items[other as usize].0 == items[at].0)
             .is_none()
         {
-            table.insert_unique(hash, at as u32, |&other| hashes[other as usize]);
+            table.insert_unique(hash, index32(at, "candidates"), |&other| {
+                hashes[other as usize]
+            });
             keep[at] = true;
         }
     }
@@ -918,7 +931,9 @@ where
 fn window_index<K: FrontierKey, P, E, A>(keys: &[WinKey<K, P, E, A>]) -> HashTable<u32> {
     let mut index: HashTable<u32> = HashTable::with_capacity(keys.len());
     for (at, key) in keys.iter().enumerate() {
-        index.insert_unique(key.hash, at as u32, |&i| keys[i as usize].hash);
+        index.insert_unique(key.hash, index32(at, "window keys"), |&i| {
+            keys[i as usize].hash
+        });
     }
     index
 }
@@ -1238,15 +1253,15 @@ where
             let Some(weight) = keys[at].weight.take() else {
                 continue;
             };
-            let first = outcomes.len() as u32;
-            let pop = pops.len() as u32;
+            let first = index32(outcomes.len(), "child outcomes");
+            let pop = index32(pops.len(), "pops");
             let parent_probe = weight.probe;
             let step = match &keys[at].step {
                 Some(Ok(step)) => step,
                 // C fails at this step's absorb.
                 _ => {
                     pops.push(PopRecord {
-                        key: at as u32,
+                        key: index32(at, "window keys"),
                         weight,
                         outcomes: first..first,
                     });
@@ -1259,7 +1274,7 @@ where
             // none of them the parent.
             let mut inside: Vec<(u32, Option<JWeight>)> = Vec::new();
             for (child_at, child) in step.children.iter().enumerate() {
-                let event = outcomes.len() as u32;
+                let event = index32(outcomes.len(), "child outcomes");
                 let contribution = field.scale(&parent_probe, &child.probe);
                 let in_window = child.position.as_ref().is_some_and(|position| {
                     packed_at_or_above(position, &child.packed, &threshold, &threshold_packed)
@@ -1269,7 +1284,7 @@ where
                     queues[shard].push(Queued {
                         event,
                         pop,
-                        child: child_at as u32,
+                        child: index32(child_at, "children of one step"),
                         probe: contribution,
                     });
                     outcomes.push(ChildOutcome::Outside(shard as u32));
@@ -1336,9 +1351,9 @@ where
                 }
             }
             pops.push(PopRecord {
-                key: at as u32,
+                key: index32(at, "window keys"),
                 weight,
-                outcomes: first..outcomes.len() as u32,
+                outcomes: first..index32(outcomes.len(), "child outcomes"),
             });
             for (target, after) in inside {
                 keys[target as usize].weight = after;
@@ -1504,7 +1519,7 @@ impl<K: ConcurrentOrderedKernel> Journal<'_, K> {
                         let result = results[shard].0.get_mut(cursors[shard]).ok_or_else(|| {
                             invariant("a journaled contribution has no shard result")
                         })?;
-                        if result.event != event as u32 {
+                        if u32::try_from(event).ok() != Some(result.event) {
                             return Err(invariant("journaled shard results out of order").into());
                         }
                         cursors[shard] += 1;
@@ -1555,7 +1570,7 @@ impl<K: ConcurrentOrderedKernel> Journal<'_, K> {
                     .peak_frontier_coefficient_monomials
                     .max(progress.frontier_coefficient_monomials);
             }
-            if record.outcomes.end - record.outcomes.start != step.children.len() as u32 {
+            if (record.outcomes.end - record.outcomes.start) as usize != step.children.len() {
                 // A stopped pass ends at a failing outcome (returned above).
                 return Err(invariant("a journaled step lost its outcomes").into());
             }
