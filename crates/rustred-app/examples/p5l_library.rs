@@ -631,8 +631,16 @@ fn reduce_files_cli(args: &[String]) {
         ..Default::default()
     };
     let cache = match std::env::var("P_STEP_CACHE") {
-        Ok(dir) => rustred::reduction::OrderedStepCache::open(&dir, binding, options)
-            .expect("open the step cache"),
+        // A cache of another program (e.g. one written before the staged
+        // Route became the default) is refused: say so and stop, before any
+        // work and without writing anything.
+        Ok(dir) => match rustred::reduction::OrderedStepCache::open(&dir, binding, options) {
+            Ok(cache) => cache,
+            Err(refused) => {
+                eprintln!("p5l_library: P_STEP_CACHE={dir}: {refused}");
+                std::process::exit(2);
+            }
+        },
         Err(_) => rustred::reduction::OrderedStepCache::in_memory(binding, options),
     };
     let list = std::fs::read_to_string(&args[1]).expect("list file");
