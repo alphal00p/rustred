@@ -227,6 +227,16 @@ pub(crate) fn request_dir<K: OrderedKernel>(
         hasher.update(&(selection.len() as u64).to_le_bytes());
         hasher.update(selection);
     }
+    // walk1 (batch-3 review W-N5): a CLI built with the test-only feature
+    // `slot-split-test` writes op words split at 18 bits; its states go to a
+    // directory of their own, so that a production binary (29 bits) never
+    // finds them and such a build never finds a production state. The
+    // directory of a production build (and of unit tests) is unchanged.
+    #[cfg(all(not(test), feature = "slot-split-test"))]
+    {
+        hasher.update(b"rustred.resume-slot-split");
+        hasher.update(&super::modular::SLOT_SPLIT_BITS.to_le_bytes());
+    }
     Some(root.join(hasher.finalize().to_hex().to_string()))
 }
 
