@@ -1164,8 +1164,15 @@ impl SharedMemo {
             }
         }
         self.entries.fetch_sub(entries, Ordering::Relaxed);
-        let bytes = bytes.min(self.bytes.load(Ordering::Relaxed));
-        self.bytes.fetch_sub(bytes, Ordering::Relaxed);
+        // One saturating update (batch-3 review I-N11): a charge between a
+        // load and a subtraction cannot make the counter wrap.
+        let held = self
+            .bytes
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |held| {
+                Some(held.saturating_sub(bytes))
+            })
+            .unwrap_or_else(|held| held);
+        let bytes = bytes.min(held);
         account(&SHARED_STEP_BYTES, -(bytes as i64));
         (entries, bytes)
     }
