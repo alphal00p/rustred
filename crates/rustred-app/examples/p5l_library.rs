@@ -1065,6 +1065,14 @@ fn replay_options(rest: &[String]) -> (usize, u64) {
         eprintln!("p5l_library: {refused}");
         std::process::exit(2);
     }
+    // memint1 (batch 4): a malformed RUSTRED_P_CHUNK_* (chunk1's R-N12 refuses
+    // it in every call) is refused here, before any work: otherwise each
+    // input's output file would hold the refusal and a later run, which skips
+    // inputs whose output exists, would never reduce them.
+    if let Err(refused) = rustred::propagator::chunking::PChunking::environment_check() {
+        eprintln!("p5l_library: {refused}");
+        std::process::exit(2);
+    }
     let mut points = 0;
     let mut memory_mb = 0;
     let mut rest = rest.iter();
