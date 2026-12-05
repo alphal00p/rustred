@@ -430,8 +430,20 @@ pub fn write_routes(directory: &Path) -> Result<(usize, usize), PError> {
         },
     )?;
     let (bytes, saved, skipped) = export_saved_routes(&library)?;
-    std::fs::write(directory.join(ROUTES_FILE), bytes)
-        .map_err(|error| malformed(format!("{ROUTES_FILE}: {error}")))?;
+    // memint1 (batch 4, review note I-N8): routes.rrbin is memory-mapped by
+    // every loaded library (also `library` here, when the package already has
+    // one): the new file is written beside it and renamed over it, so that a
+    // mapping of the old file keeps the old bytes instead of seeing a file
+    // truncated and rewritten in place (SIGBUS or mixed bytes).
+    drop(library);
+    let target = directory.join(ROUTES_FILE);
+    let temporary = directory.join(format!(".{ROUTES_FILE}.tmp.{}", std::process::id()));
+    std::fs::write(&temporary, bytes)
+        .and_then(|()| std::fs::rename(&temporary, &target))
+        .map_err(|error| {
+            let _ = std::fs::remove_file(&temporary);
+            malformed(format!("{ROUTES_FILE}: {error}"))
+        })?;
     let path = directory.join(LIBRARY_FILE);
     let text = std::fs::read_to_string(&path)
         .map_err(|error| malformed(format!("{}: {error}", path.display())))?;
