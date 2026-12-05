@@ -642,6 +642,48 @@ found). Exit
 codes: 0 done; 4 invalid input; 8 engine failure; 2 usage; 3 and 7 input and
 output I/O.
 
+## Engine switches (environment)
+
+The forward walk and the replay read these once per process. Unset means the
+default. A malformed value of the first four is refused (an error at the start of
+every ordered request naming the variable; `tangent-sweep-data masters` exits 4 and
+`p5l_library` exits 2 before any work), as `RUSTRED_REPLAY_MEMORY_GB` /
+`RUSTRED_REPLAY_POINTS` are. None of them changes a row.
+
+- `RUSTRED_P_ROUTE_STAGED`: `1`/`on`/`true` (default) runs every Route step of a
+  key with two or more numerator powers in stages; `0`/`off`/`false` runs the
+  one-step transport. The step identity carries `,P_ROUTE_STAGED=on` while staged
+  (before `,P_RECIPE_VERSION` on five-loop scopes), so a step cache or a saved
+  resume state written by the other setting, or by a binary from before this
+  default, is refused (rerun with `=0` to use one written with the one-step
+  transport). No state is saved inside a staged Route phase.
+- `RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES=<bytes>`: the byte bound of a journaled
+  window's closure (0 = none). Default: an eighth of the job's memory, the smallest
+  cgroup v2 `memory.max` above the process, else the host's `MemTotal` (also under
+  cgroup v1). Under the default bound the closure is work-stealing; under a bound
+  set here it steps its keys greatest first.
+- `RUSTRED_ORDERED_JOURNAL_CLOSURE_ORDER=ordered|steal`: forces either closure.
+- `RUSTRED_REPLAY_PREFETCH=<ops>`: how many ops ahead the replay prefetches its
+  rows (default 8, 0 = off).
+- `RUSTRED_ORDERED_JOURNAL_WINDOW=<keys>`: the journaled window's key count
+  (default the scheduler's `window_keys`, 4,096, at every thread count).
+- `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE=0|off|false`: turns off the release of
+  the lazy programs of dead owners at each phase end (on by default; skipped
+  while two or more requests run on the library, and for exact requests). A
+  released program is rebuilt from the package's payload files when needed
+  again, so replacing those files while a run goes on makes that run fail.
+- `RUSTRED_SHARED_VALUES_SPILL=off`: with a trace spill directory
+  (`RUSTRED_TRACE_SPILL_DIR`) or a resume directory, the encoded values of the
+  shared coefficient table go to a file there by default
+  (`shared-dict-<pid>-<n>.bin`, as large as the values the table holds, removed
+  with the table; a killed process can leave it, and `dict-*` files, behind);
+  `off` keeps them in memory.
+- `RUSTRED_P_SORTED_MERGE=map|0|off|false`: the step result as a B-tree map
+  (`map`) or the pair-by-pair B-tree merge (`0`/`off`/`false`) instead of the
+  sorted vector (default).
+- `RUSTRED_P_COMPACT_TERMS=1`: evaluates prepared rule terms from their compact
+  stored form (off by default).
+
 ## Inspect saved candidate programs
 
 Read trusted native candidate bundles without another generation or coverage
