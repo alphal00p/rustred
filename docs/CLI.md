@@ -602,9 +602,12 @@ default; `--threads` is the threads of each terminal's request, its forward walk
 and its replay modulo primes (1 by default, at most 1024; the rows are the same
 for every value, `PTerminalOptions::threads`; from 2 threads on the forward walk
 runs the journaled pass (a `--group` request of 2 or more terminals too),
-except when `RUSTRED_RESUME_DIR` is set, or `RUSTRED_ORDERED_JOURNAL=off` or
+except with `RUSTRED_ORDERED_JOURNAL=off` or
 `RUSTRED_ORDERED_FRONTIER_MEMSTATS`: then it runs the pipelined pass, with the
-same rows; `--workers 0` shares the CPUs out among the terminals' requests,
+same rows; with `RUSTRED_RESUME_DIR` the journaled walk saves no state inside
+the walk but its final state when it has ended (the replay is resumable, the
+walk restarts from zero), and a request whose resume directory already holds a
+state continues on the pipelined pass; `--workers 0` shares the CPUs out among the terminals' requests,
 and an explicit `--workers` times `--threads` above the CPUs is said on
 stderr); `--replay-memory-gb G` and `--replay-points P`
 bound what the replay batches that run at the same time hold: at most `G` GiB

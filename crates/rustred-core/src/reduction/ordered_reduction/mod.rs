@@ -1332,6 +1332,12 @@ pub(crate) fn run_with_options<K: ConcurrentOrderedKernel>(
     }
     let workers = Workers::new(scheduler.threads)?;
     let mut work = ReductionStatistics::default();
+    // memlow3 (batch 3): a request whose resume directory holds a saved
+    // state is continued by the scheduler that restores it (`run_inner`);
+    // without one the journaled pass may walk it (and save its final state).
+    let resume_saved = !tail.enabled
+        && resume_request_dir(&*kernel, &initial, &nonzero_conditions)
+            .is_some_and(|dir| dir.join("state.bin").exists());
     let result = match arithmetic {
         OrderedWeightArithmetic::Exact => {
             let mut weights = ExactWeights::new(kernel.context(), kernel.limits());
@@ -1355,7 +1361,7 @@ pub(crate) fn run_with_options<K: ConcurrentOrderedKernel>(
         OrderedWeightArithmetic::ModularSampled(..)
         | OrderedWeightArithmetic::ModularPolynomial(..)
         | OrderedWeightArithmetic::Tadic(..)
-            if journal::eligible(kernel, &arithmetic, &tail, scheduler.threads) =>
+            if journal::eligible(kernel, &arithmetic, &tail, scheduler.threads, resume_saved) =>
         {
             // par-merge: the merges of the forward pass on the workers, the
             // sequential trace.
@@ -2359,6 +2365,21 @@ fn memstats_snapshot<K: OrderedKernel, A: OrderedWeights>(
     })
 }
 
+/// The request directory of a resumable run under `RUSTRED_RESUME_DIR`
+/// (`None`: no resume directory, or a key without a compact form), as every
+/// scheduler binds it.
+pub(super) fn resume_request_dir<K: OrderedKernel>(
+    kernel: &K,
+    initial: &BTreeMap<K::Key, Coefficient>,
+    nonzero_conditions: &[Coefficient],
+) -> Option<std::path::PathBuf> {
+    resume::dir().and_then(|root| {
+        let mut selection = Vec::new();
+        kernel.resume_selection(&mut selection);
+        resume::request_dir::<K>(&root, initial, nonzero_conditions, &selection)
+    })
+}
+
 /// The sequential scheduler: pop the greatest pending key, apply its checked
 /// step and merge the weighted children and terminals, one key at a time.
 #[allow(clippy::too_many_arguments)]
@@ -2379,11 +2400,7 @@ fn run_inner<K: OrderedKernel, A: OrderedWeights, S: StepSource<K>>(
     let resume_dir = if tail.enabled {
         None
     } else {
-        resume::dir().and_then(|root| {
-            let mut selection = Vec::new();
-            kernel.resume_selection(&mut selection);
-            resume::request_dir::<K>(&root, &initial, &nonzero_conditions, &selection)
-        })
+        resume_request_dir(&*kernel, &initial, &nonzero_conditions)
     };
     let mut start_phase = 0;
     let mut restored = None;
@@ -2869,7 +2886,7 @@ fn run_inner<K: OrderedKernel, A: OrderedWeights, S: StepSource<K>>(
                         kernel,
                         weights,
                         nonzero_conditions,
-                        frontier,
+                        Some(&*frontier),
                         output,
                         phase - 1,
                         &dir.join("state.bin"),
@@ -3141,8 +3158,32 @@ fn resume_save<K: OrderedKernel, A: OrderedWeights>(
         kernel,
         weights,
         &state.nonzero_conditions,
-        &state.frontier,
+        Some(&state.frontier),
         &state.output,
+        phase,
+        path,
+    )
+}
+
+/// memlow3 (batch 3): the final state of a walk that has ended without a
+/// frontier of its own type (the journaled pass): after its last `phase`,
+/// no pending key, its terminals and guards. The same bytes as the final
+/// state of the sequential or pipelined scheduler (whose frontier is empty
+/// then), restored by them (`run_inner`).
+pub(super) fn resume_save_final<K: OrderedKernel, A: OrderedWeights>(
+    kernel: &K,
+    weights: &mut A,
+    nonzero_conditions: &[Coefficient],
+    output: &BTreeMap<IntegralKey, A::Weight>,
+    phase: usize,
+    path: &std::path::Path,
+) -> Result<Result<u64, String>, resume::StateFailure<ReductionError>> {
+    resume_save_parts::<K, A>(
+        kernel,
+        weights,
+        nonzero_conditions,
+        None,
+        output,
         phase,
         path,
     )
@@ -3155,12 +3196,13 @@ fn resume_save<K: OrderedKernel, A: OrderedWeights>(
 /// `path`). R-B2: `Ok(Err(reason))`: this state cannot be saved (no state,
 /// the run continues); `Err`: writing or syncing the trace prefix it covers
 /// or the state itself failed (a hard error: the previous state and its
-/// prefix stay usable). `Ok(Ok(size))`: the state's size.
+/// prefix stay usable). `Ok(Ok(size))`: the state's size. `frontier`
+/// `None`: no pending key (a walk that has ended, [`resume_save_final`]).
 fn resume_save_parts<K: OrderedKernel, A: OrderedWeights>(
     kernel: &K,
     weights: &mut A,
     nonzero_conditions: &[Coefficient],
-    frontier: &FrontierOf<K, A>,
+    frontier: Option<&FrontierOf<K, A>>,
     output: &BTreeMap<IntegralKey, A::Weight>,
     phase: usize,
     path: &std::path::Path,
@@ -3174,7 +3216,16 @@ fn resume_save_parts<K: OrderedKernel, A: OrderedWeights>(
             resume::put_coefficient(w, condition);
             w.drain();
         }
-        if let Err(reason) = save_pending(kernel, &*weights, frontier, w) {
+        // An ended walk: an empty pending section, as `write_pending`
+        // writes it for an empty frontier (its count, 0).
+        let pending = match frontier {
+            Some(frontier) => save_pending(kernel, &*weights, frontier, w),
+            None => {
+                w.len(0);
+                Ok(())
+            }
+        };
+        if let Err(reason) = pending {
             return Ok(Err(reason));
         }
         w.len(output.len());

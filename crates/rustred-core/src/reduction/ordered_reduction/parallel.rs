@@ -4974,6 +4974,135 @@ mod tests {
         assert_eq!(out.len(), 2);
     }
 
+    /// memlow3 (batch 3): with a resume directory the journaled pass walks
+    /// the request (trace in the request directory, no state inside the walk)
+    /// and saves the final state at its end: the record and the trace are the
+    /// sequential scheduler's. The same request run again finds the state and
+    /// is restored on the pipelined path (the journaled pass declines it): the
+    /// walk is skipped, the trace read back is the same, and so are the
+    /// terminals, also with the sampled replay's point store cut to its first
+    /// half (a replay that stopped there re-imports those batches and replays
+    /// the rest). Once committed, nothing of the request is left.
+    #[test]
+    fn journaled_walk_with_a_resume_directory_saves_its_final_state_for_the_replay() {
+        use super::super::{journal, resume};
+        let root = std::env::temp_dir().join(format!(
+            "rustred-journal-resume-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let journal_runs = || journal::RUNS.with(std::cell::Cell::get);
+        fn terminals(record: &Record) -> String {
+            let output = &record.output.as_ref().expect("an output").0;
+            format!(
+                "{:?}",
+                (&output.terms, &output.composed, &output.nonzero_conditions)
+            )
+        }
+        let mut cut_stores = 0;
+        for seed in 0..3 {
+            let lattice = Lattice::new(60, seed);
+            let initial = lattice.initial();
+            for arithmetic in recorded() {
+                let context = format!("seed {seed} {arithmetic:?}");
+                let (sequential, _, reference) = run_journal(
+                    &lattice,
+                    &initial,
+                    arithmetic,
+                    p_tuned(1, 4096),
+                    (false, 0, 0),
+                    None,
+                );
+                // caller commit: the state, trace and point store stay after
+                // the result until `commit`.
+                resume::set_caller_commit(true);
+                resume::TEST_DIR.with(|dir| *dir.borrow_mut() = Some(root.clone()));
+                let before = journal_runs();
+                let (walked, _, traces) = run_journal(
+                    &lattice,
+                    &initial,
+                    arithmetic,
+                    p_tuned(4, 5),
+                    (true, 0, 0),
+                    None,
+                );
+                assert_eq!(
+                    journal_runs(),
+                    before + 1,
+                    "{context}: the journaled pass walked"
+                );
+                assert_eq!(walked, sequential, "{context}");
+                assert_eq!(traces, reference, "{context}: trace bytes");
+                let requests: Vec<_> = std::fs::read_dir(&root)
+                    .expect("the resume root")
+                    .flatten()
+                    .map(|entry| entry.path())
+                    .collect();
+                assert_eq!(requests.len(), 1, "{context}: {requests:?}");
+                let request = &requests[0];
+                assert!(request.join("state.bin").exists(), "{context}: final state");
+                assert!(request.join("ops.bin").exists(), "{context}: trace");
+                for cut in [false, true] {
+                    let store = request.join("samples.jsonl");
+                    if cut && let Ok(text) = std::fs::read_to_string(&store) {
+                        let lines: Vec<&str> = text.lines().collect();
+                        if lines.len() >= 2 {
+                            let kept: String = lines[..lines.len() / 2]
+                                .iter()
+                                .map(|line| format!("{line}\n"))
+                                .collect();
+                            std::fs::write(&store, kept).expect("the cut point store");
+                            cut_stores += 1;
+                        }
+                    }
+                    let before = journal_runs();
+                    let (resumed, _, traces) = run_journal(
+                        &lattice,
+                        &initial,
+                        arithmetic,
+                        p_tuned(4, 5),
+                        (true, 0, 0),
+                        None,
+                    );
+                    assert_eq!(
+                        journal_runs(),
+                        before,
+                        "{context} cut {cut}: restored, not walked"
+                    );
+                    assert!(
+                        resumed.steps.is_empty(),
+                        "{context} cut {cut}: the walk was skipped"
+                    );
+                    assert_eq!(
+                        terminals(&resumed),
+                        terminals(&sequential),
+                        "{context} cut {cut}"
+                    );
+                    assert_eq!(
+                        traces, reference,
+                        "{context} cut {cut}: trace bytes read back"
+                    );
+                }
+                resume::TEST_DIR.with(|dir| *dir.borrow_mut() = None);
+                resume::set_caller_commit(false);
+                assert!(resume::commit() > 0, "{context}: the request was pending");
+                let left: Vec<_> = std::fs::read_dir(&root)
+                    .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+                    .unwrap_or_default();
+                assert!(
+                    left.is_empty(),
+                    "{context}: left after the commit: {left:?}"
+                );
+            }
+        }
+        assert!(
+            cut_stores > 0,
+            "a sampled replay must have stored batches to cut"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// memlow2: with the workers' shared table writing every value to its
     /// file (digests for equality, values read back by the recorder's
     /// finish), the journaled pass still records the sequential trace byte

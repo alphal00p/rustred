@@ -9,11 +9,29 @@
 //! scheduler (several threads) record the same trace and write the same state
 //! file (pending keys in compact-form order), so a state saved at one thread
 //! count resumes at any other.
+//!
+//! memlow3 (batch 3): the journaled pass (several threads, see `journal`)
+//! walks with a resume directory too, but saves nothing inside the walk: it
+//! writes the trace into the request directory and saves the final state
+//! once the walk has ended (the same file as the final state of the other
+//! schedulers, its pending section empty), so a replay that stops restarts as
+//! a replay only. A request whose directory already holds a state (any phase)
+//! is continued by the scheduler that restores it (pipelined or sequential),
+//! never by the journaled pass; a walk stopped before its final state starts
+//! afresh (its trace is set aside, see `Spill::at`).
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::OrderedKernel;
 use crate::algebra::Coefficient;
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the resume root of the requests run on this thread (replaces
+    /// `RUSTRED_RESUME_DIR`, which is read by every test of the process).
+    pub(crate) static TEST_DIR: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
 
 pub(crate) const RESUME_VERSION: &str = "rustred.resume-state.v1";
 /// The leading bytes of a state file written since the trace digest (format
@@ -27,6 +45,10 @@ pub(crate) const RESUME_VERSION: &str = "rustred.resume-state.v1";
 pub(crate) const STATE_FORMAT: &str = "rustred.resume-state.v3";
 
 pub(crate) fn dir() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(dir) = TEST_DIR.with(|dir| dir.borrow().clone()) {
+        return Some(dir);
+    }
     std::env::var_os("RUSTRED_RESUME_DIR").map(PathBuf::from)
 }
 

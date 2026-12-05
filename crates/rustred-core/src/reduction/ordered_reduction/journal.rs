@@ -55,9 +55,12 @@
 //!
 //! Used for recorded arithmetics (`modular_polynomial`, `modular_sampled`,
 //! `tadic`) on more than one thread with the pre-staged (p) tuning, without a
-//! cross-checked arithmetic, adjoint tail, channel replay, resume directory
-//! or frontier statistics; `RUSTRED_ORDERED_JOURNAL=off` keeps the
-//! pipelined path. `RUSTRED_ORDERED_JOURNAL_WINDOW=n` sets the window size
+//! cross-checked arithmetic, adjoint tail or frontier statistics;
+//! `RUSTRED_ORDERED_JOURNAL=off` keeps the pipelined path. With
+//! `RUSTRED_RESUME_DIR` (memlow3, batch 3) the walk saves no state: its
+//! trace goes to the request directory and its final state is saved when it
+//! has ended, so the replay is resumable and the walk is not; a request whose
+//! directory already holds a state is restored on the pipelined path. `RUSTRED_ORDERED_JOURNAL_WINDOW=n` sets the window size
 //! (default: the scheduler's `window_keys`, 4,096, at every thread count;
 //! see [`default_window_keys`]) and
 //! `RUSTRED_ORDERED_JOURNAL_SHARDS=n` the shard count (default: the power of
@@ -235,6 +238,9 @@ thread_local! {
     /// opcount1 (piece 8) tests: channel requests that ran the journaled
     /// pass on this thread.
     pub(super) static CHANNEL_RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// memlow3 (batch 3) tests: requests that ran the journaled pass on this
+    /// thread.
+    pub(super) static RUNS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -390,11 +396,15 @@ fn shard_count(threads: usize) -> usize {
 }
 
 /// Whether this request runs the journaled forward pass.
+/// `resume_saved`: the request's resume directory holds a saved state, which
+/// only the sequential and pipelined schedulers restore (memlow3, batch 3: a
+/// resume directory without a state no longer keeps the journaled pass off).
 pub(super) fn eligible<K: ConcurrentOrderedKernel>(
     kernel: &K,
     arithmetic: &OrderedWeightArithmetic,
     tail: &TailOptions,
     threads: usize,
+    resume_saved: bool,
 ) -> bool {
     if threads < 2 || environment() == Some(false) {
         return false;
@@ -415,7 +425,7 @@ pub(super) fn eligible<K: ConcurrentOrderedKernel>(
         // multi-input recorder up and logs every step's guards as the
         // sequential scheduler does, then replays the channels after the
         // pass has joined.
-        && super::resume::dir().is_none()
+        && !resume_saved
         && std::env::var_os("RUSTRED_ORDERED_FRONTIER_MEMSTATS").is_none()
         && kernel.detached_stepper().is_some()
 }
@@ -719,6 +729,26 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
     if channels.is_some() {
         CHANNEL_RUNS.with(|runs| runs.set(runs.get() + 1));
     }
+    #[cfg(test)]
+    RUNS.with(|runs| runs.set(runs.get() + 1));
+    // memlow3 (batch 3): with a resume directory the trace (and the
+    // dictionary) go to the request directory as on the other schedulers
+    // (bound before admission records anything); the walk saves no state,
+    // its final state is saved when it has ended (below). A channel request
+    // is not resumable (`resume_bind` declines it, as in `run_inner`).
+    let resume_dir = match super::resume_request_dir(&*kernel, &initial, &nonzero_conditions) {
+        Some(dir) => recorder
+            .resume_bind(&dir, None)
+            .map_err(|error| {
+                super::resume::storage_stop(&format!(
+                    "resume refused for {}: {error}",
+                    dir.display()
+                ));
+                error
+            })?
+            .then_some(dir),
+        None => None,
+    };
     let table = recorder
         .shared_intern()
         .ok_or_else(|| invariant("journaled forward pass without its coefficient table"))?;
@@ -764,6 +794,33 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
     // memlow1 (review fix 1): every step task of this pass has joined (the
     // scope above has ended and the workers were released).
     kernel.forward_joined();
+    // memlow3 (batch 3): the walk has ended: its final state is saved (after
+    // the releases above: the save streams the dictionary while the walk's
+    // shards and step memos are gone), so that a replay that stops restarts
+    // as a replay only. The restart finds the state and restores it on the
+    // pipelined path (`eligible`), which skips the walk; `modular_output`
+    // keeps the replay's point store beside it and removes both at the end.
+    if let Some(dir) = &resume_dir
+        && let Some(last) = output.progress.total_phases.checked_sub(1)
+    {
+        match super::resume_save_final(
+            &*kernel,
+            &mut recorder,
+            &output.nonzero_conditions,
+            &output.terms,
+            last,
+            &dir.join("state.bin"),
+        )
+        .map_err(|failure| super::save_failed(dir, last, failure))?
+        {
+            Ok(size) => eprintln!(
+                "rustred resume: final state of the journaled walk saved after phase {last} ({size} bytes): kept until \
+                 the replay ends"
+            ),
+            // not a correctness issue: only the replay is then not resumable
+            Err(reason) => eprintln!("rustred resume: no final state ({reason})"),
+        }
+    }
     // opcount1 (piece 8): a channel request replays its channels only now,
     // after the releases of `forward_finished` and `forward_joined` (shared
     // step memo, kernel memos where requested): the channel replays read the

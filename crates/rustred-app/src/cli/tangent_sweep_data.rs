@@ -11,9 +11,11 @@
 //!            [--replay-memory-gb G] [--replay-points P]     a package without a content digest needs
 //!                                                           --trust-identity for DIR; N threads per terminal,
 //!                                                           1 to 1024, default 1: from 2 on the forward walk
-//!                                                           is the journaled pass, but with RUSTRED_RESUME_DIR
-//!                                                           set (also RUSTRED_ORDERED_JOURNAL=off or
-//!                                                           RUSTRED_ORDERED_FRONTIER_MEMSTATS) it is the
+//!                                                           is the journaled pass (with RUSTRED_RESUME_DIR:
+//!                                                           no saves inside the walk, its final state saved
+//!                                                           at its end, a saved state continued pipelined);
+//!                                                           RUSTRED_ORDERED_JOURNAL=off or
+//!                                                           RUSTRED_ORDERED_FRONTIER_MEMSTATS: the
 //!                                                           pipelined one, same rows (--group K too);
 //!                                                           --workers 0 shares the CPUs out among terminals;
 //!                                                           K terminals per request, each with its own row;
