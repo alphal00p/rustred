@@ -360,3 +360,149 @@ fn a_pool_of_another_level_or_a_changed_contribution_is_refused() {
     assert!(library().batch_plan(&pool, &root, &options).is_err());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// `rustred p-batch plan | run | check` on a package written to disk (scope 1-3, with its content manifest): the
+/// plan's objects parse, a `--calls` run writes no outcome, the assembling run writes one result per contribution,
+/// `check` verifies each and reports a package without an outcome as MISSING. A binary built from a dirty tree
+/// refuses `run` (exit 6) and the rest is then not run.
+#[test]
+fn the_cli_plans_runs_and_checks_a_pool() {
+    use rustred_app::propagator::{
+        PLibraryOptions, PLibrarySource, load_p_library, write_p_library,
+    };
+    let root = scratch("cli");
+    let package = root.join("p-library");
+    write_p_library(super::basis::assembled_three(), &package).unwrap();
+    let library = load_p_library(
+        PLibrarySource::Directory(package.clone()),
+        &PLibraryOptions {
+            verify_descent: false,
+        },
+    )
+    .unwrap();
+    let content = library.content_digest().unwrap().digest.clone();
+    let four = four_channels();
+    let contributions = [
+        contribution("A", vec![four[0].clone(), four[1].clone()]),
+        contribution("B", vec![four[3].clone()]),
+    ];
+    let mut members = Vec::new();
+    for (index, contribution) in contributions.iter().enumerate() {
+        let directory = root.join(format!("3L-pbatch-{index}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        let digest = library
+            .batch_write_contribution(contribution, &directory)
+            .unwrap();
+        members.push(PBatchPoolMember {
+            directory: format!("3L-pbatch-{index}"),
+            digest,
+        });
+    }
+    members.sort_by(|a, b| a.digest.cmp(&b.digest));
+    let pool = PBatchPool {
+        schema: P_BATCH_POOL_SCHEMA.to_owned(),
+        level: 3,
+        library: PBatchPoolLibrary {
+            identity: library.identity(),
+            content_digest: content,
+        },
+        contributions: members,
+        work: root.join("spool").display().to_string(),
+    };
+    let pool_file = root.join("pool.json");
+    batch_write_pool(&pool_file, &pool).unwrap();
+    let (package_arg, pool_arg) = (
+        package.display().to_string(),
+        pool_file.display().to_string(),
+    );
+    let cli = |arguments: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_rustred"))
+            .arg("p-batch")
+            .args(arguments)
+            .output()
+            .unwrap()
+    };
+    let objects = |output: &std::process::Output| -> Vec<serde_json::Value> {
+        serde_json::Deserializer::from_slice(&output.stdout)
+            .into_iter::<serde_json::Value>()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let plan = cli(&["plan", &package_arg, &pool_arg]);
+    assert_eq!(
+        plan.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&plan.stderr)
+    );
+    let printed = objects(&plan);
+    let summary = printed.last().unwrap();
+    assert_eq!(summary["contributions"], 2);
+    assert_eq!(summary["distinct_rhs"], 3);
+    let calls = summary["calls"].as_u64().unwrap() as usize;
+    assert_eq!(printed.len(), calls + 1);
+    assert!(
+        printed[..calls]
+            .iter()
+            .all(|call| call["pending_rhs"].as_u64().unwrap() > 0)
+    );
+    if summary["dirty"] == true {
+        let run = cli(&["run", &package_arg, &pool_arg]);
+        assert_eq!(run.status.code(), Some(6));
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    assert_eq!(summary["runner"].as_str().unwrap().len(), 40);
+    let first = cli(&["run", &package_arg, &pool_arg, "--calls", "0"]);
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    for index in 0..2 {
+        assert!(!root.join(format!("3L-pbatch-{index}/outcome-1")).exists());
+    }
+    // A package without an outcome is MISSING for check.
+    let missing = cli(&[
+        "check",
+        &package_arg,
+        &root.join("3L-pbatch-0").display().to_string(),
+    ]);
+    assert_eq!(missing.status.code(), Some(4));
+    let assemble = cli(&[
+        "run",
+        &package_arg,
+        &pool_arg,
+        "--node-class",
+        "itphlies-64",
+        "--memory-gb",
+        "48",
+    ]);
+    assert_eq!(
+        assemble.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&assemble.stderr)
+    );
+    let report = objects(&assemble);
+    assert_eq!(report[0]["results"], 2);
+    for index in 0..2 {
+        let directory = root.join(format!("3L-pbatch-{index}"));
+        assert!(directory.join("outcome-1").join(RESULT_FILE).exists());
+        let check = cli(&["check", &package_arg, &directory.display().to_string()]);
+        assert_eq!(
+            check.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&check.stderr)
+        );
+        assert_eq!(objects(&check)[0]["runner"], summary["runner"]);
+    }
+    // A second assembling run writes nothing new and still exits 0.
+    let again = cli(&["run", &package_arg, &pool_arg]);
+    assert_eq!(again.status.code(), Some(0));
+    assert_eq!(objects(&again)[0]["calls_run"], 0);
+    assert!(!root.join("3L-pbatch-0/outcome-2").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}

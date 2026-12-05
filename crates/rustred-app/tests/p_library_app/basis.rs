@@ -87,6 +87,11 @@ pub(super) fn mapped_three() -> &'static PLibrary {
     })
 }
 
+/// pbatch1 (route (B) CLI test): the scope 1-3 assembly, to write as a package.
+pub(super) fn assembled_three() -> &'static AssembledLibrary {
+    scope_three()
+}
+
 /// pbatch1 (route (B) files): a second instance of [`mapped_three`] with a
 /// content digest (route (B) refuses a library without one; the shared
 /// instance keeps none, which other tests check).
