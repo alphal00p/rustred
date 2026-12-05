@@ -178,8 +178,37 @@ impl PLibrary {
         root: &Path,
         options: &PBatchRunOptions,
     ) -> Result<PBatchPlan, PError> {
+        self.batch_plan_with_arities(pool, root, options, crate::compiled_runtime_arities())
+    }
+
+    /// [`Self::batch_plan`] for a binary that has the owner arities `compiled` (tests name a smaller list). Review N2:
+    /// a library with Custom owners of an arity outside `compiled` is refused before anything is reduced or written
+    /// (a refusal of the binary, exit 6; never a deterministic refusal of a right-hand side, which would be final).
+    /// Review N15a: the pool's `content_digest` must be the library's.
+    #[doc(hidden)]
+    pub fn batch_plan_with_arities(
+        &self,
+        pool: &PBatchPool,
+        root: &Path,
+        options: &PBatchRunOptions,
+        compiled: &[usize],
+    ) -> Result<PBatchPlan, PError> {
         if pool.library.identity != self.identity() {
             return Err(refused("the pool names another library"));
+        }
+        let missing = self.uncompiled_owner_arities(compiled);
+        if !missing.is_empty() {
+            return Err(refusal(format!(
+                "this binary lacks the owner arities {missing:?} of the library's Custom programs (compiled: \
+                 {compiled:?}; rebuild with RUSTRED_RUNTIME_ARITIES including them); nothing was run or written"
+            )));
+        }
+        let content = self.batch_content()?;
+        if pool.library.content_digest != content {
+            return Err(refused(format!(
+                "the pool names library content {}, the library is {content}",
+                pool.library.content_digest
+            )));
         }
         let mut plan = PBatchPlan {
             pool_digest: pool.digest(),
@@ -435,6 +464,7 @@ impl PLibrary {
                 ..Self::batch_template(contribution_options)
             });
             storage_stop_of(call, &reduction)?;
+            binary_refusal_of(call, &reduction)?;
             Ok(reduction)
         };
         let mut entries = Vec::with_capacity(rhs_list.len());
@@ -460,7 +490,7 @@ impl PLibrary {
                 .iter()
                 .any(|&rhs| Self::batch_rhs_inputs(plan, rhs).0 != contribution_options)
             {
-                return Err(refused(format!(
+                return Err(refusal(format!(
                     "call {}: right-hand sides of different options in one call",
                     call.id
                 )));
@@ -480,6 +510,7 @@ impl PLibrary {
                 true,
             );
             storage_stop_of(call, &joint)?;
+            binary_refusal_of(call, &joint)?;
             let one_by_one: Option<String> =
                 match joint {
                     Ok(PChannelOutcome::Replayed(replay)) => {
@@ -571,7 +602,7 @@ impl PLibrary {
         options: &PBatchRunOptions,
     ) -> Result<PBatchRunReport, PError> {
         if self.chunking().is_some() {
-            return Err(refused(
+            return Err(refusal(
                 "chunked calls are not wired into the runner yet: call set_chunking(None) (rustred p-batch does)",
             ));
         }
@@ -603,14 +634,22 @@ impl PLibrary {
                         route,
                         reason,
                         call: id,
-                    } => self.batch_write_spool(
-                        &directory,
-                        &result,
-                        route,
-                        reason.as_deref(),
-                        id,
-                        options,
-                    )?,
+                    } => {
+                        self.batch_write_spool(
+                            &directory,
+                            &result,
+                            route,
+                            reason.as_deref(),
+                            id,
+                            options,
+                        )?;
+                        // Gate 2 part 2: the call's figures beside its spool entry, for the assembling run.
+                        let sidecar = directory.join(format!("{}.s", plan.rhs[rhs].rhs_digest));
+                        match write_json_once(&sidecar, &stats) {
+                            Err(_) if sidecar.exists() => {}
+                            other => other?,
+                        }
+                    }
                     Entry::Failed(error) if error.reason == PBatchErrorReason::Deterministic => {
                         batch_write_spool_failure(&directory, &plan.rhs[rhs].rhs_digest, &error)?;
                     }
@@ -638,6 +677,7 @@ impl PLibrary {
             }
             let mut rhs_results = Vec::with_capacity(contribution.rhs.len());
             let mut stats_rhs = Vec::with_capacity(contribution.rhs.len());
+            let mut own_calls: Vec<PBatchStatsCall> = Vec::new();
             let mut failure: Option<PBatchError> = None;
             let mut waiting = false;
             for (position, rhs) in contribution.rhs.iter().enumerate() {
@@ -668,8 +708,20 @@ impl PLibrary {
                 match self.batch_read_spool(&directory, digest, options)? {
                     Some((mut result, route, reason, call)) => {
                         result.tag = rhs.tag.clone();
-                        // The call's figures when it ran in this run (a spool hit: 0).
-                        let ran = report.calls.iter().find(|c| c.id == call);
+                        // The figures of the call that produced the entry: this run's, else its sidecar `.s`
+                        // (written by the `--calls` process; absent: unknown, 0).
+                        let ran = report
+                            .calls
+                            .iter()
+                            .find(|c| c.id == call)
+                            .cloned()
+                            .or_else(|| read_call_stats(&directory, digest));
+                        if let Some(figures) = &ran
+                            && !own_calls.contains(figures)
+                        {
+                            own_calls.push(figures.clone());
+                        }
+                        let ran = ran.as_ref();
                         stats_rhs.push(PBatchStatsRhs {
                             tag: rhs.tag.clone(),
                             rhs_digest: digest.clone(),
@@ -692,15 +744,7 @@ impl PLibrary {
                 report.waiting.push(index);
                 continue;
             }
-            let calls: Vec<PBatchStatsCall> = {
-                let own: BTreeSet<u64> = stats_rhs.iter().map(|rhs| rhs.call).collect();
-                report
-                    .calls
-                    .iter()
-                    .filter(|call| own.contains(&call.id))
-                    .cloned()
-                    .collect()
-            };
+            let calls: Vec<PBatchStatsCall> = own_calls;
             let outcome = claim_outcome(&plan.directories[index])?;
             batch_write_stats(
                 &outcome,
@@ -796,6 +840,44 @@ fn integrity(detail: impl Into<String>) -> PError {
 /// Whether an error of the runner is an integrity stop (exit 6), not a storage stop (exit 4).
 pub fn batch_is_integrity_stop(error: &PError) -> bool {
     matches!(error, PError::Unsupported(text) if text.starts_with(P_BATCH_INTEGRITY))
+}
+
+/// The prefix of the runner's REFUSALS of the run as a whole (review N2 and D-Nd): a binary that lacks an owner arity
+/// the library needs, chunking switched on before gate 2 wires it, a call that mixes options lines. `rustred p-batch`
+/// exits 6 on them; nothing of the refused call is written, and no right-hand side is ever refused for them.
+pub const P_BATCH_REFUSED: &str = "p-batch: refused: ";
+
+fn refusal(detail: impl Into<String>) -> PError {
+    PError::Unsupported(format!("{P_BATCH_REFUSED}{}", detail.into()))
+}
+
+/// Whether an error of the runner is a refusal of the run (exit 6), not a storage stop (exit 4).
+pub fn batch_is_refusal_stop(error: &PError) -> bool {
+    matches!(error, PError::Unsupported(text) if text.starts_with(P_BATCH_REFUSED))
+}
+
+/// Review N2 backstop: a reduction refused because this binary lacks an arity is a refusal of the binary (exit 6),
+/// never a deterministic refusal of the right-hand side (that would be final for its packages).
+fn binary_refusal_of<T>(
+    call: &PBatchPlanCall,
+    reduction: &Result<T, PError>,
+) -> Result<(), PError> {
+    if let Err(error) = reduction {
+        let text = error.to_string();
+        if text.contains("is not compiled into this RustRed") {
+            return Err(refusal(format!("call {}: {text}", call.id)));
+        }
+    }
+    Ok(())
+}
+
+/// Gate 2 part 2: the figures of the call that produced `<digest>.r`, written by that call's process beside it as
+/// `<digest>.s` (stats.json's call object; never digested, written once, optional: absent or unreadable = unknown).
+fn read_call_stats(directory: &Path, digest: &str) -> Option<PBatchStatsCall> {
+    let path = directory.join(format!("{digest}.s"));
+    path.exists()
+        .then(|| read_json::<PBatchStatsCall>(&path).ok())
+        .flatten()
 }
 
 /// Two refusals of one right-hand side are ONE refusal when equal apart from `reproduce`, `bound_gib` and `node_class`.

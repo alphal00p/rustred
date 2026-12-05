@@ -147,6 +147,7 @@ pub enum PBatchErrorReason {
 
 /// The RHS a refusal names.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PBatchErrorRhs {
     pub tag: String,
     pub rhs_digest: String,
@@ -154,6 +155,7 @@ pub struct PBatchErrorRhs {
 
 /// `error.json`: a contribution whose own right-hand side fails alone.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PBatchError {
     pub schema: String,
     pub contribution: String,
@@ -181,6 +183,7 @@ pub enum PBatchRoute {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PBatchStatsRhs {
     /// The contribution's own tag, unescaped (one entry per RHS, in contribution order).
     pub tag: String,
@@ -198,6 +201,7 @@ pub struct PBatchStatsRhs {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PBatchStatsCall {
     pub id: u64,
     pub loops: u8,
@@ -216,6 +220,7 @@ pub struct PBatchStatsCall {
 
 /// `stats.json`: never digested.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PBatchStats {
     pub schema: String,
     pub pool: String,
@@ -226,12 +231,14 @@ pub struct PBatchStats {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PBatchPoolLibrary {
     pub identity: String,
     pub content_digest: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PBatchPoolMember {
     pub directory: String,
     pub digest: String,
@@ -239,6 +246,7 @@ pub struct PBatchPoolMember {
 
 /// `pool.json`: written by their driver; one campaign (level).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PBatchPool {
     pub schema: String,
     pub level: u8,
@@ -395,6 +403,11 @@ impl PLibrary {
         let context = self.coefficient_context();
         let template = context.thread_template();
         let numerator: Coefficient = parse_polynomial(&template, numerator)?.into();
+        // Gate 2 part 2 (result reading cost): a polynomial (denominator 1, as every guard) is normal already; no exact
+        // division. The readers re-encode what they parse and compare bytes, so a wrong shortcut is refused, not kept.
+        if denominator == "1@0" {
+            return Ok(numerator);
+        }
         let denominator: Coefficient = parse_polynomial(&template, denominator)?.into();
         context
             .try_div(&numerator, &denominator, ExactAlgebraLimits::default())
@@ -402,7 +415,7 @@ impl PLibrary {
     }
 
     /// The library's content digest (route (B) refuses a library without one).
-    fn batch_content(&self) -> Result<String, PError> {
+    pub(crate) fn batch_content(&self) -> Result<String, PError> {
         self.content_digest()
             .map(|content| content.digest.clone())
             .ok_or_else(|| refused("the library has no content digest (p-content.json)"))

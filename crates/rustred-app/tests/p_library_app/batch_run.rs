@@ -628,7 +628,11 @@ fn dirty_binary(package: &Path, pool_file: &Path) -> bool {
         .into_iter::<serde_json::Value>()
         .collect::<Result<_, _>>()
         .unwrap();
-    printed.last().unwrap()["dirty"] != false
+    let dirty = printed.last().unwrap()["dirty"] != false;
+    if dirty {
+        eprintln!("p-batch cli test skipped: dirty binary (run refuses it with exit 6)");
+    }
+    dirty
 }
 
 /// Review B1: the library API refuses to run a pool while chunking is on (nothing written), and runs it once it is off.
@@ -646,7 +650,11 @@ fn the_runner_refuses_to_run_while_chunking_is_on() {
     let options = options(&root);
     let plan = library.batch_plan(&pool, &root, &options).unwrap();
     library.set_chunking(Some(PChunking::with_bound_gib(48.0)));
-    assert!(library.batch_run(&plan, None, &options).is_err());
+    let refused = library.batch_run(&plan, None, &options).unwrap_err();
+    assert!(
+        rustred::propagator::batch_run::batch_is_refusal_stop(&refused),
+        "{refused}"
+    );
     assert!(!root.join("spool").exists());
     assert!(
         plan.directories
@@ -707,6 +715,10 @@ fn chunking_from_the_environment_does_not_reach_the_cli_runner() {
                 for entry in std::fs::read_dir(binary.unwrap().path().join("rhs")).unwrap() {
                     let path = entry.unwrap().path();
                     let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    // `.s` = the call's figures (seconds, CPU, memory): undigested, never byte-stable.
+                    if name.ends_with(".s") {
+                        continue;
+                    }
                     assert!(name.ends_with(".r"), "{name}");
                     files.insert(name, std::fs::read(&path).unwrap());
                 }
@@ -808,7 +820,7 @@ fn a_storage_stop_inside_a_call_writes_nothing_and_exits_4() {
     assert!(
         spool_entries(&root)
             .iter()
-            .all(|path| path.extension().is_some_and(|e| e == "r"))
+            .all(|path| path.extension().is_some_and(|e| e == "r" || e == "s"))
     );
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -976,8 +988,12 @@ fn a_spool_with_a_result_and_a_refusal_of_one_rhs_is_an_integrity_stop() {
     let (code, _, stderr) = cli_with(&["run", &package_arg, &pool_arg], &[]);
     assert_eq!(code, Some(0), "{stderr}");
     let entries = spool_entries(&root);
-    assert_eq!(entries.len(), 1);
-    let result = &entries[0];
+    let results: Vec<&PathBuf> = entries
+        .iter()
+        .filter(|path| path.extension().is_some_and(|e| e == "r"))
+        .collect();
+    assert_eq!(results.len(), 1);
+    let result = results[0];
     let refusal = result.with_extension("e");
     std::fs::write(
         &refusal,
@@ -990,5 +1006,229 @@ fn a_spool_with_a_result_and_a_refusal_of_one_rhs_is_an_integrity_stop() {
     assert!(stderr.contains("integrity"), "{stderr}");
     assert!(stdout.is_empty());
     assert!(!root.join("3L-pbatch-0/outcome-2").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Gate 2 (review N2, coordinator 17:28Z): a library with Custom owners of an arity the binary lacks is refused at
+/// planning (a refusal of the binary: `rustred p-batch` exits 6), before anything is reduced or written; never a
+/// deterministic refusal of a right-hand side. The binary's arities are injected (this build has the library's).
+#[test]
+fn a_binary_without_an_owner_arity_of_the_library_is_refused_before_anything_is_written() {
+    use rustred::propagator::batch_run::batch_is_refusal_stop;
+    let compiled = rustred::compiled_runtime_arities();
+    assert!(library().uncompiled_owner_arities(compiled).is_empty());
+    let needed = library().uncompiled_owner_arities(&[]);
+    assert!(!needed.is_empty(), "the test library has Custom programs");
+    let lacking: Vec<usize> = compiled
+        .iter()
+        .copied()
+        .filter(|arity| !needed.contains(arity))
+        .collect();
+    let root = scratch("arity");
+    let four = four_channels();
+    let pool = pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let options = options(&root);
+    let Err(error) = library().batch_plan_with_arities(&pool, &root, &options, &lacking) else {
+        panic!("a library needing arities the binary lacks was planned");
+    };
+    assert!(batch_is_refusal_stop(&error), "{error}");
+    assert!(error.to_string().contains("arities"), "{error}");
+    assert!(!root.join("spool").exists());
+    assert!(!root.join("3L-pbatch-0/outcome-1").exists());
+    // With the library's arities the same pool runs.
+    let plan = library()
+        .batch_plan_with_arities(&pool, &root, &options, compiled)
+        .unwrap();
+    assert_eq!(
+        library()
+            .batch_run(&plan, None, &options)
+            .unwrap()
+            .results
+            .len(),
+        1
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Review N15a: a pool naming another library content digest is refused at planning.
+#[test]
+fn a_pool_of_another_library_content_is_refused() {
+    let root = scratch("content");
+    let four = four_channels();
+    let mut pool = pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    pool.library.content_digest = format!("blake3:{}", "0".repeat(64));
+    assert!(library().batch_plan(&pool, &root, &options(&root)).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Review I-N9: route (B) JSON refuses unknown fields (pool.json here) before the v1 freeze.
+#[test]
+fn a_pool_file_with_an_unknown_field_is_refused() {
+    let root = scratch("unknown-field");
+    let four = four_channels();
+    pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let path = root.join("pool.json");
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(
+        &path,
+        text.replacen('{', "{\"comment\": \"not a field\", ", 1),
+    )
+    .unwrap();
+    assert!(rustred::propagator::batch::batch_read_pool(&path).is_err());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Gate 2 part 2: a call run by a `--calls` process leaves its figures beside its spool entries (`<rhs_digest>.s`), and
+/// the assembling run puts them into stats.json (calls, members, union keys, share): before, `calls` was empty and the
+/// members 0 whenever the calls ran in other processes, i.e. in the documented protocol.
+#[test]
+fn stats_json_carries_the_figures_of_calls_run_by_other_processes() {
+    let root = scratch("call-figures");
+    let four = four_channels();
+    let contributions = [
+        contribution("A", vec![four[0].clone(), four[1].clone()]),
+        contribution("B", vec![four[3].clone()]),
+    ];
+    let (_, package, pool_file) = own_pool(&root, &contributions);
+    if dirty_binary(&package, &pool_file) {
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    let (package_arg, pool_arg) = (
+        package.display().to_string(),
+        pool_file.display().to_string(),
+    );
+    for call in ["0", "1"] {
+        let (code, _, stderr) = cli_with(&["run", &package_arg, &pool_arg, "--calls", call], &[]);
+        assert_eq!(code, Some(0), "{stderr}");
+    }
+    let entries = spool_entries(&root);
+    let sidecars = entries
+        .iter()
+        .filter(|path| path.extension().is_some_and(|e| e == "s"))
+        .count();
+    assert_eq!(sidecars, 3, "{entries:?}");
+    let (code, _, stderr) = cli_with(&["run", &package_arg, &pool_arg], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    for index in 0..contributions.len() {
+        let stats =
+            batch_read_stats(&root.join(format!("3L-pbatch-{index}/outcome-1/{STATS_FILE}")))
+                .unwrap();
+        assert_eq!(stats.calls.len(), 1, "{index}");
+        let call = &stats.calls[0];
+        assert!(
+            call.rhs >= 1 && call.union_keys > 0 && call.input_pairs > 0,
+            "{call:?}"
+        );
+        for rhs in &stats.rhs {
+            assert_eq!(rhs.call, call.id);
+            assert_eq!(rhs.members, call.rhs);
+            assert_eq!(rhs.union_keys, call.union_keys);
+            assert!(rhs.share > 0.0 && rhs.share <= 1.0);
+        }
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Review N3: `--calls` naming an id the plan does not have is an input error (exit 2), nothing is written.
+#[test]
+fn an_unknown_call_id_exits_2() {
+    let root = scratch("unknown-call");
+    let four = four_channels();
+    let (_, package, pool_file) = own_pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let (code, stdout, stderr) = cli_with(
+        &[
+            "run",
+            &package.display().to_string(),
+            &pool_file.display().to_string(),
+            "--calls",
+            "0,7",
+        ],
+        &[],
+    );
+    assert_eq!(code, Some(2), "{stderr}");
+    assert!(stdout.is_empty());
+    assert!(spool_entries(&root).is_empty());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Review N10: a package in an INTEGRITY state (here an error.json without its stats.json) stops `run` before anything
+/// is written: exit 6, no new outcome, no spool entry.
+#[test]
+fn a_package_in_an_integrity_state_stops_the_run_before_it_writes() {
+    use rustred::propagator::batch::{P_BATCH_ERROR_SCHEMA, PBatchError, PBatchErrorRhs};
+    let root = scratch("integrity-first");
+    let four = four_channels();
+    let (_, package, pool_file) = own_pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    if dirty_binary(&package, &pool_file) {
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    let outcome = root.join("3L-pbatch-0/outcome-1");
+    std::fs::create_dir_all(&outcome).unwrap();
+    let error = PBatchError {
+        schema: P_BATCH_ERROR_SCHEMA.to_owned(),
+        contribution: "c".repeat(64),
+        reason: PBatchErrorReason::Resource,
+        rhs: PBatchErrorRhs {
+            tag: "ctx\x1fchannel 0".to_owned(),
+            rhs_digest: "d".repeat(64),
+        },
+        kind: "BudgetExceeded".to_owned(),
+        text: "a resource stop".to_owned(),
+        reproduce: String::new(),
+        bound_gib: None,
+        node_class: None,
+        runner: "a".repeat(40),
+        runner_sha256: "a".repeat(64),
+    };
+    std::fs::write(
+        outcome.join(ERROR_FILE),
+        serde_json::to_string_pretty(&error).unwrap() + "\n",
+    )
+    .unwrap();
+    let (code, _, stderr) = cli_with(
+        &[
+            "run",
+            &package.display().to_string(),
+            &pool_file.display().to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(code, Some(6), "{stderr}");
+    assert!(stderr.contains("integrity"), "{stderr}");
+    assert!(!root.join("3L-pbatch-0/outcome-2").exists());
+    assert!(spool_entries(&root).is_empty());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Review N7: `runner_sha256` is the running program's, whatever argv[0] names (here another file).
+#[test]
+fn the_runner_hash_is_the_running_programs_whatever_argv0_names() {
+    use std::os::unix::process::CommandExt;
+    let root = scratch("argv0");
+    let four = four_channels();
+    let (_, package, pool_file) = own_pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustred"))
+        .arg0("/bin/sh")
+        .args(["p-batch", "plan"])
+        .arg(&package)
+        .arg(&pool_file)
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let printed: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let own = rustred::propagator::relation_entries::sha256_hex(
+        &std::fs::read(env!("CARGO_BIN_EXE_rustred")).unwrap(),
+    );
+    assert_eq!(printed.last().unwrap()["runner_sha256"], own);
     std::fs::remove_dir_all(&root).unwrap();
 }

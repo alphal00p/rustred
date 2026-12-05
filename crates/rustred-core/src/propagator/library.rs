@@ -1598,6 +1598,23 @@ impl PLibrary {
         Ok(class.and_then(|class| self.open_nodes.get(&class).map(|node| (class, node))))
     }
 
+    /// pbatch1 gate 2 (review N2): the arities of the library's Custom owners
+    /// with a program that are not in `compiled` (for this build:
+    /// [`crate::compiled_runtime_arities`]). A request reaching such an owner
+    /// is refused for a property of the binary, not of the request.
+    pub fn uncompiled_owner_arities(&self, compiled: &[usize]) -> BTreeSet<usize> {
+        self.owners
+            .values()
+            .filter(|owner| owner.spec.payload.is_some())
+            .map(|owner| {
+                self.presentations
+                    .get(owner.spec.presentation.0 as usize)
+                    .map_or(0, |presentation| presentation.slots.len())
+            })
+            .filter(|arity| !compiled.contains(arity))
+            .collect()
+    }
+
     /// The refusal of a key whose owner (routes followed) has a program of an
     /// arity that is not compiled into this build.
     pub(super) fn uncompiled_owner(

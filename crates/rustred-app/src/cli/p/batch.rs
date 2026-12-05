@@ -39,7 +39,7 @@ use rustred::propagator::batch::{
     batch_read_pool, batch_read_stats,
 };
 use rustred::propagator::batch_run::{
-    PBatchMode, PBatchPlan, PBatchRunOptions, batch_is_integrity_stop,
+    PBatchMode, PBatchPlan, PBatchRunOptions, batch_is_integrity_stop, batch_is_refusal_stop,
 };
 use rustred::propagator::library::PLibrary;
 
@@ -177,13 +177,23 @@ fn load(directory: &Path) -> Arc<PLibrary> {
 /// image is the loader: the program path it was given (argv[0], when it names a file by a path) is hashed then; a bare
 /// command name (found on PATH) falls back to the process image.
 fn binary_sha256() -> String {
-    let given = std::env::args_os()
-        .next()
-        .map(PathBuf::from)
-        .filter(|path| path.components().count() > 1 && path.is_file());
-    let path = given.unwrap_or_else(|| {
-        std::env::current_exe().unwrap_or_else(|error| refuse(format!("own binary: {error}")))
-    });
+    // Review N7: the running program (current_exe), unless that is the dynamic loader of an explicit
+    // `ld-linux*.so* --library-path ... <program>` start: then the program named by argv[0].
+    let exe =
+        std::env::current_exe().unwrap_or_else(|error| refuse(format!("own binary: {error}")));
+    let loader = exe
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("ld-") && name.contains(".so"));
+    let path = if loader {
+        std::env::args_os()
+            .next()
+            .map(PathBuf::from)
+            .filter(|path| path.components().count() > 1 && path.is_file())
+            .unwrap_or_else(|| refuse("started by the dynamic loader without the program's path"))
+    } else {
+        exe
+    };
     let bytes =
         std::fs::read(&path).unwrap_or_else(|error| refuse(format!("{}: {error}", path.display())));
     rustred::propagator::relation_entries::sha256_hex(&bytes)
@@ -295,10 +305,28 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
         print_plan(&library, &plan, &options);
         return Ok(());
     }
+    // Review N3: a listed call id that the plan does not have is an input error (exit 2), not a silent success.
+    if let Some(ids) = &arguments.calls {
+        let known: BTreeSet<u64> = plan.calls.iter().map(|call| call.id).collect();
+        let unknown: Vec<&u64> = ids.iter().filter(|id| !known.contains(id)).collect();
+        if !unknown.is_empty() {
+            eprintln!(
+                "rustred p-batch: --calls names ids {unknown:?} that the plan does not have (it has 0..{})",
+                plan.calls.len()
+            );
+            std::process::exit(2);
+        }
+    }
     if BUILD_DIRTY != "0" || BUILD_COMMIT.len() != 40 {
         refuse(
             "this binary was built from a dirty or unknown tree: route (B) needs a clean commit (F8)",
         );
+    }
+    // Review N10: a package in an INTEGRITY state stops the run before anything is written (not after it).
+    for directory in &plan.directories {
+        if let Err(fault) = package_state(directory) {
+            refuse(format!("integrity: {}: {fault}", directory.display()));
+        }
     }
     if let Some(directory) = &arguments.spill_dir {
         // SAFETY: before this process starts any thread of its own.
@@ -308,7 +336,8 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
         Ok(report) => report,
         Err(error) => {
             // FORMAT copy c §8: a `.r` beside a `.e`, or a changed `.e`: an integrity stop (exit 6).
-            if batch_is_integrity_stop(&error) {
+            // Review N2 / D-Nd: a refusal of the run (a binary without an arity the library needs, a backstop): exit 6.
+            if batch_is_integrity_stop(&error) || batch_is_refusal_stop(&error) {
                 refuse(error);
             }
             eprintln!("rustred p-batch: storage stop: {error}");

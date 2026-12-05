@@ -181,6 +181,12 @@ impl SharedValues {
 
     /// The value at `value` (decoded; checked against `expected`).
     pub(super) fn read(&self, value: &Value, expected: u128) -> Result<Coefficient, ReductionError> {
+        // Review D-Nf (the B2 rule): a failed read of the spill file, or a value read back from it that does not match
+        // its digest, is a storage stop for batch callers (marked; the error itself is unchanged).
+        let storage = |detail: String| {
+            resume::storage_stop(&detail);
+            error(detail)
+        };
         let file_bytes;
         let bytes: &[u8] = match value {
             Value::Ram(bytes) => bytes,
@@ -193,13 +199,17 @@ impl SharedValues {
                 spill
                     .file
                     .read_exact_at(&mut buffer, at >> LEN_BITS)
-                    .map_err(|e| error(format!("shared dictionary read: {e}")))?;
+                    .map_err(|e| storage(format!("shared dictionary read: {e}")))?;
                 file_bytes = buffer;
                 &file_bytes
             }
         };
         if digest(bytes) != expected {
-            return Err(error("shared dictionary: a value does not match its digest"));
+            let detail = "shared dictionary: a value does not match its digest".to_owned();
+            return Err(match value {
+                Value::File(_) => storage(detail),
+                Value::Ram(_) => error(detail),
+            });
         }
         let mut r = Reader::new(bytes);
         resume::get_coefficient(&mut r, &self.template)
