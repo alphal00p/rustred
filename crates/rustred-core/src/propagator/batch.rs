@@ -1278,14 +1278,14 @@ fn refuse_taken_outcome(outcome: &Path) -> Result<(), PError> {
     Ok(())
 }
 
-fn write_json_once<T: Serialize>(path: &Path, value: &T) -> Result<(), PError> {
+pub(crate) fn write_json_once<T: Serialize>(path: &Path, value: &T) -> Result<(), PError> {
     let mut text =
         serde_json::to_string_pretty(value).map_err(|error| refused(format!("json: {error}")))?;
     text.push('\n');
     write_once(path, text.as_bytes())
 }
 
-fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, PError> {
+pub(crate) fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, PError> {
     let text = std::fs::read_to_string(path).map_err(|error| io(path, error))?;
     serde_json::from_str(&text).map_err(|error| refused(format!("{}: {error}", path.display())))
 }

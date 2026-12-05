@@ -855,3 +855,132 @@ fn right_hand_sides_of_different_options_never_share_a_call() {
     }
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Gate 2 (FORMAT copy c §8): a usage or input error of plan, run or check exits 2 with an empty stdout (never 4,
+/// which reads as MISSING / rerun safe). Parsing comes first, so no library is needed.
+#[test]
+fn usage_errors_exit_2_with_an_empty_stdout() {
+    for arguments in [
+        vec![
+            "run",
+            "/nonexistent",
+            "/nonexistent/pool.json",
+            "--max-rhs=16",
+        ],
+        vec![
+            "run",
+            "/nonexistent",
+            "/nonexistent/pool.json",
+            "--calls",
+            "1, 2",
+        ],
+        vec![
+            "plan",
+            "/nonexistent",
+            "/nonexistent/pool.json",
+            "--memory-gb",
+            "48G",
+        ],
+        vec!["check", "/nonexistent", "/nonexistent/package", "--bogus"],
+        vec!["check", "/nonexistent"],
+        vec!["frobnicate", "/nonexistent", "/nonexistent/pool.json"],
+    ] {
+        let (code, stdout, stderr) = cli_with(&arguments, &[]);
+        assert_eq!(code, Some(2), "{arguments:?}: {stderr}");
+        assert!(stdout.is_empty(), "{arguments:?}");
+        assert!(!stderr.trim().is_empty(), "{arguments:?}");
+    }
+}
+
+/// Gate 2 (FORMAT copy c §8, review N1): a `.e` is written once; a second refusal of the same right-hand side that
+/// differs only in `reproduce`, `bound_gib` and `node_class` is the same refusal (the spool's bytes stay), one of
+/// another kind or text is an integrity stop (and the bytes stay too).
+#[test]
+fn a_second_refusal_is_kept_when_equal_and_an_integrity_stop_otherwise() {
+    use rustred::propagator::batch::{P_BATCH_ERROR_SCHEMA, PBatchError, PBatchErrorRhs};
+    use rustred::propagator::batch_run::{batch_is_integrity_stop, batch_write_spool_failure};
+    let root = scratch("second-refusal");
+    let digest = "d".repeat(64);
+    let first = PBatchError {
+        schema: P_BATCH_ERROR_SCHEMA.to_owned(),
+        contribution: String::new(),
+        reason: PBatchErrorReason::Deterministic,
+        rhs: PBatchErrorRhs {
+            tag: String::new(),
+            rhs_digest: digest.clone(),
+        },
+        kind: "MixedDimension".to_owned(),
+        text: "inputs of two loop counts".to_owned(),
+        reproduce: "p5l_library reduce ... (first)".to_owned(),
+        bound_gib: Some(48.0),
+        node_class: Some("itphlies-64".to_owned()),
+        runner: "a".repeat(40),
+        runner_sha256: "a".repeat(64),
+    };
+    batch_write_spool_failure(&root, &digest, &first).unwrap();
+    let path = root.join(format!("{digest}.e"));
+    let bytes = std::fs::read(&path).unwrap();
+    let same = PBatchError {
+        reproduce: "p5l_library reduce ... (second)".to_owned(),
+        bound_gib: Some(96.0),
+        node_class: Some("ubelix-96".to_owned()),
+        ..first.clone()
+    };
+    batch_write_spool_failure(&root, &digest, &same).unwrap();
+    assert_eq!(
+        std::fs::read(&path).unwrap(),
+        bytes,
+        "the spool's bytes stay"
+    );
+    let other = PBatchError {
+        kind: "OutsideBox".to_owned(),
+        ..first.clone()
+    };
+    let error = batch_write_spool_failure(&root, &digest, &other).unwrap_err();
+    assert!(batch_is_integrity_stop(&error), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    assert!(std::fs::read_dir(&root).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .contains(".tmp.")
+    }));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Gate 2 (FORMAT copy c §8): a `.r` and a `.e` for one right-hand side in the spool is an integrity stop: `run`
+/// exits 6 before anything is written (no new outcome).
+#[test]
+fn a_spool_with_a_result_and_a_refusal_of_one_rhs_is_an_integrity_stop() {
+    let root = scratch("r-and-e");
+    let four = four_channels();
+    let contributions = [contribution("A", vec![four[0].clone()])];
+    let (_, package, pool_file) = own_pool(&root, &contributions);
+    if dirty_binary(&package, &pool_file) {
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    let (package_arg, pool_arg) = (
+        package.display().to_string(),
+        pool_file.display().to_string(),
+    );
+    let (code, _, stderr) = cli_with(&["run", &package_arg, &pool_arg], &[]);
+    assert_eq!(code, Some(0), "{stderr}");
+    let entries = spool_entries(&root);
+    assert_eq!(entries.len(), 1);
+    let result = &entries[0];
+    let refusal = result.with_extension("e");
+    std::fs::write(
+        &refusal,
+        b"{\"schema\": \"rustred.p-batch-error.v1\", \"note\": \"a refusal beside a result\"}\n",
+    )
+    .unwrap();
+    // The package already has its result: a rerun would write nothing; with the conflict it stops (exit 6).
+    let (code, stdout, stderr) = cli_with(&["run", &package_arg, &pool_arg], &[]);
+    assert_eq!(code, Some(6), "{stderr}");
+    assert!(stderr.contains("integrity"), "{stderr}");
+    assert!(stdout.is_empty());
+    assert!(!root.join("3L-pbatch-0/outcome-2").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}

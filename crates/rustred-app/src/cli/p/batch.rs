@@ -16,11 +16,13 @@
 //! rustred p-batch check <library dir> <package dir>
 //!     re-verifies the package's outcomes against its contribution (reading rule, digests, echoes, terms digests).
 //! ```
-//! Exit codes. run: 0 every contribution of the pool has a result (assembling run) / the listed calls are in the spool
-//! (--calls); 3 some contributions are refused (their error.json); 4 a storage stop (nothing written for the running
-//! call; rerun), a contribution still without an outcome, or (--calls) a listed call stopped by a resource limit (no
-//! spool entry; rerun it); 6 the library, the pool or a contribution was refused, a package is in an INTEGRITY state,
-//! or the binary was built from a dirty or unknown tree (no error.json anywhere). plan: 0, or 6 as run. check: 0 the
+//! Exit codes (every verb: 2 a usage or input error, message on stderr, empty stdout). run: 0 every contribution of
+//! the pool has a result (assembling run) / the listed calls are in the spool (--calls); 3 some contributions are
+//! refused (their error.json); 4 a storage stop (nothing written for the running call; rerun), a contribution still
+//! without an outcome, or (--calls) a listed call stopped by a resource limit (no spool entry; rerun it); 6 the
+//! library, the pool or a contribution was refused, a package is in an INTEGRITY state, the spool holds a `.r` and a
+//! `.e` for one right-hand side or two different `.e` refusals of it, or the binary was built from a dirty or unknown
+//! tree (no error.json anywhere). plan: 0, or 6 as run. check: 0 the
 //! highest outcome is a verified result.rpb; 3 it is an error.json; 4 MISSING (no outcome, or an empty highest one);
 //! 1 any fault (integrity: two files in one outcome, a result followed by a higher outcome, a result or error
 //! without its stats.json, a stats.json that does not list the result's right-hand sides in order, a digest or echo
@@ -36,7 +38,9 @@ use rustred::propagator::batch::{
     CONTRIBUTION_FILE, ERROR_FILE, PBatchErrorReason, RESULT_FILE, STATS_FILE, batch_read_error,
     batch_read_pool, batch_read_stats,
 };
-use rustred::propagator::batch_run::{PBatchMode, PBatchPlan, PBatchRunOptions};
+use rustred::propagator::batch_run::{
+    PBatchMode, PBatchPlan, PBatchRunOptions, batch_is_integrity_stop,
+};
 use rustred::propagator::library::PLibrary;
 
 use super::super::error::CliError;
@@ -244,7 +248,12 @@ fn package_state(package: &Path) -> Result<Option<bool>, String> {
 }
 
 pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
-    let arguments = parse(arguments)?;
+    // Gate 2 (FORMAT copy c §8): a usage or input error of plan, run or check exits 2 (message on stderr, empty
+    // stdout), never 4 (which a driver reads as MISSING / rerun safe).
+    let arguments = parse(arguments).unwrap_or_else(|error| {
+        eprintln!("{error}");
+        std::process::exit(2)
+    });
     if arguments.action == "check" {
         return check(&arguments);
     }
@@ -287,6 +296,10 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
     let report = match library.batch_run(&plan, arguments.calls.as_ref(), &options) {
         Ok(report) => report,
         Err(error) => {
+            // FORMAT copy c §8: a `.r` beside a `.e`, or a changed `.e`: an integrity stop (exit 6).
+            if batch_is_integrity_stop(&error) {
+                refuse(error);
+            }
             eprintln!("rustred p-batch: storage stop: {error}");
             std::process::exit(4);
         }

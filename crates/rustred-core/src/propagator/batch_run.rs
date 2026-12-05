@@ -20,7 +20,8 @@ use super::batch::{
     CONTRIBUTION_FILE, ERROR_FILE, P_BATCH_ERROR_SCHEMA, P_BATCH_STATS_SCHEMA, PBatchArithmetic,
     PBatchContribution, PBatchError, PBatchErrorReason, PBatchErrorRhs, PBatchOptions, PBatchPool,
     PBatchResult, PBatchRhsResult, PBatchRoute, PBatchStats, PBatchStatsCall, PBatchStatsRhs,
-    RESULT_FILE, batch_read_error, batch_write_error, batch_write_stats,
+    RESULT_FILE, batch_read_error, batch_write_error, batch_write_stats, read_json,
+    write_json_once,
 };
 use super::error::PError;
 use super::library::{
@@ -574,6 +575,12 @@ impl PLibrary {
                 "chunked calls are not wired into the runner yet: call set_chunking(None) (rustred p-batch does)",
             ));
         }
+        // FORMAT copy c §8: a `.r` and a `.e` for one right-hand side is an integrity stop, before anything is written.
+        if let Some(digest) = batch_spool_conflicts(plan, options).first() {
+            return Err(integrity(format!(
+                "the spool holds both {digest}.r and {digest}.e"
+            )));
+        }
         let mut report = PBatchRunReport::default();
         let mut resource: BTreeMap<usize, PBatchError> = BTreeMap::new();
         for call in &plan.calls {
@@ -605,7 +612,7 @@ impl PLibrary {
                         options,
                     )?,
                     Entry::Failed(error) if error.reason == PBatchErrorReason::Deterministic => {
-                        write_failure(&directory, &plan.rhs[rhs].rhs_digest, &error)?;
+                        batch_write_spool_failure(&directory, &plan.rhs[rhs].rhs_digest, &error)?;
                     }
                     Entry::Failed(error) => {
                         resource.insert(rhs, error);
@@ -647,7 +654,14 @@ impl PLibrary {
                     failure.get_or_insert_with(|| own(error.clone()));
                     continue;
                 }
-                if let Some(error) = read_failure(&directory, digest)? {
+                if directory.join(format!("{digest}.r")).exists()
+                    && directory.join(format!("{digest}.e")).exists()
+                {
+                    return Err(integrity(format!(
+                        "the spool holds both {digest}.r and {digest}.e"
+                    )));
+                }
+                if let Some(error) = read_failure(&directory, digest, options)? {
                     failure.get_or_insert_with(|| own(error));
                     continue;
                 }
@@ -771,35 +785,101 @@ fn claim_outcome(package: &Path) -> Result<PathBuf, PError> {
     }
 }
 
-fn write_failure(directory: &Path, digest: &str, error: &PBatchError) -> Result<(), PError> {
+/// The prefix of the runner's INTEGRITY stops (FORMAT copy c §8 "Spool scope"): `rustred p-batch` exits 6 on them,
+/// nothing is written; every other `Err` of [`PLibrary::batch_run`] is a storage stop (exit 4).
+pub const P_BATCH_INTEGRITY: &str = "p-batch: integrity: ";
+
+fn integrity(detail: impl Into<String>) -> PError {
+    PError::Unsupported(format!("{P_BATCH_INTEGRITY}{}", detail.into()))
+}
+
+/// Whether an error of the runner is an integrity stop (exit 6), not a storage stop (exit 4).
+pub fn batch_is_integrity_stop(error: &PError) -> bool {
+    matches!(error, PError::Unsupported(text) if text.starts_with(P_BATCH_INTEGRITY))
+}
+
+/// Two refusals of one right-hand side are ONE refusal when equal apart from `reproduce`, `bound_gib` and `node_class`.
+fn same_refusal(a: &PBatchError, b: &PBatchError) -> bool {
+    let core = |e: &PBatchError| PBatchError {
+        reproduce: String::new(),
+        bound_gib: None,
+        node_class: None,
+        ..e.clone()
+    };
+    core(a) == core(b)
+}
+
+/// Gate 2 (FORMAT copy c §8, review N1): the deterministic failure of an RHS alone, `<directory>/<digest>.e`, written
+/// once (exclusive temporary, fsync, link). When an entry is there already (another job's), it stays: ONE refusal if
+/// equal apart from `reproduce`, `bound_gib` and `node_class`; otherwise an integrity stop (a deterministic refusal
+/// that changes is not deterministic). The runner itself writes a `.e` only for an RHS without a spool entry.
+#[doc(hidden)]
+pub fn batch_write_spool_failure(
+    directory: &Path,
+    digest: &str,
+    error: &PBatchError,
+) -> Result<(), PError> {
     let path = directory.join(format!("{digest}.e"));
-    if path.exists() {
-        return Ok(());
+    if !path.exists() {
+        match write_json_once(&path, error) {
+            Ok(()) => return Ok(()),
+            Err(_) if path.exists() => {}
+            Err(other) => return Err(other),
+        }
     }
-    let text =
-        serde_json::to_string_pretty(error).map_err(|e| refused(format!("json: {e}")))? + "\n";
-    let temporary = directory.join(format!("{digest}.e.tmp.{}", std::process::id()));
-    std::fs::write(&temporary, text)
-        .map_err(|e| refused(format!("{}: {e}", temporary.display())))?;
-    // Another job may have written the same entry meanwhile: then that one stays.
-    let linked = std::fs::hard_link(&temporary, &path);
-    let _ = std::fs::remove_file(&temporary);
-    match linked {
-        Err(e) if !path.exists() => Err(refused(format!("{}: {e}", path.display()))),
-        _ => Ok(()),
+    let kept = read_json::<PBatchError>(&path)?;
+    if same_refusal(&kept, error) {
+        Ok(())
+    } else {
+        Err(integrity(format!(
+            "{}: a second refusal of the same right-hand side differs ({}: {} / {}: {})",
+            path.display(),
+            kept.kind,
+            kept.text,
+            error.kind,
+            error.text
+        )))
     }
 }
 
-fn read_failure(directory: &Path, digest: &str) -> Result<Option<PBatchError>, PError> {
+/// `<directory>/<digest>.e`, checked (review N1): this schema, this right-hand side, deterministic, without a
+/// contribution or tag (empty strings), written by this runner binary; else an integrity stop.
+fn read_failure(
+    directory: &Path,
+    digest: &str,
+    options: &PBatchRunOptions,
+) -> Result<Option<PBatchError>, PError> {
     let path = directory.join(format!("{digest}.e"));
     if !path.exists() {
         return Ok(None);
     }
-    let text =
-        std::fs::read_to_string(&path).map_err(|e| refused(format!("{}: {e}", path.display())))?;
-    serde_json::from_str(&text)
-        .map(Some)
-        .map_err(|e| refused(format!("{}: {e}", path.display())))
+    let error = read_json::<PBatchError>(&path)?;
+    if error.schema != P_BATCH_ERROR_SCHEMA
+        || error.rhs.rhs_digest != digest
+        || error.reason != PBatchErrorReason::Deterministic
+        || !error.contribution.is_empty()
+        || !error.rhs.tag.is_empty()
+        || error.runner_sha256 != options.runner_sha256
+    {
+        return Err(integrity(format!(
+            "{}: not this spool's refusal of {digest}",
+            path.display()
+        )));
+    }
+    Ok(Some(error))
+}
+
+/// FORMAT copy c §8: the right-hand sides of `plan` whose spool holds both a `.r` and a `.e` (an integrity stop).
+pub fn batch_spool_conflicts(plan: &PBatchPlan, options: &PBatchRunOptions) -> Vec<String> {
+    plan.rhs
+        .iter()
+        .filter(|rhs| {
+            let directory = spool(options, rhs.loops);
+            directory.join(format!("{}.r", rhs.rhs_digest)).exists()
+                && directory.join(format!("{}.e", rhs.rhs_digest)).exists()
+        })
+        .map(|rhs| rhs.rhs_digest.clone())
+        .collect()
 }
 
 /// The process's user + system CPU seconds (0 where unknown).
