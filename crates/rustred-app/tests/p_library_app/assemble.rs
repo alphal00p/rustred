@@ -3779,7 +3779,16 @@ mod chunked {
     /// the codec exactly (terms term by term, every guard of the whole run),
     /// the bound stops a chunk in its process, and one key over the bound is
     /// refused naming it. One test thread forks; nothing else runs in it.
+    ///
+    /// memint1 (batch 3): ignored in the default run. A fork while the other
+    /// test threads of the binary hold locks can leave the child waiting on
+    /// one of them (the default parallel run of p_library_app hung here for
+    /// 10 minutes on af204fab8; alone it passes in 44 s). Run it alone:
+    /// `p_library_app --ignored --exact
+    /// assemble::chunked::chunks_in_their_own_processes_return_the_same_result
+    /// --test-threads 1`.
     #[test]
+    #[ignore = "forks: run alone with --ignored --exact ... --test-threads 1"]
     fn chunks_in_their_own_processes_return_the_same_result() {
         let assembled = scope_three();
         let library = &assembled.library;
