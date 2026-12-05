@@ -224,6 +224,9 @@ impl OrderedSchedulerOptions {
                 "ordered scheduler window_keys must be positive and below 2^31",
             ));
         }
+        // A malformed value of an engine switch is refused at the start of
+        // every ordered request (batch-2 review), not run as another setting.
+        super::switches::check().map_err(execution)?;
         Ok(())
     }
 }

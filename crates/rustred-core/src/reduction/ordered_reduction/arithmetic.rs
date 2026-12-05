@@ -379,11 +379,15 @@ impl ModularCommon {
         ))
     }
 
-    /// Whether `RUSTRED_REPLAY_POINTS` / `RUSTRED_REPLAY_MEMORY_GB` are unset
-    /// or valid; a program can call it at its start to refuse a bad value
-    /// before any work (every modular request refuses it anyway).
+    /// Whether `RUSTRED_REPLAY_POINTS` / `RUSTRED_REPLAY_MEMORY_GB` and the
+    /// engine switches `RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES`,
+    /// `RUSTRED_ORDERED_JOURNAL_CLOSURE_ORDER`, `RUSTRED_REPLAY_PREFETCH` and
+    /// `RUSTRED_P_ROUTE_STAGED` are unset or valid; a program can call it at
+    /// its start to refuse a bad value before any work (every request refuses
+    /// it anyway).
     pub fn check_replay_environment() -> Result<(), String> {
-        environment_replay_bounds().map(|_| ())
+        environment_replay_bounds()?;
+        super::switches::check()
     }
 
     /// The bound on the sampled replay's points in flight

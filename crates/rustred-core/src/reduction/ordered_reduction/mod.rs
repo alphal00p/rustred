@@ -18,6 +18,7 @@ pub(crate) mod parstats;
 pub(crate) mod resume;
 pub(crate) mod step_cache;
 pub(crate) mod step_terms;
+mod switches;
 pub(crate) mod tail;
 
 pub use arithmetic::{
