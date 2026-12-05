@@ -126,7 +126,14 @@ fn parse(arguments: Vec<OsString>) -> Result<Arguments, CliError> {
             "--work" => parsed.work = Some(PathBuf::from(value()?)),
             "--spill-dir" => parsed.spill_dir = Some(PathBuf::from(value()?)),
             "--memory-gb" => {
-                parsed.memory_gb = Some(value()?.parse().map_err(|_| usage("--memory-gb"))?);
+                // Review R4-N5: a bound is a finite number of GiB above 0 (0, negative, nan, inf: exit 2).
+                let bound: f64 = value()?.parse().map_err(|_| usage("--memory-gb"))?;
+                if !(bound.is_finite() && bound > 0.0) {
+                    return Err(usage(format!(
+                        "--memory-gb {bound}: a finite number of GiB above 0"
+                    )));
+                }
+                parsed.memory_gb = Some(bound);
             }
             "--node-class" => parsed.node_class = Some(value()?),
             other => return Err(usage(format!("unknown option '{other}'"))),
@@ -153,17 +160,6 @@ fn load(directory: &Path) -> Arc<PLibrary> {
             // with --memory-gb and takes `split` from the chunk report (a split result must never be written with
             // split=0).
             library.set_chunking(None);
-            // chunk1 (batch 4): say so once when the environment asks for chunking.
-            let set: Vec<String> = std::env::vars_os()
-                .filter_map(|(name, _)| name.into_string().ok())
-                .filter(|name| name.starts_with("RUSTRED_P_CHUNK_"))
-                .collect();
-            if !set.is_empty() {
-                eprintln!(
-                    "rustred p-batch: chunking stays off in the runner (gate 2 bounds calls with --memory-gb); ignored: {}",
-                    set.join(", ")
-                );
-            }
             library
         }
         Err(error) => refuse(format!(
@@ -279,6 +275,11 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
     if arguments.action == "check" {
         return check(&arguments);
     }
+    // Review R4-N2: a malformed engine switch refuses plan and run before anything is read or written (exit 6), never
+    // a deterministic refusal of every right-hand side.
+    if let Err(error) = rustred::reduction::ModularCommon::check_replay_environment() {
+        refuse(format!("a malformed engine switch: {error}"));
+    }
     let library = load(&arguments.library);
     // Gate 2 part 3: `--memory-gb B` bounds every call of `run` (chunk1's chunked call; the guards of a result summed
     // from several chunks in Sorted order, written with split=1 and its cut). Without it chunking stays off.
@@ -289,6 +290,19 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
             guards: PChunkGuards::Sorted,
             ..PChunking::with_bound_gib(bound)
         }));
+    } else {
+        // chunk1 (batch 4), review C L5: without --memory-gb chunking stays off; say so once when the environment asks
+        // for it (never under --memory-gb, where chunking is on).
+        let set: Vec<String> = std::env::vars_os()
+            .filter_map(|(name, _)| name.into_string().ok())
+            .filter(|name| name.starts_with("RUSTRED_P_CHUNK_"))
+            .collect();
+        if !set.is_empty() {
+            eprintln!(
+                "rustred p-batch: chunking stays off in the runner (gate 2 bounds calls with --memory-gb); ignored: {}",
+                set.join(", ")
+            );
+        }
     }
     let pool = batch_read_pool(&arguments.target).unwrap_or_else(|error| refuse(error));
     let root = arguments

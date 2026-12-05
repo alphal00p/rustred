@@ -574,8 +574,11 @@ environment:
   inside RustRed (or holds the stderr lock) when a chunk starts: use `RUSTRED_P_CHUNK_ISOLATE=off` for a process that runs
   several requests side by side. The child closes the inherited descriptors that hold a file lock (`lock:` in
   `/proc/self/fdinfo`), so a lock another thread releases is not kept alive by the child; a child stuck on a mutex another
-  thread held at the fork is stopped by the stall watchdog and its chunk runs in the calling process. `rustred p-batch`
-  keeps chunking off (until gate 2) and says so on stderr when `RUSTRED_P_CHUNK_*` are set.
+  thread held at the fork is stopped by the stall watchdog and its chunk runs in the calling process. `rustred p-batch
+  run` keeps chunking off unless `--memory-gb B` is given, and then says nothing about chunking on stderr; it chunks with
+  that bound (`PChunking::with_bound_gib(B)`, guards sorted), and of `RUSTRED_P_CHUNK_*` it reads ISOLATE,
+  STALL_SECONDS, WEIGHT_BASE, REPEAT_SPLIT and PROBE_HARDEST (they change the schedule and the cut, not a term).
+  Without `--memory-gb` it says on stderr once which `RUSTRED_P_CHUNK_*` it ignores.
 - Result: terms equal to the unsplit request's term by term; nonzero conditions the union of the chunks' (a superset of the
   unsplit request's, in chunk order or sorted); statistics summed (peaks the largest). One stderr line per chunk
   (`rustred p-chunk ...`) and `chunking::last_report()` (cleared at the start of every call of the entries above).

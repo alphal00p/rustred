@@ -959,6 +959,35 @@ fn usage_errors_exit_2_with_an_empty_stdout() {
             "--memory-gb",
             "48G",
         ],
+        // Review R4-N5: a bound is a finite number of GiB above 0.
+        vec![
+            "run",
+            "/nonexistent",
+            "/nonexistent/pool.json",
+            "--memory-gb",
+            "0",
+        ],
+        vec![
+            "run",
+            "/nonexistent",
+            "/nonexistent/pool.json",
+            "--memory-gb",
+            "-1",
+        ],
+        vec![
+            "run",
+            "/nonexistent",
+            "/nonexistent/pool.json",
+            "--memory-gb",
+            "nan",
+        ],
+        vec![
+            "run",
+            "/nonexistent",
+            "/nonexistent/pool.json",
+            "--memory-gb",
+            "inf",
+        ],
         vec!["check", "/nonexistent", "/nonexistent/package", "--bogus"],
         vec!["check", "/nonexistent"],
         vec!["frobnicate", "/nonexistent", "/nonexistent/pool.json"],
@@ -1352,5 +1381,101 @@ fn an_entry_keeps_the_figures_of_the_call_that_produced_it() {
         "the rerun reduced one right-hand side"
     );
     assert_eq!(stats.calls.len(), 1);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Review R4-N1 and C L5: a RUSTRED_* variable whose value is not UTF-8 does not stop the run (it was a panic, exit 101,
+/// after each call's reduction): the run writes its results and the call's `environment` leaves that variable out but
+/// keeps the others; and under --memory-gb no "chunking stays off" line is printed although RUSTRED_P_CHUNK_* are set.
+#[test]
+fn a_non_utf8_switch_value_does_not_stop_the_run() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = scratch("non-utf8");
+    let four = four_channels();
+    let contributions = [contribution("A", vec![four[0].clone()])];
+    let (_, package, pool_file) = own_pool(&root, &contributions);
+    if dirty_binary(&package, &pool_file) {
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustred"))
+        .args(["p-batch", "run"])
+        .arg(&package)
+        .arg(&pool_file)
+        .args(["--memory-gb", "48"])
+        .env(
+            "RUSTRED_PBATCH_TEST_BYTES",
+            std::ffi::OsStr::from_bytes(b"\xff\xfe"),
+        )
+        .env("RUSTRED_PBATCH_TEST_SWITCH", "on")
+        .env("RUSTRED_P_CHUNK_ISOLATE", "off")
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    assert!(!stderr.contains("chunking stays off"), "{stderr}");
+    let stats =
+        batch_read_stats(&root.join(format!("3L-pbatch-0/outcome-1/{STATS_FILE}"))).unwrap();
+    let environment = &stats.calls[0].environment;
+    assert_eq!(
+        environment
+            .get("RUSTRED_PBATCH_TEST_SWITCH")
+            .map(String::as_str),
+        Some("on")
+    );
+    assert!(!environment.contains_key("RUSTRED_PBATCH_TEST_BYTES"));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Review R4-N2: a malformed engine switch refuses `plan` and `run` before anything is written (exit 6), instead of
+/// giving every right-hand side a permanent deterministic refusal.
+#[test]
+fn a_malformed_engine_switch_refuses_plan_and_run_before_any_write() {
+    let root = scratch("bad-switch");
+    let four = four_channels();
+    let (_, package, pool_file) = own_pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let (package_arg, pool_arg) = (
+        package.display().to_string(),
+        pool_file.display().to_string(),
+    );
+    for action in ["plan", "run"] {
+        let (code, stdout, stderr) = cli_with(
+            &[action, &package_arg, &pool_arg],
+            &[("RUSTRED_P_SORTED_MERGE", "not-a-mode")],
+        );
+        assert_eq!(code, Some(6), "{action}: {stderr}");
+        assert!(stderr.contains("malformed engine switch"), "{stderr}");
+        assert!(stdout.is_empty(), "{action}");
+    }
+    assert!(spool_entries(&root).is_empty());
+    assert!(!root.join("3L-pbatch-0/outcome-1").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Review R4-N3: the spool writer says whether THIS process linked the entry; a second writer of the same entry is told
+/// it did not (and so writes no `.s`: the entry keeps the figures of the process that wrote it).
+#[test]
+fn only_the_process_that_links_an_entry_writes_its_figures() {
+    use rustred::propagator::batch::PBatchRhsResult;
+    let root = scratch("linked");
+    let options = options(&root);
+    let result = PBatchRhsResult {
+        tag: String::new(),
+        rhs_digest: "e".repeat(64),
+        terms: Vec::new(),
+        guards: Vec::new(),
+        outside: Vec::new(),
+        split: false,
+    };
+    let directory = root.join("rhs");
+    std::fs::create_dir_all(&directory).unwrap();
+    let first = library()
+        .batch_write_spool(&directory, &result, PBatchRoute::Alone, None, 0, &options)
+        .unwrap();
+    let second = library()
+        .batch_write_spool(&directory, &result, PBatchRoute::Alone, None, 0, &options)
+        .unwrap();
+    assert!(first, "the first writer links the entry");
+    assert!(!second, "the second writer finds it there");
     std::fs::remove_dir_all(&root).unwrap();
 }

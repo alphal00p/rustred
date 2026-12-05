@@ -946,8 +946,9 @@ impl PLibrary {
     /// pbatch1 B4: writes one right-hand side's spool entry `<directory>/<rhs_digest>.r` (FORMAT.md §8): its result
     /// (as in result.rpb, without a tag: an entry serves every contribution that holds the RHS), its ORIGINAL route
     /// and call, bound to the content digest and the runner binary. An entry already there is kept (another job wrote
-    /// the same RHS).
-    pub(crate) fn batch_write_spool(
+    /// the same RHS). Returns whether THIS process linked the entry (review R4-N3: only that process writes its `.s`).
+    #[doc(hidden)]
+    pub fn batch_write_spool(
         &self,
         directory: &Path,
         result: &PBatchRhsResult,
@@ -955,17 +956,18 @@ impl PLibrary {
         reason: Option<&str>,
         call: u64,
         options: &super::batch_run::PBatchRunOptions,
-    ) -> Result<(), PError> {
+    ) -> Result<bool, PError> {
         let path = directory.join(format!("{}.r", result.rhs_digest));
         if path.exists() {
-            return Ok(());
+            return Ok(false);
         }
         let (header, body) =
             self.spool_parts(result, route, reason, call, &options.runner_sha256)?;
         let digest = frame_digest(&header, &body, None);
         match write_once(&path, &encode_frame(&header, &body, &digest)?) {
-            Err(_) if path.exists() => Ok(()),
-            other => other,
+            Ok(()) => Ok(true),
+            Err(_) if path.exists() => Ok(false),
+            Err(other) => Err(other),
         }
     }
 

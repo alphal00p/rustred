@@ -129,6 +129,15 @@ fn refused(detail: impl Into<String>) -> PError {
     PError::Unsupported(format!("p-batch: {}", detail.into()))
 }
 
+/// Review N14 / R4-N1: the process's RUSTRED_* variables, read once at the start of a run; a name or value that is
+/// not UTF-8 is left out (std::env::vars() panics on it). The Symbolica licence is not a RUSTRED_* variable.
+fn rustred_environment() -> BTreeMap<String, String> {
+    std::env::vars_os()
+        .filter_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+        .filter(|(name, _)| name.starts_with("RUSTRED_"))
+        .collect()
+}
+
 /// Review B2: after a reduction of `call`, the storage stop the engine marked for it (cleared) as the call's `Err`
 /// when the reduction failed: its error is not a result of the right-hand side (F§5: "NOT an error.json ... a storage
 /// stop"). A stop marked under a reduction that succeeded is dropped with the next clear.
@@ -453,6 +462,7 @@ impl PLibrary {
         call: &PBatchPlanCall,
         rhs_list: &[usize],
         options: &PBatchRunOptions,
+        environment: &BTreeMap<String, String>,
     ) -> Result<(Vec<(usize, Entry)>, PBatchStatsCall), PError> {
         let started = std::time::Instant::now();
         let cpu_started = process_cpu_seconds();
@@ -618,10 +628,8 @@ impl PLibrary {
             outside: outside.into_iter().collect(),
             split: !cuts.is_empty(),
             cuts,
-            // Review N14: the switches this call ran under.
-            environment: std::env::vars()
-                .filter(|(name, _)| name.starts_with("RUSTRED_"))
-                .collect(),
+            // Review N14: the switches this call ran under (read once at the start of the run; R4-N1).
+            environment: environment.clone(),
         };
         Ok((entries, stats))
     }
@@ -648,6 +656,7 @@ impl PLibrary {
                 "the spool holds both {digest}.r and {digest}.e"
             )));
         }
+        let environment = rustred_environment();
         let mut report = PBatchRunReport::default();
         let mut resource: BTreeMap<usize, PBatchError> = BTreeMap::new();
         for call in &plan.calls {
@@ -659,7 +668,7 @@ impl PLibrary {
                 continue;
             }
             // A storage stop inside the call: nothing of it is written, the run stops (review B2).
-            let (entries, stats) = self.batch_call(plan, call, &pending, options)?;
+            let (entries, stats) = self.batch_call(plan, call, &pending, options, &environment)?;
             for (rhs, entry) in entries {
                 let directory = spool(options, plan.rhs[rhs].loops);
                 std::fs::create_dir_all(&directory)
@@ -671,7 +680,7 @@ impl PLibrary {
                         reason,
                         call: id,
                     } => {
-                        self.batch_write_spool(
+                        let linked = self.batch_write_spool(
                             &directory,
                             &result,
                             route,
@@ -679,11 +688,14 @@ impl PLibrary {
                             id,
                             options,
                         )?;
-                        // Gate 2 part 2: the call's figures beside its spool entry, for the assembling run.
-                        let sidecar = directory.join(format!("{}.s", plan.rhs[rhs].rhs_digest));
-                        match write_json_once(&sidecar, &stats) {
-                            Err(_) if sidecar.exists() => {}
-                            other => other?,
+                        // Gate 2 part 2: the call's figures beside its spool entry, for the assembling run; only by the
+                        // process that linked the entry (review R4-N3: else another process's figures name it).
+                        if linked {
+                            let sidecar = directory.join(format!("{}.s", plan.rhs[rhs].rhs_digest));
+                            match write_json_once(&sidecar, &stats) {
+                                Err(_) if sidecar.exists() => {}
+                                other => other?,
+                            }
                         }
                     }
                     Entry::Failed(error) if error.reason == PBatchErrorReason::Deterministic => {
