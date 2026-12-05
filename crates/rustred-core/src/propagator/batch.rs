@@ -224,6 +224,10 @@ pub struct PBatchStatsCall {
     /// call whose result is a sum of several chunks (split=1), by rhs_digest; absent when nothing was split.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub cuts: std::collections::BTreeMap<String, String>,
+    /// Review N14: the `RUSTRED_*` environment variables of the process that ran the call (name -> value), recorded so a
+    /// result can be tied to the switches it ran under; absent when there were none.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub environment: std::collections::BTreeMap<String, String>,
 }
 
 /// `stats.json`: never digested.

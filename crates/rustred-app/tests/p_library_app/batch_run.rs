@@ -1157,7 +1157,11 @@ fn stats_json_carries_the_figures_of_calls_run_by_other_processes() {
         pool_file.display().to_string(),
     );
     for call in ["0", "1"] {
-        let (code, _, stderr) = cli_with(&["run", &package_arg, &pool_arg, "--calls", call], &[]);
+        // Review N14: the call records the RUSTRED_* switches of its process.
+        let (code, _, stderr) = cli_with(
+            &["run", &package_arg, &pool_arg, "--calls", call],
+            &[("RUSTRED_PBATCH_TEST_SWITCH", "on")],
+        );
         assert_eq!(code, Some(0), "{stderr}");
     }
     let entries = spool_entries(&root);
@@ -1174,6 +1178,12 @@ fn stats_json_carries_the_figures_of_calls_run_by_other_processes() {
                 .unwrap();
         assert_eq!(stats.calls.len(), 1, "{index}");
         let call = &stats.calls[0];
+        assert_eq!(
+            call.environment
+                .get("RUSTRED_PBATCH_TEST_SWITCH")
+                .map(String::as_str),
+            Some("on")
+        );
         assert!(
             call.rhs >= 1 && call.union_keys > 0 && call.input_pairs > 0,
             "{call:?}"

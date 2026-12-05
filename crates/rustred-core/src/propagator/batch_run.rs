@@ -618,6 +618,10 @@ impl PLibrary {
             outside: outside.into_iter().collect(),
             split: !cuts.is_empty(),
             cuts,
+            // Review N14: the switches this call ran under.
+            environment: std::env::vars()
+                .filter(|(name, _)| name.starts_with("RUSTRED_"))
+                .collect(),
         };
         Ok((entries, stats))
     }
