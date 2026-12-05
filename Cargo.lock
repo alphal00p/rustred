@@ -1600,6 +1600,7 @@ version = "0.1.0"
 dependencies = [
  "bincode",
  "blake3",
+ "flate2",
  "hashbrown 0.17.1",
  "libc",
  "once_cell",

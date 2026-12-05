@@ -589,6 +589,16 @@ impl fmt::Debug for PInputsDigest {
 /// puts in channel `j` and compares it with result `j`'s.
 pub fn p_inputs_digest(inputs: &[(PresentationId, IntegralKey, Coefficient)]) -> PInputsDigest {
     let mut hasher = blake3::Hasher::new();
+    p_inputs_stream(&mut hasher, inputs);
+    PInputsDigest(*hasher.finalize().as_bytes())
+}
+
+/// pbatch1 B2: the bytes [`p_inputs_digest`] hashes (its "input stream"),
+/// fed to `hasher`; route (B)'s `rhs_digest` ends with the same bytes.
+pub(crate) fn p_inputs_stream(
+    hasher: &mut blake3::Hasher,
+    inputs: &[(PresentationId, IntegralKey, Coefficient)],
+) {
     hasher.update(P_INPUTS_DIGEST_VERSION.as_bytes());
     hasher.update(b"\n");
     hasher.update(&(inputs.len() as u64).to_le_bytes());
@@ -615,10 +625,9 @@ pub fn p_inputs_digest(inputs: &[(PresentationId, IntegralKey, Coefficient)]) ->
         for power in powers {
             hasher.update(&power.to_le_bytes());
         }
-        polynomial(&mut hasher, &coefficient.numerator);
-        polynomial(&mut hasher, &coefficient.denominator);
+        polynomial(hasher, &coefficient.numerator);
+        polynomial(hasher, &coefficient.denominator);
     }
-    PInputsDigest(*hasher.finalize().as_bytes())
 }
 
 /// One library program: presentations, census, owners, edge maps and

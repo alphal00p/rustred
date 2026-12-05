@@ -79,6 +79,8 @@ pub mod descent;
 
 // Basis layer onto the Forcer masters (M2-T9).
 pub mod basis;
+// pbatch1 B2: the files of route (B) (pooled stage d).
+pub mod batch;
 
 // Extra residual terminals mapped onto the original ones (owner1, r5).
 pub mod terminal_map;

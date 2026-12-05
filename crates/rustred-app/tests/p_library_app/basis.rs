@@ -87,6 +87,25 @@ pub(super) fn mapped_three() -> &'static PLibrary {
     })
 }
 
+/// pbatch1 (route (B) files): a second instance of [`mapped_three`] with a
+/// content digest (route (B) refuses a library without one; the shared
+/// instance keeps none, which other tests check).
+pub(super) fn mapped_three_with_content() -> &'static PLibrary {
+    static LIBRARY: OnceLock<PLibrary> = OnceLock::new();
+    LIBRARY.get_or_init(|| {
+        let library = with_basis_layer(
+            &scope_three().library,
+            Arc::new(derivation_three().layer.clone()),
+        )
+        .unwrap();
+        library.set_content_digest(rustred::propagator::library::PContentDigest {
+            digest: format!("blake3:{}", "ab".repeat(32)),
+            verified: false,
+        });
+        library
+    })
+}
+
 fn coefficient(c: &CoefficientContext, text: &str) -> Coefficient {
     rustred::propagator::basis::parse_coefficient(c, text, Default::default()).unwrap()
 }

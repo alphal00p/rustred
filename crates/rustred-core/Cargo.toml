@@ -38,6 +38,8 @@ slot-split-test = []
 [dependencies]
 bincode.workspace = true
 blake3 = "1"
+# pbatch1 (route (B) files): zlib bodies, as rustred-app.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 hashbrown = { version = "=0.17.1", default-features = false }
 once_cell = "1.21.4"
 rand = "0.9"
