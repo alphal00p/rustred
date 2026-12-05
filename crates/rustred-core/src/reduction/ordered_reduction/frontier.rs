@@ -304,6 +304,41 @@ struct Slot<C, W> {
 /// walk1 W1 (c): the number of phases a packed frontier can hold.
 pub(crate) const PACKED_PHASE_LIMIT: usize = u16::MAX as usize + 1;
 
+/// memint1 (batch 3 review B1): the largest number of slab entries of a
+/// `Packed` frontier (live keys AND tombstones: a cancelled or removed key
+/// keeps its entry until its bucket entry is popped) and of its interned
+/// priorities. Their ids are `u32` and `u32::MAX` stays unused, so the next
+/// entry beyond the limit stops the walk with a message naming it instead of
+/// wrapping onto id 0. Below 2^32 entries nothing changes (ids, order, trace).
+/// The recorder's own limit (2^32-1 live slots, typed error) does not bound
+/// the tombstones, so on the one-frontier schedulers (sequential, pipelined)
+/// this is the bound that applies first; the journaled pass splits its
+/// frontier into shards.
+fn packed_entry_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = TEST_ENTRY_LIMIT.with(std::cell::Cell::get) {
+        return limit;
+    }
+    u32::MAX as usize
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: a small [`packed_entry_limit`] for the frontiers of this thread.
+    static TEST_ENTRY_LIMIT: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// The id of a new entry appended to a store of `len` entries (`what` names
+/// the store in the message), checked against [`packed_entry_limit`].
+fn next_packed_id(len: usize, what: &str) -> u32 {
+    let limit = packed_entry_limit();
+    assert!(
+        len < limit,
+        "packed frontier: more than {limit} {what} (ids are u32; a frontier entry is a live key or a tombstone)"
+    );
+    u32::try_from(len).expect("below packed_entry_limit")
+}
+
 #[derive(Clone, Default)]
 struct Bucket {
     ids: Vec<u32>,
@@ -454,7 +489,11 @@ impl<P: Clone + Ord + Hash> Priorities<P> {
                 .as_ref()
                 .is_some_and(|entry| entry.0 == priority)
         }) {
-            self.values[id as usize].as_mut().expect("live priority").1 += 1;
+            let entry = self.values[id as usize].as_mut().expect("live priority");
+            entry.1 = entry
+                .1
+                .checked_add(1)
+                .expect("packed frontier: a priority shared by more than u32::MAX entries");
             return id;
         }
         let id = match self.free.pop() {
@@ -463,8 +502,9 @@ impl<P: Clone + Ord + Hash> Priorities<P> {
                 id
             }
             None => {
+                let id = next_packed_id(self.values.len(), "interned priorities");
                 self.values.push(Some(Box::new((priority, 1))));
-                (self.values.len() - 1) as u32
+                id
             }
         };
         let values = &self.values;
@@ -745,8 +785,9 @@ impl<K: FrontierKey, P: Clone + Ord + Hash, W> Packed<K, P, W> {
                 id
             }
             None => {
+                let id = next_packed_id(self.slots.len(), "frontier entries");
                 self.slots.push(Some(slot));
-                (self.slots.len() - 1) as u32
+                id
             }
         };
         self.priorities.set_of(id, priority);
@@ -1450,7 +1491,10 @@ impl<'f, K: FrontierKey, P: Clone + Ord + Hash, W> PendingTable<'f, K, P, W> {
         match *self {
             Self::Classic(ref entries) => {
                 for (handle, &(key, weight)) in entries.iter().enumerate() {
-                    f(handle as u32, StoredKey::Key(key), weight);
+                    let handle = u32::try_from(handle).expect(
+                        "a classic frontier of more than u32::MAX entries has no u32 handles",
+                    );
+                    f(handle, StoredKey::Key(key), weight);
                 }
             }
             // In slot order (one sequential read of the slab): every live
@@ -1464,7 +1508,8 @@ impl<'f, K: FrontierKey, P: Clone + Ord + Hash, W> PendingTable<'f, K, P, W> {
                     if let Some(slot) = slot
                         && let Some(weight) = slot.weight.as_ref()
                     {
-                        f(id as u32, StoredKey::Packed(&slot.key), weight);
+                        let id = u32::try_from(id).expect("packed ids are checked at insert");
+                        f(id, StoredKey::Packed(&slot.key), weight);
                     }
                 }
             }
@@ -1550,6 +1595,45 @@ mod tests {
                 _ => rng.random_range(-3..4),
             })
             .collect()
+    }
+
+    /// memint1 (batch 3 review B1): a packed frontier refuses the entry after
+    /// its limit (ids are u32) instead of wrapping onto id 0, and its entries
+    /// are live keys AND tombstones: here 3 live keys and 2 tombstones reach
+    /// the (test) limit of 4 at the fifth entry.
+    #[test]
+    fn a_packed_frontier_stops_at_its_entry_limit_counting_tombstones() {
+        let key = |i: i64| IntegralKey::try_new(vec![i, 1]).unwrap();
+        let pending = || Pending {
+            position: OrderedPosition {
+                phase: 0,
+                priority: 0_i64,
+            },
+            weight: 1_i64,
+        };
+        TEST_ENTRY_LIMIT.with(|limit| limit.set(Some(4)));
+        let mut packed: Frontier<IntegralKey, i64, i64> = Frontier::new(FrontierMode::Compact);
+        for i in 0..3 {
+            packed.insert(key(i), pending());
+        }
+        assert_eq!(packed.remove(&key(0)), Some(1));
+        assert_eq!(packed.remove(&key(1)), Some(1));
+        packed.insert(key(3), pending());
+        assert_eq!(packed.len(), 2);
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            packed.insert(key(4), pending());
+        }));
+        TEST_ENTRY_LIMIT.with(|limit| limit.set(None));
+        let payload = refused.expect_err("the fifth entry is beyond the limit of 4");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(
+            message.contains("packed frontier: more than 4 frontier entries"),
+            "{message}"
+        );
+        assert_eq!(next_packed_id(3, "test entries"), 3);
     }
 
     /// eng-mem: the chunked store indexes and iterates as a vector, keeps at
