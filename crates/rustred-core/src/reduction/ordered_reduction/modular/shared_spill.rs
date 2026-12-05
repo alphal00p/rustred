@@ -227,6 +227,13 @@ mod tests {
     /// value under a wrong digest is refused; the file goes with the table.
     #[test]
     fn values_come_back_from_ram_and_file_and_digests_decide_equality() {
+        // memint1 (batch 4, review F6): a file value read under a wrong
+        // digest marks the process-wide storage stop (8c4987f43, D-Nf): this
+        // test holds the lock of the tests that read that stop and clears the
+        // stop it sets, so that no other test sees it.
+        let _serial = super::super::super::resume::STORAGE_STOP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let context = CoefficientContext::try_new(["d"]).unwrap();
         let parse = |text: &str| context.coefficient_fixture(text);
         let values = [
@@ -250,6 +257,12 @@ mod tests {
             }
             assert_ne!(stored[0].1, stored[2].1);
             assert_eq!(table.store(&values[1]).1, stored[1].1);
+            let stop = super::super::super::resume::take_storage_stop();
+            assert_eq!(
+                stop.is_some(),
+                spill,
+                "a wrong digest of a file value is a storage stop: {stop:?}"
+            );
         }
         let left: Vec<_> = std::fs::read_dir(&dir).map(|e| e.flatten().collect()).unwrap_or_default();
         assert!(left.is_empty(), "files left: {left:?}");

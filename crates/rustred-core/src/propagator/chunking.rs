@@ -1202,7 +1202,14 @@ mod tests {
     /// A child closes its copy of a locked descriptor; the parent's lock
     /// then goes with the parent's own release (a new open of the file can
     /// take the lock while the child still runs).
+    ///
+    /// memint1 (batch 4, review F6): ignored in the default run, like the
+    /// forking test of p_library_app: a fork while other test threads of the
+    /// binary hold a mutex can leave the child waiting on it (measured on the
+    /// batch-4 interim in the full p_library_app run). Run it alone:
+    /// `--ignored --exact propagator::chunking::tests::a_forked_child_drops_inherited_locks --test-threads 1`.
     #[test]
+    #[ignore = "forks: run alone with --ignored --exact ... --test-threads 1"]
     fn a_forked_child_drops_inherited_locks() {
         use std::os::fd::AsRawFd;
         let dir = std::env::temp_dir().join(format!("rustred-chunk-lock-{}", std::process::id()));
