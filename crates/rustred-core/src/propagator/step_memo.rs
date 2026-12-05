@@ -883,18 +883,7 @@ pub(crate) fn clear() {
 /// Returns (entries dropped, bytes discharged).
 pub(crate) fn release_insertion_entries() -> (u64, u64) {
     let mut released = (0u64, 0u64);
-    // The shared memo only when no OTHER request uses it: the calling
-    // request counts in `SHARED_ACTIVE` when it runs on several threads.
-    let shared = {
-        let memo = SHARED_MEMO.lock().unwrap_or_else(|e| e.into_inner());
-        let mine = u64::from(shared_requested() && !single_thread());
-        if SHARED_ACTIVE.load(Ordering::Acquire) <= mine {
-            memo.clone()
-        } else {
-            None
-        }
-    };
-    if let Some(memo) = shared {
+    if let Some(memo) = shared_memo_if_alone() {
         let (entries, bytes) = memo.release_insertion();
         released.0 += entries;
         released.1 += bytes;
@@ -920,6 +909,26 @@ pub(crate) fn release_insertion_entries() -> (u64, u64) {
         released.1 += bytes;
     });
     released
+}
+
+/// The shared memo, when no OTHER request uses it (the calling request
+/// counts in `SHARED_ACTIVE` when it runs on several threads).
+fn shared_memo_if_alone() -> Option<std::sync::Arc<SharedMemo>> {
+    let memo = SHARED_MEMO.lock().unwrap_or_else(|e| e.into_inner());
+    let mine = u64::from(shared_requested() && !single_thread());
+    if SHARED_ACTIVE.load(Ordering::Acquire) <= mine {
+        memo.clone()
+    } else {
+        None
+    }
+}
+
+/// walk1 (lever B): the budget's flush of the shared memo's Insertion entries
+/// (a sweep left the covered bytes over the budget: the tables these entries
+/// hold were skipped as pinned). As [`release_insertion_entries`] for the
+/// shared memo only; returns the entries dropped.
+pub(crate) fn release_shared_insertion_for_budget() -> u64 {
+    shared_memo_if_alone().map_or(0, |memo| memo.release_insertion().0)
 }
 
 /// `(insertion hits, misses, entries, route hits, misses, entries,
@@ -1115,6 +1124,12 @@ impl SharedMemo {
         if !self.admits(limits) {
             return;
         }
+        // walk1 (lever B): under a budget the shared memo keeps to the step
+        // memos' share (`cache_budget::shared_memo_admits`): beyond it a step
+        // computes directly, as with a full memo.
+        if !super::cache_budget::shared_memo_admits() {
+            return;
+        }
         if self.entries.load(Ordering::Relaxed) >= memo_entries() as u64 {
             static REPORTED: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
@@ -1163,7 +1178,9 @@ impl SharedMemo {
         if let Some(&found) = index.get(coefficient) {
             return Some(found);
         }
-        if self.next.load(Ordering::Relaxed) >= SHARED_COEFFICIENTS {
+        if self.next.load(Ordering::Relaxed) >= SHARED_COEFFICIENTS
+            || !super::cache_budget::shared_memo_admits()
+        {
             return None;
         }
         let next = self.next.fetch_add(1, Ordering::Relaxed);

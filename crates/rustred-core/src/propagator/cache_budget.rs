@@ -74,8 +74,13 @@
 //! measured again, or scaled with the job count, for `--jobs N`.
 //! Every evicted entry is a pure function of its key: a later miss computes the
 //! same value, so the result terms and the recorded program (operation count)
-//! are those of the unbounded run. What the budget does not cover (the shared
-//! step memo of multi-thread requests, prepared weights, zero certificates,
+//! are those of the unbounded run. walk1 (lever B): the shared step memo of
+//! a multi-thread request stops taking entries and coefficients once its
+//! charged bytes reach the step memos' share B/4 (a step then computes
+//! directly, as with a full memo), and a sweep that leaves the covered total
+//! over B drops its Insertion entries, which pin their numerator tables, and
+//! sweeps again (`Insertion flushes` in the report line). What the budget
+//! does not cover (prepared weights, zero certificates,
 //! canon / order caches, recipe and custom caches, programs, routes) is named
 //! in the report line printed at each forward end under a budget; when pinned
 //! or uncovered state alone exceeds B the line says so and the bound holds
@@ -381,6 +386,24 @@ fn step_share(budget: u64) -> u64 {
     budget / 4
 }
 
+/// walk1 (lever B): budget flushes of the shared step memo's Insertion
+/// entries ([`key_boundary`]).
+static SHARED_FLUSHES: AtomicU64 = AtomicU64::new(0);
+
+/// walk1 (lever B): under a budget, whether the shared step memo of
+/// multi-thread requests may take a new entry or coefficient: its charged
+/// bytes stay below the step memos' share (B/4), as the per-thread memos of
+/// one-thread requests do; beyond it the memo is full and a step computes
+/// directly (the values of a full memo). Unset: always.
+#[inline]
+pub(crate) fn shared_memo_admits() -> bool {
+    shared_admits(budget(), SHARED_STEP_BYTES.load(Relaxed))
+}
+
+fn shared_admits(budget: Option<u64>, shared_bytes: i64) -> bool {
+    budget.is_none_or(|budget| shared_bytes < step_share(budget) as i64)
+}
+
 /// Below this share (256 MB, [`set_tuning`]) the step memo is not used under
 /// a budget (the exact path of `RUSTRED_P_STEP_MEMO=off`).
 fn share_floor() -> u64 {
@@ -674,6 +697,17 @@ fn key_boundary_budget(budget: u64, one_thread: bool) -> bool {
             && PRESSURE.load(Relaxed)
         {
             sweep(budget);
+            // walk1 (lever B): a multi-thread request's shared step memo pins
+            // the tables its Insertion entries hold, and the sweep skipped
+            // them: still over the budget, those entries go (computed again
+            // on a later miss) and the sweep runs once more.
+            if !one_thread
+                && covered() > budget
+                && super::step_memo::release_shared_insertion_for_budget() > 0
+            {
+                SHARED_FLUSHES.fetch_add(1, Relaxed);
+                sweep(budget);
+            }
             // Still over the budget while step memos hold bytes (their own,
             // or tables they pin, which the sweep skipped): every one-thread
             // scheduler drops its step memo at its next key boundary (this
@@ -826,7 +860,8 @@ pub fn report_line() -> String {
          (in kernel memos {}, pinned elsewhere {}) + step memo {} GB | sweeps {} evicted {} entries / {} GB \
          (pinned skipped {}), step memo resets {} (epoch {}, phase ends {}), bypasses {} ({} steps), refused {}, re-insertions {}, \
          max key inserts {} GB | \
-         not covered: shared step memo {} GB (counted), prepared weights {} entries; zero certificates, canon / \
+         shared step memo {} GB (kept to the step memos' share under a budget; Insertion flushes {}) | \
+         not covered: prepared weights {} entries; zero certificates, canon / \
          order caches, recipe and custom caches not counted{}",
         b.budget.map_or("unset".to_owned(), |budget| format!(
             "{} GB",
@@ -853,6 +888,7 @@ pub fn report_line() -> String {
         b.reinsertions,
         gb(b.max_key_charge as i64),
         gb(s.shared_step_bytes),
+        SHARED_FLUSHES.load(Relaxed),
         super::insertion::prepared_entries(),
         over,
     )
@@ -1544,5 +1580,15 @@ mod tests {
                 "at {i} entries"
             );
         }
+    }
+
+    /// walk1 (lever B): without a budget the shared step memo always admits;
+    /// under one it admits below the step memos' share B/4 only.
+    #[test]
+    fn the_shared_memo_keeps_to_the_step_share() {
+        assert!(super::shared_admits(None, i64::MAX));
+        assert!(super::shared_admits(Some(4_000), 999));
+        assert!(!super::shared_admits(Some(4_000), 1_000));
+        assert!(!super::shared_admits(Some(0), 0));
     }
 }
