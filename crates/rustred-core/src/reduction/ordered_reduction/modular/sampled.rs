@@ -13,6 +13,10 @@
 //! - every later prime draws exactly the points needed (the most Thiele
 //!   nodes of any terminal plus the confirming points), topped up only when
 //!   an interpolation did not converge (poles, or a larger degree);
+//! - opcount1 S1 (`RUSTRED_SAMPLED_KNOWN_DENOMINATOR=1`, off by default): an
+//!   output whose first-prime denominator splits into small rational linear
+//!   factors keeps it, and the later primes interpolate only its numerator
+//!   (the check points refute a wrong denominator; see [`KnownMode`]);
 //! - points are split into replay batches of at most `batch_points` (and at
 //!   least `MIN_BATCH_POINTS`) so that the batches of a round fill whole
 //!   waves of the threads; several primes share a round only when one prime's
@@ -145,6 +149,352 @@ impl Thiele {
         field::trim(f, &mut numerator);
         (numerator, denominator)
     }
+}
+
+/// opcount1 S1: `RUSTRED_SAMPLED_KNOWN_DENOMINATOR` (off by default), how the
+/// primes after the first one interpolate the outputs.
+///
+/// The final denominators of the five-loop propagator rows are products of
+/// linear factors `(a d - b)` with small integers (measured on the M1 calls:
+/// coefficients of at most 5 bits, 21-27 distinct factors per call). With the
+/// switch on, an output whose monic denominator at the first prime splits into
+/// such factors (roots `b / a` with `|b|, a <= KNOWN_ROOT_HEIGHT`) keeps that
+/// denominator over Q; a later prime then interpolates only the polynomial
+/// `value x denominator` (Newton, at most the first prime's numerator degree
+/// plus one nodes) under Thiele's stopping rule (`verification_points`
+/// consecutive fresh points agree). A point that disagrees after the allowed
+/// nodes refutes the kept denominator: that output is interpolated by Thiele
+/// on all the prime's points (topped up to its first-prime need) and keeps no
+/// denominator for the later primes. The image is reduced like Thiele's
+/// (coprime, monic denominator), so the images, the lift and the rows are the
+/// same; only the points per prime change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KnownMode {
+    /// Thiele interpolation at every prime (the default; unset or `0`).
+    Off,
+    /// `1`: keep the denominators that split (see above).
+    On,
+    /// `mutate` (test hook): as `On`, with every kept denominator of a nonzero
+    /// output made wrong (its first root moved by one, or a factor `d - 1`
+    /// added); every such output must fall back and the rows stay the same.
+    Mutate,
+}
+
+impl KnownMode {
+    fn from_env() -> Result<Self, String> {
+        Self::parse(
+            std::env::var("RUSTRED_SAMPLED_KNOWN_DENOMINATOR")
+                .ok()
+                .as_deref(),
+        )
+    }
+
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("" | "0") => Ok(Self::Off),
+            Some("1") => Ok(Self::On),
+            Some("mutate") => Ok(Self::Mutate),
+            Some(other) => Err(format!(
+                "RUSTRED_SAMPLED_KNOWN_DENOMINATOR={other:?}: expected 0, 1 or mutate"
+            )),
+        }
+    }
+}
+
+/// Largest `|b|` and `a` of a kept root `b / a` (S1).
+const KNOWN_ROOT_HEIGHT: u64 = 64;
+
+/// A denominator kept over Q after the first prime (S1): the monic product of
+/// `(x - b / a)^m`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct KnownDenominator {
+    /// `(b, a, m)` with `a > 0` and `gcd(|b|, a) = 1`.
+    roots: Vec<(i64, u64, usize)>,
+    /// The numerator degree at the first prime: an interpolation that needs
+    /// more than this degree plus one nodes refutes the denominator.
+    numerator_degree: usize,
+}
+
+impl KnownDenominator {
+    fn root(f: &Zp64, b: i64, a: u64) -> Fe {
+        let numerator = f.to_element(b.unsigned_abs());
+        let numerator = if b < 0 { f.neg(&numerator) } else { numerator };
+        f.div(&numerator, &f.to_element(a))
+    }
+
+    /// The monic denominator modulo `f`.
+    fn modulo(&self, f: &Zp64) -> Poly {
+        let mut poly = vec![f.one()];
+        for &(b, a, m) in &self.roots {
+            let r = Self::root(f, b, a);
+            for _ in 0..m {
+                poly = times_linear(f, &poly, r);
+            }
+        }
+        poly
+    }
+}
+
+/// `poly * (x - r)`.
+fn times_linear(f: &Zp64, poly: &Poly, r: Fe) -> Poly {
+    let mut out = vec![f.zero(); poly.len() + 1];
+    for (i, c) in poly.iter().enumerate() {
+        out[i + 1] = f.add(&out[i + 1], c);
+        out[i] = f.sub(&out[i], &f.mul(c, &r));
+    }
+    out
+}
+
+/// The quotient of `poly` by `x - r` (synthetic division, remainder dropped).
+fn divide_linear(f: &Zp64, poly: &Poly, r: Fe) -> Poly {
+    let n = poly.len().saturating_sub(1);
+    let mut quotient = vec![f.zero(); n];
+    let mut carry = f.zero();
+    for i in (1..=n).rev() {
+        carry = f.add(&poly[i], &f.mul(&carry, &r));
+        quotient[i - 1] = carry;
+    }
+    quotient
+}
+
+fn small_gcd(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+/// Divide every power of `x - b / a` out of `rest`; the multiplicity.
+fn divide_root(f: &Zp64, rest: &mut Poly, b: i64, a: u64) -> usize {
+    let r = KnownDenominator::root(f, b, a);
+    let mut m = 0;
+    while rest.len() > 1 && f.is_zero(&field::horner(f, rest, r)) {
+        *rest = divide_linear(f, rest, r);
+        m += 1;
+    }
+    m
+}
+
+/// The monic `denominator` (modulo the first prime) as linear factors with
+/// rational roots `b / a`, `|b|, a <= KNOWN_ROOT_HEIGHT`; the roots found for
+/// earlier outputs (`seen`) are tried first. `None` when a factor of higher
+/// degree or a larger root remains.
+fn split_small_roots(
+    f: &Zp64,
+    denominator: &Poly,
+    seen: &mut Vec<(i64, u64)>,
+) -> Option<Vec<(i64, u64, usize)>> {
+    let mut rest = denominator.clone();
+    let mut roots = vec![];
+    for &(b, a) in seen.iter() {
+        if rest.len() <= 1 {
+            break;
+        }
+        let m = divide_root(f, &mut rest, b, a);
+        if m > 0 {
+            roots.push((b, a, m));
+        }
+    }
+    let height = KNOWN_ROOT_HEIGHT as i64;
+    'search: for a in 1..=KNOWN_ROOT_HEIGHT {
+        for b in -height..=height {
+            if rest.len() <= 1 {
+                break 'search;
+            }
+            if small_gcd(b.unsigned_abs(), a) != 1 || seen.contains(&(b, a)) {
+                continue;
+            }
+            let m = divide_root(f, &mut rest, b, a);
+            if m > 0 {
+                roots.push((b, a, m));
+                seen.push((b, a));
+            }
+        }
+    }
+    (rest.len() == 1).then_some(roots)
+}
+
+/// Outcome of feeding samples to a [`Newton`] interpolation.
+enum Fed {
+    Done,
+    Open,
+    /// A point disagreed while the nodes were at their limit.
+    Refuted,
+}
+
+/// opcount1 S1: incremental Newton interpolation of a polynomial over one
+/// prime field, with Thiele's stopping rule.
+struct Newton {
+    nodes: Vec<Fe>,
+    /// Divided differences: the interpolant is `sum_k c_k prod_{j<k} (x - x_j)`.
+    coefficients: Vec<Fe>,
+    checks: usize,
+    consumed: usize,
+    result: Option<Poly>,
+}
+
+impl Newton {
+    fn new() -> Self {
+        Self {
+            nodes: vec![],
+            coefficients: vec![],
+            checks: 0,
+            consumed: 0,
+            result: None,
+        }
+    }
+
+    /// The interpolant at `t` and `prod_j (t - x_j)`.
+    fn eval(&self, f: &Zp64, t: Fe) -> (Fe, Fe) {
+        let mut value = f.zero();
+        for (c, x) in self.coefficients.iter().zip(&self.nodes).rev() {
+            value = f.add(&f.mul(&value, &f.sub(&t, x)), c);
+        }
+        let mut weight = f.one();
+        for x in &self.nodes {
+            weight = f.mul(&weight, &f.sub(&t, x));
+        }
+        (value, weight)
+    }
+
+    /// Consume the samples `xs[i]` with values `values(i)` (`None`: skip the
+    /// point) until `required` consecutive fresh samples agree with the
+    /// interpolant of at most `limit` nodes.
+    fn feed(
+        &mut self,
+        f: &Zp64,
+        xs: &[Fe],
+        values: impl Fn(usize) -> Option<Fe>,
+        required: usize,
+        limit: usize,
+    ) -> Fed {
+        if self.result.is_some() {
+            return Fed::Done;
+        }
+        while self.consumed < xs.len() {
+            let i = self.consumed;
+            self.consumed += 1;
+            let Some(y) = values(i) else {
+                continue;
+            };
+            let t = xs[i];
+            let (value, weight) = self.eval(f, t);
+            if !self.nodes.is_empty() && value == y {
+                self.checks += 1;
+                if self.checks >= required {
+                    self.result = Some(self.monomial(f));
+                    return Fed::Done;
+                }
+                continue;
+            }
+            self.checks = 0;
+            if self.nodes.len() >= limit || f.is_zero(&weight) {
+                return Fed::Refuted;
+            }
+            self.coefficients.push(f.div(&f.sub(&y, &value), &weight));
+            self.nodes.push(t);
+        }
+        Fed::Open
+    }
+
+    /// The interpolant in ascending monomial coefficients, trimmed.
+    fn monomial(&self, f: &Zp64) -> Poly {
+        let mut poly: Poly = vec![];
+        for (c, x) in self.coefficients.iter().zip(&self.nodes).rev() {
+            poly = if poly.is_empty() {
+                vec![*c]
+            } else {
+                let mut next = times_linear(f, &poly, *x);
+                next[0] = f.add(&next[0], c);
+                next
+            };
+        }
+        field::trim(f, &mut poly);
+        poly
+    }
+}
+
+/// The interpolation of one output at one prime.
+enum Interpolation {
+    Thiele(Thiele),
+    /// S1: the numerator `value x denominator` by Newton, the kept denominator
+    /// modulo this prime, and the most nodes allowed.
+    Known {
+        newton: Newton,
+        denominator: Poly,
+        limit: usize,
+    },
+    /// A kept denominator refuted at this prime: Thiele on all its points.
+    FellBack(Thiele),
+}
+
+impl Interpolation {
+    fn feed(&mut self, f: &Zp64, xs: &[Fe], ys: &[Fe], required: usize) -> bool {
+        let refuted = match self {
+            Self::Thiele(state) | Self::FellBack(state) => {
+                return state.feed(f, xs, ys, required);
+            }
+            Self::Known {
+                newton,
+                denominator,
+                limit,
+            } => {
+                let denominator = &*denominator;
+                let values = |i: usize| {
+                    let d = field::horner(f, denominator, xs[i]);
+                    (!f.is_zero(&d)).then(|| f.mul(&ys[i], &d))
+                };
+                match newton.feed(f, xs, values, required, *limit) {
+                    Fed::Done => return true,
+                    Fed::Open => return false,
+                    Fed::Refuted => true,
+                }
+            }
+        };
+        debug_assert!(refuted);
+        let mut state = Thiele::new(f);
+        let done = state.feed(f, xs, ys, required);
+        *self = Self::FellBack(state);
+        done
+    }
+
+    fn nodes(&self) -> usize {
+        match self {
+            Self::Thiele(state) | Self::FellBack(state) => state.nodes.len(),
+            Self::Known { newton, .. } => newton.nodes.len(),
+        }
+    }
+
+    /// The converged image as coprime numerator and monic denominator.
+    fn result(&self, f: &Zp64) -> Option<(Poly, Poly)> {
+        match self {
+            Self::Thiele(state) | Self::FellBack(state) => state.result.clone(),
+            Self::Known {
+                newton,
+                denominator,
+                ..
+            } => newton
+                .result
+                .as_ref()
+                .map(|numerator| reduced_known(f, numerator, denominator)),
+        }
+    }
+}
+
+/// `numerator / denominator` reduced as [`Thiele::reduced`] does.
+fn reduced_known(f: &Zp64, numerator: &Poly, denominator: &Poly) -> (Poly, Poly) {
+    if numerator.is_empty() {
+        return (vec![], vec![f.one()]);
+    }
+    let g = field::gcd(f, numerator, denominator);
+    let (mut numerator, _) = field::quot_rem(f, numerator, &g);
+    let (mut denominator, _) = field::quot_rem(f, denominator, &g);
+    let lead = f.inv(denominator.last().expect("nonzero kept denominator"));
+    for c in numerator.iter_mut().chain(denominator.iter_mut()) {
+        *c = f.mul(&*c, &lead);
+    }
+    field::trim(f, &mut numerator);
+    (numerator, denominator)
 }
 
 /// Values of all output terminals (or composed outputs) at the good points
@@ -699,6 +1049,12 @@ pub(super) struct SampledSource<'a> {
     /// memlow3: most points held by the replay batches running together
     /// (`None`: no bound).
     bound: Option<usize>,
+    /// opcount1 S1 (see [`KnownMode`]): the switch (or its refusal), the kept
+    /// denominator of every output after the first prime, and every output's
+    /// Thiele nodes at the first prime (the need after a refutation).
+    known_mode: Result<KnownMode, String>,
+    known: Vec<Option<KnownDenominator>>,
+    first_nodes: Vec<usize>,
 }
 
 impl<'a> SampledSource<'a> {
@@ -722,7 +1078,77 @@ impl<'a> SampledSource<'a> {
             compose,
             identity: compose.map_or(vec![], |program| (0..program.outputs()).collect()),
             bound,
+            known_mode: KnownMode::from_env(),
+            known: vec![],
+            first_nodes: vec![],
         }
+    }
+
+    /// S1: the interpolation of output `t` at a prime after the first one.
+    fn interpolation(&self, t: usize, f: &Zp64) -> Interpolation {
+        match self.known.get(t) {
+            Some(Some(known)) => Interpolation::Known {
+                newton: Newton::new(),
+                denominator: known.modulo(f),
+                limit: known.numerator_degree + 1,
+            },
+            _ => Interpolation::Thiele(Thiele::new(f)),
+        }
+    }
+
+    /// S1: keep the denominators that split at the first prime (see
+    /// [`KnownMode`]); the nodes a later prime needs per output.
+    fn keep_denominators(
+        &mut self,
+        f: &Zp64,
+        states: &[Interpolation],
+        mode: KnownMode,
+    ) -> Vec<usize> {
+        let mut seen = vec![];
+        self.known = states
+            .iter()
+            .map(|state| {
+                let (numerator, denominator) = state.result(f)?;
+                if numerator.is_empty() {
+                    return Some(KnownDenominator {
+                        roots: vec![],
+                        numerator_degree: 0,
+                    });
+                }
+                let mut roots = split_small_roots(f, &denominator, &mut seen)?;
+                if mode == KnownMode::Mutate {
+                    match roots.first_mut() {
+                        Some(root) => root.0 += 1,
+                        None => roots.push((1, 1, 1)),
+                    }
+                }
+                Some(KnownDenominator {
+                    roots,
+                    numerator_degree: numerator.len() - 1,
+                })
+            })
+            .collect();
+        let need: Vec<usize> = self
+            .known
+            .iter()
+            .zip(&self.first_nodes)
+            .map(|(known, &nodes)| known.as_ref().map_or(nodes, |k| k.numerator_degree + 1))
+            .collect();
+        eprintln!(
+            "rustred sampled: known denominators ({}): {} of {} outputs split into small rational roots at the \
+             first prime ({} distinct roots); points per prime {} (Thiele {})",
+            if mode == KnownMode::Mutate {
+                "S1, MUTATED"
+            } else {
+                "S1"
+            },
+            self.known.iter().filter(|k| k.is_some()).count(),
+            self.known.len(),
+            seen.len(),
+            need.iter().max().copied().unwrap_or(0) + self.checks(),
+            self.first_nodes.iter().max().copied().unwrap_or(0) + self.checks(),
+        );
+        need
     }
 
     /// The schedule of the replay batches on `threads` workers.
@@ -847,7 +1273,7 @@ impl<'a> SampledSource<'a> {
     fn sample_round(
         &self,
         samples: &mut [PrimeSamples<'a>],
-        states: &mut [Thiele],
+        states: &mut [Interpolation],
         usable: &mut [bool],
         requests: &[(usize, usize)],
         executor: &Executor,
@@ -963,7 +1389,7 @@ impl<'a> SampledSource<'a> {
     fn images_of(
         &self,
         samples: &[PrimeSamples<'a>],
-        states: Vec<Thiele>,
+        states: Vec<Interpolation>,
         usable: &[bool],
     ) -> Vec<Option<PrimeImages<()>>> {
         let terminals = self.outputs();
@@ -976,7 +1402,8 @@ impl<'a> SampledSource<'a> {
                     .by_ref()
                     .take(terminals)
                     .map(|state| {
-                        let (numerator, denominator) = state.result.unwrap_or_default();
+                        let (numerator, denominator) =
+                            state.result(&sample.field).unwrap_or_default();
                         image_from(&sample.field, &numerator, &denominator)
                     })
                     .collect();
@@ -1088,8 +1515,8 @@ impl<'a> SampledSource<'a> {
         if samples[0].unusable {
             return Ok(None);
         }
-        let mut states: Vec<Thiele> = (0..terminals)
-            .map(|_| Thiele::new(&samples[0].field))
+        let mut states: Vec<Interpolation> = (0..terminals)
+            .map(|_| Interpolation::Thiele(Thiele::new(&samples[0].field)))
             .collect();
         let mut usable = [true];
         // Without terminals the replays only certify the recorded erasures.
@@ -1137,11 +1564,17 @@ impl<'a> SampledSource<'a> {
                 .min(self.options.max_points_per_prime - samples[0].drawn)
                 .max(1);
         }
-        let nodes = states
-            .iter()
-            .map(|state| state.nodes.len())
-            .max()
-            .unwrap_or(0);
+        self.first_nodes = states.iter().map(Interpolation::nodes).collect();
+        // S1: with kept denominators a later prime needs the numerator's
+        // nodes only (see `KnownMode`).
+        let need = match self.known_mode.clone() {
+            Ok(mode @ (KnownMode::On | KnownMode::Mutate)) => {
+                let field = samples[0].field.clone();
+                self.keep_denominators(&field, &states, mode)
+            }
+            _ => self.first_nodes.clone(),
+        };
+        let nodes = need.iter().max().copied().unwrap_or(0);
         self.needed = Some((nodes + self.checks()).max(1));
         statistics.points_first_prime = samples[0].drawn;
         statistics.points_per_prime = self.needed.unwrap_or(0);
@@ -1164,9 +1597,9 @@ impl<'a> SampledSource<'a> {
             .iter()
             .map(|prime| self.prime_samples(*prime))
             .collect();
-        let mut states: Vec<Thiele> = samples
+        let mut states: Vec<Interpolation> = samples
             .iter()
-            .flat_map(|sample| (0..terminals).map(|_| Thiele::new(&sample.field)))
+            .flat_map(|sample| (0..terminals).map(|t| self.interpolation(t, &sample.field)))
             .collect();
         let mut usable = vec![true; primes.len()];
         let mut requests: Vec<(usize, usize)> = (0..primes.len()).map(|i| (i, needed)).collect();
@@ -1180,14 +1613,41 @@ impl<'a> SampledSource<'a> {
                 executor,
                 statistics,
             )?;
-            requests = open.into_iter().map(|owner| (owner, top_up)).collect();
+            // S1: an output whose kept denominator was refuted needs its
+            // first-prime Thiele nodes; the prime is topped up to them at once.
+            requests = open
+                .into_iter()
+                .map(|owner| {
+                    let refuted = (0..terminals)
+                        .filter(|&t| {
+                            matches!(states[owner * terminals + t], Interpolation::FellBack(_))
+                        })
+                        .map(|t| self.first_nodes.get(t).copied().unwrap_or(0) + self.checks())
+                        .max()
+                        .unwrap_or(0);
+                    (
+                        owner,
+                        top_up.max(refuted.saturating_sub(samples[owner].xs.len())),
+                    )
+                })
+                .collect();
+        }
+        // S1: a refuted denominator is not kept for the later primes.
+        for (index, state) in states.iter().enumerate() {
+            let t = index % terminals.max(1);
+            if matches!(state, Interpolation::FellBack(_))
+                && let Some(slot) = self.known.get_mut(t)
+                && slot.take().is_some()
+            {
+                eprintln!(
+                    "rustred sampled: the kept denominator of output {t} was refuted at prime {} \
+                     (Thiele from now on)",
+                    samples[index / terminals.max(1)].field.get_prime()
+                );
+            }
         }
         // A prime needing more nodes than the first one sets the new need.
-        let nodes = states
-            .iter()
-            .map(|state| state.nodes.len())
-            .max()
-            .unwrap_or(0);
+        let nodes = states.iter().map(Interpolation::nodes).max().unwrap_or(0);
         if nodes + self.checks() > needed {
             self.needed = Some(nodes + self.checks());
             statistics.points_per_prime = statistics.points_per_prime.max(nodes + self.checks());
@@ -1206,6 +1666,9 @@ impl<'a> ImageSource for SampledSource<'a> {
         executor: &Executor,
         statistics: &mut ModularStatistics,
     ) -> Result<Vec<Option<PrimeImages<()>>>, ReductionError> {
+        if let Err(refusal) = &self.known_mode {
+            return Err(error(refusal.clone()));
+        }
         let mut images = Vec::with_capacity(primes.len());
         let mut rest = primes;
         if self.needed.is_none() {
@@ -1330,6 +1793,184 @@ impl<'a> ImageSource for SampledSource<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const S1_PRIME: u64 = 4611686018427387847;
+
+    fn s1_dense(f: &Zp64, coefficients: &[i64]) -> Poly {
+        let mut poly: Poly = coefficients
+            .iter()
+            .map(|&c| KnownDenominator::root(f, c, 1))
+            .collect();
+        field::trim(f, &mut poly);
+        poly
+    }
+
+    fn s1_product(f: &Zp64, roots: &[(i64, u64, usize)]) -> Poly {
+        KnownDenominator {
+            roots: roots.to_vec(),
+            numerator_degree: 0,
+        }
+        .modulo(f)
+    }
+
+    /// `count` distinct seeded points away from the poles and the values of
+    /// `numerator / denominator` there.
+    fn s1_samples(
+        f: &Zp64,
+        numerator: &Poly,
+        denominator: &Poly,
+        count: usize,
+    ) -> (Vec<Fe>, Vec<Fe>) {
+        let mut rng = StdRng::seed_from_u64(17);
+        let mut used = HashSet::new();
+        let (mut xs, mut ys) = (vec![], vec![]);
+        while xs.len() < count {
+            let value = rng.random_range(2..f.get_prime());
+            if !used.insert(value) {
+                continue;
+            }
+            let x = f.to_element(value);
+            let d = field::horner(f, denominator, x);
+            if f.is_zero(&d) {
+                continue;
+            }
+            xs.push(x);
+            ys.push(f.div(&field::horner(f, numerator, x), &d));
+        }
+        (xs, ys)
+    }
+
+    fn s1_known(f: &Zp64, roots: &[(i64, u64, usize)], numerator_degree: usize) -> Interpolation {
+        let known = KnownDenominator {
+            roots: roots.to_vec(),
+            numerator_degree,
+        };
+        Interpolation::Known {
+            newton: Newton::new(),
+            denominator: known.modulo(f),
+            limit: numerator_degree + 1,
+        }
+    }
+
+    const S1_ROOTS: [(i64, u64, usize); 4] = [(7, 2, 2), (-1, 1, 1), (3, 5, 1), (10, 3, 1)];
+
+    /// S1: monic denominators split into their small rational roots (earlier
+    /// roots first), and are refused with an irreducible factor or a root
+    /// beyond the height.
+    #[test]
+    fn s1_denominators_split_into_small_rational_roots_or_are_refused() {
+        let f = Zp64::new(S1_PRIME);
+        let denominator = s1_product(&f, &S1_ROOTS);
+        let mut seen = vec![];
+        let mut roots = split_small_roots(&f, &denominator, &mut seen).expect("splits");
+        assert_eq!(s1_product(&f, &roots), denominator);
+        roots.sort();
+        let mut expected = S1_ROOTS.to_vec();
+        expected.sort();
+        assert_eq!(roots, expected);
+        assert_eq!(seen.len(), 4);
+        // A later output reuses the roots found (no new ones).
+        let again = split_small_roots(&f, &s1_product(&f, &[(-1, 1, 3), (7, 2, 1)]), &mut seen);
+        assert_eq!(again, Some(vec![(-1, 1, 3), (7, 2, 1)]));
+        assert_eq!(seen.len(), 4);
+        // A constant denominator is kept with no roots.
+        assert_eq!(
+            split_small_roots(&f, &vec![f.one()], &mut seen),
+            Some(vec![])
+        );
+        // (x^2 - 2)(x - 1) and x - 65: refused.
+        let quadratic = times_linear(&f, &s1_dense(&f, &[-2, 0, 1]), f.one());
+        assert_eq!(split_small_roots(&f, &quadratic, &mut seen), None);
+        assert_eq!(
+            split_small_roots(&f, &s1_product(&f, &[(65, 1, 1)]), &mut seen),
+            None
+        );
+        assert_eq!(KnownMode::parse(None), Ok(KnownMode::Off));
+        assert_eq!(KnownMode::parse(Some("0")), Ok(KnownMode::Off));
+        assert_eq!(KnownMode::parse(Some("1")), Ok(KnownMode::On));
+        assert_eq!(KnownMode::parse(Some("mutate")), Ok(KnownMode::Mutate));
+        assert!(KnownMode::parse(Some("on")).is_err());
+    }
+
+    /// S1: with the right denominator the numerator alone is interpolated
+    /// (degree + 1 nodes + the checks) and the image is Thiele's; a zero
+    /// output and a numerator sharing a factor with the kept denominator (an
+    /// unlucky prime) give Thiele's reduced image too.
+    #[test]
+    fn s1_a_kept_denominator_gives_the_thiele_image_with_fewer_points() {
+        let f = Zp64::new(S1_PRIME);
+        let checks = 2;
+        let numerator = s1_dense(&f, &[5, -3, 0, 11, 1, -7, 2]);
+        let denominator = s1_product(&f, &S1_ROOTS);
+        let (xs, ys) = s1_samples(&f, &numerator, &denominator, 40);
+        let mut thiele = Interpolation::Thiele(Thiele::new(&f));
+        assert!(thiele.feed(&f, &xs, &ys, checks));
+        assert_eq!(thiele.nodes(), 6 + 5 + 1);
+        let reference = thiele.result(&f).expect("converged");
+        let mut known = s1_known(&f, &S1_ROOTS, 6);
+        // Exactly 7 nodes and 2 checks: converged on 9 points.
+        assert!(known.feed(&f, &xs[..9], &ys[..9], checks));
+        assert_eq!(known.nodes(), 7);
+        assert_eq!(known.result(&f), Some(reference.clone()));
+        // Zero.
+        let zero = vec![f.zero(); 20];
+        let mut known = s1_known(&f, &[], 0);
+        assert!(known.feed(&f, &xs[..20], &zero, checks));
+        let mut thiele = Interpolation::Thiele(Thiele::new(&f));
+        assert!(thiele.feed(&f, &xs[..20], &zero, checks));
+        assert_eq!(known.result(&f), thiele.result(&f));
+        assert_eq!(known.result(&f), Some((vec![], vec![f.one()])));
+        // N = (x - 2) M over D = (x - 2) E: the reduced image M / E.
+        let shared = times_linear(&f, &numerator, f.to_element(2));
+        let roots = [(2, 1, 1), (-1, 1, 1), (3, 5, 1)];
+        let (xs, ys) = s1_samples(&f, &shared, &s1_product(&f, &roots), 40);
+        let mut thiele = Interpolation::Thiele(Thiele::new(&f));
+        assert!(thiele.feed(&f, &xs, &ys, checks));
+        let mut known = s1_known(&f, &roots, 7);
+        assert!(known.feed(&f, &xs, &ys, checks));
+        assert!(matches!(known, Interpolation::Known { .. }));
+        assert_eq!(known.result(&f), thiele.result(&f));
+        assert_eq!(known.result(&f).unwrap().1.len(), 3);
+    }
+
+    /// S1 mutation test: a wrong kept denominator (a root moved, an extra
+    /// factor, a numerator degree too low) is refuted by the check points
+    /// within the S1 budget (numerator degree + 1 + checks points), the output
+    /// falls back to Thiele on all its points, and the image is Thiele's.
+    #[test]
+    fn s1_the_check_points_refute_a_wrong_denominator() {
+        let f = Zp64::new(S1_PRIME);
+        let checks = 2;
+        let numerator = s1_dense(&f, &[5, -3, 0, 11, 1, -7, 2]);
+        let denominator = s1_product(&f, &S1_ROOTS);
+        let (xs, ys) = s1_samples(&f, &numerator, &denominator, 40);
+        let mut thiele = Interpolation::Thiele(Thiele::new(&f));
+        assert!(thiele.feed(&f, &xs, &ys, checks));
+        let reference = thiele.result(&f).expect("converged");
+        let moved = [(9, 2, 2), (-1, 1, 1), (3, 5, 1), (10, 3, 1)];
+        let extra = [(7, 2, 2), (-1, 1, 1), (3, 5, 1), (10, 3, 1), (1, 1, 1)];
+        for (roots, degree) in [(&moved[..], 6), (&extra[..], 6), (&S1_ROOTS[..], 5)] {
+            let mut state = s1_known(&f, roots, degree);
+            // The S1 budget does not converge and already refutes.
+            assert!(!state.feed(
+                &f,
+                &xs[..degree + 1 + checks],
+                &ys[..degree + 1 + checks],
+                checks
+            ));
+            assert!(
+                matches!(state, Interpolation::FellBack(_)),
+                "{roots:?} {degree}: not refuted within the S1 budget"
+            );
+            // Topped up, Thiele converges to the reference image.
+            assert!(state.feed(&f, &xs, &ys, checks));
+            assert_eq!(
+                state.result(&f),
+                Some(reference.clone()),
+                "{roots:?} {degree}"
+            );
+        }
+    }
 
     fn store_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("rr-store-{name}-{}", std::process::id()));
