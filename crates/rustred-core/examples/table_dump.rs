@@ -199,7 +199,9 @@ fn exact_backend_of(value: &str) -> Result<rustred::solver::SymbolicExactBackend
         "sparse" => Ok(rustred::solver::SymbolicExactBackend::Sparse),
         "factorized" => Ok(rustred::solver::SymbolicExactBackend::SparseFactorized),
         "targetonly" => Ok(rustred::solver::SymbolicExactBackend::SparseTargetOnly),
-        "targetonlyfactorized" => Ok(rustred::solver::SymbolicExactBackend::SparseTargetOnlyFactorized),
+        "targetonlyfactorized" => {
+            Ok(rustred::solver::SymbolicExactBackend::SparseTargetOnlyFactorized)
+        }
         // The engine's modular-sampled lift behind `sampled[:<min_rows>[:<threads>]]` (see the module docs).
         #[cfg(feature = "reconstruction")]
         s if s == "sampled" || s.starts_with("sampled:") => {
@@ -1149,7 +1151,8 @@ fn run<const N: usize>(cli: &Cli, fam: &IntegralFamily) -> i32 {
     });
 
     // checked in cli() before any output was written
-    let exact_backend = exact_backend_of(&cli.exact_backend).expect("exact backend checked in cli()");
+    let exact_backend =
+        exact_backend_of(&cli.exact_backend).expect("exact backend checked in cli()");
     eprintln!("EXACT_BACKEND {exact_backend:?}");
     let config = SectorConfig {
         zero_sectors: Arc::from(zeros.clone()),

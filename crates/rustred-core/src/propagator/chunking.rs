@@ -212,8 +212,14 @@ impl PChunking {
     }
 
     /// [`Self::environment_check`] over a variable lookup (tests).
-    pub fn parse_environment(read: impl Fn(&str) -> Option<String>) -> Result<Option<Self>, String> {
-        let read = |name: &str| read(name).map(|text| text.trim().to_owned()).filter(|text| !text.is_empty());
+    pub fn parse_environment(
+        read: impl Fn(&str) -> Option<String>,
+    ) -> Result<Option<Self>, String> {
+        let read = |name: &str| {
+            read(name)
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+        };
         let bound = match read("RUSTRED_P_CHUNK_MEMORY_GB") {
             None => None,
             Some(text) if matches!(text.as_str(), "0" | "off" | "false") => None,
@@ -230,20 +236,32 @@ impl PChunking {
             None => Self::DEFAULT_MAX_KEYS,
             Some(text) => match text.parse::<usize>() {
                 Ok(keys) if keys > 0 => keys,
-                _ => return Err(format!("RUSTRED_P_CHUNK_MAX_KEYS={text:?} is not a positive number")),
+                _ => {
+                    return Err(format!(
+                        "RUSTRED_P_CHUNK_MAX_KEYS={text:?} is not a positive number"
+                    ));
+                }
             },
         };
         let max_weight = match read("RUSTRED_P_CHUNK_MAX_WEIGHT") {
             None => 0.0,
             Some(text) => match text.parse::<f64>() {
                 Ok(weight) if weight.is_finite() && weight >= 0.0 => weight,
-                _ => return Err(format!("RUSTRED_P_CHUNK_MAX_WEIGHT={text:?} is not a weight (finite, >= 0)")),
+                _ => {
+                    return Err(format!(
+                        "RUSTRED_P_CHUNK_MAX_WEIGHT={text:?} is not a weight (finite, >= 0)"
+                    ));
+                }
             },
         };
         let guards = match read("RUSTRED_P_CHUNK_GUARDS").as_deref() {
             None | Some("chunk") => PChunkGuards::ChunkOrder,
             Some("sorted") => PChunkGuards::Sorted,
-            Some(text) => return Err(format!("RUSTRED_P_CHUNK_GUARDS={text:?} is not chunk or sorted")),
+            Some(text) => {
+                return Err(format!(
+                    "RUSTRED_P_CHUNK_GUARDS={text:?} is not chunk or sorted"
+                ));
+            }
         };
         Ok(bound.map(|gib| Self {
             max_keys,
@@ -854,7 +872,10 @@ pub(crate) fn probe_hardest() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         !matches!(
-            std::env::var("RUSTRED_P_CHUNK_PROBE_HARDEST").ok().as_deref().map(str::trim),
+            std::env::var("RUSTRED_P_CHUNK_PROBE_HARDEST")
+                .ok()
+                .as_deref()
+                .map(str::trim),
             Some("0" | "off" | "false")
         )
     })
@@ -1189,7 +1210,10 @@ mod tests {
         let path = dir.join("lock");
         let held = std::fs::File::create(&path).unwrap();
         // SAFETY: flock on a descriptor we own.
-        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert_eq!(
+            unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
         let mut fds = [0i32; 2];
         // SAFETY: a pipe into a local array.
         assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
@@ -1207,12 +1231,21 @@ mod tests {
         unsafe { libc::close(fds[1]) };
         let mut closed = 0u8;
         // SAFETY: reading one byte into a local.
-        assert_eq!(unsafe { libc::read(fds[0], (&mut closed as *mut u8).cast(), 1) }, 1);
-        assert!(closed >= 1, "the child closed its copy of the locked descriptor");
+        assert_eq!(
+            unsafe { libc::read(fds[0], (&mut closed as *mut u8).cast(), 1) },
+            1
+        );
+        assert!(
+            closed >= 1,
+            "the child closed its copy of the locked descriptor"
+        );
         drop(held);
         let again = std::fs::File::open(&path).unwrap();
         // The child still runs (it sleeps); the lock is free once the parent released it.
-        assert_eq!(unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        assert_eq!(
+            unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
+            0
+        );
         let mut status = 0;
         unsafe {
             libc::waitpid(pid, &mut status, 0);
@@ -1225,8 +1258,10 @@ mod tests {
     #[test]
     fn malformed_chunk_variables_are_refused() {
         let parse = |pairs: &[(&str, &str)]| {
-            let map: BTreeMap<String, String> =
-                pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            let map: BTreeMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
             PChunking::parse_environment(|name| map.get(name).cloned())
         };
         assert_eq!(parse(&[]), Ok(None));
@@ -1241,7 +1276,10 @@ mod tests {
         .unwrap()
         .unwrap();
         assert_eq!(on.memory_bound_bytes, 48 << 30);
-        assert_eq!((on.max_keys, on.max_weight, on.guards), (100, 1e4, PChunkGuards::Sorted));
+        assert_eq!(
+            (on.max_keys, on.max_weight, on.guards),
+            (100, 1e4, PChunkGuards::Sorted)
+        );
         for (name, value) in [
             ("RUSTRED_P_CHUNK_MEMORY_GB", "48G"),
             ("RUSTRED_P_CHUNK_MEMORY_GB", "-1"),
@@ -1255,7 +1293,13 @@ mod tests {
             assert!(error.contains(name), "{error}");
         }
         // Checked also with chunking off.
-        assert!(parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "off"), ("RUSTRED_P_CHUNK_GUARDS", "x")]).is_err());
+        assert!(
+            parse(&[
+                ("RUSTRED_P_CHUNK_MEMORY_GB", "off"),
+                ("RUSTRED_P_CHUNK_GUARDS", "x")
+            ])
+            .is_err()
+        );
     }
 
     #[test]

@@ -1106,7 +1106,11 @@ impl PLibrary {
     /// malformed `RUSTRED_P_CHUNK_*` value refuses the call (R-N12,
     /// [`PChunking::environment_check`]).
     fn chunking_checked(&self) -> Result<Option<PChunking>, PError> {
-        match *self.chunking.read().unwrap_or_else(std::sync::PoisonError::into_inner) {
+        match *self
+            .chunking
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        {
             Some(setting) => Ok(setting),
             None => PChunking::environment_check()
                 .map_err(|error| PError::Unsupported(format!("chunked call: {error}"))),

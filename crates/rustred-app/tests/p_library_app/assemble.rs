@@ -3915,8 +3915,15 @@ mod chunked {
         let report = last_report().unwrap();
         assert_eq!((report.planned, report.finished), (1, 1), "{report:?}");
         assert!(report.split.is_empty() && !report.is_split(0), "{report:?}");
-        same_result(&whole, &one, "one chunk = the unsplit call, guards in its order");
-        assert!(report.cuts.is_empty() && report.cut(0).is_none(), "{report:?}");
+        same_result(
+            &whole,
+            &one,
+            "one chunk = the unsplit call, guards in its order",
+        );
+        assert!(
+            report.cuts.is_empty() && report.cut(0).is_none(),
+            "{report:?}"
+        );
         let sorted = |max_keys| {
             let reduction = library
                 .reduce_chunked(
@@ -3937,7 +3944,12 @@ mod chunked {
         assert_eq!(cut_a, cut_c);
         same_result(&a, &c, "the same cut");
         assert_ne!(cut_a, cut_b, "two plans, two cuts");
-        let set = |r: &PReduction| r.nonzero_conditions.iter().map(|c| format!("{c:?}")).collect::<BTreeSet<_>>();
+        let set = |r: &PReduction| {
+            r.nonzero_conditions
+                .iter()
+                .map(|c| format!("{c:?}"))
+                .collect::<BTreeSet<_>>()
+        };
         if set(&a) == set(&b) {
             assert_eq!(
                 a.nonzero_conditions, b.nonzero_conditions,
@@ -4027,7 +4039,10 @@ mod chunked {
                         }
                     } else {
                         assert!(report.cut(j).is_none(), "{what}: channel {j}");
-                        assert_eq!(a.reduction.nonzero_conditions, b.reduction.nonzero_conditions, "{what}: channel {j}");
+                        assert_eq!(
+                            a.reduction.nonzero_conditions, b.reduction.nonzero_conditions,
+                            "{what}: channel {j}"
+                        );
                     }
                 }
             }
@@ -4043,21 +4058,39 @@ mod chunked {
     fn the_most_complex_key_of_a_stopped_node_runs_alone_first() {
         let assembled = scope_three();
         let library = &assembled.library;
-        let (presentation, key, coefficient) = crossing_request(assembled, 3, 1, 0xC4_8003).remove(0);
+        let (presentation, key, coefficient) =
+            crossing_request(assembled, 3, 1, 0xC4_8003).remove(0);
         // Five keys of one sector (one node): the key and four with more dots.
-        let lines: Vec<usize> = key.powers().iter().enumerate().filter(|(_, p)| **p > 0).map(|(i, _)| i).collect();
+        let lines: Vec<usize> = key
+            .powers()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| **p > 0)
+            .map(|(i, _)| i)
+            .collect();
         let mut inputs = vec![(presentation, key.clone(), coefficient.clone())];
         for (slot, extra) in [(0, 1), (1, 1), (2, 1), (0, 2)] {
             let mut powers = key.powers().to_vec();
             powers[lines[slot % lines.len()]] += extra;
-            inputs.push((presentation, IntegralKey::try_new(powers).unwrap(), coefficient.clone()));
+            inputs.push((
+                presentation,
+                IntegralKey::try_new(powers).unwrap(),
+                coefficient.clone(),
+            ));
         }
         let complexity = |powers: &[i64]| -> i64 {
             powers.iter().map(|&p| if p > 0 { p - 1 } else { -p }).sum()
         };
-        let most = inputs.iter().map(|(_, key, _)| complexity(key.powers())).max().unwrap();
+        let most = inputs
+            .iter()
+            .map(|(_, key, _)| complexity(key.powers()))
+            .max()
+            .unwrap();
         let error = library
-            .reduce_chunked(with(&inputs, OrderedWeightArithmetic::Exact, 1), chunking(4096, Some(0), PChunkGuards::ChunkOrder))
+            .reduce_chunked(
+                with(&inputs, OrderedWeightArithmetic::Exact, 1),
+                chunking(4096, Some(0), PChunkGuards::ChunkOrder),
+            )
             .unwrap_err();
         let report = last_report().unwrap();
         let PError::ChunkOverBound(refusal) = &error else {
@@ -4065,12 +4098,24 @@ mod chunked {
         };
         assert_eq!(report.groups, 1, "{report:?}");
         assert_eq!(report.probes, 1, "{report:?}");
-        assert_eq!(report.ran, 3, "the whole chunk, the probe and its retry: {report:?}");
-        assert_eq!(complexity(&refusal.powers), most, "the refusal names the most complex key");
+        assert_eq!(
+            report.ran, 3,
+            "the whole chunk, the probe and its retry: {report:?}"
+        );
+        assert_eq!(
+            complexity(&refusal.powers),
+            most,
+            "the refusal names the most complex key"
+        );
         // A probe that fits: its result is part of the exact sum.
-        let whole = library.reduce(with(&inputs, OrderedWeightArithmetic::Exact, 1)).unwrap();
+        let whole = library
+            .reduce(with(&inputs, OrderedWeightArithmetic::Exact, 1))
+            .unwrap();
         let chunked = library
-            .reduce_chunked(with(&inputs, OrderedWeightArithmetic::Exact, 1), chunking(4096, Some(1), PChunkGuards::ChunkOrder))
+            .reduce_chunked(
+                with(&inputs, OrderedWeightArithmetic::Exact, 1),
+                chunking(4096, Some(1), PChunkGuards::ChunkOrder),
+            )
             .unwrap();
         let report = last_report().unwrap();
         assert_eq!(report.probes, 1, "{report:?}");
