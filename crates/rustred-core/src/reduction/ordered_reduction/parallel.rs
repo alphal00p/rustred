@@ -1030,7 +1030,12 @@ where
         let _timer = counters.map(|counters| CpuTimer::new(&counters.step_nanos));
         let (result, account) = stepper.step(&key);
         let mut found = Vec::new();
-        let result = result.map(|step| detach(&key, &position, step, &mut found));
+        // chunk1: as in `Closure::step`.
+        let result = match (result, crate::propagator::chunking::closure_check()) {
+            (Ok(step), None) => Ok(detach(&key, &position, step, &mut found)),
+            (Ok(_), Some(error)) => Err(S::Error::from(ReductionError::from(error))),
+            (Err(error), _) => Err(error),
+        };
         for (child, position) in found {
             if seen.insert(child.clone()) {
                 pending.push((child, position));
@@ -1129,7 +1134,14 @@ where
                 .map(|counters| CpuTimer::new(&counters.step_nanos));
             let (result, account) = self.stepper.step(&key);
             let mut found = Vec::new();
-            let result = result.map(|step| (self.detach)(&key, &position, step, &mut found));
+            // chunk1: a window closure stops spawning under a chunk's memory
+            // bound (the step's result becomes the resource error).
+            let stopped = crate::propagator::chunking::closure_check();
+            let result = match (result, stopped) {
+                (Ok(step), None) => Ok((self.detach)(&key, &position, step, &mut found)),
+                (Ok(_), Some(error)) => Err(S::Error::from(ReductionError::from(error))),
+                (Err(error), _) => Err(error),
+            };
             (
                 Detached {
                     key,

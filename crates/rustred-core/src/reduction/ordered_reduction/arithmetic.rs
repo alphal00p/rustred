@@ -395,6 +395,18 @@ impl ModularCommon {
     /// `point_bytes`: `None` without a bound, else at least 1.
     pub(crate) fn replay_points_bound(&self, point_bytes: usize) -> Result<Option<usize>, String> {
         let (points, memory_mb) = self.replay_bounds()?;
+        // chunk1: under the memory bound of a chunked call, the replay's
+        // points take at most a share of the headroom left now (schedule
+        // only: results are the same for every bound).
+        let memory_mb = match crate::propagator::chunking::replay_headroom_mb() {
+            Some(headroom) if memory_mb == 0 || headroom < memory_mb => {
+                eprintln!(
+                    "rustred p-chunk: replay memory bound {headroom} MiB (headroom under the chunk bound; configured {memory_mb} MiB)"
+                );
+                headroom
+            }
+            _ => memory_mb,
+        };
         let by_points = (points > 0).then_some(points);
         let by_memory = (memory_mb > 0).then(|| {
             let bytes = u128::from(memory_mb) << 20;

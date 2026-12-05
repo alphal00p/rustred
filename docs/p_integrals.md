@@ -536,3 +536,50 @@ The scope 1-4 program ships as one package, M3-T8c's final package
 - The built-in vakint library stays scope 1-3, with its identity unchanged:
   no P_* version moved in M3.
 - Details are in `docs/p_integral_generation_architecture.md` §8.
+
+## Memory-bounded chunked requests
+
+`PLibrary::reduce`, `reduce_channels`, `reduce_channels_per_input` and `try_reduce_channels` can split one request into
+chunks of keys that run one after the other under a bound on the process's anonymous memory (`RssAnon`), adding their
+results exactly (module `propagator::chunking`). Off by default; on with `PLibrary::set_chunking(Some(PChunking { .. }))`,
+per call with `PLibrary::reduce_chunked` / `reduce_channels_chunked` / `try_reduce_channels_chunked`, or from the
+environment:
+
+| variable | meaning |
+|---|---|
+| `RUSTRED_P_CHUNK_MEMORY_GB=<G>` | the bound in GiB; unset, `0` or `off`: no chunking |
+| `RUSTRED_P_CHUNK_MAX_KEYS=<n>` | first plan: at most n keys per chunk (default 4096) |
+| `RUSTRED_P_CHUNK_MAX_WEIGHT=<w>` | first plan: at most this summed key weight per chunk (default: no cap) |
+| `RUSTRED_P_CHUNK_WEIGHT_BASE=<b>` | key weight `2^(lines-14) * b^(dots+rank)` (default 2) |
+| `RUSTRED_P_CHUNK_REPEAT_SPLIT=4` | a node stopped again is cut in four (default two) |
+| `RUSTRED_P_CHUNK_GUARDS=chunk\|sorted` | order of the united nonzero conditions (default: chunk order) |
+| `RUSTRED_P_CHUNK_ISOLATE=off` | run the chunks in the calling process (default: each in a forked child) |
+| `RUSTRED_P_CHUNK_STALL_SECONDS=<s>` | a child whose CPU time does not move for s seconds (default 1800) is stopped and its chunk runs in the calling process |
+
+- Plan: keys grouped by the owner class of their sector (the library node); a node that lies below another node of the
+  request in the DAG joins its chunk (its keys are reached by that walk anyway); clusters are packed whole up to the caps; a
+  node above the caps is cut by complexity (dots + rank).
+- Bound: checked in the walk every 1,024 popped keys and inside window closures, and by the replay, whose point budget is cut
+  to 0.8 of the room left. A stopped chunk is dropped and halved; one key that exceeds the bound alone fails the request with
+  `PError::ChunkOverBound` naming it.
+- Isolation: each chunk runs in a forked child (copy-on-write of the library) that returns its reduction through a pipe in
+  the step cache's exact polynomial codec. In one process a stopped chunk leaves most of its peak resident (pages pinned by
+  caches made during its walk), which starves the chunks after it. The fork requires that no other thread of the process is
+  inside RustRed (or holds the stderr lock) when a chunk starts: use `RUSTRED_P_CHUNK_ISOLATE=off` for a process that runs
+  several requests side by side.
+- Result: terms equal to the unsplit request's term by term; nonzero conditions the union of the chunks' (a superset of the
+  unsplit request's, in chunk order or sorted); statistics summed (peaks the largest). One stderr line per chunk
+  (`rustred p-chunk ...`) and `chunking::last_report()` (cleared at the start of every call of the entries above).
+- One chunk or several: a result that comes from ONE chunk is the unsplit call's (its terms, and its nonzero conditions in
+  the single run's order, also with `sorted`). A result summed from several chunks is listed in `last_report().split`
+  (positions of the call's channels; `[0]` for `reduce`; `is_split(j)`): its conditions are the union (a superset), in
+  chunk order or, with `sorted`, in a canonical order independent of the plan. A caller that digests conditions in order
+  (route B's `split=1`) takes `sorted`.
+- `try_reduce_channels` (route B's joint call): one plan over the union of the channels' keys, ONE joint run per chunk
+  over the channels restricted to it (a chunk with one channel reduces it alone), per channel the parts added; a decline
+  met in any chunk declines the call (channel positions are the call's); echoes: each channel's position and
+  `p_inputs_digest` of its inputs as given; figures summed over the chunks.
+- `PError::is_resource()`: true for `ChunkOverBound`, `BudgetExceeded`, the engine's resource and allocation failures and a
+  Symbolica resource limit (a retry with more memory may pass); false for every refusal of the request or the library.
+- Not chunked: t-adic requests and requests under a path census. A `Retain` request runs its chunks in the calling process
+  (retained residual ids are local to a process).

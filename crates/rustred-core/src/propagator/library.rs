@@ -19,6 +19,9 @@ use crate::solver::{CandidateOrderedReductionProgress, UnresolvedPolicy};
 
 use super::census::{PCensus, PClassRecord, PSectorFate};
 use super::census_compact::{CensusFate, CompactCensus};
+use super::chunking::{
+    Chunk, ChunkProbe, PChunkGuards, PChunkRefusal, PChunkReport, PChunking, PlanKey,
+};
 use super::custom::PRuleOrder;
 use super::engine::{PEngine, merge};
 use super::error::{PError, PRequestContext, PRequestInput};
@@ -684,6 +687,9 @@ pub struct PLibrary {
     /// program build (set by the package loader only, see
     /// [`super::scheme::package_trusts_scheme_certificates`]); off by default.
     scheme_certificates_trusted: AtomicBool,
+    /// chunk1: the split of requests into memory-bounded chunks; `None`: not
+    /// set, the environment default applies ([`PChunking::from_environment`]).
+    chunking: std::sync::RwLock<Option<Option<PChunking>>>,
 }
 
 impl fmt::Debug for PLibrary {
@@ -1064,6 +1070,26 @@ impl PLibrary {
     /// Whether [`Self::set_scheme_certificates_trusted`] is on.
     pub fn scheme_certificates_trusted(&self) -> bool {
         self.scheme_certificates_trusted.load(Ordering::Relaxed)
+    }
+
+    /// chunk1: split the requests of [`Self::reduce`], [`Self::reduce_channels`]
+    /// and [`Self::reduce_channels_per_input`] into memory-bounded chunks
+    /// ([`super::chunking`]); `None` switches it off whatever the environment
+    /// says. Without a call the environment default applies
+    /// ([`PChunking::from_environment`]; off when unset).
+    pub fn set_chunking(&self, chunking: Option<PChunking>) {
+        *self
+            .chunking
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(chunking);
+    }
+
+    /// The chunking in force ([`Self::set_chunking`], else the environment).
+    pub fn chunking(&self) -> Option<PChunking> {
+        self.chunking
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PChunking::from_environment)
     }
 
     /// With orbit canonicalisation on, canonicalise the Route keys of routed
@@ -1631,7 +1657,27 @@ impl PLibrary {
     /// [`PReduction::dimension`] is the loop count of the request. Every thread
     /// count and arithmetic returns the same terms and conditions.
     #[allow(clippy::mutable_key_type)] // PKey views cache their IntegralKey lazily; Hash/Ord read only the packed powers (rr-alloc)
-    pub fn reduce(&self, request: PReductionRequest<'_>) -> Result<PReduction, PError> {
+    pub fn reduce(&self, mut request: PReductionRequest<'_>) -> Result<PReduction, PError> {
+        // chunk1: a memory-bounded split when chunking is on (not for the
+        // t-adic arithmetic, refused below, nor under a path census).
+        super::chunking::clear_last_report();
+        if let Some(chunking) = self.chunking()
+            && !request.inputs.is_empty()
+            && !matches!(request.arithmetic, OrderedWeightArithmetic::Tadic(..))
+            && request
+                .inspector
+                .as_deref_mut()
+                .and_then(PInspector::path_census)
+                .is_none()
+        {
+            return self.reduce_chunked(request, chunking);
+        }
+        self.reduce_whole(request)
+    }
+
+    /// [`Self::reduce`] as one engine run (no chunking).
+    #[allow(clippy::mutable_key_type)]
+    fn reduce_whole(&self, request: PReductionRequest<'_>) -> Result<PReduction, PError> {
         // helper-vh2: the t-adic arithmetic has no exact terms (fail closed).
         if matches!(request.arithmetic, OrderedWeightArithmetic::Tadic(..)) {
             return Err(PError::Unsupported(
@@ -2096,6 +2142,9 @@ impl PLibrary {
     /// moved into the engine one by one: no copy of the caller's inputs and no
     /// union of them is kept; the error context (every channel's keys, for a
     /// typed refusal) is built before they move.
+    ///
+    /// chunk1: with chunking on ([`Self::set_chunking`]) the call is split
+    /// into memory-bounded chunks ([`Self::try_reduce_channels_chunked`]).
     #[allow(clippy::mutable_key_type)]
     pub fn try_reduce_channels(
         &self,
@@ -2103,6 +2152,45 @@ impl PLibrary {
         template: PReductionRequest<'_>,
         per_input: bool,
     ) -> Result<PChannelOutcome, PError> {
+        self.try_reduce_channels_with(channels, template, per_input, self.chunking())
+    }
+
+    /// chunk1: [`Self::try_reduce_channels`] split into memory-bounded chunks
+    /// with the given setting, whatever [`Self::set_chunking`] says (the same
+    /// refusals first): one plan over the union of the channels' keys; per
+    /// chunk ONE joint run over the channels restricted to its keys (a chunk
+    /// holding keys of one channel only reduces that channel alone); per
+    /// channel the chunk results are added exactly. A decline met in any
+    /// chunk declines the call (channel positions are the call's); a key that
+    /// alone exceeds the bound fails it ([`PError::ChunkOverBound`]); nothing
+    /// is kept. A channel whose result is a sum of several chunks is listed in
+    /// [`super::chunking::PChunkReport::split`] ([`super::chunking::last_report`]):
+    /// its conditions (per input) are the union of its chunks' (a superset of
+    /// its own, ordered by [`PChunking::guards`]); every other channel's
+    /// result is that of the unsplit call. Echoes: each channel's position and
+    /// [`p_inputs_digest`] of its inputs as given. Figures: walk, guard and
+    /// replay seconds, points, operations and primes summed over the chunks;
+    /// `union_keys` the sum of the chunks'.
+    #[allow(clippy::mutable_key_type)]
+    pub fn try_reduce_channels_chunked(
+        &self,
+        channels: Vec<Vec<(PresentationId, IntegralKey, Coefficient)>>,
+        template: PReductionRequest<'_>,
+        per_input: bool,
+        chunking: PChunking,
+    ) -> Result<PChannelOutcome, PError> {
+        self.try_reduce_channels_with(channels, template, per_input, Some(chunking))
+    }
+
+    #[allow(clippy::mutable_key_type)]
+    fn try_reduce_channels_with(
+        &self,
+        channels: Vec<Vec<(PresentationId, IntegralKey, Coefficient)>>,
+        template: PReductionRequest<'_>,
+        per_input: bool,
+        chunking: Option<PChunking>,
+    ) -> Result<PChannelOutcome, PError> {
+        super::chunking::clear_last_report();
         let PReductionRequest {
             inputs,
             arithmetic,
@@ -2130,6 +2218,19 @@ impl PLibrary {
         if inspector.is_some() {
             return refuse("a channel call takes no inspector");
         }
+        // chunk1: under chunking, one joint run per memory-bounded chunk.
+        if let Some(chunking) = chunking {
+            return self.try_reduce_channels_split(
+                channels,
+                arithmetic,
+                scheduler,
+                uncovered,
+                onto_masters,
+                limits,
+                per_input,
+                chunking,
+            );
+        }
         match self.reduce_channels_joint(
             channels,
             arithmetic,
@@ -2156,6 +2257,28 @@ impl PLibrary {
         template: PReductionRequest<'_>,
         per_input: bool,
     ) -> Result<Vec<PReduction>, PError> {
+        // chunk1: one plan over the union of the channels' keys.
+        super::chunking::clear_last_report();
+        if channels.len() >= 2
+            && let Some(chunking) = self.chunking()
+            && !matches!(template.arithmetic, OrderedWeightArithmetic::Tadic(..))
+        {
+            return self.reduce_channels_chunked(channels, template, per_input, chunking);
+        }
+        self.reduce_channels_plain(channels, template, per_input, false)
+    }
+
+    /// [`Self::reduce_channels_with`] without chunking; `inner`: a chunk of a
+    /// chunked call (its one-by-one reductions are not chunked again, and a
+    /// stop by the chunk's memory bound is not followed by the fallback).
+    #[allow(clippy::mutable_key_type)]
+    fn reduce_channels_plain(
+        &self,
+        channels: Vec<Vec<(PresentationId, IntegralKey, Coefficient)>>,
+        template: PReductionRequest<'_>,
+        per_input: bool,
+        inner: bool,
+    ) -> Result<Vec<PReduction>, PError> {
         let PReductionRequest {
             arithmetic,
             scheduler,
@@ -2169,7 +2292,12 @@ impl PLibrary {
             channels
                 .into_iter()
                 .map(|inputs| {
-                    self.reduce(PReductionRequest {
+                    let reduce = if inner {
+                        Self::reduce_whole
+                    } else {
+                        Self::reduce
+                    };
+                    reduce(self, PReductionRequest {
                         inputs,
                         arithmetic,
                         scheduler,
@@ -2206,6 +2334,9 @@ impl PLibrary {
                 .into_iter()
                 .map(|result| result.reduction)
                 .collect()),
+            // chunk1: a chunk stopped by its memory bound is halved by the
+            // caller, not reduced channel by channel.
+            Err(PJointFailure { error, .. }) if inner && super::chunking::armed_tripped() => Err(error),
             Err(PJointFailure { error, .. }) => {
                 eprintln!(
                     "rustred channel replay: falling back to one reduction per channel ({error})"
@@ -2411,6 +2542,1011 @@ impl PLibrary {
         })
     }
 
+    /// chunk1: the first plan of a chunked call over `inputs`
+    /// ([`super::chunking::plan`]): groups = owner classes of the sectors.
+    fn chunk_plan(
+        &self,
+        inputs: &[(PresentationId, IntegralKey, Coefficient)],
+        max_keys: usize,
+        max_weight: f64,
+    ) -> Result<Vec<Chunk>, PError> {
+        let engine = self.started_engine()?;
+        let mut keys = Vec::with_capacity(inputs.len());
+        for (index, (presentation, key, _)) in inputs.iter().enumerate() {
+            let group = engine
+                .sector_owner(self, *presentation, key.powers())?
+                .map_or(u64::MAX, |class| class.0);
+            keys.push(PlanKey::new(index, group, *presentation, key));
+        }
+        let groups: BTreeSet<u64> = keys.iter().map(|key| key.group).collect();
+        let covers = self.chunk_covers(&groups);
+        Ok(super::chunking::plan(keys, max_keys, max_weight, &covers))
+    }
+
+    /// chunk1: for every plan group (owner class) with a library node, the
+    /// other groups whose nodes lie below it in the library DAG (its walk
+    /// reaches their sectors). Empty without a topology.
+    fn chunk_covers(&self, groups: &BTreeSet<u64>) -> BTreeMap<u64, BTreeSet<u64>> {
+        let Some(dag) = self.topology.as_ref() else {
+            return BTreeMap::new();
+        };
+        let position: std::collections::HashMap<u32, usize> = dag
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(at, node)| (node.index, at))
+            .collect();
+        let node_of = |group: u64| {
+            self.census
+                .classes()
+                .get(&OwnerClassId(group))
+                .and_then(|class| class.node)
+                .map(|node| node.0)
+        };
+        let mut by_node: BTreeMap<u32, Vec<u64>> = BTreeMap::new();
+        for &group in groups {
+            if let Some(node) = node_of(group) {
+                by_node.entry(node).or_default().push(group);
+            }
+        }
+        let mut covers = BTreeMap::new();
+        for &group in groups {
+            let Some(start) = node_of(group) else {
+                continue;
+            };
+            let mut seen = std::collections::HashSet::from([start]);
+            let mut stack = vec![start];
+            let mut below = BTreeSet::new();
+            while let Some(node) = stack.pop() {
+                let Some(&at) = position.get(&node) else {
+                    continue;
+                };
+                for &child in &dag.nodes[at].children {
+                    if seen.insert(child) {
+                        stack.push(child);
+                        if let Some(members) = by_node.get(&child) {
+                            below.extend(members.iter().copied().filter(|&other| other != group));
+                        }
+                    }
+                }
+            }
+            if !below.is_empty() {
+                covers.insert(group, below);
+            }
+        }
+        covers
+    }
+
+    /// chunk1: the library node of a plan group, for the report.
+    fn chunk_group_name(&self, group: u64) -> String {
+        if group == u64::MAX {
+            return "none".to_owned();
+        }
+        match self
+            .census
+            .classes()
+            .get(&OwnerClassId(group))
+            .and_then(|class| class.node)
+        {
+            Some(node) => format!("N{}", node.0),
+            None => format!("class:{group:016x}"),
+        }
+    }
+
+    /// chunk1: what a chunked call keeps between its chunks and can drop
+    /// without changing a value: decoded owner programs (rebuilt on use), the
+    /// program budget's unheld payloads, and the process caches of zero
+    /// certificates, prepared insertion weights, canonical forms and orders.
+    /// Returns the bytes the programs report freed.
+    pub fn release_kept(&self) -> u64 {
+        let mut bytes = 0u64;
+        for owner in self.owners.values() {
+            if let Some(OwnerProgram::Lane(step)) = owner.loaded_program() {
+                bytes += step.release_program();
+            }
+        }
+        if let Some(budget) = &self.program_budget {
+            bytes += budget.release_unheld();
+        }
+        super::custom::release_zero_certificate_cache();
+        super::insertion::release_prepared();
+        super::step_memo::release_thread_pools();
+        super::engine::canon_cache::release();
+        super::engine::order_cache::release();
+        super::engine::light::clear();
+        bytes
+    }
+
+    /// chunk1: run the chunks of a plan one after the other, each under the
+    /// memory bound; `run` reduces one chunk, `absorb` adds its result. With
+    /// [`PChunking::isolate`] (default on Linux) a chunk runs in a
+    /// forked child process ([`super::chunking::run_forked`]) and its result
+    /// comes back encoded (`encode` / `decode`): every chunk starts from this
+    /// process's memory and returns all of its own at exit (measured: in one
+    /// process a stopped chunk left most of its peak resident, pinned by
+    /// caches made during its walk). A child that fails otherwise than by the
+    /// bound is reproduced here, so that the typed error is returned; a child
+    /// killed by SIGKILL (the kernel's memory killer) counts as stopped; one
+    /// that ends otherwise without a result (e.g. stopped by the stall
+    /// watchdog, `RUSTRED_P_CHUNK_STALL_SECONDS`) is run here instead.
+    /// Without isolation the chunk runs here ([`super::chunking::run_armed`]).
+    /// A chunk stopped by the bound is dropped and cut into halves (a node
+    /// stopped again: `RUSTRED_P_CHUNK_REPEAT_SPLIT` parts). A chunk of one
+    /// key stopped by the bound fails the call ([`PError::ChunkOverBound`]);
+    /// without isolation it is first retried once after the kept state is
+    /// released ([`Self::release_kept`]). Any other error fails the call.
+    #[allow(clippy::too_many_arguments)]
+    fn run_chunks<T>(
+        &self,
+        inputs: &[(PresentationId, IntegralKey, Coefficient)],
+        chunking: PChunking,
+        chunks: Vec<Chunk>,
+        mut run: impl FnMut(&Chunk) -> Result<T, PError>,
+        encode: impl Fn(&T) -> Vec<u8>,
+        decode: impl Fn(&[u8]) -> Result<T, PError>,
+        mut absorb: impl FnMut(T) -> Result<(), PError>,
+    ) -> Result<(), PError> {
+        use super::chunking::{ChildOutcome, gib, stopped_by_bound};
+        let bound = chunking.memory_bound_bytes;
+        let slack = (bound / 50).max(256 << 20);
+        let isolated = chunking.isolate;
+        let groups: BTreeSet<u64> = chunks
+            .iter()
+            .flat_map(|chunk| chunk.keys.iter().map(|key| key.group))
+            .collect();
+        let call_start = super::chunking::anon_bytes().unwrap_or(0);
+        eprintln!(
+            "rustred p-chunk plan: {} keys in {} groups -> {} chunks (max_keys {}, max_weight {}, bound {:.2} GiB anonymous, \
+             guards {:?}, {}); anon at start {:.2} GiB",
+            inputs.len(),
+            groups.len(),
+            chunks.len(),
+            chunking.max_keys,
+            chunking.max_weight,
+            gib(bound),
+            chunking.guards,
+            if isolated { "each chunk in its own process" } else { "in this process" },
+            gib(call_start),
+        );
+        let mut report = PChunkReport {
+            keys: inputs.len(),
+            groups: groups.len(),
+            planned: chunks.len(),
+            ..PChunkReport::default()
+        };
+        super::chunking::set_last_report(&report);
+        let sampler = super::chunking::AnonSampler::start();
+        let mut queue: std::collections::VecDeque<(Chunk, bool)> =
+            chunks.into_iter().map(|chunk| (chunk, false)).collect();
+        let mut caps: BTreeMap<u64, f64> = BTreeMap::new();
+        let all = std::time::Instant::now();
+        enum Outcome<T> {
+            Done(T),
+            Stopped(String),
+            Failed(PError),
+        }
+        while let Some((chunk, retry)) = queue.pop_front() {
+            super::chunking::set_last_report(&report);
+            let weight = chunk.weight();
+            let group = chunk.keys[0].group;
+            // A slice of a node known to fail at this weight is split first.
+            if chunk.groups() == 1
+                && caps.get(&group).is_some_and(|cap| weight > *cap)
+                && let Some((left, right)) = chunk.halves()
+            {
+                report.presplit += 1;
+                queue.push_front((right, false));
+                queue.push_front((left, false));
+                continue;
+            }
+            let mut baseline = super::chunking::anon_bytes().unwrap_or(0);
+            // A retried single key (in this process): release what the call
+            // keeps first, so that a refusal is the key's own.
+            if retry {
+                eprintln!("rustred p-chunk kept state before the release: {}", self.retained_state());
+                let freed = self.release_kept();
+                report.evictions += 1;
+                let before = baseline;
+                baseline = super::chunking::settle(call_start, slack);
+                eprintln!(
+                    "rustred p-chunk evict: kept state released ({:.2} GB of programs) before retrying one key: anon \
+                     {:.2} -> {:.2} GiB (call start {:.2})",
+                    freed as f64 / 1e9,
+                    gib(before),
+                    gib(baseline),
+                    gib(call_start),
+                );
+            }
+            let simulated = chunking
+                .test_trip_above_keys
+                .filter(|keys| chunk.keys.len() > *keys)
+                .map(|_| bound.saturating_add(1));
+            sampler.take_peak();
+            let started = std::time::Instant::now();
+            let mut probed = 0u64;
+            let in_process = |run: &mut dyn FnMut(&Chunk) -> Result<T, PError>, probed: &mut u64| {
+                let probe = ChunkProbe::new(bound, simulated);
+                let result = super::chunking::run_armed(&probe, || run(&chunk));
+                if simulated.is_none() {
+                    *probed = probe.peak();
+                }
+                match result {
+                    Ok(value) => Outcome::Done(value),
+                    Err(error) if probe.tripped() || stopped_by_bound(&error, bound) => {
+                        Outcome::Stopped(error.to_string())
+                    }
+                    Err(error) => Outcome::Failed(error),
+                }
+            };
+            let outcome = if isolated {
+                match super::chunking::run_forked(bound, simulated, &sampler, || {
+                    run(&chunk).map(|value| encode(&value))
+                }) {
+                    Ok(ChildOutcome::Done(bytes)) => Outcome::Done(decode(&bytes)?),
+                    Ok(ChildOutcome::Stopped) => Outcome::Stopped("the bound (in its process)".to_owned()),
+                    Ok(ChildOutcome::Lost { signal: Some(9), detail }) => Outcome::Stopped(detail),
+                    Ok(ChildOutcome::Lost { detail, .. }) => {
+                        eprintln!("rustred p-chunk: {detail}; the chunk runs in this process");
+                        in_process(&mut run, &mut probed)
+                    }
+                    Ok(ChildOutcome::Failed(text)) => {
+                        eprintln!(
+                            "rustred p-chunk: a chunk failed in its process ({text}); reproduced here for its typed error"
+                        );
+                        in_process(&mut run, &mut probed)
+                    }
+                    Err(error) => {
+                        eprintln!("rustred p-chunk: fork failed ({error}); the chunk runs in this process");
+                        in_process(&mut run, &mut probed)
+                    }
+                }
+            } else {
+                in_process(&mut run, &mut probed)
+            };
+            let seconds = started.elapsed().as_secs_f64();
+            // A simulated reading (tests) is not a measurement.
+            let peak = sampler.take_peak().max(probed).max(baseline);
+            let after = if isolated {
+                super::chunking::anon_bytes().unwrap_or(0)
+            } else {
+                super::chunking::settle(baseline, slack)
+            };
+            report.ran += 1;
+            report.anon_peak_bytes = report.anon_peak_bytes.max(peak);
+            report.over_bound_bytes = report.over_bound_bytes.max(peak.saturating_sub(bound));
+            let ran = report.ran;
+            let describe = format!(
+                "keys={} groups={} first={} depth={} weight={:.4e} anon_start={:.2} anon_peak={:.2} over_bound={:.2} \
+                 anon_after={:.2} secs={:.1}",
+                chunk.keys.len(),
+                chunk.groups(),
+                self.chunk_group_name(group),
+                chunk.depth,
+                weight,
+                gib(baseline),
+                gib(peak),
+                gib(peak.saturating_sub(bound)),
+                gib(after),
+                seconds,
+            );
+            match outcome {
+                Outcome::Done(value) => {
+                    eprintln!("rustred p-chunk {ran} ok {describe} queued={}", queue.len());
+                    report.finished += 1;
+                    super::chunking::set_last_report(&report);
+                    absorb(value)?;
+                }
+                Outcome::Stopped(why) => {
+                    report.stopped += 1;
+                    report.lost_millis += (seconds * 1000.0) as u64;
+                    super::chunking::set_last_report(&report);
+                    // A node stopped again: cut finer when asked
+                    // (RUSTRED_P_CHUNK_REPEAT_SPLIT=4).
+                    let repeat = chunk.groups() == 1 && caps.contains_key(&group);
+                    let parts = if repeat { super::chunking::repeat_split() } else { 2 };
+                    if chunk.groups() == 1 {
+                        let cap = caps.entry(group).or_insert(f64::INFINITY);
+                        *cap = cap.min(weight / parts as f64);
+                    }
+                    if let Some((left, right)) = chunk.halves() {
+                        let mut pieces = vec![left, right];
+                        if parts == 4 {
+                            pieces = pieces
+                                .into_iter()
+                                .flat_map(|piece| match piece.halves() {
+                                    Some((a, b)) => vec![a, b],
+                                    None => vec![piece],
+                                })
+                                .collect();
+                        }
+                        let sizes: Vec<String> = pieces.iter().map(|piece| piece.keys.len().to_string()).collect();
+                        eprintln!(
+                            "rustred p-chunk {ran} over-bound {describe}: cut into {} keys",
+                            sizes.join(" + ")
+                        );
+                        for piece in pieces.into_iter().rev() {
+                            queue.push_front((piece, false));
+                        }
+                        continue;
+                    }
+                    if !retry && !isolated {
+                        eprintln!("rustred p-chunk {ran} over-bound {describe}: one key, retried after releasing the kept state");
+                        report.retries += 1;
+                        queue.push_front((chunk, true));
+                        continue;
+                    }
+                    eprintln!("rustred p-chunk {ran} over-bound {describe}: one key, the call fails");
+                    let (presentation, key, _) = &inputs[chunk.keys[0].input];
+                    return Err(PError::ChunkOverBound(Box::new(PChunkRefusal {
+                        presentation: *presentation,
+                        family: self
+                            .presentations
+                            .get(presentation.0 as usize)
+                            .map_or_else(|| "?".to_owned(), |p| p.family.name().to_owned()),
+                        powers: key.powers().to_vec(),
+                        bound_bytes: bound,
+                        anon_bytes: peak,
+                        baseline_bytes: baseline,
+                        detail: format!(
+                            "node {}; room under the bound when the key started {:.2} GiB{}; call start {:.2} GiB; \
+                             stopped by: {why}",
+                            self.chunk_group_name(group),
+                            gib(bound.saturating_sub(baseline)),
+                            if isolated {
+                                " (in its own process)"
+                            } else {
+                                " (the anonymous memory then includes free memory the allocator keeps from earlier \
+                                 chunks)"
+                            },
+                            gib(call_start),
+                        ),
+                    })));
+                }
+                Outcome::Failed(error) => {
+                    eprintln!("rustred p-chunk {ran} failed {describe}: {error}");
+                    return Err(error);
+                }
+            }
+        }
+        super::chunking::set_last_report(&report);
+        eprintln!(
+            "rustred p-chunk done: {} chunks run, {} stopped by the bound ({:.1} s lost), {} split before running, \
+             {} evictions, {} retries; anon peak {:.2} GiB, largest excess over the bound {:.2} GiB; {:.1} s",
+            report.ran,
+            report.stopped,
+            report.lost_millis as f64 / 1000.0,
+            report.presplit,
+            report.evictions,
+            report.retries,
+            gib(report.anon_peak_bytes),
+            gib(report.over_bound_bytes),
+            all.elapsed().as_secs_f64()
+        );
+        Ok(())
+    }
+
+    /// chunk1: [`Self::reduce`] split into memory-bounded chunks with the
+    /// given setting, whatever [`Self::set_chunking`] says (module
+    /// [`super::chunking`]): the terms are those of the whole request (added
+    /// exactly, in the same order); the nonzero conditions are the union of
+    /// the chunks' (in chunk order or sorted, [`PChunkGuards`]); a key that
+    /// alone exceeds the bound fails the call ([`PError::ChunkOverBound`]).
+    #[allow(clippy::mutable_key_type)]
+    pub fn reduce_chunked(
+        &self,
+        request: PReductionRequest<'_>,
+        chunking: PChunking,
+    ) -> Result<PReduction, PError> {
+        let PReductionRequest {
+            inputs,
+            arithmetic,
+            scheduler,
+            step_cache,
+            uncovered,
+            onto_masters,
+            limits,
+            mut inspector,
+        } = request;
+        // Retained residual ids are local to a process: a Retain request
+        // runs its chunks here.
+        let chunking = PChunking {
+            isolate: chunking.isolate && uncovered != PUncoveredPolicy::Retain,
+            ..chunking
+        };
+        let loops = self.request_loops(&inputs)?;
+        let chunks = self.chunk_plan(&inputs, chunking.max_keys, chunking.max_weight)?;
+        let cache_before = super::relation_entries::relation_cache_statistics();
+        let mut sum = PChunkSum::new();
+        let mut relation_cache = super::relation_entries::RelationCacheStatistics::default();
+        let isolated = chunking.isolate;
+        self.run_chunks(
+            &inputs,
+            chunking,
+            chunks,
+            |chunk| {
+                self.reduce_whole(PReductionRequest {
+                    inputs: chunk_inputs(chunk)
+                        .into_iter()
+                        .map(|input| inputs[input].clone())
+                        .collect(),
+                    arithmetic,
+                    scheduler,
+                    step_cache: step_cache.clone(),
+                    uncovered,
+                    onto_masters,
+                    limits,
+                    inspector: match inspector.as_mut() {
+                        Some(inspector) => Some(&mut **inspector),
+                        None => None,
+                    },
+                })
+            },
+            |part| {
+                let mut writer = crate::reduction::ordered_reduction::step_cache::codec::Writer::default();
+                encode_reduction(part, &mut writer);
+                writer.bytes
+            },
+            |bytes| {
+                let mut reader = crate::reduction::ordered_reduction::step_cache::codec::Reader::new(bytes);
+                let reduction = self.decode_reduction(&mut reader)?;
+                chunk_decoded_all(&reader)?;
+                Ok(reduction)
+            },
+            |part| {
+                add_relation_cache(&mut relation_cache, &part.relation_cache);
+                sum.add(self, &limits, part, true)
+            },
+        )?;
+        super::chunking::set_last_split(if sum.split() { vec![0] } else { Vec::new() });
+        Ok(sum.into_reduction(
+            i64::from(loops),
+            chunking.guards,
+            if isolated {
+                relation_cache
+            } else {
+                super::relation_entries::relation_cache_statistics().since(&cache_before)
+            },
+        ))
+    }
+
+    /// chunk1: [`Self::reduce_channels_with`] split into memory-bounded
+    /// chunks: one plan over the union of the channels' keys; per chunk the
+    /// channels restricted to its keys (channels without keys in it left out)
+    /// are reduced together; per channel the chunk results are added. Each
+    /// channel's guards: its own (per-input mode) or, as without chunking,
+    /// those of every chunk's mixed walk.
+    #[allow(clippy::mutable_key_type)]
+    pub fn reduce_channels_chunked(
+        &self,
+        channels: Vec<Vec<(PresentationId, IntegralKey, Coefficient)>>,
+        template: PReductionRequest<'_>,
+        per_input: bool,
+        chunking: PChunking,
+    ) -> Result<Vec<PReduction>, PError> {
+        let PReductionRequest {
+            arithmetic,
+            scheduler,
+            step_cache,
+            uncovered,
+            onto_masters,
+            limits,
+            ..
+        } = template;
+        let chunking = PChunking {
+            isolate: chunking.isolate && uncovered != PUncoveredPolicy::Retain,
+            ..chunking
+        };
+        let count = channels.len();
+        let mut owner = Vec::new();
+        let mut union = Vec::new();
+        for (channel, inputs) in channels.into_iter().enumerate() {
+            for input in inputs {
+                owner.push(channel);
+                union.push(input);
+            }
+        }
+        let loops = self.request_loops(&union)?;
+        let chunks = self.chunk_plan(&union, chunking.max_keys, chunking.max_weight)?;
+        let cache_before = super::relation_entries::relation_cache_statistics();
+        let mut sums: Vec<PChunkSum> = (0..count).map(|_| PChunkSum::new()).collect();
+        let mut mixed = PChunkSum::new();
+        let mut relation_cache = super::relation_entries::RelationCacheStatistics::default();
+        let isolated = chunking.isolate;
+        self.run_chunks(
+            &union,
+            chunking,
+            chunks,
+            |chunk| {
+                let mut parts: BTreeMap<usize, Vec<(PresentationId, IntegralKey, Coefficient)>> =
+                    BTreeMap::new();
+                for input in chunk_inputs(chunk) {
+                    parts
+                        .entry(owner[input])
+                        .or_default()
+                        .push(union[input].clone());
+                }
+                let ids: Vec<usize> = parts.keys().copied().collect();
+                let template = PReductionRequest {
+                    inputs: Vec::new(),
+                    arithmetic,
+                    scheduler,
+                    step_cache: step_cache.clone(),
+                    uncovered,
+                    onto_masters,
+                    limits,
+                    inspector: None,
+                };
+                let reductions = if ids.len() == 1 {
+                    vec![self.reduce_whole(PReductionRequest {
+                        inputs: parts.into_values().next().unwrap_or_default(),
+                        ..template
+                    })?]
+                } else {
+                    self.reduce_channels_plain(parts.into_values().collect(), template, per_input, true)?
+                };
+                if reductions.len() != ids.len() {
+                    return Err(PError::MalformedLibrary(
+                        "chunked channels: wrong channel count".to_owned(),
+                    ));
+                }
+                Ok(ids.into_iter().zip(reductions).collect::<Vec<(usize, PReduction)>>())
+            },
+            |parts| {
+                let mut writer = crate::reduction::ordered_reduction::step_cache::codec::Writer::default();
+                writer.len(parts.len());
+                for (id, part) in parts {
+                    writer.len(*id);
+                    encode_reduction(part, &mut writer);
+                }
+                writer.bytes
+            },
+            |bytes| {
+                let mut reader = crate::reduction::ordered_reduction::step_cache::codec::Reader::new(bytes);
+                let count = reader.len(usize::MAX >> 1).map_err(chunk_decode)?;
+                let mut parts = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    let id = reader.len(usize::MAX >> 1).map_err(chunk_decode)?;
+                    parts.push((id, self.decode_reduction(&mut reader)?));
+                }
+                chunk_decoded_all(&reader)?;
+                Ok(parts)
+            },
+            |parts| {
+                // The mixed guards of this chunk (its channels' lists united),
+                // added to the call's once per chunk.
+                let mut chunk_guards = PChunkSum::new();
+                for (id, reduction) in parts {
+                    if id >= sums.len() {
+                        return Err(PError::MalformedLibrary("chunked channels: a channel out of range".to_owned()));
+                    }
+                    add_relation_cache(&mut relation_cache, &reduction.relation_cache);
+                    chunk_guards.add_guards(&reduction.nonzero_conditions)?;
+                    sums[id].add(self, &limits, reduction, per_input)?;
+                }
+                mixed.add_guards(&chunk_guards.guards_in(PChunkGuards::ChunkOrder))?;
+                Ok(())
+            },
+        )?;
+        super::chunking::set_last_split(if per_input {
+            (0..count).filter(|&id| sums[id].split()).collect()
+        } else if mixed.split_guards() {
+            (0..count).collect()
+        } else {
+            Vec::new()
+        });
+        let relation_cache = if isolated {
+            relation_cache
+        } else {
+            super::relation_entries::relation_cache_statistics().since(&cache_before)
+        };
+        let mixed_guards = mixed.guards_in(chunking.guards);
+        Ok(sums
+            .into_iter()
+            .map(|sum| {
+                let mut reduction =
+                    sum.into_reduction(i64::from(loops), chunking.guards, relation_cache);
+                if !per_input {
+                    reduction.nonzero_conditions = mixed_guards.clone();
+                }
+                reduction
+            })
+            .collect())
+    }
+
+    /// chunk1: [`Self::try_reduce_channels_chunked`] after the refusals of
+    /// [`Self::try_reduce_channels`]; each chunk's joint run checks its own
+    /// echoes ([`PChunkSum`] adds the parts).
+    #[allow(clippy::mutable_key_type, clippy::too_many_arguments)]
+    fn try_reduce_channels_split(
+        &self,
+        channels: Vec<Vec<(PresentationId, IntegralKey, Coefficient)>>,
+        arithmetic: OrderedWeightArithmetic,
+        scheduler: OrderedSchedulerOptions,
+        uncovered: PUncoveredPolicy,
+        onto_masters: bool,
+        limits: ReductionLimits,
+        per_input: bool,
+        chunking: PChunking,
+    ) -> Result<PChannelOutcome, PError> {
+        let chunking = PChunking {
+            isolate: chunking.isolate && uncovered != PUncoveredPolicy::Retain,
+            ..chunking
+        };
+        let count = channels.len();
+        let echoes: Vec<PInputsDigest> = channels.iter().map(|inputs| p_inputs_digest(inputs)).collect();
+        let mut owner = Vec::new();
+        let mut union = Vec::new();
+        for (channel, inputs) in channels.into_iter().enumerate() {
+            for input in inputs {
+                owner.push(channel);
+                union.push(input);
+            }
+        }
+        let loops = self.request_loops(&union)?;
+        let chunks = self.chunk_plan(&union, chunking.max_keys, chunking.max_weight)?;
+        let cache_before = super::relation_entries::relation_cache_statistics();
+        let mut sums: Vec<PChunkSum> = (0..count).map(|_| PChunkSum::new()).collect();
+        let mut mixed = PChunkSum::new();
+        let mut figures = vec![(0.0f64, 0usize, 0usize, 0usize); count];
+        let (mut walk_seconds, mut guard_seconds, mut union_keys) = (0.0f64, 0.0f64, 0usize);
+        let mut declined: Option<PChannelDecline> = None;
+        let mut relation_cache = super::relation_entries::RelationCacheStatistics::default();
+        let isolated = chunking.isolate;
+        let ran = self.run_chunks(
+            &union,
+            chunking,
+            chunks,
+            |chunk| {
+                let mut parts: BTreeMap<usize, Vec<(PresentationId, IntegralKey, Coefficient)>> =
+                    BTreeMap::new();
+                for input in chunk_inputs(chunk) {
+                    parts
+                        .entry(owner[input])
+                        .or_default()
+                        .push(union[input].clone());
+                }
+                let ids: Vec<usize> = parts.keys().copied().collect();
+                if ids.len() == 1 {
+                    let started = std::time::Instant::now();
+                    let reduction = self.reduce_whole(PReductionRequest {
+                        inputs: parts.into_values().next().unwrap_or_default(),
+                        arithmetic,
+                        scheduler,
+                        step_cache: None,
+                        uncovered,
+                        onto_masters,
+                        limits,
+                        inspector: None,
+                    })?;
+                    return Ok(JointChunk::Replayed {
+                        results: vec![JointPart {
+                            channel: ids[0],
+                            reduction,
+                            replay_seconds: 0.0,
+                            points: 0,
+                            ops: 0,
+                            primes: 0,
+                        }],
+                        union_keys: chunk.keys.len(),
+                        walk_seconds: started.elapsed().as_secs_f64(),
+                        guard_seconds: 0.0,
+                    });
+                }
+                match self.reduce_channels_joint(
+                    parts.into_values().collect(),
+                    arithmetic,
+                    scheduler,
+                    uncovered,
+                    onto_masters,
+                    limits,
+                    per_input,
+                    true,
+                ) {
+                    Ok(replay) => Ok(JointChunk::Replayed {
+                        results: replay
+                            .results
+                            .into_iter()
+                            .enumerate()
+                            .map(|(j, result)| JointPart {
+                                channel: ids[j],
+                                reduction: result.reduction,
+                                replay_seconds: result.replay_seconds,
+                                points: result.points,
+                                ops: result.ops,
+                                primes: result.primes,
+                            })
+                            .collect(),
+                        union_keys: replay.union_keys,
+                        walk_seconds: replay.walk_seconds,
+                        guard_seconds: replay.guard_seconds,
+                    }),
+                    Err(PJointFailure {
+                        decline: Some(reason),
+                        ..
+                    }) => Ok(JointChunk::Declined(remap_decline(reason, &ids))),
+                    Err(PJointFailure { error, .. }) => Err(error),
+                }
+            },
+            |chunk| {
+                let mut writer = crate::reduction::ordered_reduction::step_cache::codec::Writer::default();
+                encode_joint_chunk(chunk, &mut writer);
+                writer.bytes
+            },
+            |bytes| {
+                let mut reader = crate::reduction::ordered_reduction::step_cache::codec::Reader::new(bytes);
+                let chunk = self.decode_joint_chunk(&mut reader)?;
+                chunk_decoded_all(&reader)?;
+                Ok(chunk)
+            },
+            |chunk| match chunk {
+                JointChunk::Declined(reason) => {
+                    eprintln!(
+                        "rustred p-chunk: the joint run of a chunk declined ({}): the call declines",
+                        reason.code()
+                    );
+                    declined = Some(reason);
+                    Err(PError::Unsupported("chunked joint call: declined".to_owned()))
+                }
+                JointChunk::Replayed {
+                    results,
+                    union_keys: keys,
+                    walk_seconds: walk,
+                    guard_seconds: guard,
+                } => {
+                    union_keys += keys;
+                    walk_seconds += walk;
+                    guard_seconds += guard;
+                    let mut chunk_guards = PChunkSum::new();
+                    for part in results {
+                        if part.channel >= count {
+                            return Err(PError::MalformedLibrary(
+                                "chunked joint call: a channel out of range".to_owned(),
+                            ));
+                        }
+                        let figure = &mut figures[part.channel];
+                        figure.0 += part.replay_seconds;
+                        figure.1 += part.points;
+                        figure.2 += part.ops;
+                        figure.3 += part.primes;
+                        add_relation_cache(&mut relation_cache, &part.reduction.relation_cache);
+                        chunk_guards.add_guards(&part.reduction.nonzero_conditions)?;
+                        sums[part.channel].add(self, &limits, part.reduction, per_input)?;
+                    }
+                    mixed.add_guards(&chunk_guards.guards_in(PChunkGuards::ChunkOrder))?;
+                    Ok(())
+                }
+            },
+        );
+        if let Some(reason) = declined {
+            return Ok(PChannelOutcome::Declined { reason });
+        }
+        ran?;
+        super::chunking::set_last_split(if per_input {
+            (0..count).filter(|&id| sums[id].split()).collect()
+        } else if mixed.split_guards() {
+            (0..count).collect()
+        } else {
+            Vec::new()
+        });
+        let relation_cache = if isolated {
+            relation_cache
+        } else {
+            super::relation_entries::relation_cache_statistics().since(&cache_before)
+        };
+        let mixed_guards = mixed.guards_in(chunking.guards);
+        let results = sums
+            .into_iter()
+            .enumerate()
+            .map(|(channel, sum)| {
+                let mut reduction = sum.into_reduction(i64::from(loops), chunking.guards, relation_cache);
+                if !per_input {
+                    reduction.nonzero_conditions = mixed_guards.clone();
+                }
+                let (replay_seconds, points, ops, primes) = figures[channel];
+                PChannelResult {
+                    channel,
+                    inputs_digest: echoes[channel],
+                    reduction,
+                    replay_seconds,
+                    points,
+                    ops,
+                    primes,
+                }
+            })
+            .collect();
+        Ok(PChannelOutcome::Replayed(PChannelReplay {
+            results,
+            union_keys,
+            walk_seconds,
+            guard_seconds,
+        }))
+    }
+
+    /// chunk1: a joint chunk's outcome as its child process encoded it
+    /// ([`encode_joint_chunk`]).
+    fn decode_joint_chunk(
+        &self,
+        reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>,
+    ) -> Result<JointChunk, PError> {
+        let bound = usize::MAX >> 1;
+        let float = |reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>| {
+            reader.varint().map(f64::from_bits).map_err(chunk_decode)
+        };
+        let channel = |reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>| {
+            let value = reader.varint().map_err(chunk_decode)?;
+            Ok::<_, PError>(value.checked_sub(1).map(|position| position as usize))
+        };
+        match reader.u8().map_err(chunk_decode)? {
+            0 => {
+                let count = reader.len(bound).map_err(chunk_decode)?;
+                let mut results = Vec::with_capacity(count.min(1 << 16));
+                for _ in 0..count {
+                    let channel = reader.len(bound).map_err(chunk_decode)?;
+                    let reduction = self.decode_reduction(reader)?;
+                    let replay_seconds = float(reader)?;
+                    let points = reader.len(bound).map_err(chunk_decode)?;
+                    let ops = reader.len(bound).map_err(chunk_decode)?;
+                    let primes = reader.len(bound).map_err(chunk_decode)?;
+                    results.push(JointPart {
+                        channel,
+                        reduction,
+                        replay_seconds,
+                        points,
+                        ops,
+                        primes,
+                    });
+                }
+                let union_keys = reader.len(bound).map_err(chunk_decode)?;
+                let walk_seconds = float(reader)?;
+                let guard_seconds = float(reader)?;
+                Ok(JointChunk::Replayed {
+                    results,
+                    union_keys,
+                    walk_seconds,
+                    guard_seconds,
+                })
+            }
+            1 => Ok(JointChunk::Declined(match reader.u8().map_err(chunk_decode)? {
+                0 => PChannelDecline::InputVanishedInMix {
+                    channel: channel(reader)?,
+                },
+                1 => PChannelDecline::MixVanishesAtProbes,
+                2 => PChannelDecline::AdjointTail,
+                3 => {
+                    let count = reader.len(bound).map_err(chunk_decode)?;
+                    let mut keys = Vec::with_capacity(count.min(1 << 16));
+                    for _ in 0..count {
+                        let length = reader.len(bound).map_err(chunk_decode)?;
+                        let bytes = reader.take(length).map_err(chunk_decode)?;
+                        let node = String::from_utf8(bytes.to_vec())
+                            .map_err(|error| chunk_decode(error.to_string()))?;
+                        let presentation = PresentationId(
+                            u32::try_from(reader.varint().map_err(chunk_decode)?)
+                                .map_err(|error| chunk_decode(error.to_string()))?,
+                        );
+                        let length = reader.len(bound).map_err(chunk_decode)?;
+                        let mut powers = Vec::with_capacity(length.min(64));
+                        for _ in 0..length {
+                            powers.push(reader.zigzag().map_err(chunk_decode)?);
+                        }
+                        keys.push(POutsideKey {
+                            node,
+                            presentation,
+                            powers,
+                        });
+                    }
+                    PChannelDecline::OutsideCertified { keys }
+                }
+                4 => {
+                    let channel = channel(reader)?;
+                    let replay = reader.u8().map_err(chunk_decode)? != 0;
+                    PChannelDecline::MixErasureFails { channel, replay }
+                }
+                other => return Err(chunk_decode(format!("decline tag {other}"))),
+            })),
+            other => Err(chunk_decode(format!("joint chunk tag {other}"))),
+        }
+    }
+
+    /// chunk1: a chunk's result as its child process encoded it
+    /// ([`encode_reduction`]); coefficients in this library's variable map.
+    fn decode_reduction(
+        &self,
+        reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>,
+    ) -> Result<PReduction, PError> {
+        let bound = usize::MAX >> 1;
+        let template = &self.context.template().numerator;
+        let coefficient = |reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>| {
+            let numerator = reader.polynomial(template).map_err(chunk_decode)?;
+            let denominator = reader.polynomial(template).map_err(chunk_decode)?;
+            Ok::<_, PError>(Coefficient {
+                numerator,
+                denominator,
+            })
+        };
+        let string = |reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>| {
+            let length = reader.len(bound).map_err(chunk_decode)?;
+            let bytes = reader.take(length).map_err(chunk_decode)?;
+            String::from_utf8(bytes.to_vec()).map_err(|error| chunk_decode(error.to_string()))
+        };
+        let dimension = reader.zigzag().map_err(chunk_decode)?;
+        let count = reader.len(bound).map_err(chunk_decode)?;
+        let mut terms = Vec::with_capacity(count.min(1 << 20));
+        for _ in 0..count {
+            let basis = match reader.u8().map_err(chunk_decode)? {
+                0 => PBasis::Unit,
+                1 => PBasis::Master(string(reader)?),
+                2 => PBasis::Residual(PTerminalId(
+                    u32::try_from(reader.varint().map_err(chunk_decode)?)
+                        .map_err(|error| chunk_decode(error.to_string()))?,
+                )),
+                other => return Err(chunk_decode(format!("basis tag {other}"))),
+            };
+            let pairs = reader.len(bound).map_err(chunk_decode)?;
+            let mut exponents = Vec::with_capacity(pairs.min(64));
+            for _ in 0..pairs {
+                let m = i8::try_from(reader.zigzag().map_err(chunk_decode)?)
+                    .map_err(|error| chunk_decode(error.to_string()))?;
+                let e = i16::try_from(reader.zigzag().map_err(chunk_decode)?)
+                    .map_err(|error| chunk_decode(error.to_string()))?;
+                exponents.push((m, e));
+            }
+            let tag = GammaTag::from_pairs(exponents)?;
+            terms.push(PTerm {
+                basis,
+                tag,
+                coefficient: coefficient(reader)?,
+            });
+        }
+        let count = reader.len(bound).map_err(chunk_decode)?;
+        let mut nonzero_conditions = Vec::with_capacity(count.min(1 << 20));
+        for _ in 0..count {
+            nonzero_conditions.push(coefficient(reader)?);
+        }
+        let mut counts = [0usize; 3];
+        for count in &mut counts {
+            *count = reader.len(bound).map_err(chunk_decode)?;
+        }
+        let mut progress = CandidateOrderedReductionProgress::default();
+        for field in progress_fields(&mut progress) {
+            *field = reader.len(bound).map_err(chunk_decode)?;
+        }
+        let count = reader.len(bound).map_err(chunk_decode)?;
+        let mut outside_certified = Vec::with_capacity(count.min(1 << 16));
+        for _ in 0..count {
+            let node = string(reader)?;
+            let presentation = PresentationId(
+                u32::try_from(reader.varint().map_err(chunk_decode)?)
+                    .map_err(|error| chunk_decode(error.to_string()))?,
+            );
+            let length = reader.len(bound).map_err(chunk_decode)?;
+            let mut powers = Vec::with_capacity(length.min(64));
+            for _ in 0..length {
+                powers.push(reader.zigzag().map_err(chunk_decode)?);
+            }
+            outside_certified.push(POutsideKey {
+                node,
+                presentation,
+                powers,
+            });
+        }
+        let mut relation_cache = super::relation_entries::RelationCacheStatistics::default();
+        for field in relation_cache_fields(&mut relation_cache) {
+            *field = reader.varint().map_err(chunk_decode)?;
+        }
+        Ok(PReduction {
+            dimension,
+            terms,
+            nonzero_conditions,
+            statistics: PStatistics {
+                work: ReductionStatistics::from_work_counts(counts),
+                progress,
+            },
+            outside_certified,
+            relation_cache,
+        })
+    }
+
     /// The one loop count of a request; `0` for no input.
     fn request_loops(
         &self,
@@ -2521,6 +3657,358 @@ impl PLibrary {
             &self.context,
             Some(UnresolvedPolicy::Reject),
         ))
+    }
+}
+
+fn chunk_decode(detail: impl Into<String>) -> PError {
+    PError::MalformedLibrary(format!("chunked call: a chunk's result does not decode: {}", detail.into()))
+}
+
+/// chunk1: the inputs of a chunk in the call's order (so that a call of
+/// one chunk hands the engine its inputs as given).
+fn chunk_inputs(chunk: &Chunk) -> Vec<usize> {
+    let mut inputs: Vec<usize> = chunk.keys.iter().map(|key| key.input).collect();
+    inputs.sort_unstable();
+    inputs
+}
+
+/// chunk1: one chunk of a chunked [`PLibrary::try_reduce_channels`].
+enum JointChunk {
+    Replayed {
+        results: Vec<JointPart>,
+        union_keys: usize,
+        walk_seconds: f64,
+        guard_seconds: f64,
+    },
+    Declined(PChannelDecline),
+}
+
+/// chunk1: a channel's part of a joint chunk (`channel`: the call's position).
+struct JointPart {
+    channel: usize,
+    reduction: PReduction,
+    replay_seconds: f64,
+    points: usize,
+    ops: usize,
+    primes: usize,
+}
+
+/// chunk1: a decline of a chunk's joint run with the call's channel positions.
+fn remap_decline(reason: PChannelDecline, ids: &[usize]) -> PChannelDecline {
+    let position = |channel: Option<usize>| channel.and_then(|j| ids.get(j).copied());
+    match reason {
+        PChannelDecline::InputVanishedInMix { channel } => PChannelDecline::InputVanishedInMix {
+            channel: position(channel),
+        },
+        PChannelDecline::MixErasureFails { channel, replay } => PChannelDecline::MixErasureFails {
+            channel: position(channel),
+            replay,
+        },
+        other => other,
+    }
+}
+
+/// chunk1: a joint chunk's outcome for the pipe of its child process.
+fn encode_joint_chunk(
+    chunk: &JointChunk,
+    writer: &mut crate::reduction::ordered_reduction::step_cache::codec::Writer,
+) {
+    let channel = |writer: &mut crate::reduction::ordered_reduction::step_cache::codec::Writer,
+                   channel: Option<usize>| {
+        writer.varint(channel.map_or(0, |position| position as u64 + 1));
+    };
+    match chunk {
+        JointChunk::Replayed {
+            results,
+            union_keys,
+            walk_seconds,
+            guard_seconds,
+        } => {
+            writer.u8(0);
+            writer.len(results.len());
+            for part in results {
+                writer.len(part.channel);
+                encode_reduction(&part.reduction, writer);
+                writer.varint(part.replay_seconds.to_bits());
+                writer.len(part.points);
+                writer.len(part.ops);
+                writer.len(part.primes);
+            }
+            writer.len(*union_keys);
+            writer.varint(walk_seconds.to_bits());
+            writer.varint(guard_seconds.to_bits());
+        }
+        JointChunk::Declined(reason) => {
+            writer.u8(1);
+            match reason {
+                PChannelDecline::InputVanishedInMix { channel: position } => {
+                    writer.u8(0);
+                    channel(writer, *position);
+                }
+                PChannelDecline::MixVanishesAtProbes => writer.u8(1),
+                PChannelDecline::AdjointTail => writer.u8(2),
+                PChannelDecline::OutsideCertified { keys } => {
+                    writer.u8(3);
+                    writer.len(keys.len());
+                    for key in keys {
+                        writer.len(key.node.len());
+                        writer.raw(key.node.as_bytes());
+                        writer.varint(u64::from(key.presentation.0));
+                        writer.len(key.powers.len());
+                        for &power in &key.powers {
+                            writer.zigzag(power);
+                        }
+                    }
+                }
+                PChannelDecline::MixErasureFails {
+                    channel: position,
+                    replay,
+                } => {
+                    writer.u8(4);
+                    channel(writer, *position);
+                    writer.u8(u8::from(*replay));
+                }
+            }
+        }
+    }
+}
+
+/// chunk1: a chunk's encoded result was read to its end (a reduction is
+/// followed by the next one in a channel chunk: the check is the caller's).
+fn chunk_decoded_all(
+    reader: &crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>,
+) -> Result<(), PError> {
+    if reader.is_empty() {
+        Ok(())
+    } else {
+        Err(chunk_decode("trailing bytes"))
+    }
+}
+
+/// chunk1: the counters of [`CandidateOrderedReductionProgress`] a chunk's
+/// result carries (those [`super::chunking::merge_progress`] adds).
+fn progress_fields(progress: &mut CandidateOrderedReductionProgress) -> [&mut usize; 15] {
+    [
+        &mut progress.input_keys,
+        &mut progress.terminal_keys,
+        &mut progress.emitted_terms,
+        &mut progress.merged_terms,
+        &mut progress.cancelled_terms,
+        &mut progress.terminal_merges,
+        &mut progress.terminal_cancellations,
+        &mut progress.processed_keys,
+        &mut progress.step_cache_hits,
+        &mut progress.step_cache_misses,
+        &mut progress.peak_frontier_keys,
+        &mut progress.peak_frontier_coefficient_monomials,
+        &mut progress.peak_terminal_coefficient_monomials,
+        &mut progress.completed_phases,
+        &mut progress.total_phases,
+    ]
+}
+
+fn relation_cache_fields(
+    statistics: &mut super::relation_entries::RelationCacheStatistics,
+) -> [&mut u64; 9] {
+    [
+        &mut statistics.shipped_hits,
+        &mut statistics.cache_hits,
+        &mut statistics.misses,
+        &mut statistics.inserts,
+        &mut statistics.inserts_skipped_cap,
+        &mut statistics.foreign,
+        &mut statistics.corrupt,
+        &mut statistics.bytes_written,
+        &mut statistics.over_table_hits,
+    ]
+}
+
+fn add_relation_cache(
+    total: &mut super::relation_entries::RelationCacheStatistics,
+    part: &super::relation_entries::RelationCacheStatistics,
+) {
+    let mut part = *part;
+    for (total, part) in relation_cache_fields(total).into_iter().zip(relation_cache_fields(&mut part)) {
+        *total = total.saturating_add(*part);
+    }
+}
+
+/// chunk1: a chunk's result for its parent process ([`PLibrary::decode_reduction`]):
+/// exact coefficients through the step cache's polynomial codec.
+fn encode_reduction(
+    reduction: &PReduction,
+    writer: &mut crate::reduction::ordered_reduction::step_cache::codec::Writer,
+) {
+    let coefficient = |writer: &mut crate::reduction::ordered_reduction::step_cache::codec::Writer,
+                       value: &Coefficient| {
+        writer.polynomial(&value.numerator);
+        writer.polynomial(&value.denominator);
+    };
+    let string = |writer: &mut crate::reduction::ordered_reduction::step_cache::codec::Writer, text: &str| {
+        writer.len(text.len());
+        writer.raw(text.as_bytes());
+    };
+    writer.zigzag(reduction.dimension);
+    writer.len(reduction.terms.len());
+    for term in &reduction.terms {
+        match &term.basis {
+            PBasis::Unit => writer.u8(0),
+            PBasis::Master(name) => {
+                writer.u8(1);
+                string(writer, name);
+            }
+            PBasis::Residual(id) => {
+                writer.u8(2);
+                writer.varint(u64::from(id.0));
+            }
+        }
+        let exponents = term.tag.exponents();
+        writer.len(exponents.len());
+        for &(m, e) in exponents {
+            writer.zigzag(i64::from(m));
+            writer.zigzag(i64::from(e));
+        }
+        coefficient(writer, &term.coefficient);
+    }
+    writer.len(reduction.nonzero_conditions.len());
+    for condition in &reduction.nonzero_conditions {
+        coefficient(writer, condition);
+    }
+    for count in reduction.statistics.work.work_counts() {
+        writer.len(count);
+    }
+    let mut progress = reduction.statistics.progress;
+    for field in progress_fields(&mut progress) {
+        writer.len(*field);
+    }
+    writer.len(reduction.outside_certified.len());
+    for key in &reduction.outside_certified {
+        string(writer, &key.node);
+        writer.varint(u64::from(key.presentation.0));
+        writer.len(key.powers.len());
+        for &power in &key.powers {
+            writer.zigzag(power);
+        }
+    }
+    let mut relation_cache = reduction.relation_cache;
+    for field in relation_cache_fields(&mut relation_cache) {
+        writer.varint(*field);
+    }
+}
+
+/// chunk1: the exact sum of the results of a chunked call: terms added per
+/// basis and tag with the engine's own [`merge`] (a sum that cancels leaves
+/// no term), guards united (first occurrence kept), outside keys united,
+/// work counters summed and peaks the largest.
+struct PChunkSum {
+    terms: BTreeMap<(PBasisOrder, GammaTag), Coefficient>,
+    guards: Vec<Coefficient>,
+    index: crate::reduction::guard_union::GuardIndex,
+    /// Guard lists added; with one, `first` is returned verbatim.
+    parts: usize,
+    first: Vec<Coefficient>,
+    /// Chunk results added ([`Self::add`]).
+    chunks: usize,
+    outside: BTreeSet<POutsideKey>,
+    work: ReductionStatistics,
+    progress: CandidateOrderedReductionProgress,
+}
+
+impl PChunkSum {
+    fn new() -> Self {
+        Self {
+            terms: BTreeMap::new(),
+            guards: Vec::new(),
+            index: crate::reduction::guard_union::GuardIndex::new(),
+            parts: 0,
+            first: Vec::new(),
+            chunks: 0,
+            outside: BTreeSet::new(),
+            work: ReductionStatistics::default(),
+            progress: CandidateOrderedReductionProgress::default(),
+        }
+    }
+
+    fn add_guards(&mut self, conditions: &[Coefficient]) -> Result<(), PError> {
+        self.parts += 1;
+        if self.parts == 1 {
+            self.first = conditions.to_vec();
+        }
+        for condition in conditions {
+            self.index
+                .intern(&mut self.guards, condition, |_| Ok(()))
+                .map_err(PError::Engine)?;
+        }
+        Ok(())
+    }
+
+    /// Whether this sum adds the results of more than one chunk.
+    fn split(&self) -> bool {
+        self.chunks > 1
+    }
+
+    /// Whether this sum's guards unite more than one list.
+    fn split_guards(&self) -> bool {
+        self.parts > 1
+    }
+
+    fn add(
+        &mut self,
+        library: &PLibrary,
+        limits: &ReductionLimits,
+        part: PReduction,
+        guards: bool,
+    ) -> Result<(), PError> {
+        self.chunks += 1;
+        for term in part.terms {
+            merge(
+                library.coefficient_context(),
+                limits,
+                &mut self.terms,
+                (PBasisOrder::of(term.basis), term.tag),
+                term.coefficient,
+            )?;
+        }
+        if guards {
+            self.add_guards(&part.nonzero_conditions)?;
+        }
+        self.outside.extend(part.outside_certified);
+        self.work.merge_work(part.statistics.work);
+        super::chunking::merge_progress(&mut self.progress, &part.statistics.progress);
+        Ok(())
+    }
+
+    /// The united guards: one chunk's verbatim (its single run's order);
+    /// several chunks' in first-occurrence order, or sorted ([`PChunkGuards`]).
+    fn guards_in(&self, order: PChunkGuards) -> Vec<Coefficient> {
+        if self.parts == 1 {
+            return self.first.clone();
+        }
+        let mut guards = self.guards.clone();
+        if order == PChunkGuards::Sorted {
+            guards.sort_by(super::chunking::condition_order);
+        }
+        guards
+    }
+
+    fn into_reduction(
+        self,
+        dimension: i64,
+        order: PChunkGuards,
+        relation_cache: super::relation_entries::RelationCacheStatistics,
+    ) -> PReduction {
+        let nonzero_conditions = self.guards_in(order);
+        PReduction {
+            dimension,
+            terms: PTermSum(self.terms).into_terms(),
+            nonzero_conditions,
+            statistics: PStatistics {
+                work: self.work,
+                progress: self.progress,
+            },
+            outside_certified: self.outside.into_iter().collect(),
+            relation_cache,
+        }
     }
 }
 
@@ -2959,6 +4447,7 @@ impl PLibraryBuilder {
             route_canonicalization: AtomicBool::new(route_canonicalization_default()),
             orbit_prefer_high: AtomicBool::new(true),
             scheme_certificates_trusted: AtomicBool::new(false),
+            chunking: std::sync::RwLock::new(None),
         })
     }
 

@@ -8,6 +8,8 @@
 pub mod census;
 // memlow2: the compact census of a loaded library.
 pub mod census_compact;
+/// chunk1: memory-bounded table calls split inside the library.
+pub mod chunking;
 // vk5l WP1: the certified key set of a boxed node.
 pub mod certified_keys;
 pub mod class;

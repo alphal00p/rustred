@@ -120,6 +120,22 @@ impl ReductionStatistics {
         self.coalescing_additions = self.coalescing_additions.saturating_add(count);
     }
 
+    /// chunk1: the work counters (cache hits, rule applications, coalescing
+    /// additions), carried from a chunk's process to the call's.
+    pub(crate) fn work_counts(self) -> [usize; 3] {
+        [self.cache_hits, self.rule_applications, self.coalescing_additions]
+    }
+
+    /// chunk1: statistics with these work counters (cache census zero).
+    pub(crate) fn from_work_counts(counts: [usize; 3]) -> Self {
+        Self {
+            cache_hits: counts[0],
+            rule_applications: counts[1],
+            coalescing_additions: counts[2],
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn merge_work(&mut self, other: Self) {
         self.cache_hits = self.cache_hits.saturating_add(other.cache_hits);
         self.rule_applications = self

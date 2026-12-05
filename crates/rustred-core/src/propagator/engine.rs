@@ -4669,6 +4669,16 @@ impl OrderedKernel for PKernel<'_, '_> {
         progress: &CandidateOrderedReductionProgress,
         current: Option<&PKey>,
     ) -> Result<(), PError> {
+        // chunk1: the memory bound of a chunked call, checked in the walk
+        // (every scheduler pops through here); one thread-local read when no
+        // chunk is armed.
+        if progress
+            .processed_keys
+            .is_multiple_of(super::chunking::WALK_CHECK_KEYS)
+            && super::chunking::armed_here()
+        {
+            symbolica::utils::resources::checkpoint().map_err(ReductionError::from)?;
+        }
         if let Some(stats) = &mut self.phase_stats
             && current.is_some()
             && progress.processed_keys.is_multiple_of(1 << 20)

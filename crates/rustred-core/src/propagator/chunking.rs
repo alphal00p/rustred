@@ -1,0 +1,1197 @@
+//! chunk1: memory-bounded table calls. A request of [`super::library::PLibrary`]
+//! (`reduce`, `reduce_channels`, `reduce_channels_per_input`,
+//! `try_reduce_channels`) is split into
+//! chunks of keys that each run under a bound on the process's ANONYMOUS
+//! memory; their results are added exactly (the reduction is linear in its
+//! inputs). Off by default: [`PChunking`] is set on the library
+//! ([`super::library::PLibrary::set_chunking`]) or taken from the environment
+//! ([`PChunking::from_environment`]).
+//!
+//! - Plan: keys grouped by the owner class of their sector (routes followed:
+//!   the library node), whole groups packed up to [`PChunking::max_keys`]; a
+//!   group above it is cut below the node by complexity (dots + rank), so the
+//!   hardest keys of a node share the smallest slices.
+//! - Bound: each chunk runs inside a Symbolica [`ResourceBudget`] whose memory
+//!   monitor reads `RssAnon` (a spilled trace and the library's file pages are
+//!   not counted). The walk checks it every [`WALK_CHECK_KEYS`] popped keys,
+//!   the replay at its own checkpoints, and the replay's point bound is cut to
+//!   the headroom left under the bound. A chunk stopped by the bound is dropped
+//!   and replaced by two halves; a chunk of one key fails the call with
+//!   [`super::error::PError::ChunkOverBound`] naming the key.
+use std::cell::Cell;
+use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+
+use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+
+use crate::algebra::Coefficient;
+use crate::family::IntegralKey;
+
+use super::PresentationId;
+
+/// The walk checks the bound every this many popped keys.
+pub(crate) const WALK_CHECK_KEYS: usize = 1024;
+
+/// The memory monitor re-reads `/proc/self/status` at most this often.
+const MONITOR_INTERVAL_NS: u64 = 50_000_000;
+
+/// The replay's points may use this share of the headroom left under the
+/// bound when its replay starts.
+const REPLAY_HEADROOM_SHARE: f64 = 0.8;
+
+/// The order of the united nonzero conditions of a chunked call.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PChunkGuards {
+    /// Chunk after chunk, each guard where it first occurs (duplicates
+    /// dropped): depends on the plan, which depends on measured memory.
+    #[default]
+    ChunkOrder,
+    /// The united set in a canonical order (numerator, then denominator:
+    /// exponents, then integer coefficients): independent of the plan's order.
+    /// Only a result summed from SEVERAL chunks is sorted; a result of one
+    /// chunk keeps its single run's order in both modes
+    /// ([`PChunkReport::split`]).
+    Sorted,
+}
+
+/// The split of a request into memory-bounded chunks (module documentation).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PChunking {
+    /// Bound on the process's anonymous memory (`RssAnon`) while a chunk runs.
+    pub memory_bound_bytes: u64,
+    /// First plan: at most this many keys per chunk (whole groups packed).
+    pub max_keys: usize,
+    /// First plan: at most this summed weight per chunk (0: no cap). A key
+    /// weighs `2^(lines + dots + rank - 14)`: a 14-line key without dots or
+    /// numerators weighs 1.
+    pub max_weight: f64,
+    pub guards: PChunkGuards,
+    /// Every chunk in a forked child process ([`run_forked`]); default
+    /// [`isolate_default`].
+    pub isolate: bool,
+    /// Tests only: a chunk of more than this many keys reads as above the
+    /// bound at its first check (`None`: the real anonymous memory).
+    #[doc(hidden)]
+    pub test_trip_above_keys: Option<usize>,
+}
+
+/// What the last chunked call on this thread did ([`last_report`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PChunkReport {
+    pub keys: usize,
+    pub groups: usize,
+    /// Chunks of the first plan.
+    pub planned: usize,
+    /// Chunks run (stopped ones included).
+    pub ran: usize,
+    /// Chunks stopped by the bound and halved.
+    pub stopped: usize,
+    /// Chunks split before running (a slice of a node known to fail).
+    pub presplit: usize,
+    /// Largest anonymous memory sampled (every 200 ms and at every check)
+    /// over the call.
+    pub anon_peak_bytes: u64,
+    /// Largest excess of a chunk's sampled peak over the bound (0: none).
+    pub over_bound_bytes: u64,
+    /// Wall milliseconds spent in chunks stopped by the bound (lost work).
+    pub lost_millis: u64,
+    /// Times the kept state (programs, caches) was evicted between chunks.
+    pub evictions: usize,
+    /// Single keys retried after an eviction.
+    pub retries: usize,
+    /// Chunks whose results were added (stopped ones excluded).
+    pub finished: usize,
+    /// The results that are SUMS of more than one chunk: positions of the
+    /// call's channels (`[0]` for [`super::library::PLibrary::reduce`]), in
+    /// increasing order. A result not listed came from ONE chunk: it is that
+    /// of the unsplit call of its keys (terms, and its nonzero conditions in
+    /// the single run's order); a listed one has the united conditions of its
+    /// chunks (a superset of the unsplit call's, ordered by
+    /// [`PChunking::guards`]).
+    pub split: Vec<usize>,
+}
+
+impl PChunkReport {
+    /// Whether result `position` (a channel's position; 0 for `reduce`) is a
+    /// sum of more than one chunk.
+    pub fn is_split(&self, position: usize) -> bool {
+        self.split.binary_search(&position).is_ok()
+    }
+}
+
+thread_local! {
+    static LAST_REPORT: std::cell::RefCell<Option<PChunkReport>> = const { std::cell::RefCell::new(None) };
+}
+
+/// The report of the chunked call last made on the calling thread: `None`
+/// before the first and after a call of `reduce` / `reduce_channels*` /
+/// `try_reduce_channels` that was not chunked (every such call clears it at
+/// its start); a failed chunked call leaves its report too.
+pub fn last_report() -> Option<PChunkReport> {
+    LAST_REPORT.with(|last| last.borrow().clone())
+}
+
+pub(crate) fn set_last_report(report: &PChunkReport) {
+    LAST_REPORT.with(|last| *last.borrow_mut() = Some(report.clone()));
+}
+
+pub(crate) fn clear_last_report() {
+    LAST_REPORT.with(|last| *last.borrow_mut() = None);
+}
+
+/// Records which results of the call just made are sums of several chunks
+/// ([`PChunkReport::split`]).
+pub(crate) fn set_last_split(mut split: Vec<usize>) {
+    split.sort_unstable();
+    split.dedup();
+    LAST_REPORT.with(|last| {
+        if let Some(report) = last.borrow_mut().as_mut() {
+            report.split = split;
+        }
+    });
+}
+
+impl PChunking {
+    pub const DEFAULT_MAX_KEYS: usize = 4096;
+
+    /// A bound in GiB (fractional allowed), the default key cap, chunk-order guards.
+    pub fn with_bound_gib(gib: f64) -> Self {
+        Self {
+            memory_bound_bytes: (gib * f64::from(1u32 << 30)).max(1.0) as u64,
+            max_keys: Self::DEFAULT_MAX_KEYS,
+            max_weight: 0.0,
+            guards: PChunkGuards::ChunkOrder,
+            isolate: isolate_default(),
+            test_trip_above_keys: None,
+        }
+    }
+
+    /// The environment default, read once: `RUSTRED_P_CHUNK_MEMORY_GB=<G>`
+    /// (positive GiB; unset, empty, `0` or `off`: no chunking),
+    /// `RUSTRED_P_CHUNK_MAX_KEYS=<N>` (default [`Self::DEFAULT_MAX_KEYS`]),
+    /// `RUSTRED_P_CHUNK_GUARDS=chunk|sorted` (default `chunk`). A value that
+    /// does not parse is said once on stderr and the setting stays off (bound)
+    /// or default (others).
+    pub fn from_environment() -> Option<Self> {
+        static SETTING: OnceLock<Option<PChunking>> = OnceLock::new();
+        *SETTING.get_or_init(|| {
+            let read = |name: &str| {
+                std::env::var(name)
+                    .ok()
+                    .map(|text| text.trim().to_owned())
+                    .filter(|text| !text.is_empty())
+            };
+            let bound = read("RUSTRED_P_CHUNK_MEMORY_GB")?;
+            if matches!(bound.as_str(), "0" | "off" | "false") {
+                return None;
+            }
+            let gib = match bound.parse::<f64>() {
+                Ok(gib) if gib.is_finite() && gib > 0.0 => gib,
+                _ => {
+                    eprintln!(
+                        "rustred p-chunk: RUSTRED_P_CHUNK_MEMORY_GB={bound:?} is not a positive number of GiB: chunking off"
+                    );
+                    return None;
+                }
+            };
+            let mut chunking = Self::with_bound_gib(gib);
+            if let Some(text) = read("RUSTRED_P_CHUNK_MAX_KEYS") {
+                match text.parse::<usize>() {
+                    Ok(keys) if keys > 0 => chunking.max_keys = keys,
+                    _ => eprintln!(
+                        "rustred p-chunk: RUSTRED_P_CHUNK_MAX_KEYS={text:?} is not a positive number: default {}",
+                        Self::DEFAULT_MAX_KEYS
+                    ),
+                }
+            }
+            if let Some(text) = read("RUSTRED_P_CHUNK_MAX_WEIGHT") {
+                match text.parse::<f64>() {
+                    Ok(weight) if weight.is_finite() && weight >= 0.0 => chunking.max_weight = weight,
+                    _ => eprintln!(
+                        "rustred p-chunk: RUSTRED_P_CHUNK_MAX_WEIGHT={text:?} is not a weight: no weight cap"
+                    ),
+                }
+            }
+            if let Some(text) = read("RUSTRED_P_CHUNK_GUARDS") {
+                match text.as_str() {
+                    "chunk" => chunking.guards = PChunkGuards::ChunkOrder,
+                    "sorted" => chunking.guards = PChunkGuards::Sorted,
+                    _ => eprintln!(
+                        "rustred p-chunk: RUSTRED_P_CHUNK_GUARDS={text:?} is not chunk|sorted: chunk"
+                    ),
+                }
+            }
+            Some(chunking)
+        })
+    }
+}
+
+/// [`super::error::PError::ChunkOverBound`]: one key whose own reduction
+/// exceeds the bound.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PChunkRefusal {
+    pub presentation: PresentationId,
+    pub family: String,
+    pub powers: Vec<i64>,
+    pub bound_bytes: u64,
+    /// Anonymous memory measured when the chunk was stopped.
+    pub anon_bytes: u64,
+    /// Anonymous memory when the chunk started.
+    pub baseline_bytes: u64,
+    pub detail: String,
+}
+
+/// Anonymous memory of this process (`RssAnon` of `/proc/self/status`).
+pub fn anon_bytes() -> Result<u64, String> {
+    anon_bytes_of(0)
+}
+
+/// Anonymous memory of process `pid` (0: this process).
+fn anon_bytes_of(pid: i32) -> Result<u64, String> {
+    let path = if pid > 0 {
+        format!("/proc/{pid}/status")
+    } else {
+        "/proc/self/status".to_owned()
+    };
+    let status =
+        std::fs::read_to_string(&path).map_err(|error| format!("cannot read {path}: {error}"))?;
+    parse_anon(&status)
+}
+
+/// `RUSTRED_P_CHUNK_STALL_SECONDS` (default 1800): a chunk's child process
+/// whose CPU time does not move for this long is stopped (SIGTERM) and the
+/// chunk runs in the calling process instead.
+fn stall_seconds() -> u64 {
+    static SECONDS: OnceLock<u64> = OnceLock::new();
+    *SECONDS.get_or_init(|| {
+        std::env::var("RUSTRED_P_CHUNK_STALL_SECONDS")
+            .ok()
+            .and_then(|text| text.trim().parse().ok())
+            .filter(|seconds| *seconds > 0)
+            .unwrap_or(1800)
+    })
+}
+
+/// User + system CPU ticks of process `pid` (fields 14 and 15 of
+/// `/proc/<pid>/stat`, after the command name).
+fn cpu_ticks_of(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = &stat[stat.rfind(')')? + 2..];
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    // after ')': state is field 3, utime 14, stime 15 (1-based in proc(5))
+    let utime: u64 = fields.get(11)?.parse().ok()?;
+    let stime: u64 = fields.get(12)?.parse().ok()?;
+    Some(utime + stime)
+}
+
+/// `RUSTRED_P_CHUNK_ISOLATE` (default on, Linux): every chunk runs in a
+/// forked child process ([`run_forked`]) and returns its result through a
+/// pipe; `0|off|false`: in the calling process. Measured: a chunk stopped
+/// by the bound leaves most of its peak resident in the process (pages
+/// pinned by long-lived caches made during the walk, which the allocator
+/// cannot return), and the halves that follow then had 2-3 GiB of room
+/// and were cut down to single keys; in a child every chunk starts from
+/// the calling process's memory and gives all of its own back at exit.
+pub fn isolate_default() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        cfg!(target_os = "linux")
+            && !matches!(
+                std::env::var("RUSTRED_P_CHUNK_ISOLATE").as_deref().map(str::trim),
+                Ok("0" | "off" | "false")
+            )
+    })
+}
+
+/// What a chunk's child process ended with.
+pub(crate) enum ChildOutcome {
+    /// The encoded result.
+    Done(Vec<u8>),
+    /// Stopped by the bound.
+    Stopped,
+    /// Another error (its text; the caller reproduces the typed error).
+    Failed(String),
+    /// No result: the process ended without one (`signal`: the signal that
+    /// ended it; SIGKILL is the kernel's memory killer).
+    Lost { signal: Option<i32>, detail: String },
+}
+
+/// Whether `error` is a memory refusal of a budget with this bound (a check
+/// of an allocation ahead refuses before the memory is read above it).
+pub(crate) fn stopped_by_bound(error: &super::error::PError, bound: u64) -> bool {
+    matches!(
+        crate::reduction::resource_limit_error(error),
+        Some(symbolica::utils::resources::ResourceLimitError::Memory { limit_bytes, .. })
+            if *limit_bytes == bound
+    )
+}
+
+fn write_all_fd(fd: i32, mut bytes: &[u8]) -> bool {
+    while !bytes.is_empty() {
+        // SAFETY: a valid pipe descriptor and a live buffer of that length.
+        let written = unsafe { libc::write(fd, bytes.as_ptr().cast(), bytes.len()) };
+        if written < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return false;
+        }
+        bytes = &bytes[written as usize..];
+    }
+    true
+}
+
+/// Runs `work` (a chunk, encoded) in a forked child under the bound and
+/// returns its outcome; `sampler` follows the child's memory meanwhile. The
+/// child has only the calling thread; it writes `[tag][u64 length][body]`
+/// to a pipe and leaves with `_exit` (no destructor, no atexit handler, no
+/// buffered output of the parent flushed twice). A panic in the child is
+/// caught and reported as a failure.
+pub(crate) fn run_forked(
+    bound: u64,
+    simulated: Option<u64>,
+    sampler: &AnonSampler,
+    work: impl FnOnce() -> Result<Vec<u8>, super::error::PError>,
+) -> std::io::Result<ChildOutcome> {
+    let mut fds = [0i32; 2];
+    // SAFETY: plain system calls on a local array.
+    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: the child runs only the chunk on this thread and leaves with _exit.
+    let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        let error = std::io::Error::last_os_error();
+        // SAFETY: closing the two descriptors made above.
+        unsafe {
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+        return Err(error);
+    }
+    if pid == 0 {
+        // SAFETY: the child's copy of the read end.
+        unsafe { libc::close(fds[0]) };
+        let probe = ChunkProbe::new(bound, simulated);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_armed(&probe, work)));
+        let (tag, body): (u8, Vec<u8>) = match result {
+            Ok(Ok(bytes)) => (0, bytes),
+            Ok(Err(error)) if probe.tripped() || stopped_by_bound(&error, bound) => (1, Vec::new()),
+            Ok(Err(error)) => (2, error.to_string().into_bytes()),
+            Err(_) => (2, b"the chunk's process panicked".to_vec()),
+        };
+        let ok = write_all_fd(fds[1], &[tag])
+            && write_all_fd(fds[1], &(body.len() as u64).to_le_bytes())
+            && write_all_fd(fds[1], &body);
+        // SAFETY: leave the child without running the parent's destructors.
+        unsafe {
+            libc::close(fds[1]);
+            libc::_exit(if ok { 0 } else { 3 });
+        }
+    }
+    // SAFETY: the parent's copy of the write end.
+    unsafe { libc::close(fds[1]) };
+    sampler.watch(pid);
+    let mut bytes = Vec::new();
+    let mut buffer = vec![0u8; 1 << 16];
+    loop {
+        // SAFETY: reading into a live buffer of its length.
+        let read = unsafe { libc::read(fds[0], buffer.as_mut_ptr().cast(), buffer.len()) };
+        if read < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read as usize]);
+    }
+    let mut status = 0i32;
+    // SAFETY: closing our read end and reaping our own child.
+    unsafe {
+        libc::close(fds[0]);
+        while libc::waitpid(pid, &mut status, 0) < 0
+            && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+        {}
+    }
+    sampler.watch(0);
+    let lost = || {
+        if libc::WIFSIGNALED(status) {
+            ChildOutcome::Lost {
+                signal: Some(libc::WTERMSIG(status)),
+                detail: format!("the chunk's process was killed by signal {}", libc::WTERMSIG(status)),
+            }
+        } else {
+            ChildOutcome::Lost {
+                signal: None,
+                detail: format!("the chunk's process ended (status {status}) without a result"),
+            }
+        }
+    };
+    if bytes.len() < 9 {
+        return Ok(lost());
+    }
+    let length = u64::from_le_bytes(bytes[1..9].try_into().unwrap_or([0; 8])) as usize;
+    if bytes.len() != 9 + length {
+        return Ok(lost());
+    }
+    let body = bytes.split_off(9);
+    Ok(match bytes[0] {
+        0 => ChildOutcome::Done(body),
+        1 => ChildOutcome::Stopped,
+        _ => ChildOutcome::Failed(String::from_utf8_lossy(&body).into_owned()),
+    })
+}
+
+fn parse_anon(status: &str) -> Result<u64, String> {
+    let value = status
+        .lines()
+        .find_map(|line| line.strip_prefix("RssAnon:"))
+        .ok_or_else(|| "RssAnon is absent from /proc/self/status".to_owned())?;
+    let mut parts = value.split_whitespace();
+    let number: u64 = parts
+        .next()
+        .ok_or_else(|| "RssAnon has no value".to_owned())?
+        .parse()
+        .map_err(|error| format!("invalid RssAnon value: {error}"))?;
+    if parts.next() != Some("kB") || parts.next().is_some() {
+        return Err("unexpected RssAnon unit".to_owned());
+    }
+    number
+        .checked_mul(1024)
+        .ok_or_else(|| "RssAnon does not fit u64".to_owned())
+}
+
+fn clock_ns() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    u64::try_from(START.get_or_init(Instant::now).elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The memory reading of one chunk: shared by the Symbolica budget's monitor
+/// (any thread that checks it) and the driver.
+pub(crate) struct ChunkProbe {
+    bound: u64,
+    tripped: AtomicBool,
+    peak: AtomicU64,
+    last: AtomicU64,
+    cached: AtomicU64,
+    /// Tests: a fixed reading instead of `RssAnon`.
+    simulated: Option<u64>,
+}
+
+impl ChunkProbe {
+    pub(crate) fn new(bound: u64, simulated: Option<u64>) -> Arc<Self> {
+        Arc::new(Self {
+            bound,
+            tripped: AtomicBool::new(false),
+            peak: AtomicU64::new(0),
+            last: AtomicU64::new(0),
+            cached: AtomicU64::new(0),
+            simulated,
+        })
+    }
+
+    /// The current anonymous memory (re-read at most every 50 ms); marks the
+    /// probe tripped when it exceeds the bound.
+    pub(crate) fn read(&self) -> Result<u64, String> {
+        let value = match self.simulated {
+            Some(value) => value,
+            None => {
+                let now = clock_ns();
+                let last = self.last.load(Ordering::Relaxed);
+                let cached = self.cached.load(Ordering::Relaxed);
+                if cached != 0 && now.saturating_sub(last) < MONITOR_INTERVAL_NS {
+                    cached
+                } else {
+                    let value = anon_bytes()?;
+                    self.cached.store(value, Ordering::Relaxed);
+                    self.last.store(now, Ordering::Relaxed);
+                    value
+                }
+            }
+        };
+        self.peak.fetch_max(value, Ordering::Relaxed);
+        if value > self.bound {
+            self.tripped.store(true, Ordering::Relaxed);
+        }
+        Ok(value)
+    }
+
+    pub(crate) fn tripped(&self) -> bool {
+        self.tripped.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn peak(&self) -> u64 {
+        self.peak.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn budget(self: &Arc<Self>) -> ResourceBudget {
+        let probe = Arc::clone(self);
+        ResourceBudget::with_memory_monitor(
+            ResourceLimits {
+                max_process_rss_bytes: Some(self.bound),
+                max_elapsed: None,
+            },
+            move || probe.read(),
+        )
+    }
+}
+
+thread_local! {
+    /// The probe of the chunk running on this thread (the walk's checks and
+    /// the replay's headroom read it).
+    static ARMED: Cell<Option<*const ChunkProbe>> = const { Cell::new(None) };
+}
+
+/// Chunks armed in the process: the window closures check the bound only
+/// while one is (no cost and no change otherwise).
+static ARMED_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Arms `probe` on this thread while `operation` runs (and its budget).
+pub(crate) fn run_armed<R>(probe: &Arc<ChunkProbe>, operation: impl FnOnce() -> R) -> R {
+    struct Disarm(Option<*const ChunkProbe>);
+    impl Drop for Disarm {
+        fn drop(&mut self) {
+            ARMED.with(|armed| armed.set(self.0));
+            ARMED_CALLS.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    ARMED_CALLS.fetch_add(1, Ordering::Relaxed);
+    let previous = ARMED.with(|armed| armed.replace(Some(Arc::as_ptr(probe))));
+    let _disarm = Disarm(previous);
+    probe.budget().run(operation)
+}
+
+/// Whether a chunk bound is armed on this thread (one thread-local read).
+#[inline]
+pub(crate) fn armed_here() -> bool {
+    ARMED.with(|armed| armed.get().is_some())
+}
+
+/// The bound's check inside a window closure (the steps run on the workers
+/// under the budgets captured from the calling thread): the resource error
+/// when a chunk is armed and its bound is exceeded.
+#[inline]
+pub(crate) fn closure_check() -> Option<symbolica::utils::resources::ResourceLimitError> {
+    if ARMED_CALLS.load(Ordering::Relaxed) == 0 {
+        return None;
+    }
+    symbolica::utils::resources::checkpoint().err()
+}
+
+/// Samples the anonymous memory every 200 ms on a thread of its own while a
+/// chunked call runs: the peak of the current chunk ([`Self::take_peak`]).
+pub(crate) struct AnonSampler {
+    peak: Arc<AtomicU64>,
+    stop: Arc<AtomicBool>,
+    /// The process whose memory is sampled: 0 = this one, else a chunk's
+    /// child process ([`run_forked`]).
+    target: Arc<std::sync::atomic::AtomicI32>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl AnonSampler {
+    pub(crate) fn start() -> Self {
+        let peak = Arc::new(AtomicU64::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let target = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let thread = {
+            let (peak, stop, target) = (Arc::clone(&peak), Arc::clone(&stop), Arc::clone(&target));
+            std::thread::Builder::new()
+                .name("rustred-p-chunk-anon".to_owned())
+                .spawn(move || {
+                    // Stall watchdog of a chunk's child process: its CPU time
+                    // unchanged for `stall` seconds (a lock inherited at the
+                    // fork) -> SIGTERM; the parent then runs the chunk itself.
+                    let stall = stall_seconds();
+                    let mut watched = (0i32, 0u64, Instant::now());
+                    while !stop.load(Ordering::Relaxed) {
+                        let pid = target.load(Ordering::Relaxed);
+                        if let Ok(anon) = anon_bytes_of(pid) {
+                            peak.fetch_max(anon, Ordering::Relaxed);
+                        }
+                        if pid > 0 {
+                            let cpu = cpu_ticks_of(pid).unwrap_or(0);
+                            if watched.0 != pid || watched.1 != cpu {
+                                watched = (pid, cpu, Instant::now());
+                            } else if watched.2.elapsed().as_secs() >= stall {
+                                eprintln!(
+                                    "rustred p-chunk: the chunk's process {pid} used no CPU for {stall} s: stopped (SIGTERM)"
+                                );
+                                // SAFETY: signalling our own child process.
+                                unsafe { libc::kill(pid, libc::SIGTERM) };
+                                watched.2 = Instant::now();
+                            }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                    }
+                })
+                .ok()
+        };
+        Self {
+            peak,
+            stop,
+            target,
+            thread,
+        }
+    }
+
+    /// The peak since the last call (and restart from the current value).
+    pub(crate) fn take_peak(&self) -> u64 {
+        let now = anon_bytes_of(self.target.load(Ordering::Relaxed)).unwrap_or(0);
+        self.peak.swap(now, Ordering::Relaxed).max(now)
+    }
+
+    /// Sample process `pid` (0: this process) from now on.
+    pub(crate) fn watch(&self, pid: i32) {
+        self.target.store(pid, Ordering::Relaxed);
+    }
+}
+
+impl Drop for AnonSampler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+static RELEASE_HOOK: std::sync::RwLock<Option<fn()>> = std::sync::RwLock::new(None);
+
+/// A binary that knows its allocator registers how to return free memory to
+/// the system (e.g. mimalloc's `mi_collect(true)`); without one, glibc's
+/// `malloc_trim(0)` is called (no effect under mimalloc, whose purges follow
+/// its own delay).
+pub fn set_release_hook(hook: Option<fn()>) {
+    *RELEASE_HOOK
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = hook;
+}
+
+fn release_free_memory() {
+    let hook = *RELEASE_HOOK
+        .read()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    match hook {
+        Some(hook) => hook(),
+        // SAFETY: malloc_trim only returns free heap pages to the system.
+        None => unsafe {
+            libc::malloc_trim(0);
+        },
+    }
+}
+
+/// After a chunk: release free memory and wait (at most 3 s) until the
+/// anonymous memory is back within `slack` of `baseline`; the last reading.
+pub(crate) fn settle(baseline: u64, slack: u64) -> u64 {
+    release_free_memory();
+    let started = Instant::now();
+    loop {
+        let now = anon_bytes().unwrap_or(0);
+        if now <= baseline.saturating_add(slack) || started.elapsed().as_secs_f64() >= 3.0 {
+            return now;
+        }
+        // Allocator activity lets a delayed purge run.
+        drop(std::hint::black_box(vec![0u8; 1 << 16]));
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        release_free_memory();
+    }
+}
+
+/// Whether the chunk armed on this thread has exceeded its bound.
+pub(crate) fn armed_tripped() -> bool {
+    ARMED.with(Cell::get).is_some_and(|probe| {
+        // SAFETY: the pointer is armed only while `run_armed` holds the Arc.
+        unsafe { &*probe }.tripped()
+    })
+}
+
+/// The replay's memory bound under an armed chunk bound, in MiB: the share
+/// [`REPLAY_HEADROOM_SHARE`] of the headroom left now (at least 1 MiB);
+/// `None` when no bound is armed on this thread.
+pub(crate) fn replay_headroom_mb() -> Option<u64> {
+    let probe = ARMED.with(Cell::get)?;
+    // SAFETY: the pointer is armed only while `run_armed` holds the Arc.
+    let probe = unsafe { &*probe };
+    let now = probe.read().ok()?;
+    let headroom = probe.bound.saturating_sub(now) as f64 * REPLAY_HEADROOM_SHARE;
+    Some(((headroom / f64::from(1u32 << 20)) as u64).max(1))
+}
+
+/// Complexity of a key: (dots + rank, dots, rank, lines).
+pub(crate) fn complexity(powers: &[i64]) -> (u32, u32, u32, u32) {
+    let (mut dots, mut rank, mut lines) = (0u32, 0u32, 0u32);
+    for &power in powers {
+        if power > 0 {
+            lines += 1;
+            dots += u32::try_from(power - 1).unwrap_or(u32::MAX);
+        } else if power < 0 {
+            rank += u32::try_from(-power).unwrap_or(u32::MAX);
+        }
+    }
+    (dots.saturating_add(rank), dots, rank, lines)
+}
+
+/// The weight of a key: `2^(lines - 14) * base^(dots + rank)` (a plain
+/// 14-line key weighs 1; inside one node the lines are equal). `base`:
+/// `RUSTRED_P_CHUNK_WEIGHT_BASE` (default 2; measured on node 24 of a
+/// template top: 385 keys of low dots + rank (weight 1.66e4) exceeded
+/// 48 GiB while 41 keys of high dots + rank (1.5e4) stayed near 27 GiB, so
+/// a base nearer 1.5 balances memory better).
+pub(crate) fn weight(powers: &[i64]) -> f64 {
+    static BASE: OnceLock<f64> = OnceLock::new();
+    let base = *BASE.get_or_init(|| {
+        std::env::var("RUSTRED_P_CHUNK_WEIGHT_BASE")
+            .ok()
+            .and_then(|text| text.trim().parse::<f64>().ok())
+            .filter(|base| base.is_finite() && *base >= 1.0)
+            .unwrap_or(2.0)
+    });
+    let (dots_rank, _, _, lines) = complexity(powers);
+    let lines = i32::try_from(lines.min(1000)).unwrap_or(1000) - 14;
+    let dots_rank = i32::try_from(dots_rank.min(1000)).unwrap_or(1000);
+    2f64.powi(lines) * base.powi(dots_rank)
+}
+
+/// `RUSTRED_P_CHUNK_REPEAT_SPLIT=<n>` (default 2): a single-node chunk
+/// stopped by the bound after another chunk of the same node was stopped
+/// is cut into `n` parts (2 or 4) instead of two; the node's cap falls to
+/// the stopped weight over `n`.
+pub(crate) fn repeat_split() -> usize {
+    static SPLIT: OnceLock<usize> = OnceLock::new();
+    *SPLIT.get_or_init(|| {
+        match std::env::var("RUSTRED_P_CHUNK_REPEAT_SPLIT").ok().as_deref().map(str::trim) {
+            Some("4") => 4,
+            _ => 2,
+        }
+    })
+}
+
+/// One input of the plan.
+#[derive(Clone, Debug)]
+pub(crate) struct PlanKey {
+    /// Index into the request's inputs.
+    pub(crate) input: usize,
+    /// The owner class of the key's sector (`u64::MAX`: none).
+    pub(crate) group: u64,
+    pub(crate) weight: f64,
+    pub(crate) order: ((u32, u32, u32, u32), u32, Vec<i64>),
+}
+
+impl PlanKey {
+    pub(crate) fn new(input: usize, group: u64, presentation: PresentationId, key: &IntegralKey) -> Self {
+        let powers = key.powers();
+        Self {
+            input,
+            group,
+            weight: weight(powers),
+            order: (complexity(powers), presentation.0, powers.to_vec()),
+        }
+    }
+}
+
+/// One chunk: plan keys (inputs) grouped, in plan order.
+#[derive(Clone, Debug)]
+pub(crate) struct Chunk {
+    pub(crate) keys: Vec<PlanKey>,
+    /// How many times it was halved from a first-plan chunk.
+    pub(crate) depth: u32,
+}
+
+impl Chunk {
+    pub(crate) fn groups(&self) -> usize {
+        let mut count = 0;
+        let mut last = None;
+        for key in &self.keys {
+            if last != Some(key.group) {
+                count += 1;
+                last = Some(key.group);
+            }
+        }
+        count
+    }
+
+    pub(crate) fn weight(&self) -> f64 {
+        self.keys.iter().map(|key| key.weight).sum()
+    }
+
+    /// Two halves: whole groups when it holds several, else its
+    /// complexity-sorted keys cut at half the weight. `None` for one key.
+    pub(crate) fn halves(&self) -> Option<(Chunk, Chunk)> {
+        if self.keys.len() < 2 {
+            return None;
+        }
+        let total = self.weight();
+        let cut = if self.groups() > 1 {
+            // Group boundaries; cut at the boundary nearest half the weight.
+            let mut best: Option<(f64, usize)> = None;
+            let mut prefix = 0.0;
+            for at in 1..self.keys.len() {
+                prefix += self.keys[at - 1].weight;
+                if self.keys[at].group != self.keys[at - 1].group {
+                    let distance = (prefix - total / 2.0).abs();
+                    if best.is_none_or(|(d, _)| distance < d) {
+                        best = Some((distance, at));
+                    }
+                }
+            }
+            best.map_or(self.keys.len() / 2, |(_, at)| at)
+        } else {
+            let mut prefix = 0.0;
+            let mut at = self.keys.len() - 1;
+            for (index, key) in self.keys.iter().enumerate() {
+                prefix += key.weight;
+                if prefix >= total / 2.0 {
+                    at = index + 1;
+                    break;
+                }
+            }
+            at.clamp(1, self.keys.len() - 1)
+        };
+        let (left, right) = self.keys.split_at(cut);
+        Some((
+            Chunk {
+                keys: left.to_vec(),
+                depth: self.depth + 1,
+            },
+            Chunk {
+                keys: right.to_vec(),
+                depth: self.depth + 1,
+            },
+        ))
+    }
+}
+
+/// The first plan. Groups (owner classes) are taken by their largest key
+/// (most lines first, then the group id); keys inside a group by complexity.
+/// `covers[g]` holds the groups whose sectors lie below `g` in the library
+/// DAG (its walk reaches them). CLUSTERS: a group joins the first cluster
+/// whose cover holds it, else it opens one; a cluster's keys cost about the
+/// walk of its first group (measured on a template top: its 90 keys recorded
+/// as many operations as the whole call of 909). Clusters are packed whole,
+/// first fit, up to `max_keys` (and `max_weight` when positive); a cluster
+/// above the caps is packed group by group; a group above the caps is cut
+/// into contiguous slices: near-equal ones of at most `max_keys`, or (with a
+/// weight cap) slices filled up to both caps, so the heavy keys at the end of
+/// a node share the smallest slices. A call within the caps is one chunk.
+pub(crate) fn plan(
+    mut keys: Vec<PlanKey>,
+    max_keys: usize,
+    max_weight: f64,
+    covers: &BTreeMap<u64, std::collections::BTreeSet<u64>>,
+) -> Vec<Chunk> {
+    let max_keys = max_keys.max(1);
+    let capped = max_weight > 0.0;
+    let fits = |count: usize, weight: f64| count <= max_keys && (!capped || weight <= max_weight);
+    keys.sort_by(|a, b| {
+        a.group
+            .cmp(&b.group)
+            .then_with(|| a.order.cmp(&b.order))
+            .then(a.input.cmp(&b.input))
+    });
+    let mut groups: BTreeMap<u64, Vec<PlanKey>> = BTreeMap::new();
+    for key in keys {
+        groups.entry(key.group).or_default().push(key);
+    }
+    let mut order: Vec<(u32, u64)> = groups
+        .iter()
+        .map(|(group, keys)| (keys.iter().map(|key| key.order.0.3).max().unwrap_or(0), *group))
+        .collect();
+    order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+    // Clusters of groups (a cover and what it covers), in order.
+    let mut clusters: Vec<(Vec<u64>, std::collections::BTreeSet<u64>)> = Vec::new();
+    for (_, id) in order {
+        match clusters.iter_mut().find(|(_, cover)| cover.contains(&id)) {
+            Some((members, cover)) => {
+                members.push(id);
+                if let Some(more) = covers.get(&id) {
+                    cover.extend(more.iter().copied());
+                }
+            }
+            None => clusters.push((vec![id], covers.get(&id).cloned().unwrap_or_default())),
+        }
+    }
+    struct Open {
+        keys: Vec<PlanKey>,
+        weight: f64,
+    }
+    let mut chunks: Vec<Open> = Vec::new();
+    let mut sliced: Vec<(usize, Chunk)> = Vec::new();
+    let place = |chunks: &mut Vec<Open>, part: Vec<PlanKey>, weight: f64| {
+        match chunks
+            .iter_mut()
+            .find(|chunk| fits(chunk.keys.len() + part.len(), chunk.weight + weight))
+        {
+            Some(chunk) => {
+                chunk.weight += weight;
+                chunk.keys.extend(part);
+            }
+            None => chunks.push(Open { keys: part, weight }),
+        }
+    };
+    for (members, _) in clusters {
+        let parts: Vec<(Vec<PlanKey>, f64)> = members
+            .iter()
+            .map(|id| {
+                let keys = groups.remove(id).unwrap_or_default();
+                let weight = keys.iter().map(|key| key.weight).sum();
+                (keys, weight)
+            })
+            .collect();
+        let count: usize = parts.iter().map(|(keys, _)| keys.len()).sum();
+        let weight: f64 = parts.iter().map(|(_, weight)| weight).sum();
+        if fits(count, weight) {
+            place(&mut chunks, parts.into_iter().flat_map(|(keys, _)| keys).collect(), weight);
+            continue;
+        }
+        for (group, group_weight) in parts {
+            if fits(group.len(), group_weight) {
+                place(&mut chunks, group, group_weight);
+                continue;
+            }
+            // A group above the caps: slices, placed where the group stands.
+            let at = chunks.len();
+            if capped {
+                let mut slice: Vec<PlanKey> = Vec::new();
+                let mut slice_weight = 0.0;
+                for key in group {
+                    if !slice.is_empty() && !fits(slice.len() + 1, slice_weight + key.weight) {
+                        sliced.push((
+                            at,
+                            Chunk {
+                                keys: std::mem::take(&mut slice),
+                                depth: 0,
+                            },
+                        ));
+                        slice_weight = 0.0;
+                    }
+                    slice_weight += key.weight;
+                    slice.push(key);
+                }
+                if !slice.is_empty() {
+                    sliced.push((at, Chunk { keys: slice, depth: 0 }));
+                }
+            } else {
+                let slices = group.len().div_ceil(max_keys);
+                let base = group.len() / slices;
+                let extra = group.len() % slices;
+                let mut keys = group.into_iter();
+                for slice in 0..slices {
+                    let size = base + usize::from(slice < extra);
+                    sliced.push((
+                        at,
+                        Chunk {
+                            keys: keys.by_ref().take(size).collect(),
+                            depth: 0,
+                        },
+                    ));
+                }
+            }
+        }
+    }
+    // Open chunks in creation order, each group's slices where it stood.
+    let mut out = Vec::new();
+    let mut sliced = sliced.into_iter().peekable();
+    for (index, chunk) in chunks.into_iter().enumerate() {
+        while let Some((_, slice)) = sliced.next_if(|(at, _)| *at <= index) {
+            out.push(slice);
+        }
+        out.push(Chunk {
+            keys: chunk.keys,
+            depth: 0,
+        });
+    }
+    out.extend(sliced.map(|(_, slice)| slice));
+    out
+}
+
+/// Canonical order of two conditions ([`PChunkGuards::Sorted`]).
+pub(crate) fn condition_order(a: &Coefficient, b: &Coefficient) -> std::cmp::Ordering {
+    let key = |c: &Coefficient| {
+        (
+            c.numerator.exponents.clone(),
+            c.numerator.coefficients.clone(),
+            c.denominator.exponents.clone(),
+            c.denominator.coefficients.clone(),
+        )
+    };
+    key(a).cmp(&key(b))
+}
+
+/// Adds the work counters of one chunk's progress to `total`: counts are
+/// summed, peaks and phase counts are the largest.
+pub(crate) fn merge_progress(
+    total: &mut crate::solver::CandidateOrderedReductionProgress,
+    part: &crate::solver::CandidateOrderedReductionProgress,
+) {
+    let add = |a: &mut usize, b: usize| *a = a.saturating_add(b);
+    add(&mut total.input_keys, part.input_keys);
+    add(&mut total.terminal_keys, part.terminal_keys);
+    add(&mut total.emitted_terms, part.emitted_terms);
+    add(&mut total.merged_terms, part.merged_terms);
+    add(&mut total.cancelled_terms, part.cancelled_terms);
+    add(&mut total.terminal_merges, part.terminal_merges);
+    add(&mut total.terminal_cancellations, part.terminal_cancellations);
+    add(&mut total.processed_keys, part.processed_keys);
+    add(&mut total.step_cache_hits, part.step_cache_hits);
+    add(&mut total.step_cache_misses, part.step_cache_misses);
+    total.peak_frontier_keys = total.peak_frontier_keys.max(part.peak_frontier_keys);
+    total.peak_frontier_coefficient_monomials = total
+        .peak_frontier_coefficient_monomials
+        .max(part.peak_frontier_coefficient_monomials);
+    total.peak_terminal_coefficient_monomials = total
+        .peak_terminal_coefficient_monomials
+        .max(part.peak_terminal_coefficient_monomials);
+    total.completed_phases = total.completed_phases.max(part.completed_phases);
+    total.total_phases = total.total_phases.max(part.total_phases);
+    total.phase_kind = part.phase_kind;
+}
+
+pub(crate) fn gib(bytes: u64) -> f64 {
+    bytes as f64 / f64::from(1u32 << 30)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(input: usize, group: u64, powers: &[i64]) -> PlanKey {
+        PlanKey::new(
+            input,
+            group,
+            PresentationId(0),
+            &IntegralKey::try_new(powers.iter().copied()).unwrap(),
+        )
+    }
+
+    #[test]
+    fn this_process_has_cpu_ticks() {
+        assert!(cpu_ticks_of(std::process::id() as i32).is_some());
+    }
+
+    #[test]
+    fn rss_anon_is_parsed_in_bytes() {
+        assert_eq!(parse_anon("Name:\tx\nRssAnon:\t  123 kB\n"), Ok(123 * 1024));
+        assert!(parse_anon("RssAnon: 1 MB\n").is_err());
+        assert!(parse_anon("VmRSS: 1 kB\n").is_err());
+        assert!(anon_bytes().unwrap() > 0);
+    }
+
+    #[test]
+    fn whole_groups_are_packed_and_a_large_group_is_cut_below_the_node() {
+        let mut keys = Vec::new();
+        // group 7: three keys; group 3: two; group 9: five (above the cap 4)
+        for i in 0..3 {
+            keys.push(key(keys.len(), 7, &[1, 1, -(i as i64)]));
+        }
+        for i in 0..2 {
+            keys.push(key(keys.len(), 3, &[1, 2 + i as i64, 0]));
+        }
+        for i in 0..5 {
+            keys.push(key(keys.len(), 9, &[1, 1 + (4 - i) as i64, 0]));
+        }
+        let chunks = plan(keys.clone(), 4, 0.0, &BTreeMap::new());
+        let shape: Vec<Vec<u64>> = chunks
+            .iter()
+            .map(|c| c.keys.iter().map(|k| k.group).collect())
+            .collect();
+        // whole groups packed first fit; the large group sliced where it stands
+        assert_eq!(shape, vec![vec![3, 3], vec![7, 7, 7], vec![9, 9, 9], vec![9, 9]]);
+        // inside group 9, by complexity: the dottiest keys come last
+        let dots: Vec<i64> = chunks[2..]
+            .iter()
+            .flat_map(|c| c.keys.iter().map(|k| k.order.2[1]))
+            .collect();
+        assert_eq!(dots, vec![1, 2, 3, 4, 5]);
+        // a weight cap of 2^-9 (2-line keys weigh 2^(2 + dots + rank - 14)):
+        // group 9 (dots 0..4: 1, 2, 4, 8, 16 x 2^-12) is sliced by weight,
+        // its two heaviest keys alone at its end
+        let chunks = plan(keys, 4, 2f64.powi(-9), &BTreeMap::new());
+        let sizes: Vec<(u64, usize)> = chunks.iter().map(|c| (c.keys[0].group, c.keys.len())).collect();
+        assert_eq!(sizes, vec![(3, 2), (7, 3), (9, 3), (9, 1), (9, 1)]);
+    }
+
+    #[test]
+    fn a_covered_group_joins_the_chunk_of_its_cover() {
+        // group 5: two 3-line keys whose walk covers group 8; groups 6 and 8:
+        // two 2-line keys each; cap 4 keys.
+        let keys = vec![
+            key(0, 6, &[1, 1, 0]),
+            key(1, 6, &[1, 1, 0]),
+            key(2, 8, &[1, 1, 0]),
+            key(3, 8, &[1, 1, 0]),
+            key(4, 5, &[1, 1, 1]),
+            key(5, 5, &[1, 1, 1]),
+        ];
+        let covers = BTreeMap::from([(5u64, std::collections::BTreeSet::from([8u64]))]);
+        let chunks = plan(keys.clone(), 4, 0.0, &covers);
+        let shape: Vec<Vec<u64>> = chunks
+            .iter()
+            .map(|c| c.keys.iter().map(|k| k.group).collect())
+            .collect();
+        assert_eq!(shape, vec![vec![5, 5, 8, 8], vec![6, 6]]);
+        // with room, the uncovered group joins the covering chunk: one chunk
+        let chunks = plan(keys.clone(), 6, 0.0, &covers);
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].keys.iter().map(|k| k.group).collect::<Vec<_>>(), [5, 5, 8, 8, 6, 6]);
+        // without the cover relation: by lines, then packed by count
+        let chunks = plan(keys, 4, 0.0, &BTreeMap::new());
+        let shape: Vec<Vec<u64>> = chunks
+            .iter()
+            .map(|c| c.keys.iter().map(|k| k.group).collect())
+            .collect();
+        assert_eq!(shape, vec![vec![5, 5, 6, 6], vec![8, 8]]);
+    }
+
+    #[test]
+    fn halves_keep_groups_whole_then_cut_by_weight() {
+        let keys = vec![
+            key(0, 1, &[1, 1, 0]),
+            key(1, 1, &[1, 1, 0]),
+            key(2, 2, &[1, 1, -1]),
+            key(3, 2, &[1, 1, -1]),
+        ];
+        let chunk = Chunk { keys, depth: 0 };
+        let (left, right) = chunk.halves().unwrap();
+        assert_eq!(left.keys.iter().map(|k| k.group).collect::<Vec<_>>(), [1, 1]);
+        assert_eq!(right.keys.iter().map(|k| k.group).collect::<Vec<_>>(), [2, 2]);
+        // one group: the heavy key alone on the right
+        let keys = vec![
+            key(0, 5, &[1, 1, 0]),
+            key(1, 5, &[1, 1, 0]),
+            key(2, 5, &[1, 1, 0]),
+            key(3, 5, &[1, 6, -3]),
+        ];
+        let (left, right) = Chunk { keys, depth: 0 }.halves().unwrap();
+        assert_eq!((left.keys.len(), right.keys.len()), (3, 1));
+        assert_eq!(right.depth, 1);
+        assert!(
+            Chunk {
+                keys: vec![key(0, 5, &[1, 1, 0])],
+                depth: 0
+            }
+            .halves()
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn a_probe_trips_above_its_bound_only() {
+        let probe = ChunkProbe::new(100, Some(50));
+        assert_eq!(probe.read(), Ok(50));
+        assert!(!probe.tripped());
+        let probe = ChunkProbe::new(100, Some(150));
+        assert!(run_armed(&probe, || {
+            assert!(armed_here());
+            symbolica::utils::resources::checkpoint().is_err()
+        }));
+        assert!(probe.tripped());
+        assert!(!armed_here());
+        assert_eq!(probe.peak(), 150);
+    }
+}

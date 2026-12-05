@@ -220,6 +220,10 @@ pub enum PError {
     },
     /// The tangent-field sweep of a request gave no result.
     Sweep(Box<super::sweep::PSweepFailure>),
+    /// chunk1: a chunked call (`PLibrary::set_chunking`) met ONE key whose
+    /// own reduction exceeds the call's memory bound: the call fails, naming
+    /// the key; no partial result.
+    ChunkOverBound(Box<super::chunking::PChunkRefusal>),
 }
 
 impl fmt::Display for PError {
@@ -321,6 +325,25 @@ impl fmt::Display for PError {
                 write!(formatter, "{resource} budget exceeded: {detail}")
             }
             Self::Sweep(failure) => write!(formatter, "{failure}"),
+            Self::ChunkOverBound(refusal) => {
+                let powers: Vec<String> = refusal.powers.iter().map(i64::to_string).collect();
+                write!(
+                    formatter,
+                    "chunked call: the single key p{}:{} (family {}) exceeds the memory bound: anonymous memory \
+                     {:.2} GiB above the bound {:.2} GiB (the process held {:.2} GiB when the key started){}",
+                    refusal.presentation.0,
+                    powers.join(","),
+                    refusal.family,
+                    super::chunking::gib(refusal.anon_bytes),
+                    super::chunking::gib(refusal.bound_bytes),
+                    super::chunking::gib(refusal.baseline_bytes),
+                    if refusal.detail.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; {}", refusal.detail)
+                    }
+                )
+            }
         }
     }
 }
@@ -390,6 +413,23 @@ impl PError {
     /// preparation that failed with it is not kept ([`super::memo::Memo`]).
     pub fn is_interruption(&self) -> bool {
         crate::reduction::resource_limit_error(self).is_some()
+    }
+
+    /// chunk1: whether this refusal is one of RESOURCES (a retry with more
+    /// memory or time may pass): a budget stop ([`Self::BudgetExceeded`]),
+    /// an engine resource or allocation failure, a Symbolica resource limit
+    /// anywhere in the causes ([`Self::is_interruption`]), or a chunked
+    /// call's single key above its memory bound ([`Self::ChunkOverBound`]).
+    /// Every other error is a property of the request and the library.
+    pub fn is_resource(&self) -> bool {
+        matches!(
+            self,
+            Self::BudgetExceeded { .. }
+                | Self::ChunkOverBound(_)
+                | Self::Engine(
+                    ReductionError::Resources(_) | ReductionError::AllocationFailure { .. }
+                )
+        ) || self.is_interruption()
     }
 }
 
