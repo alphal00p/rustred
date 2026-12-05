@@ -123,7 +123,11 @@ impl ReductionStatistics {
     /// chunk1: the work counters (cache hits, rule applications, coalescing
     /// additions), carried from a chunk's process to the call's.
     pub(crate) fn work_counts(self) -> [usize; 3] {
-        [self.cache_hits, self.rule_applications, self.coalescing_additions]
+        [
+            self.cache_hits,
+            self.rule_applications,
+            self.coalescing_additions,
+        ]
     }
 
     /// chunk1: statistics with these work counters (cache census zero).

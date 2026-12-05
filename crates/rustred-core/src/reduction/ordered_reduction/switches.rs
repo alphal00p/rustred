@@ -85,7 +85,11 @@ mod tests {
             Ok(())
         );
         for staged in ["0", "off", "false", "1", "on", "true"] {
-            assert_eq!(with(&[("RUSTRED_P_ROUTE_STAGED", staged)]), Ok(()), "{staged}");
+            assert_eq!(
+                with(&[("RUSTRED_P_ROUTE_STAGED", staged)]),
+                Ok(()),
+                "{staged}"
+            );
         }
     }
 

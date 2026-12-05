@@ -735,7 +735,8 @@ impl<K: FrontierKey, P: Clone + Ord + Hash, W> Packed<K, P, W> {
         let slot = Slot {
             key: packed,
             priority,
-            phase: u16::try_from(phase).expect("a phase beyond PACKED_PHASE_LIMIT (refused at the walk's start)"),
+            phase: u16::try_from(phase)
+                .expect("a phase beyond PACKED_PHASE_LIMIT (refused at the walk's start)"),
             weight: Some(pending.weight),
         };
         let id = match self.free.pop() {
@@ -1713,7 +1714,10 @@ mod tests {
         // walk1 W1 (c): the p frontier's slot (PackedPKey = u64 id + powers,
         // JWeight = probe + packed slot reference), as stored.
         type Weight = ([u64; 2], std::num::NonZeroU64);
-        assert_eq!(std::mem::size_of::<Option<Slot<(u64, CompactPowers), Weight>>>(), 80);
+        assert_eq!(
+            std::mem::size_of::<Option<Slot<(u64, CompactPowers), Weight>>>(),
+            80
+        );
     }
 
     /// walk1 (W1 b): a dead priority entry holds a pointer (8 bytes), not a
@@ -1737,8 +1741,16 @@ mod tests {
         assert_eq!(c, a, "the freed id is reused");
         assert_eq!(p.get(c), &vec![5]);
         assert_eq!(p.intern(&hasher, vec![3]), b);
-        assert_eq!(p.release_value(&hasher, b), vec![3], "cloned while referenced");
-        assert_eq!(p.release_value(&hasher, b), vec![3], "moved out at the last reference");
+        assert_eq!(
+            p.release_value(&hasher, b),
+            vec![3],
+            "cloned while referenced"
+        );
+        assert_eq!(
+            p.release_value(&hasher, b),
+            vec![3],
+            "moved out at the last reference"
+        );
         assert_eq!(p.live(), 1);
     }
 }

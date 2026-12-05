@@ -403,7 +403,9 @@ fn resume_u32(value: u64, max: u32, what: &str) -> Result<u32, String> {
     u32::try_from(value)
         .ok()
         .filter(|&v| v <= max)
-        .ok_or_else(|| format!("{what}: {value} is above this binary's limit {max} (not continued)"))
+        .ok_or_else(|| {
+            format!("{what}: {value} is above this binary's limit {max} (not continued)")
+        })
 }
 
 /// walk1 (W1 a): a coefficient reference read from a resume state. A state
@@ -3043,10 +3045,22 @@ impl OrderedWeights for ModularRecorder {
         }
         self.polynomial_probe = probes;
         self.constant_count = r
-            .item(|r| resume_u32(r.varint()?, COEFFICIENT_INDEX_LIMIT - 1, "constant coefficients"))
+            .item(|r| {
+                resume_u32(
+                    r.varint()?,
+                    COEFFICIENT_INDEX_LIMIT - 1,
+                    "constant coefficients",
+                )
+            })
             .map_err(e)?;
         self.polynomial_count = r
-            .item(|r| resume_u32(r.varint()?, COEFFICIENT_INDEX_LIMIT - 1, "polynomial coefficients"))
+            .item(|r| {
+                resume_u32(
+                    r.varint()?,
+                    COEFFICIENT_INDEX_LIMIT - 1,
+                    "polynomial coefficients",
+                )
+            })
             .map_err(e)?;
         let n = r.item(|r| r.len(usize::MAX)).map_err(e)?;
         self.free_slots = (0..n)
@@ -3080,7 +3094,8 @@ impl OrderedWeights for ModularRecorder {
         r: &mut super::step_cache::codec::Reader<'_>,
     ) -> Result<ModularWeight, ReductionError> {
         let e = |m: String| error(format!("resume state: {m}"));
-        let slot = resume_u32(r.varint().map_err(e)?, SLOT_LIMIT - 1, "a weight's slot").map_err(e)?;
+        let slot =
+            resume_u32(r.varint().map_err(e)?, SLOT_LIMIT - 1, "a weight's slot").map_err(e)?;
         let mut probe = [self.probe_field.zero(); PROBES];
         for value in &mut probe {
             *value = self.probe_field.to_element(r.varint().map_err(e)?);
@@ -3130,7 +3145,10 @@ impl OrderedWeights for ModularRecorder {
     ) -> Result<ModularWeight, ReductionError> {
         let slot = self.terminal_slots;
         if slot >= SLOT_LIMIT {
-            return Err(error(format!("too many terminal accumulators (at most {})", SLOT_LIMIT - 1)));
+            return Err(error(format!(
+                "too many terminal accumulators (at most {})",
+                SLOT_LIMIT - 1
+            )));
         }
         self.terminal_slots += 1;
         self.ops
@@ -3339,7 +3357,10 @@ impl OrderedWeights for ModularRecorder {
                 None => {
                     let slot = self.terminal_slots;
                     if slot >= SLOT_LIMIT {
-                        return Err(error(format!("too many terminal accumulators (at most {})", SLOT_LIMIT - 1)));
+                        return Err(error(format!(
+                            "too many terminal accumulators (at most {})",
+                            SLOT_LIMIT - 1
+                        )));
                     }
                     self.terminal_slots += 1;
                     self.ops.push(Op::new(OpTag::TermNew, slot, reference));
@@ -4030,12 +4051,25 @@ mod slot_field_tests {
         for low in [29_u32, 12] {
             let limit = op_codec::slot_limit(low);
             let split = 1_u32 << low;
-            let slots = [0, 1, split - 1, split, split + 5, 2 * split + 3, limit / 2 + 9, limit - 1];
+            let slots = [
+                0,
+                1,
+                split - 1,
+                split,
+                split + 5,
+                2 * split + 3,
+                limit / 2 + 9,
+                limit - 1,
+            ];
             for tag in 0..8_u32 {
                 for &slot in &slots {
                     for &reference in &REFERENCES {
                         let (word, coefficient) = op_codec::encode(low, tag, slot, reference);
-                        assert_eq!(op_codec::slot(low, word, coefficient), slot, "low {low} slot {slot}");
+                        assert_eq!(
+                            op_codec::slot(low, word, coefficient),
+                            slot,
+                            "low {low} slot {slot}"
+                        );
                         assert_eq!(op_codec::coefficient(coefficient), reference);
                         assert_eq!(word >> low, tag);
                         if slot < split {
@@ -4070,11 +4104,20 @@ mod slot_field_tests {
     fn an_op_above_the_split_keeps_its_slot_through_a_reference_rewrite() {
         let slot = (1_u32 << SLOT_BITS) * 5 + 3;
         let mut op = Op::new(OpTag::Add, slot, CoefRef(5));
-        assert_eq!((op.tag(), op.slot(), op.coefficient()), (OpTag::Add, slot as usize, CoefRef(5)));
+        assert_eq!(
+            (op.tag(), op.slot(), op.coefficient()),
+            (OpTag::Add, slot as usize, CoefRef(5))
+        );
         op.set_coefficient(CoefRef(CONSTANT_FLAG | 9));
-        assert_eq!((op.tag(), op.slot(), op.coefficient()), (OpTag::Add, slot as usize, CoefRef(CONSTANT_FLAG | 9)));
+        assert_eq!(
+            (op.tag(), op.slot(), op.coefficient()),
+            (OpTag::Add, slot as usize, CoefRef(CONSTANT_FLAG | 9))
+        );
         let bare = Op::bare(OpTag::Pop, slot);
-        assert_eq!((bare.tag(), bare.slot(), bare.coefficient()), (OpTag::Pop, slot as usize, CoefRef(CONSTANT_FLAG)));
+        assert_eq!(
+            (bare.tag(), bare.slot(), bare.coefficient()),
+            (OpTag::Pop, slot as usize, CoefRef(CONSTANT_FLAG))
+        );
     }
 
     /// Resume states: counts and references beyond this binary's limits are
@@ -4084,8 +4127,14 @@ mod slot_field_tests {
         assert_eq!(resume_u32(5, 10, "x"), Ok(5));
         assert!(resume_u32(11, 10, "x").is_err());
         assert!(resume_u32(1 << 40, u32::MAX, "x").is_err());
-        assert_eq!(resume_reference(u64::from(CONSTANT_FLAG | 7)), Ok(CONSTANT_FLAG | 7));
-        assert_eq!(resume_reference(u64::from(COEFFICIENT_INDEX_LIMIT - 1)), Ok(COEFFICIENT_INDEX_LIMIT - 1));
+        assert_eq!(
+            resume_reference(u64::from(CONSTANT_FLAG | 7)),
+            Ok(CONSTANT_FLAG | 7)
+        );
+        assert_eq!(
+            resume_reference(u64::from(COEFFICIENT_INDEX_LIMIT - 1)),
+            Ok(COEFFICIENT_INDEX_LIMIT - 1)
+        );
         assert!(resume_reference(u64::from(COEFFICIENT_INDEX_LIMIT)).is_err());
         assert!(resume_reference(u64::from(CONSTANT_FLAG | COEFFICIENT_INDEX_LIMIT)).is_err());
         assert!(resume_reference(1 << 33).is_err());

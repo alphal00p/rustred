@@ -299,7 +299,9 @@ pub fn isolate_default() -> bool {
     *ON.get_or_init(|| {
         cfg!(target_os = "linux")
             && !matches!(
-                std::env::var("RUSTRED_P_CHUNK_ISOLATE").as_deref().map(str::trim),
+                std::env::var("RUSTRED_P_CHUNK_ISOLATE")
+                    .as_deref()
+                    .map(str::trim),
                 Ok("0" | "off" | "false")
             )
     })
@@ -375,7 +377,8 @@ pub(crate) fn run_forked(
         // SAFETY: the child's copy of the read end.
         unsafe { libc::close(fds[0]) };
         let probe = ChunkProbe::new(bound, simulated);
-        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_armed(&probe, work)));
+        let result =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_armed(&probe, work)));
         let (tag, body): (u8, Vec<u8>) = match result {
             Ok(Ok(bytes)) => (0, bytes),
             Ok(Err(error)) if probe.tripped() || stopped_by_bound(&error, bound) => (1, Vec::new()),
@@ -423,7 +426,10 @@ pub(crate) fn run_forked(
         if libc::WIFSIGNALED(status) {
             ChildOutcome::Lost {
                 signal: Some(libc::WTERMSIG(status)),
-                detail: format!("the chunk's process was killed by signal {}", libc::WTERMSIG(status)),
+                detail: format!(
+                    "the chunk's process was killed by signal {}",
+                    libc::WTERMSIG(status)
+                ),
             }
         } else {
             ChildOutcome::Lost {
@@ -765,7 +771,11 @@ pub(crate) fn weight(powers: &[i64]) -> f64 {
 pub(crate) fn repeat_split() -> usize {
     static SPLIT: OnceLock<usize> = OnceLock::new();
     *SPLIT.get_or_init(|| {
-        match std::env::var("RUSTRED_P_CHUNK_REPEAT_SPLIT").ok().as_deref().map(str::trim) {
+        match std::env::var("RUSTRED_P_CHUNK_REPEAT_SPLIT")
+            .ok()
+            .as_deref()
+            .map(str::trim)
+        {
             Some("4") => 4,
             _ => 2,
         }
@@ -784,7 +794,12 @@ pub(crate) struct PlanKey {
 }
 
 impl PlanKey {
-    pub(crate) fn new(input: usize, group: u64, presentation: PresentationId, key: &IntegralKey) -> Self {
+    pub(crate) fn new(
+        input: usize,
+        group: u64,
+        presentation: PresentationId,
+        key: &IntegralKey,
+    ) -> Self {
         let powers = key.powers();
         Self {
             input,
@@ -900,7 +915,12 @@ pub(crate) fn plan(
     }
     let mut order: Vec<(u32, u64)> = groups
         .iter()
-        .map(|(group, keys)| (keys.iter().map(|key| key.order.0.3).max().unwrap_or(0), *group))
+        .map(|(group, keys)| {
+            (
+                keys.iter().map(|key| key.order.0.3).max().unwrap_or(0),
+                *group,
+            )
+        })
         .collect();
     order.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
     // Clusters of groups (a cover and what it covers), in order.
@@ -922,17 +942,15 @@ pub(crate) fn plan(
     }
     let mut chunks: Vec<Open> = Vec::new();
     let mut sliced: Vec<(usize, Chunk)> = Vec::new();
-    let place = |chunks: &mut Vec<Open>, part: Vec<PlanKey>, weight: f64| {
-        match chunks
-            .iter_mut()
-            .find(|chunk| fits(chunk.keys.len() + part.len(), chunk.weight + weight))
-        {
-            Some(chunk) => {
-                chunk.weight += weight;
-                chunk.keys.extend(part);
-            }
-            None => chunks.push(Open { keys: part, weight }),
+    let place = |chunks: &mut Vec<Open>, part: Vec<PlanKey>, weight: f64| match chunks
+        .iter_mut()
+        .find(|chunk| fits(chunk.keys.len() + part.len(), chunk.weight + weight))
+    {
+        Some(chunk) => {
+            chunk.weight += weight;
+            chunk.keys.extend(part);
         }
+        None => chunks.push(Open { keys: part, weight }),
     };
     for (members, _) in clusters {
         let parts: Vec<(Vec<PlanKey>, f64)> = members
@@ -946,7 +964,11 @@ pub(crate) fn plan(
         let count: usize = parts.iter().map(|(keys, _)| keys.len()).sum();
         let weight: f64 = parts.iter().map(|(_, weight)| weight).sum();
         if fits(count, weight) {
-            place(&mut chunks, parts.into_iter().flat_map(|(keys, _)| keys).collect(), weight);
+            place(
+                &mut chunks,
+                parts.into_iter().flat_map(|(keys, _)| keys).collect(),
+                weight,
+            );
             continue;
         }
         for (group, group_weight) in parts {
@@ -974,7 +996,13 @@ pub(crate) fn plan(
                     slice.push(key);
                 }
                 if !slice.is_empty() {
-                    sliced.push((at, Chunk { keys: slice, depth: 0 }));
+                    sliced.push((
+                        at,
+                        Chunk {
+                            keys: slice,
+                            depth: 0,
+                        },
+                    ));
                 }
             } else {
                 let slices = group.len().div_ceil(max_keys);
@@ -1036,7 +1064,10 @@ pub(crate) fn merge_progress(
     add(&mut total.merged_terms, part.merged_terms);
     add(&mut total.cancelled_terms, part.cancelled_terms);
     add(&mut total.terminal_merges, part.terminal_merges);
-    add(&mut total.terminal_cancellations, part.terminal_cancellations);
+    add(
+        &mut total.terminal_cancellations,
+        part.terminal_cancellations,
+    );
     add(&mut total.processed_keys, part.processed_keys);
     add(&mut total.step_cache_hits, part.step_cache_hits);
     add(&mut total.step_cache_misses, part.step_cache_misses);
@@ -1101,7 +1132,10 @@ mod tests {
             .map(|c| c.keys.iter().map(|k| k.group).collect())
             .collect();
         // whole groups packed first fit; the large group sliced where it stands
-        assert_eq!(shape, vec![vec![3, 3], vec![7, 7, 7], vec![9, 9, 9], vec![9, 9]]);
+        assert_eq!(
+            shape,
+            vec![vec![3, 3], vec![7, 7, 7], vec![9, 9, 9], vec![9, 9]]
+        );
         // inside group 9, by complexity: the dottiest keys come last
         let dots: Vec<i64> = chunks[2..]
             .iter()
@@ -1112,7 +1146,10 @@ mod tests {
         // group 9 (dots 0..4: 1, 2, 4, 8, 16 x 2^-12) is sliced by weight,
         // its two heaviest keys alone at its end
         let chunks = plan(keys, 4, 2f64.powi(-9), &BTreeMap::new());
-        let sizes: Vec<(u64, usize)> = chunks.iter().map(|c| (c.keys[0].group, c.keys.len())).collect();
+        let sizes: Vec<(u64, usize)> = chunks
+            .iter()
+            .map(|c| (c.keys[0].group, c.keys.len()))
+            .collect();
         assert_eq!(sizes, vec![(3, 2), (7, 3), (9, 3), (9, 1), (9, 1)]);
     }
 
@@ -1138,7 +1175,10 @@ mod tests {
         // with room, the uncovered group joins the covering chunk: one chunk
         let chunks = plan(keys.clone(), 6, 0.0, &covers);
         assert_eq!(chunks.len(), 1);
-        assert_eq!(chunks[0].keys.iter().map(|k| k.group).collect::<Vec<_>>(), [5, 5, 8, 8, 6, 6]);
+        assert_eq!(
+            chunks[0].keys.iter().map(|k| k.group).collect::<Vec<_>>(),
+            [5, 5, 8, 8, 6, 6]
+        );
         // without the cover relation: by lines, then packed by count
         let chunks = plan(keys, 4, 0.0, &BTreeMap::new());
         let shape: Vec<Vec<u64>> = chunks
@@ -1158,8 +1198,14 @@ mod tests {
         ];
         let chunk = Chunk { keys, depth: 0 };
         let (left, right) = chunk.halves().unwrap();
-        assert_eq!(left.keys.iter().map(|k| k.group).collect::<Vec<_>>(), [1, 1]);
-        assert_eq!(right.keys.iter().map(|k| k.group).collect::<Vec<_>>(), [2, 2]);
+        assert_eq!(
+            left.keys.iter().map(|k| k.group).collect::<Vec<_>>(),
+            [1, 1]
+        );
+        assert_eq!(
+            right.keys.iter().map(|k| k.group).collect::<Vec<_>>(),
+            [2, 2]
+        );
         // one group: the heavy key alone on the right
         let keys = vec![
             key(0, 5, &[1, 1, 0]),

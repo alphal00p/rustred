@@ -1108,7 +1108,8 @@ fn run<const N: usize>(cli: &Cli, fam: &IntegralFamily) -> i32 {
             let mut fields = s.split(':').skip(1);
             let mut field = |default: usize| {
                 fields.next().map_or(default, |x| {
-                    x.parse().expect("--exact-backend sampled:<min_rows>[:<threads>]")
+                    x.parse()
+                        .expect("--exact-backend sampled:<min_rows>[:<threads>]")
                 })
             };
             let min_rows = field(0);

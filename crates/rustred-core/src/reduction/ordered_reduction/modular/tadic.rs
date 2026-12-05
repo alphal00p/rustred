@@ -49,7 +49,9 @@ use symbolica::utils::resources;
 use super::executor::Executor;
 use super::field::{DenseRational, Fe, reduce};
 use super::replay::{ReplayError, replay};
-use super::{CONSTANT_FLAG, COEFFICIENT_INDEX_LIMIT, CoefRef, ModularStatistics, OpTag, Trace, error};
+use super::{
+    COEFFICIENT_INDEX_LIMIT, CONSTANT_FLAG, CoefRef, ModularStatistics, OpTag, Trace, error,
+};
 use crate::algebra::Coefficient;
 use crate::family::IntegralKey;
 use crate::reduction::ReductionError;

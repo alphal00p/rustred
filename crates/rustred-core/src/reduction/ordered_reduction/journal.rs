@@ -476,7 +476,10 @@ impl PackedSlotRef {
         let word = match slot {
             SlotRef::Slot(slot) => Self::SLOT | u64::from(slot),
             SlotRef::Event { window, index } => {
-                assert!(window < (1 << 31) - 1, "journal window number {window} beyond 31 bits");
+                assert!(
+                    window < (1 << 31) - 1,
+                    "journal window number {window} beyond 31 bits"
+                );
                 ((u64::from(window) + 1) << 32) | u64::from(index)
             }
         };
@@ -2313,15 +2316,27 @@ mod packed_slot_ref_tests {
             SlotRef::Slot(0),
             SlotRef::Slot(7),
             SlotRef::Slot(u32::MAX),
-            SlotRef::Event { window: 0, index: 0 },
-            SlotRef::Event { window: 5, index: u32::MAX },
-            SlotRef::Event { window: (1 << 31) - 2, index: 9 },
+            SlotRef::Event {
+                window: 0,
+                index: 0,
+            },
+            SlotRef::Event {
+                window: 5,
+                index: u32::MAX,
+            },
+            SlotRef::Event {
+                window: (1 << 31) - 2,
+                index: 9,
+            },
         ] {
             assert_eq!(PackedSlotRef::new(slot).get(), slot);
         }
         assert_ne!(
             PackedSlotRef::new(SlotRef::Slot(3)),
-            PackedSlotRef::new(SlotRef::Event { window: 0, index: 3 })
+            PackedSlotRef::new(SlotRef::Event {
+                window: 0,
+                index: 3
+            })
         );
         assert_eq!(std::mem::size_of::<JWeight>(), 24);
         assert_eq!(std::mem::size_of::<Option<JWeight>>(), 24);
@@ -2330,6 +2345,9 @@ mod packed_slot_ref_tests {
     #[test]
     #[should_panic(expected = "beyond 31 bits")]
     fn a_window_number_beyond_31_bits_is_refused() {
-        let _ = PackedSlotRef::new(SlotRef::Event { window: (1 << 31) - 1, index: 0 });
+        let _ = PackedSlotRef::new(SlotRef::Event {
+            window: (1 << 31) - 1,
+            index: 0,
+        });
     }
 }

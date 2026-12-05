@@ -231,7 +231,9 @@ fn resolve_op(op: Op, current: &mut [u32], next: &mut u32) -> Op {
             *next += 1;
             Op::new(op.tag(), current[slot], op.coefficient())
         }
-        OpTag::Add | OpTag::Pop | OpTag::Cancel => Op::new(op.tag(), current[slot], op.coefficient()),
+        OpTag::Add | OpTag::Pop | OpTag::Cancel => {
+            Op::new(op.tag(), current[slot], op.coefficient())
+        }
         _ => op,
     }
 }

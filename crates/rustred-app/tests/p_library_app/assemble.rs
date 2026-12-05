@@ -3523,7 +3523,12 @@ mod chunked {
 
     /// One request of `loops` loops over many tops (several owner nodes):
     /// every random input's terms, each scaled by its own weight.
-    fn crossing_request(assembled: &AssembledLibrary, loops: u8, count: usize, seed: u64) -> Vec<(PresentationId, IntegralKey, Coefficient)> {
+    fn crossing_request(
+        assembled: &AssembledLibrary,
+        loops: u8,
+        count: usize,
+        seed: u64,
+    ) -> Vec<(PresentationId, IntegralKey, Coefficient)> {
         let context = assembled.library.coefficient_context();
         random_inputs(assembled, loops, count, seed)
             .iter()
@@ -3531,7 +3536,11 @@ mod chunked {
             .collect()
     }
 
-    fn with(inputs: &[(PresentationId, IntegralKey, Coefficient)], arithmetic: OrderedWeightArithmetic, threads: usize) -> PReductionRequest<'static> {
+    fn with(
+        inputs: &[(PresentationId, IntegralKey, Coefficient)],
+        arithmetic: OrderedWeightArithmetic,
+        threads: usize,
+    ) -> PReductionRequest<'static> {
         let mut run = request(inputs.to_vec());
         run.arithmetic = arithmetic;
         run.onto_masters = true;
@@ -3550,7 +3559,10 @@ mod chunked {
     fn same_result(whole: &PReduction, chunked: &PReduction, what: &str) {
         assert_eq!(whole.dimension, chunked.dimension, "{what}");
         assert_eq!(whole.terms, chunked.terms, "{what}");
-        assert_eq!(whole.nonzero_conditions, chunked.nonzero_conditions, "{what}");
+        assert_eq!(
+            whole.nonzero_conditions, chunked.nonzero_conditions,
+            "{what}"
+        );
         assert_eq!(whole.outside_certified, chunked.outside_certified, "{what}");
     }
 
@@ -3560,10 +3572,21 @@ mod chunked {
         assert_eq!(whole.dimension, chunked.dimension, "{what}");
         assert_eq!(whole.terms, chunked.terms, "{what}");
         for guard in &whole.nonzero_conditions {
-            assert!(chunked.nonzero_conditions.contains(guard), "{what}: a guard of the whole request is missing");
+            assert!(
+                chunked.nonzero_conditions.contains(guard),
+                "{what}: a guard of the whole request is missing"
+            );
         }
-        let distinct: BTreeSet<String> = chunked.nonzero_conditions.iter().map(|c| format!("{c:?}")).collect();
-        assert_eq!(distinct.len(), chunked.nonzero_conditions.len(), "{what}: a repeated guard");
+        let distinct: BTreeSet<String> = chunked
+            .nonzero_conditions
+            .iter()
+            .map(|c| format!("{c:?}"))
+            .collect();
+        assert_eq!(
+            distinct.len(),
+            chunked.nonzero_conditions.len(),
+            "{what}: a repeated guard"
+        );
     }
 
     /// Requests crossing several nodes of the 2L and 3L libraries (scope 1-3:
@@ -3578,7 +3601,10 @@ mod chunked {
         for loops in 2..=3_u8 {
             let inputs = crossing_request(assembled, loops, 24, 0xC4_0000 + u64::from(loops));
             let tops: BTreeSet<PresentationId> = inputs.iter().map(|(p, ..)| *p).collect();
-            assert!(tops.len() > 1 || loops == 2, "L{loops}: the request crosses tops");
+            assert!(
+                tops.len() > 1 || loops == 2,
+                "L{loops}: the request crosses tops"
+            );
             for (name, arithmetic, threads) in [
                 ("Exact", OrderedWeightArithmetic::Exact, 1),
                 ("ModularSampled", modular_sampled(1), 1),
@@ -3587,20 +3613,38 @@ mod chunked {
                 let whole = library.reduce(with(&inputs, arithmetic, threads)).unwrap();
                 for max_keys in [1, 3, 4096] {
                     let chunked = library
-                        .reduce_chunked(with(&inputs, arithmetic, threads), chunking(max_keys, None, PChunkGuards::ChunkOrder))
+                        .reduce_chunked(
+                            with(&inputs, arithmetic, threads),
+                            chunking(max_keys, None, PChunkGuards::ChunkOrder),
+                        )
                         .unwrap();
                     let report = last_report().unwrap();
                     assert_eq!(report.keys, inputs.len());
                     assert_eq!(report.stopped, 0);
                     if max_keys == 1 {
-                        assert_eq!(report.planned, inputs.len(), "L{loops} {name}: chunks of one key");
+                        assert_eq!(
+                            report.planned,
+                            inputs.len(),
+                            "L{loops} {name}: chunks of one key"
+                        );
                     }
                     if max_keys == 4096 {
                         assert_eq!(report.planned, 1, "L{loops} {name}: one chunk");
-                        assert_eq!(chunked.nonzero_conditions, whole.nonzero_conditions, "L{loops} {name}: one chunk = the whole run");
+                        assert_eq!(
+                            chunked.nonzero_conditions, whole.nonzero_conditions,
+                            "L{loops} {name}: one chunk = the whole run"
+                        );
                     }
-                    assert!(report.groups > 1, "L{loops}: the request crosses nodes ({} groups)", report.groups);
-                    same_terms(&whole, &chunked, &format!("L{loops} {name} max_keys {max_keys}"));
+                    assert!(
+                        report.groups > 1,
+                        "L{loops}: the request crosses nodes ({} groups)",
+                        report.groups
+                    );
+                    same_terms(
+                        &whole,
+                        &chunked,
+                        &format!("L{loops} {name} max_keys {max_keys}"),
+                    );
                 }
             }
         }
@@ -3620,11 +3664,17 @@ mod chunked {
         ] {
             let whole = library.reduce(with(&inputs, arithmetic, threads)).unwrap();
             let chunked = library
-                .reduce_chunked(with(&inputs, arithmetic, threads), chunking(4096, Some(2), PChunkGuards::ChunkOrder))
+                .reduce_chunked(
+                    with(&inputs, arithmetic, threads),
+                    chunking(4096, Some(2), PChunkGuards::ChunkOrder),
+                )
                 .unwrap();
             let report = last_report().unwrap();
             assert_eq!(report.planned, 1, "{name}");
-            assert!(report.stopped > 0, "{name}: the first chunk was stopped by the bound ({report:?})");
+            assert!(
+                report.stopped > 0,
+                "{name}: the first chunk was stopped by the bound ({report:?})"
+            );
             assert!(report.ran > report.stopped, "{name}: {report:?}");
             same_terms(&whole, &chunked, name);
         }
@@ -3637,13 +3687,17 @@ mod chunked {
         let library = &assembled.library;
         let inputs = crossing_request(assembled, 2, 6, 0xC4_2002);
         let error = library
-            .reduce_chunked(with(&inputs, OrderedWeightArithmetic::Exact, 1), chunking(4096, Some(0), PChunkGuards::ChunkOrder))
+            .reduce_chunked(
+                with(&inputs, OrderedWeightArithmetic::Exact, 1),
+                chunking(4096, Some(0), PChunkGuards::ChunkOrder),
+            )
             .unwrap_err();
         let PError::ChunkOverBound(refusal) = &error else {
             panic!("not a chunk refusal: {error}");
         };
         assert!(
-            inputs.iter().any(|(p, key, _)| *p == refusal.presentation && key.powers() == refusal.powers.as_slice()),
+            inputs.iter().any(|(p, key, _)| *p == refusal.presentation
+                && key.powers() == refusal.powers.as_slice()),
             "the refusal names an input key"
         );
         let text = error.to_string();
@@ -3660,12 +3714,20 @@ mod chunked {
         let inputs = crossing_request(assembled, 3, 16, 0xC4_3003);
         let sorted = |max_keys| {
             library
-                .reduce_chunked(with(&inputs, OrderedWeightArithmetic::Exact, 1), chunking(max_keys, None, PChunkGuards::Sorted))
+                .reduce_chunked(
+                    with(&inputs, OrderedWeightArithmetic::Exact, 1),
+                    chunking(max_keys, None, PChunkGuards::Sorted),
+                )
                 .unwrap()
         };
         let (a, b) = (sorted(1), sorted(5));
         assert_eq!(a.terms, b.terms);
-        let set = |r: &PReduction| r.nonzero_conditions.iter().map(|c| format!("{c:?}")).collect::<BTreeSet<_>>();
+        let set = |r: &PReduction| {
+            r.nonzero_conditions
+                .iter()
+                .map(|c| format!("{c:?}"))
+                .collect::<BTreeSet<_>>()
+        };
         if set(&a) == set(&b) {
             assert_eq!(a.nonzero_conditions, b.nonzero_conditions);
         }
@@ -3687,7 +3749,12 @@ mod chunked {
             .collect();
         for per_input in [true, false] {
             let chunked = library
-                .reduce_channels_chunked(channels.clone(), with(&[], modular_sampled(1), 1), per_input, chunking(5, Some(4), PChunkGuards::ChunkOrder))
+                .reduce_channels_chunked(
+                    channels.clone(),
+                    with(&[], modular_sampled(1), 1),
+                    per_input,
+                    chunking(5, Some(4), PChunkGuards::ChunkOrder),
+                )
                 .unwrap();
             assert_eq!(chunked.len(), channels.len());
             for (whole, part) in alone.iter().zip(&chunked) {
@@ -3699,7 +3766,11 @@ mod chunked {
                 }
             }
             if !per_input {
-                assert!(chunked.windows(2).all(|w| w[0].nonzero_conditions == w[1].nonzero_conditions));
+                assert!(
+                    chunked
+                        .windows(2)
+                        .all(|w| w[0].nonzero_conditions == w[1].nonzero_conditions)
+                );
             }
         }
     }
@@ -3730,12 +3801,19 @@ mod chunked {
                 if trip_above.is_some() {
                     assert!(report.stopped > 0, "{name}: {report:?}");
                 }
-                same_terms(&whole, &chunked, &format!("{name} isolated max_keys {max_keys} trip {trip_above:?}"));
+                same_terms(
+                    &whole,
+                    &chunked,
+                    &format!("{name} isolated max_keys {max_keys} trip {trip_above:?}"),
+                );
                 assert_eq!(whole.dimension, chunked.dimension);
             }
         }
         let error = library
-            .reduce_chunked(with(&inputs, OrderedWeightArithmetic::Exact, 1), forked(4096, Some(0)))
+            .reduce_chunked(
+                with(&inputs, OrderedWeightArithmetic::Exact, 1),
+                forked(4096, Some(0)),
+            )
             .unwrap_err();
         assert!(matches!(error, PError::ChunkOverBound(_)), "{error}");
         // Channel calls: several reductions per chunk through the pipe.
@@ -3745,7 +3823,11 @@ mod chunked {
             let channels = crate::channels::four_channels();
             let arithmetic = crate::channels::modular_sampled();
             let PChannelOutcome::Replayed(whole) = library
-                .try_reduce_channels(channels.clone(), crate::channels::template(arithmetic), true)
+                .try_reduce_channels(
+                    channels.clone(),
+                    crate::channels::template(arithmetic),
+                    true,
+                )
                 .unwrap()
             else {
                 panic!("the unchunked joint call declined");
@@ -3753,24 +3835,46 @@ mod chunked {
             for (max_keys, trip_above) in [(4096, None), (3, None), (4096, Some(3))] {
                 let what = format!("isolated joint max_keys {max_keys} trip {trip_above:?}");
                 let PChannelOutcome::Replayed(chunked) = library
-                    .try_reduce_channels_chunked(channels.clone(), crate::channels::template(arithmetic), true, forked(max_keys, trip_above))
+                    .try_reduce_channels_chunked(
+                        channels.clone(),
+                        crate::channels::template(arithmetic),
+                        true,
+                        forked(max_keys, trip_above),
+                    )
                     .unwrap()
                 else {
                     panic!("{what}: declined");
                 };
                 let report = last_report().unwrap();
-                for (j, ((a, b), inputs)) in whole.results.iter().zip(&chunked.results).zip(&channels).enumerate() {
+                for (j, ((a, b), inputs)) in whole
+                    .results
+                    .iter()
+                    .zip(&chunked.results)
+                    .zip(&channels)
+                    .enumerate()
+                {
                     assert_eq!(b.inputs_digest, p_inputs_digest(inputs), "{what}");
                     assert_eq!(a.reduction.terms, b.reduction.terms, "{what}: channel {j}");
                     if !report.is_split(j) {
-                        assert_eq!(a.reduction.nonzero_conditions, b.reduction.nonzero_conditions, "{what}: channel {j}");
+                        assert_eq!(
+                            a.reduction.nonzero_conditions, b.reduction.nonzero_conditions,
+                            "{what}: channel {j}"
+                        );
                     }
                 }
                 let per_channel = library
-                    .reduce_channels_chunked(channels.clone(), crate::channels::template(arithmetic), true, forked(max_keys, trip_above))
+                    .reduce_channels_chunked(
+                        channels.clone(),
+                        crate::channels::template(arithmetic),
+                        true,
+                        forked(max_keys, trip_above),
+                    )
                     .unwrap();
                 for (j, (a, b)) in whole.results.iter().zip(&per_channel).enumerate() {
-                    assert_eq!(a.reduction.terms, b.terms, "{what}: reduce_channels_chunked channel {j}");
+                    assert_eq!(
+                        a.reduction.terms, b.terms,
+                        "{what}: reduce_channels_chunked channel {j}"
+                    );
                 }
             }
         }
@@ -3789,30 +3893,57 @@ mod chunked {
         let inputs = crossing_request(assembled, 3, 16, 0xC4_6003);
         let arithmetic = modular_sampled(1);
         let whole = library.reduce(with(&inputs, arithmetic, 1)).unwrap();
-        assert!(last_report().is_none(), "an unchunked call leaves no report");
+        assert!(
+            last_report().is_none(),
+            "an unchunked call leaves no report"
+        );
         let one = library
-            .reduce_chunked(with(&inputs, arithmetic, 1), chunking(4096, None, PChunkGuards::Sorted))
+            .reduce_chunked(
+                with(&inputs, arithmetic, 1),
+                chunking(4096, None, PChunkGuards::Sorted),
+            )
             .unwrap();
         let report = last_report().unwrap();
         assert_eq!((report.planned, report.finished), (1, 1), "{report:?}");
         assert!(report.split.is_empty() && !report.is_split(0), "{report:?}");
-        same_result(&whole, &one, "one chunk = the unsplit call, guards in its order");
+        same_result(
+            &whole,
+            &one,
+            "one chunk = the unsplit call, guards in its order",
+        );
         let sorted = |max_keys| {
             let reduction = library
-                .reduce_chunked(with(&inputs, arithmetic, 1), chunking(max_keys, None, PChunkGuards::Sorted))
+                .reduce_chunked(
+                    with(&inputs, arithmetic, 1),
+                    chunking(max_keys, None, PChunkGuards::Sorted),
+                )
                 .unwrap();
             let report = last_report().unwrap();
-            assert!(report.finished > 1 && report.is_split(0) && report.split == vec![0], "{report:?}");
+            assert!(
+                report.finished > 1 && report.is_split(0) && report.split == vec![0],
+                "{report:?}"
+            );
             same_terms(&whole, &reduction, &format!("sorted max_keys {max_keys}"));
             reduction
         };
         let (a, b) = (sorted(2), sorted(5));
-        let set = |r: &PReduction| r.nonzero_conditions.iter().map(|c| format!("{c:?}")).collect::<BTreeSet<_>>();
+        let set = |r: &PReduction| {
+            r.nonzero_conditions
+                .iter()
+                .map(|c| format!("{c:?}"))
+                .collect::<BTreeSet<_>>()
+        };
         if set(&a) == set(&b) {
-            assert_eq!(a.nonzero_conditions, b.nonzero_conditions, "sorted: independent of the plan");
+            assert_eq!(
+                a.nonzero_conditions, b.nonzero_conditions,
+                "sorted: independent of the plan"
+            );
         }
         library.reduce(with(&inputs, arithmetic, 1)).unwrap();
-        assert!(last_report().is_none(), "an unchunked call clears the report");
+        assert!(
+            last_report().is_none(),
+            "an unchunked call clears the report"
+        );
     }
 
     /// pbatch1's joint call under chunking (`try_reduce_channels_chunked`):
@@ -3826,13 +3957,22 @@ mod chunked {
         use rustred::propagator::library::{PChannelOutcome, p_inputs_digest};
         let library = crate::channels::library();
         let channels = crate::channels::four_channels();
-        for arithmetic in [crate::channels::modular_sampled(), crate::channels::modular_polynomial()] {
+        for arithmetic in [
+            crate::channels::modular_sampled(),
+            crate::channels::modular_polynomial(),
+        ] {
             let template = || crate::channels::template(arithmetic);
-            let PChannelOutcome::Replayed(whole) = library.try_reduce_channels(channels.clone(), template(), true).unwrap()
+            let PChannelOutcome::Replayed(whole) = library
+                .try_reduce_channels(channels.clone(), template(), true)
+                .unwrap()
             else {
                 panic!("the unchunked joint call declined");
             };
-            for (max_keys, trip_above, isolate) in [(4096, None, false), (2, None, false), (4096, Some(3), false)] {
+            for (max_keys, trip_above, isolate) in [
+                (4096, None, false),
+                (2, None, false),
+                (4096, Some(3), false),
+            ] {
                 let what = format!("max_keys {max_keys} trip {trip_above:?} isolate {isolate}");
                 let setting = PChunking {
                     isolate,
@@ -3850,7 +3990,11 @@ mod chunked {
                     assert_eq!(report.finished, 1, "{what}");
                     assert!(report.split.is_empty(), "{what}");
                     for (a, b) in whole.results.iter().zip(&chunked.results) {
-                        same_result(&a.reduction, &b.reduction, &format!("{what}: one chunk = the unchunked call"));
+                        same_result(
+                            &a.reduction,
+                            &b.reduction,
+                            &format!("{what}: one chunk = the unchunked call"),
+                        );
                     }
                 } else {
                     assert!(report.finished > 1, "{what}: {report:?}");
@@ -3858,16 +4002,28 @@ mod chunked {
                 if trip_above.is_some() {
                     assert!(report.stopped > 0, "{what}: {report:?}");
                 }
-                for (j, ((a, b), inputs)) in whole.results.iter().zip(&chunked.results).zip(&channels).enumerate() {
+                for (j, ((a, b), inputs)) in whole
+                    .results
+                    .iter()
+                    .zip(&chunked.results)
+                    .zip(&channels)
+                    .enumerate()
+                {
                     assert_eq!(b.channel, j, "{what}");
                     assert_eq!(b.inputs_digest, p_inputs_digest(inputs), "{what}");
                     assert_eq!(a.reduction.terms, b.reduction.terms, "{what}: channel {j}");
                     if report.is_split(j) {
                         for guard in &a.reduction.nonzero_conditions {
-                            assert!(b.reduction.nonzero_conditions.contains(guard), "{what}: channel {j}");
+                            assert!(
+                                b.reduction.nonzero_conditions.contains(guard),
+                                "{what}: channel {j}"
+                            );
                         }
                     } else {
-                        assert_eq!(a.reduction.nonzero_conditions, b.reduction.nonzero_conditions, "{what}: channel {j}");
+                        assert_eq!(
+                            a.reduction.nonzero_conditions, b.reduction.nonzero_conditions,
+                            "{what}: channel {j}"
+                        );
                     }
                 }
             }
@@ -3881,9 +4037,15 @@ mod chunked {
         let inputs = crossing_request(assembled, 2, 4, 0xC4_7002);
         let error = assembled
             .library
-            .reduce_chunked(with(&inputs, OrderedWeightArithmetic::Exact, 1), chunking(4096, Some(0), PChunkGuards::Sorted))
+            .reduce_chunked(
+                with(&inputs, OrderedWeightArithmetic::Exact, 1),
+                chunking(4096, Some(0), PChunkGuards::Sorted),
+            )
             .unwrap_err();
-        assert!(matches!(error, PError::ChunkOverBound(_)) && error.is_resource(), "{error}");
+        assert!(
+            matches!(error, PError::ChunkOverBound(_)) && error.is_resource(),
+            "{error}"
+        );
         assert!(!PError::MixedDimension.is_resource());
     }
 

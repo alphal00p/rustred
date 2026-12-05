@@ -2336,7 +2336,9 @@ impl PLibrary {
                 .collect()),
             // chunk1: a chunk stopped by its memory bound is halved by the
             // caller, not reduced channel by channel.
-            Err(PJointFailure { error, .. }) if inner && super::chunking::armed_tripped() => Err(error),
+            Err(PJointFailure { error, .. }) if inner && super::chunking::armed_tripped() => {
+                Err(error)
+            }
             Err(PJointFailure { error, .. }) => {
                 eprintln!(
                     "rustred channel replay: falling back to one reduction per channel ({error})"
@@ -2705,7 +2707,11 @@ impl PLibrary {
             chunking.max_weight,
             gib(bound),
             chunking.guards,
-            if isolated { "each chunk in its own process" } else { "in this process" },
+            if isolated {
+                "each chunk in its own process"
+            } else {
+                "in this process"
+            },
             gib(call_start),
         );
         let mut report = PChunkReport {
@@ -2743,7 +2749,10 @@ impl PLibrary {
             // A retried single key (in this process): release what the call
             // keeps first, so that a refusal is the key's own.
             if retry {
-                eprintln!("rustred p-chunk kept state before the release: {}", self.retained_state());
+                eprintln!(
+                    "rustred p-chunk kept state before the release: {}",
+                    self.retained_state()
+                );
                 let freed = self.release_kept();
                 report.evictions += 1;
                 let before = baseline;
@@ -2764,7 +2773,8 @@ impl PLibrary {
             sampler.take_peak();
             let started = std::time::Instant::now();
             let mut probed = 0u64;
-            let in_process = |run: &mut dyn FnMut(&Chunk) -> Result<T, PError>, probed: &mut u64| {
+            let in_process = |run: &mut dyn FnMut(&Chunk) -> Result<T, PError>,
+                              probed: &mut u64| {
                 let probe = ChunkProbe::new(bound, simulated);
                 let result = super::chunking::run_armed(&probe, || run(&chunk));
                 if simulated.is_none() {
@@ -2783,8 +2793,13 @@ impl PLibrary {
                     run(&chunk).map(|value| encode(&value))
                 }) {
                     Ok(ChildOutcome::Done(bytes)) => Outcome::Done(decode(&bytes)?),
-                    Ok(ChildOutcome::Stopped) => Outcome::Stopped("the bound (in its process)".to_owned()),
-                    Ok(ChildOutcome::Lost { signal: Some(9), detail }) => Outcome::Stopped(detail),
+                    Ok(ChildOutcome::Stopped) => {
+                        Outcome::Stopped("the bound (in its process)".to_owned())
+                    }
+                    Ok(ChildOutcome::Lost {
+                        signal: Some(9),
+                        detail,
+                    }) => Outcome::Stopped(detail),
                     Ok(ChildOutcome::Lost { detail, .. }) => {
                         eprintln!("rustred p-chunk: {detail}; the chunk runs in this process");
                         in_process(&mut run, &mut probed)
@@ -2796,7 +2811,9 @@ impl PLibrary {
                         in_process(&mut run, &mut probed)
                     }
                     Err(error) => {
-                        eprintln!("rustred p-chunk: fork failed ({error}); the chunk runs in this process");
+                        eprintln!(
+                            "rustred p-chunk: fork failed ({error}); the chunk runs in this process"
+                        );
                         in_process(&mut run, &mut probed)
                     }
                 }
@@ -2843,7 +2860,11 @@ impl PLibrary {
                     // A node stopped again: cut finer when asked
                     // (RUSTRED_P_CHUNK_REPEAT_SPLIT=4).
                     let repeat = chunk.groups() == 1 && caps.contains_key(&group);
-                    let parts = if repeat { super::chunking::repeat_split() } else { 2 };
+                    let parts = if repeat {
+                        super::chunking::repeat_split()
+                    } else {
+                        2
+                    };
                     if chunk.groups() == 1 {
                         let cap = caps.entry(group).or_insert(f64::INFINITY);
                         *cap = cap.min(weight / parts as f64);
@@ -2859,7 +2880,10 @@ impl PLibrary {
                                 })
                                 .collect();
                         }
-                        let sizes: Vec<String> = pieces.iter().map(|piece| piece.keys.len().to_string()).collect();
+                        let sizes: Vec<String> = pieces
+                            .iter()
+                            .map(|piece| piece.keys.len().to_string())
+                            .collect();
                         eprintln!(
                             "rustred p-chunk {ran} over-bound {describe}: cut into {} keys",
                             sizes.join(" + ")
@@ -2870,12 +2894,16 @@ impl PLibrary {
                         continue;
                     }
                     if !retry && !isolated {
-                        eprintln!("rustred p-chunk {ran} over-bound {describe}: one key, retried after releasing the kept state");
+                        eprintln!(
+                            "rustred p-chunk {ran} over-bound {describe}: one key, retried after releasing the kept state"
+                        );
                         report.retries += 1;
                         queue.push_front((chunk, true));
                         continue;
                     }
-                    eprintln!("rustred p-chunk {ran} over-bound {describe}: one key, the call fails");
+                    eprintln!(
+                        "rustred p-chunk {ran} over-bound {describe}: one key, the call fails"
+                    );
                     let (presentation, key, _) = &inputs[chunk.keys[0].input];
                     return Err(PError::ChunkOverBound(Box::new(PChunkRefusal {
                         presentation: *presentation,
@@ -2982,12 +3010,14 @@ impl PLibrary {
                 })
             },
             |part| {
-                let mut writer = crate::reduction::ordered_reduction::step_cache::codec::Writer::default();
+                let mut writer =
+                    crate::reduction::ordered_reduction::step_cache::codec::Writer::default();
                 encode_reduction(part, &mut writer);
                 writer.bytes
             },
             |bytes| {
-                let mut reader = crate::reduction::ordered_reduction::step_cache::codec::Reader::new(bytes);
+                let mut reader =
+                    crate::reduction::ordered_reduction::step_cache::codec::Reader::new(bytes);
                 let reduction = self.decode_reduction(&mut reader)?;
                 chunk_decoded_all(&reader)?;
                 Ok(reduction)
@@ -3082,17 +3112,26 @@ impl PLibrary {
                         ..template
                     })?]
                 } else {
-                    self.reduce_channels_plain(parts.into_values().collect(), template, per_input, true)?
+                    self.reduce_channels_plain(
+                        parts.into_values().collect(),
+                        template,
+                        per_input,
+                        true,
+                    )?
                 };
                 if reductions.len() != ids.len() {
                     return Err(PError::MalformedLibrary(
                         "chunked channels: wrong channel count".to_owned(),
                     ));
                 }
-                Ok(ids.into_iter().zip(reductions).collect::<Vec<(usize, PReduction)>>())
+                Ok(ids
+                    .into_iter()
+                    .zip(reductions)
+                    .collect::<Vec<(usize, PReduction)>>())
             },
             |parts| {
-                let mut writer = crate::reduction::ordered_reduction::step_cache::codec::Writer::default();
+                let mut writer =
+                    crate::reduction::ordered_reduction::step_cache::codec::Writer::default();
                 writer.len(parts.len());
                 for (id, part) in parts {
                     writer.len(*id);
@@ -3101,7 +3140,8 @@ impl PLibrary {
                 writer.bytes
             },
             |bytes| {
-                let mut reader = crate::reduction::ordered_reduction::step_cache::codec::Reader::new(bytes);
+                let mut reader =
+                    crate::reduction::ordered_reduction::step_cache::codec::Reader::new(bytes);
                 let count = reader.len(usize::MAX >> 1).map_err(chunk_decode)?;
                 let mut parts = Vec::with_capacity(count.min(1 << 16));
                 for _ in 0..count {
@@ -3117,7 +3157,9 @@ impl PLibrary {
                 let mut chunk_guards = PChunkSum::new();
                 for (id, reduction) in parts {
                     if id >= sums.len() {
-                        return Err(PError::MalformedLibrary("chunked channels: a channel out of range".to_owned()));
+                        return Err(PError::MalformedLibrary(
+                            "chunked channels: a channel out of range".to_owned(),
+                        ));
                     }
                     add_relation_cache(&mut relation_cache, &reduction.relation_cache);
                     chunk_guards.add_guards(&reduction.nonzero_conditions)?;
@@ -3173,7 +3215,10 @@ impl PLibrary {
             ..chunking
         };
         let count = channels.len();
-        let echoes: Vec<PInputsDigest> = channels.iter().map(|inputs| p_inputs_digest(inputs)).collect();
+        let echoes: Vec<PInputsDigest> = channels
+            .iter()
+            .map(|inputs| p_inputs_digest(inputs))
+            .collect();
         let mut owner = Vec::new();
         let mut union = Vec::new();
         for (channel, inputs) in channels.into_iter().enumerate() {
@@ -3338,7 +3383,8 @@ impl PLibrary {
             .into_iter()
             .enumerate()
             .map(|(channel, sum)| {
-                let mut reduction = sum.into_reduction(i64::from(loops), chunking.guards, relation_cache);
+                let mut reduction =
+                    sum.into_reduction(i64::from(loops), chunking.guards, relation_cache);
                 if !per_input {
                     reduction.nonzero_conditions = mixed_guards.clone();
                 }
@@ -3369,13 +3415,15 @@ impl PLibrary {
         reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>,
     ) -> Result<JointChunk, PError> {
         let bound = usize::MAX >> 1;
-        let float = |reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>| {
-            reader.varint().map(f64::from_bits).map_err(chunk_decode)
-        };
-        let channel = |reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>| {
-            let value = reader.varint().map_err(chunk_decode)?;
-            Ok::<_, PError>(value.checked_sub(1).map(|position| position as usize))
-        };
+        let float =
+            |reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>| {
+                reader.varint().map(f64::from_bits).map_err(chunk_decode)
+            };
+        let channel =
+            |reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>| {
+                let value = reader.varint().map_err(chunk_decode)?;
+                Ok::<_, PError>(value.checked_sub(1).map(|position| position as usize))
+            };
         match reader.u8().map_err(chunk_decode)? {
             0 => {
                 let count = reader.len(bound).map_err(chunk_decode)?;
@@ -3406,44 +3454,46 @@ impl PLibrary {
                     guard_seconds,
                 })
             }
-            1 => Ok(JointChunk::Declined(match reader.u8().map_err(chunk_decode)? {
-                0 => PChannelDecline::InputVanishedInMix {
-                    channel: channel(reader)?,
-                },
-                1 => PChannelDecline::MixVanishesAtProbes,
-                2 => PChannelDecline::AdjointTail,
-                3 => {
-                    let count = reader.len(bound).map_err(chunk_decode)?;
-                    let mut keys = Vec::with_capacity(count.min(1 << 16));
-                    for _ in 0..count {
-                        let length = reader.len(bound).map_err(chunk_decode)?;
-                        let bytes = reader.take(length).map_err(chunk_decode)?;
-                        let node = String::from_utf8(bytes.to_vec())
-                            .map_err(|error| chunk_decode(error.to_string()))?;
-                        let presentation = PresentationId(
-                            u32::try_from(reader.varint().map_err(chunk_decode)?)
-                                .map_err(|error| chunk_decode(error.to_string()))?,
-                        );
-                        let length = reader.len(bound).map_err(chunk_decode)?;
-                        let mut powers = Vec::with_capacity(length.min(64));
-                        for _ in 0..length {
-                            powers.push(reader.zigzag().map_err(chunk_decode)?);
+            1 => Ok(JointChunk::Declined(
+                match reader.u8().map_err(chunk_decode)? {
+                    0 => PChannelDecline::InputVanishedInMix {
+                        channel: channel(reader)?,
+                    },
+                    1 => PChannelDecline::MixVanishesAtProbes,
+                    2 => PChannelDecline::AdjointTail,
+                    3 => {
+                        let count = reader.len(bound).map_err(chunk_decode)?;
+                        let mut keys = Vec::with_capacity(count.min(1 << 16));
+                        for _ in 0..count {
+                            let length = reader.len(bound).map_err(chunk_decode)?;
+                            let bytes = reader.take(length).map_err(chunk_decode)?;
+                            let node = String::from_utf8(bytes.to_vec())
+                                .map_err(|error| chunk_decode(error.to_string()))?;
+                            let presentation = PresentationId(
+                                u32::try_from(reader.varint().map_err(chunk_decode)?)
+                                    .map_err(|error| chunk_decode(error.to_string()))?,
+                            );
+                            let length = reader.len(bound).map_err(chunk_decode)?;
+                            let mut powers = Vec::with_capacity(length.min(64));
+                            for _ in 0..length {
+                                powers.push(reader.zigzag().map_err(chunk_decode)?);
+                            }
+                            keys.push(POutsideKey {
+                                node,
+                                presentation,
+                                powers,
+                            });
                         }
-                        keys.push(POutsideKey {
-                            node,
-                            presentation,
-                            powers,
-                        });
+                        PChannelDecline::OutsideCertified { keys }
                     }
-                    PChannelDecline::OutsideCertified { keys }
-                }
-                4 => {
-                    let channel = channel(reader)?;
-                    let replay = reader.u8().map_err(chunk_decode)? != 0;
-                    PChannelDecline::MixErasureFails { channel, replay }
-                }
-                other => return Err(chunk_decode(format!("decline tag {other}"))),
-            })),
+                    4 => {
+                        let channel = channel(reader)?;
+                        let replay = reader.u8().map_err(chunk_decode)? != 0;
+                        PChannelDecline::MixErasureFails { channel, replay }
+                    }
+                    other => return Err(chunk_decode(format!("decline tag {other}"))),
+                },
+            )),
             other => Err(chunk_decode(format!("joint chunk tag {other}"))),
         }
     }
@@ -3456,19 +3506,21 @@ impl PLibrary {
     ) -> Result<PReduction, PError> {
         let bound = usize::MAX >> 1;
         let template = &self.context.template().numerator;
-        let coefficient = |reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>| {
-            let numerator = reader.polynomial(template).map_err(chunk_decode)?;
-            let denominator = reader.polynomial(template).map_err(chunk_decode)?;
-            Ok::<_, PError>(Coefficient {
-                numerator,
-                denominator,
-            })
-        };
-        let string = |reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>| {
-            let length = reader.len(bound).map_err(chunk_decode)?;
-            let bytes = reader.take(length).map_err(chunk_decode)?;
-            String::from_utf8(bytes.to_vec()).map_err(|error| chunk_decode(error.to_string()))
-        };
+        let coefficient =
+            |reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>| {
+                let numerator = reader.polynomial(template).map_err(chunk_decode)?;
+                let denominator = reader.polynomial(template).map_err(chunk_decode)?;
+                Ok::<_, PError>(Coefficient {
+                    numerator,
+                    denominator,
+                })
+            };
+        let string =
+            |reader: &mut crate::reduction::ordered_reduction::step_cache::codec::Reader<'_>| {
+                let length = reader.len(bound).map_err(chunk_decode)?;
+                let bytes = reader.take(length).map_err(chunk_decode)?;
+                String::from_utf8(bytes.to_vec()).map_err(|error| chunk_decode(error.to_string()))
+            };
         let dimension = reader.zigzag().map_err(chunk_decode)?;
         let count = reader.len(bound).map_err(chunk_decode)?;
         let mut terms = Vec::with_capacity(count.min(1 << 20));
@@ -3661,7 +3713,10 @@ impl PLibrary {
 }
 
 fn chunk_decode(detail: impl Into<String>) -> PError {
-    PError::MalformedLibrary(format!("chunked call: a chunk's result does not decode: {}", detail.into()))
+    PError::MalformedLibrary(format!(
+        "chunked call: a chunk's result does not decode: {}",
+        detail.into()
+    ))
 }
 
 /// chunk1: the inputs of a chunk in the call's order (so that a call of
@@ -3828,7 +3883,10 @@ fn add_relation_cache(
     part: &super::relation_entries::RelationCacheStatistics,
 ) {
     let mut part = *part;
-    for (total, part) in relation_cache_fields(total).into_iter().zip(relation_cache_fields(&mut part)) {
+    for (total, part) in relation_cache_fields(total)
+        .into_iter()
+        .zip(relation_cache_fields(&mut part))
+    {
         *total = total.saturating_add(*part);
     }
 }
@@ -3839,12 +3897,14 @@ fn encode_reduction(
     reduction: &PReduction,
     writer: &mut crate::reduction::ordered_reduction::step_cache::codec::Writer,
 ) {
-    let coefficient = |writer: &mut crate::reduction::ordered_reduction::step_cache::codec::Writer,
-                       value: &Coefficient| {
-        writer.polynomial(&value.numerator);
-        writer.polynomial(&value.denominator);
-    };
-    let string = |writer: &mut crate::reduction::ordered_reduction::step_cache::codec::Writer, text: &str| {
+    let coefficient =
+        |writer: &mut crate::reduction::ordered_reduction::step_cache::codec::Writer,
+         value: &Coefficient| {
+            writer.polynomial(&value.numerator);
+            writer.polynomial(&value.denominator);
+        };
+    let string = |writer: &mut crate::reduction::ordered_reduction::step_cache::codec::Writer,
+                  text: &str| {
         writer.len(text.len());
         writer.raw(text.as_bytes());
     };
