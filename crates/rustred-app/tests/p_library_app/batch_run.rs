@@ -523,3 +523,191 @@ fn the_cli_plans_runs_and_checks_a_pool() {
     assert!(!root.join("3L-pbatch-0/outcome-2").exists());
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Review B1: chunk1's `ChunkOverBound` (like a budget stop) is a refusal of resources, never a deterministic one
+/// (which would be kept in the spool and make the package final); a refusal of the request stays deterministic.
+#[test]
+fn chunk_and_budget_stops_are_refusals_of_resources() {
+    use rustred::propagator::PresentationId;
+    use rustred::propagator::batch_run::batch_error_reason;
+    use rustred::propagator::chunking::PChunkRefusal;
+    use rustred::propagator::error::PError;
+    let over = PError::ChunkOverBound(Box::new(PChunkRefusal {
+        presentation: PresentationId(0),
+        family: "f".to_owned(),
+        powers: vec![1, 1, 1],
+        bound_bytes: 1 << 30,
+        anon_bytes: 2 << 30,
+        baseline_bytes: 0,
+        detail: String::new(),
+    }));
+    assert!(over.is_resource());
+    assert_eq!(batch_error_reason(&over), PBatchErrorReason::Resource);
+    assert_eq!(
+        batch_error_reason(&PError::Unsupported("a refusal of the request".to_owned())),
+        PBatchErrorReason::Deterministic
+    );
+}
+
+/// A library loaded from a package written under `root` (its own instance: chunking can be switched on it without
+/// touching the libraries other tests share) and a pool of `contributions` on it; returns (library, package, pool).
+fn own_pool(
+    root: &Path,
+    contributions: &[PBatchContribution],
+) -> (std::sync::Arc<PLibrary>, PathBuf, PathBuf) {
+    use rustred_app::propagator::{
+        PLibraryOptions, PLibrarySource, load_p_library, write_p_library,
+    };
+    let package = root.join("p-library");
+    if !package.exists() {
+        write_p_library(super::basis::assembled_three(), &package).unwrap();
+    }
+    let library = load_p_library(
+        PLibrarySource::Directory(package.clone()),
+        &PLibraryOptions {
+            verify_descent: false,
+        },
+    )
+    .unwrap();
+    let mut members = Vec::new();
+    for (index, contribution) in contributions.iter().enumerate() {
+        let directory = root.join(format!("3L-pbatch-{index}"));
+        std::fs::create_dir_all(&directory).unwrap();
+        let digest = library
+            .batch_write_contribution(contribution, &directory)
+            .unwrap();
+        members.push(PBatchPoolMember {
+            directory: format!("3L-pbatch-{index}"),
+            digest,
+        });
+    }
+    members.sort_by(|a, b| a.digest.cmp(&b.digest));
+    let pool = PBatchPool {
+        schema: P_BATCH_POOL_SCHEMA.to_owned(),
+        level: 3,
+        library: PBatchPoolLibrary {
+            identity: library.identity(),
+            content_digest: library.content_digest().unwrap().digest.clone(),
+        },
+        contributions: members,
+        work: root.join("spool").display().to_string(),
+    };
+    let pool_file = root.join("pool.json");
+    batch_write_pool(&pool_file, &pool).unwrap();
+    (library, package, pool_file)
+}
+
+/// `rustred p-batch <arguments>` with extra environment variables; (exit code, stdout, stderr).
+fn cli_with(arguments: &[&str], environment: &[(&str, &str)]) -> (Option<i32>, Vec<u8>, String) {
+    let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustred"));
+    command.arg("p-batch").args(arguments);
+    for (key, value) in environment {
+        command.env(key, value);
+    }
+    let output = command.output().unwrap();
+    (
+        output.status.code(),
+        output.stdout,
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+/// Whether `rustred` was built from a dirty or unknown tree (its plan summary says so): then `run` refuses (exit 6,
+/// covered by the_cli_plans_runs_and_checks_a_pool) and the run tests below have nothing to check.
+fn dirty_binary(package: &Path, pool_file: &Path) -> bool {
+    let (code, stdout, stderr) = cli_with(
+        &[
+            "plan",
+            &package.display().to_string(),
+            &pool_file.display().to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let printed: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&stdout)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    printed.last().unwrap()["dirty"] != false
+}
+
+/// Review B1: the library API refuses to run a pool while chunking is on (nothing written), and runs it once it is off.
+#[test]
+fn the_runner_refuses_to_run_while_chunking_is_on() {
+    use rustred::propagator::chunking::PChunking;
+    let root = scratch("chunking-on");
+    let four = four_channels();
+    let contributions = [
+        contribution("A", vec![four[0].clone(), four[1].clone()]),
+        contribution("B", vec![four[3].clone()]),
+    ];
+    let (library, _, pool_file) = own_pool(&root, &contributions);
+    let pool = rustred::propagator::batch::batch_read_pool(&pool_file).unwrap();
+    let options = options(&root);
+    let plan = library.batch_plan(&pool, &root, &options).unwrap();
+    library.set_chunking(Some(PChunking::with_bound_gib(48.0)));
+    assert!(library.batch_run(&plan, None, &options).is_err());
+    assert!(!root.join("spool").exists());
+    assert!(
+        plan.directories
+            .iter()
+            .all(|d| !d.join("outcome-1").exists())
+    );
+    library.set_chunking(None);
+    let report = library.batch_run(&plan, None, &options).unwrap();
+    assert_eq!(report.results.len(), 2);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Review B1: `RUSTRED_P_CHUNK_*` in the environment of `rustred p-batch run` change nothing (chunking stays off
+/// until gate 2): the result.rpb bytes and the spool entries equal those of a run without them, byte for byte.
+#[test]
+fn chunking_from_the_environment_does_not_reach_the_cli_runner() {
+    let four = four_channels();
+    let contributions = [
+        contribution("A", vec![four[0].clone(), four[1].clone()]),
+        contribution("B", vec![four[2].clone(), four[3].clone()]),
+    ];
+    let chunked = [
+        ("RUSTRED_P_CHUNK_MEMORY_GB", "48"),
+        ("RUSTRED_P_CHUNK_MAX_KEYS", "1"),
+    ];
+    let mut runs = Vec::new();
+    for (name, environment) in [("env-off", &[][..]), ("env-on", &chunked[..])] {
+        let root = scratch(name);
+        let (_, package, pool_file) = own_pool(&root, &contributions);
+        if dirty_binary(&package, &pool_file) {
+            std::fs::remove_dir_all(&root).unwrap();
+            return;
+        }
+        let (code, _, stderr) = cli_with(
+            &[
+                "run",
+                &package.display().to_string(),
+                &pool_file.display().to_string(),
+            ],
+            environment,
+        );
+        assert_eq!(code, Some(0), "{name}: {stderr}");
+        let mut files = std::collections::BTreeMap::new();
+        for index in 0..contributions.len() {
+            let result = root.join(format!("3L-pbatch-{index}/outcome-1/{RESULT_FILE}"));
+            files.insert(format!("result {index}"), std::fs::read(&result).unwrap());
+        }
+        for level in std::fs::read_dir(root.join("spool")).unwrap() {
+            for binary in std::fs::read_dir(level.unwrap().path()).unwrap() {
+                for entry in std::fs::read_dir(binary.unwrap().path().join("rhs")).unwrap() {
+                    let path = entry.unwrap().path();
+                    let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                    assert!(name.ends_with(".r"), "{name}");
+                    files.insert(name, std::fs::read(&path).unwrap());
+                }
+            }
+        }
+        runs.push(files);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    assert_eq!(runs[0].len(), 2 + 4);
+    assert_eq!(runs[0], runs[1]);
+}
+

@@ -12,7 +12,7 @@ use crate::algebra::Coefficient;
 use crate::family::IntegralKey;
 use crate::reduction::{
     ModularCommon, OrderedSchedulerOptions, OrderedWeightArithmetic, PolynomialOptions,
-    ReductionError, ReductionLimits, SampledOptions,
+    ReductionLimits, SampledOptions,
 };
 
 use super::PresentationId;
@@ -128,14 +128,13 @@ fn refused(detail: impl Into<String>) -> PError {
     PError::Unsupported(format!("p-batch: {}", detail.into()))
 }
 
-/// `resource` for memory and budget stops, `deterministic` for every other refusal.
+/// `resource` for every refusal of resources ([`PError::is_resource`]: budget and memory stops, a Symbolica resource
+/// limit anywhere in the causes, chunk1's `ChunkOverBound`; F§5), `deterministic` for every other refusal.
 pub fn batch_error_reason(error: &PError) -> PBatchErrorReason {
-    match error {
-        PError::BudgetExceeded { .. }
-        | PError::Engine(ReductionError::Resources(_) | ReductionError::AllocationFailure { .. }) => {
-            PBatchErrorReason::Resource
-        }
-        _ => PBatchErrorReason::Deterministic,
+    if error.is_resource() {
+        PBatchErrorReason::Resource
+    } else {
+        PBatchErrorReason::Deterministic
     }
 }
 
@@ -523,12 +522,21 @@ impl PLibrary {
     /// (`run --calls`) nothing else is written (F2); without it, the run assembles: every contribution without a
     /// result.rpb and without a deterministic error.json in its highest outcome, whose right-hand sides all have their
     /// end, gets a new `outcome-<k>/` (F1).
+    ///
+    /// Refused before anything is written while chunk1's chunking is on for this library ([`Self::chunking`], from
+    /// [`Self::set_chunking`] or `RUSTRED_P_CHUNK_*`): the runner does not take `split` from the chunk report yet
+    /// (gate 2), and a split result written as `split=0` would be served from the spool for ever (review B1).
     pub fn batch_run(
         &self,
         plan: &PBatchPlan,
         only: Option<&BTreeSet<u64>>,
         options: &PBatchRunOptions,
     ) -> Result<PBatchRunReport, PError> {
+        if self.chunking().is_some() {
+            return Err(refused(
+                "chunked calls are not wired into the runner yet: call set_chunking(None) (rustred p-batch does)",
+            ));
+        }
         let mut report = PBatchRunReport::default();
         let mut resource: BTreeMap<usize, PBatchError> = BTreeMap::new();
         for call in &plan.calls {

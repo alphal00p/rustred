@@ -25,7 +25,8 @@
 //! 1 any fault (integrity: two files in one outcome, a result followed by a higher outcome, a result or error
 //! without its stats.json, a stats.json that does not list the result's right-hand sides in order, a digest or echo
 //! mismatch); 6 the library was refused. `--memory-gb` and `--node-class` are echoed in error.json (the in-call bound
-//! comes with chunk1); `--spill-dir` sets the trace spill directory of this process.
+//! comes with gate 2; until then chunk1's chunking stays off whatever `RUSTRED_P_CHUNK_*` say); `--spill-dir` sets the
+//! trace spill directory of this process.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -142,7 +143,13 @@ fn load(directory: &Path) -> Arc<PLibrary> {
             verify_descent: false,
         },
     ) {
-        Ok(library) => library,
+        Ok(library) => {
+            // Review B1: chunk1's chunking stays off whatever RUSTRED_P_CHUNK_* say, until gate 2 bounds the calls
+            // with --memory-gb and takes `split` from the chunk report (a split result must never be written with
+            // split=0).
+            library.set_chunking(None);
+            library
+        }
         Err(error) => refuse(format!(
             "the package {} was refused at load: {error}",
             directory.display()
