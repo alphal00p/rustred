@@ -261,6 +261,7 @@ fn a_result_round_trips_and_an_outcome_holds_one_file() {
             members: 1,
             union_keys: 17,
             share: 1.0,
+            cut: None,
         }],
         calls: Vec::new(),
     };

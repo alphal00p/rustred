@@ -397,6 +397,7 @@ impl PLibrary {
         plan: &PBatchPlan,
         rhs: usize,
         reduced: Result<PReduction, PError>,
+        split: bool,
         route: PBatchRoute,
         reason: Option<String>,
         call: u64,
@@ -411,7 +412,7 @@ impl PLibrary {
                     terms: reduction.terms,
                     guards: reduction.nonzero_conditions,
                     outside: reduction.outside_certified,
-                    split: false,
+                    split,
                 },
                 route,
                 reason,
@@ -456,7 +457,22 @@ impl PLibrary {
         let started = std::time::Instant::now();
         let cpu_started = process_cpu_seconds();
         let sampler = AnonSampler::start();
-        let alone = |rhs: usize| -> Result<Result<PReduction, PError>, PError> {
+        // Gate 2 part 3: whether a result is a sum of several chunks, and its cut, from chunk1's report of the call
+        // just made (chunking off: never split).
+        let chunked = |position: usize| -> (bool, Option<String>) {
+            if self.chunking().is_none() {
+                return (false, None);
+            }
+            super::chunking::last_report().map_or((false, None), |report| {
+                (
+                    report.is_split(position),
+                    report.cut(position).map(str::to_owned),
+                )
+            })
+        };
+        let mut cuts: BTreeMap<String, String> = BTreeMap::new();
+        #[allow(clippy::type_complexity)]
+        let alone = |rhs: usize| -> Result<(Result<PReduction, PError>, (bool, Option<String>)), PError> {
             let (contribution_options, inputs, _) = Self::batch_rhs_inputs(plan, rhs);
             let _ = take_resume_storage_stop();
             let reduction = self.reduce(PReductionRequest {
@@ -465,17 +481,23 @@ impl PLibrary {
             });
             storage_stop_of(call, &reduction)?;
             binary_refusal_of(call, &reduction)?;
-            Ok(reduction)
+            let split = chunked(0);
+            Ok((reduction, split))
         };
         let mut entries = Vec::with_capacity(rhs_list.len());
         let mut outcome = String::from("alone");
         let (mut walk_seconds, mut guard_seconds) = (0.0, 0.0);
         if rhs_list.len() == 1 {
             let rhs = rhs_list[0];
+            let (reduced, (split, cut)) = alone(rhs)?;
+            if let Some(cut) = cut {
+                cuts.insert(plan.rhs[rhs].rhs_digest.clone(), cut);
+            }
             let entry = self.batch_entry_of(
                 plan,
                 rhs,
-                alone(rhs)?,
+                reduced,
+                split,
                 PBatchRoute::Alone,
                 None,
                 call.id,
@@ -511,6 +533,7 @@ impl PLibrary {
             );
             storage_stop_of(call, &joint)?;
             binary_refusal_of(call, &joint)?;
+            let joint_split: Vec<(bool, Option<String>)> = (0..rhs_list.len()).map(&chunked).collect();
             let one_by_one: Option<String> =
                 match joint {
                     Ok(PChannelOutcome::Replayed(replay)) => {
@@ -524,11 +547,17 @@ impl PLibrary {
                             Some("echo_mismatch".to_owned())
                         } else {
                             outcome = "joint".to_owned();
-                            for (&rhs, result) in rhs_list.iter().zip(replay.results) {
+                            for ((&rhs, result), (split, cut)) in
+                                rhs_list.iter().zip(replay.results).zip(joint_split)
+                            {
+                                if let Some(cut) = cut {
+                                    cuts.insert(plan.rhs[rhs].rhs_digest.clone(), cut);
+                                }
                                 let entry = self.batch_entry_of(
                                     plan,
                                     rhs,
                                     Ok(result.reduction),
+                                    split,
                                     PBatchRoute::Joint,
                                     None,
                                     call.id,
@@ -545,10 +574,15 @@ impl PLibrary {
             if let Some(reason) = one_by_one {
                 outcome = format!("one_by_one:{reason}");
                 for &rhs in rhs_list {
+                    let (reduced, (split, cut)) = alone(rhs)?;
+                    if let Some(cut) = cut {
+                        cuts.insert(plan.rhs[rhs].rhs_digest.clone(), cut);
+                    }
                     let entry = self.batch_entry_of(
                         plan,
                         rhs,
-                        alone(rhs)?,
+                        reduced,
+                        split,
                         PBatchRoute::OneByOne,
                         Some(reason.clone()),
                         call.id,
@@ -580,7 +614,8 @@ impl PLibrary {
             walk_seconds,
             guard_seconds,
             outside: outside.into_iter().collect(),
-            split: false,
+            split: !cuts.is_empty(),
+            cuts,
         };
         Ok((entries, stats))
     }
@@ -592,20 +627,15 @@ impl PLibrary {
     /// result.rpb and without a deterministic error.json in its highest outcome, whose right-hand sides all have their
     /// end, gets a new `outcome-<k>/` (F1).
     ///
-    /// Refused before anything is written while chunk1's chunking is on for this library ([`Self::chunking`], from
-    /// [`Self::set_chunking`] or `RUSTRED_P_CHUNK_*`): the runner does not take `split` from the chunk report yet
-    /// (gate 2), and a split result written as `split=0` would be served from the spool for ever (review B1).
+    /// Gate 2 part 3: with chunk1's chunking on for this library ([`Self::chunking`]; `rustred p-batch run
+    /// --memory-gb B` sets it, guards Sorted), every call is memory-bounded; a result summed from several chunks is
+    /// written with `split=1` and its cut (stats.json), the others are the unsplit call's bytes.
     pub fn batch_run(
         &self,
         plan: &PBatchPlan,
         only: Option<&BTreeSet<u64>>,
         options: &PBatchRunOptions,
     ) -> Result<PBatchRunReport, PError> {
-        if self.chunking().is_some() {
-            return Err(refusal(
-                "chunked calls are not wired into the runner yet: call set_chunking(None) (rustred p-batch does)",
-            ));
-        }
         // FORMAT copy c §8: a `.r` and a `.e` for one right-hand side is an integrity stop, before anything is written.
         if let Some(digest) = batch_spool_conflicts(plan, options).first() {
             return Err(integrity(format!(
@@ -734,6 +764,7 @@ impl PLibrary {
                             share: ran.map_or(1.0, |c| {
                                 rhs.inputs.len() as f64 / (c.input_pairs.max(1) as f64)
                             }),
+                            cut: ran.and_then(|c| c.cuts.get(digest.as_str()).cloned()),
                         });
                         rhs_results.push(result);
                     }
@@ -970,12 +1001,20 @@ fn process_cpu_seconds() -> f64 {
     {
         // SAFETY: getrusage writes the struct it is given.
         let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) } == 0 {
-            let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
-            return seconds(usage.ru_utime) + seconds(usage.ru_stime);
+        // Gate 2 part 3: the process and its reaped children (chunk1 runs chunks in forked children).
+        let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 * 1e-6;
+        let mut total = 0.0;
+        for who in [libc::RUSAGE_SELF, libc::RUSAGE_CHILDREN] {
+            if unsafe { libc::getrusage(who, &mut usage) } == 0 {
+                total += seconds(usage.ru_utime) + seconds(usage.ru_stime);
+            }
         }
+        total
     }
-    0.0
+    #[cfg(not(unix))]
+    {
+        0.0
+    }
 }
 
 /// The process's anonymous resident memory (`RssAnon` of /proc/self/status) in bytes (0 where unknown).

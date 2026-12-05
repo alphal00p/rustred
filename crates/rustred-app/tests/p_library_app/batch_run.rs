@@ -635,40 +635,90 @@ fn dirty_binary(package: &Path, pool_file: &Path) -> bool {
     dirty
 }
 
-/// Review B1: the library API refuses to run a pool while chunking is on (nothing written), and runs it once it is off.
+/// Gate 2 part 3 (replaces B1's "refused while chunking is on"): with chunking on (here at most 2 keys per chunk, in
+/// process, Sorted guards: these calls split) every right-hand side's terms equal its unsplit reduction's and its guards
+/// contain the unsplit ones; a split result is written with split=1 and its cut (stats.json: the call's `cuts` and the
+/// right-hand side's `cut`); a second run with the same chunking (the same cut) gives byte-identical results.
 #[test]
-fn the_runner_refuses_to_run_while_chunking_is_on() {
-    use rustred::propagator::chunking::PChunking;
-    let root = scratch("chunking-on");
+fn a_bounded_run_writes_split_results_with_their_cut_and_repeats_its_bytes() {
+    use rustred::propagator::chunking::{PChunkGuards, PChunking};
+    use rustred::propagator::library::PReductionRequest;
     let four = four_channels();
     let contributions = [
         contribution("A", vec![four[0].clone(), four[1].clone()]),
         contribution("B", vec![four[3].clone()]),
     ];
-    let (library, _, pool_file) = own_pool(&root, &contributions);
-    let pool = rustred::propagator::batch::batch_read_pool(&pool_file).unwrap();
-    let options = options(&root);
-    let plan = library.batch_plan(&pool, &root, &options).unwrap();
-    library.set_chunking(Some(PChunking::with_bound_gib(48.0)));
-    let refused = library.batch_run(&plan, None, &options).unwrap_err();
-    assert!(
-        rustred::propagator::batch_run::batch_is_refusal_stop(&refused),
-        "{refused}"
-    );
-    assert!(!root.join("spool").exists());
-    assert!(
-        plan.directories
-            .iter()
-            .all(|d| !d.join("outcome-1").exists())
-    );
-    library.set_chunking(None);
-    let report = library.batch_run(&plan, None, &options).unwrap();
-    assert_eq!(report.results.len(), 2);
-    std::fs::remove_dir_all(&root).unwrap();
+    let chunking = PChunking {
+        max_keys: 2,
+        guards: PChunkGuards::Sorted,
+        isolate: false,
+        ..PChunking::with_bound_gib(48.0)
+    };
+    let mut runs = Vec::new();
+    let mut split_results = 0;
+    for name in ["chunked-1", "chunked-2"] {
+        let root = scratch(name);
+        let (library, _, pool_file) = own_pool(&root, &contributions);
+        let pool = rustred::propagator::batch::batch_read_pool(&pool_file).unwrap();
+        let options = options(&root);
+        let plan = library.batch_plan(&pool, &root, &options).unwrap();
+        library.set_chunking(Some(chunking));
+        let report = library.batch_run(&plan, None, &options).unwrap();
+        library.set_chunking(None);
+        assert_eq!(report.results.len(), 2);
+        let mut bytes = Vec::new();
+        for (index, contribution) in plan.contributions.iter().enumerate() {
+            let outcome = plan.directories[index].join("outcome-1");
+            bytes.push(std::fs::read(outcome.join(RESULT_FILE)).unwrap());
+            let (result, _) = library
+                .batch_read_result(&outcome.join(RESULT_FILE))
+                .unwrap();
+            let stats = batch_read_stats(&outcome.join(STATS_FILE)).unwrap();
+            for ((rhs, reduced), figures) in
+                contribution.rhs.iter().zip(&result.rhs).zip(&stats.rhs)
+            {
+                let alone = library
+                    .reduce(PReductionRequest {
+                        inputs: rhs.inputs.clone(),
+                        ..super::channels::template(modular_sampled())
+                    })
+                    .unwrap();
+                assert_eq!(reduced.terms, alone.terms, "{}", rhs.tag);
+                assert!(
+                    alone
+                        .nonzero_conditions
+                        .iter()
+                        .all(|guard| reduced.guards.contains(guard)),
+                    "{}: a guard of the unsplit call is missing",
+                    rhs.tag
+                );
+                let call = stats
+                    .calls
+                    .iter()
+                    .find(|call| call.id == figures.call)
+                    .unwrap();
+                if reduced.split {
+                    split_results += 1;
+                    let cut = figures.cut.as_ref().expect("a split result names its cut");
+                    assert_eq!(call.cuts.get(&reduced.rhs_digest), Some(cut));
+                    assert!(call.split);
+                } else {
+                    assert!(figures.cut.is_none());
+                    assert_eq!(reduced.guards, alone.nonzero_conditions, "{}", rhs.tag);
+                }
+            }
+        }
+        runs.push(bytes);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    assert!(split_results > 0, "the calls split");
+    assert_eq!(runs[0], runs[1], "the same cut gives the same bytes");
 }
 
 /// Review B1: `RUSTRED_P_CHUNK_*` in the environment of `rustred p-batch run` change nothing (chunking stays off
-/// until gate 2): the result.rpb bytes and the spool entries equal those of a run without them, byte for byte.
+/// unless `--memory-gb` is given): the result.rpb bytes and the spool entries equal those of a run without them, byte
+/// for byte. Gate 2 part 3: so do those of a run bounded by `--memory-gb 48` (these calls fit one chunk each: a result
+/// of one chunk is the unsplit call's).
 #[test]
 fn chunking_from_the_environment_does_not_reach_the_cli_runner() {
     let four = four_channels();
@@ -681,21 +731,25 @@ fn chunking_from_the_environment_does_not_reach_the_cli_runner() {
         ("RUSTRED_P_CHUNK_MAX_KEYS", "1"),
     ];
     let mut runs = Vec::new();
-    for (name, environment) in [("env-off", &[][..]), ("env-on", &chunked[..])] {
+    let bounded: &[&str] = &["--memory-gb", "48"];
+    for (name, environment, extra) in [
+        ("env-off", &[][..], &[][..]),
+        ("env-on", &chunked[..], &[][..]),
+        ("bounded", &[][..], bounded),
+    ] {
         let root = scratch(name);
         let (_, package, pool_file) = own_pool(&root, &contributions);
         if dirty_binary(&package, &pool_file) {
             std::fs::remove_dir_all(&root).unwrap();
             return;
         }
-        let (code, _, stderr) = cli_with(
-            &[
-                "run",
-                &package.display().to_string(),
-                &pool_file.display().to_string(),
-            ],
-            environment,
+        let (package_arg, pool_arg) = (
+            package.display().to_string(),
+            pool_file.display().to_string(),
         );
+        let mut arguments = vec!["run", package_arg.as_str(), pool_arg.as_str()];
+        arguments.extend_from_slice(extra);
+        let (code, _, stderr) = cli_with(&arguments, environment);
         assert_eq!(code, Some(0), "{name}: {stderr}");
         // chunk1 (batch 4): one stderr line names the ignored variables.
         if !std::env::vars().any(|(variable, _)| variable.starts_with("RUSTRED_P_CHUNK_")) {
@@ -732,6 +786,7 @@ fn chunking_from_the_environment_does_not_reach_the_cli_runner() {
     }
     assert_eq!(runs[0].len(), 2 + 4);
     assert_eq!(runs[0], runs[1]);
+    assert_eq!(runs[0], runs[2], "a bounded run of one chunk per call");
 }
 
 /// The files of the spool under `root/spool` (none when it does not exist).

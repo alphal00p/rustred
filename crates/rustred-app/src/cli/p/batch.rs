@@ -26,9 +26,9 @@
 //! highest outcome is a verified result.rpb; 3 it is an error.json; 4 MISSING (no outcome, or an empty highest one);
 //! 1 any fault (integrity: two files in one outcome, a result followed by a higher outcome, a result or error
 //! without its stats.json, a stats.json that does not list the result's right-hand sides in order, a digest or echo
-//! mismatch); 6 the library was refused. `--memory-gb` and `--node-class` are echoed in error.json (the in-call bound
-//! comes with gate 2; until then chunk1's chunking stays off whatever `RUSTRED_P_CHUNK_*` say); `--spill-dir` sets the
-//! trace spill directory of this process.
+//! mismatch); 6 the library was refused. `--memory-gb B` bounds every call of `run` (chunk1's chunked call, guards
+//! of a split result Sorted, split=1 and the cut recorded) and is echoed in error.json with `--node-class`; without it,
+//! chunking stays off whatever `RUSTRED_P_CHUNK_*` say. `--spill-dir` sets the trace spill directory of this process.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -41,6 +41,7 @@ use rustred::propagator::batch::{
 use rustred::propagator::batch_run::{
     PBatchMode, PBatchPlan, PBatchRunOptions, batch_is_integrity_stop, batch_is_refusal_stop,
 };
+use rustred::propagator::chunking::{PChunkGuards, PChunking};
 use rustred::propagator::library::PLibrary;
 
 use super::super::error::CliError;
@@ -279,6 +280,16 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
         return check(&arguments);
     }
     let library = load(&arguments.library);
+    // Gate 2 part 3: `--memory-gb B` bounds every call of `run` (chunk1's chunked call; the guards of a result summed
+    // from several chunks in Sorted order, written with split=1 and its cut). Without it chunking stays off.
+    if arguments.action == "run"
+        && let Some(bound) = arguments.memory_gb
+    {
+        library.set_chunking(Some(PChunking {
+            guards: PChunkGuards::Sorted,
+            ..PChunking::with_bound_gib(bound)
+        }));
+    }
     let pool = batch_read_pool(&arguments.target).unwrap_or_else(|error| refuse(error));
     let root = arguments
         .target

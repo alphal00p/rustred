@@ -198,6 +198,10 @@ pub struct PBatchStatsRhs {
     pub members: u64,
     pub union_keys: u64,
     pub share: f64,
+    /// Gate 2: the cut of a split result (its call's `cuts` entry); absent for split=0. Two split results of one RHS
+    /// with the same cut are byte-identical; with different cuts only their terms are (the split=1 rule).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cut: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -216,6 +220,10 @@ pub struct PBatchStatsCall {
     pub guard_seconds: f64,
     pub outside: Vec<String>,
     pub split: bool,
+    /// Gate 2: the cut (chunk1's `rustred.p-chunk-cut.v1` digest, `PChunkReport::cut`) of each right-hand side of the
+    /// call whose result is a sum of several chunks (split=1), by rhs_digest; absent when nothing was split.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub cuts: std::collections::BTreeMap<String, String>,
 }
 
 /// `stats.json`: never digested.
