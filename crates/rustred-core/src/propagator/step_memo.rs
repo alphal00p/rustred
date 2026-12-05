@@ -1955,8 +1955,14 @@ mod tests {
             let d = context.parameter("d").unwrap();
             let weight = context.try_add(&d, &context.integer(3), limits).unwrap();
             let table = std::sync::Arc::new(super::super::kernel::NumeratorTable::for_test(vec![
-                (vec![1, 0, 0], vec![(0, symbolica::prelude::Rational::from(2))]),
-                (vec![0, 1, 0], vec![(0, symbolica::prelude::Rational::from(3))]),
+                (
+                    vec![1, 0, 0],
+                    vec![(0, symbolica::prelude::Rational::from(2))],
+                ),
+                (
+                    vec![0, 1, 0],
+                    vec![(0, symbolica::prelude::Rational::from(3))],
+                ),
             ]));
             let _ = rehome(&weight);
             let owner = next_uid() as i64;
@@ -1964,13 +1970,19 @@ mod tests {
             for i in 0..5_i64 {
                 drop(
                     insertion(&[owner, 3, i], limits, || {
-                        Ok((std::sync::Arc::clone(&table), vec![Some(weight.clone()), None]))
+                        Ok((
+                            std::sync::Arc::clone(&table),
+                            vec![Some(weight.clone()), None],
+                        ))
                     })
                     .unwrap(),
                 );
             }
             assert_eq!(std::sync::Arc::strong_count(&table), 6);
-            assert_eq!(STATE.with(|state| state.borrow().insertion.entries.len()), 5);
+            assert_eq!(
+                STATE.with(|state| state.borrow().insertion.entries.len()),
+                5
+            );
             let filled = local_bytes();
             assert_eq!(charge(start, net()), filled as i64);
             let (entries, bytes) = release_insertion_entries();
@@ -1978,18 +1990,31 @@ mod tests {
             assert!(bytes > 0);
             assert_eq!(local_bytes(), filled - bytes);
             assert_eq!(std::sync::Arc::strong_count(&table), 1);
-            assert_eq!(STATE.with(|state| state.borrow().insertion.entries.len()), 0);
-            assert_eq!(charge(start, net()), local_bytes() as i64, "the release frees what it discharged");
+            assert_eq!(
+                STATE.with(|state| state.borrow().insertion.entries.len()),
+                0
+            );
+            assert_eq!(
+                charge(start, net()),
+                local_bytes() as i64,
+                "the release frees what it discharged"
+            );
             let mut computed = false;
             drop(
                 insertion(&[owner, 3, 0], limits, || {
                     computed = true;
-                    Ok((std::sync::Arc::clone(&table), vec![Some(weight.clone()), None]))
+                    Ok((
+                        std::sync::Arc::clone(&table),
+                        vec![Some(weight.clone()), None],
+                    ))
                 })
                 .unwrap(),
             );
             assert!(computed, "a released key is computed again");
-            assert_eq!(STATE.with(|state| state.borrow().insertion.entries.len()), 1);
+            assert_eq!(
+                STATE.with(|state| state.borrow().insertion.entries.len()),
+                1
+            );
             assert_eq!(release_insertion_entries().0, 1);
             clear();
             end(counted);
@@ -2013,14 +2038,26 @@ mod tests {
                 table: std::sync::Arc::clone(&table),
                 weights: vec![Some(0), None],
             });
-            memo.put(&[7, i], limits, |shard| &mut shard.insertion, &value, insertion_size(&value));
+            memo.put(
+                &[7, i],
+                limits,
+                |shard| &mut shard.insertion,
+                &value,
+                insertion_size(&value),
+            );
         }
         let route = std::sync::Arc::new(RouteExpansion {
             arity: 2,
             offsets: vec![1, 0],
             coefficients: vec![0],
         });
-        memo.put(&[8], limits, |shard| &mut shard.route, &route, route_size(&route));
+        memo.put(
+            &[8],
+            limits,
+            |shard| &mut shard.route,
+            &route,
+            route_size(&route),
+        );
         assert_eq!(std::sync::Arc::strong_count(&table), 5);
         let charged = memo.bytes.load(Ordering::Relaxed);
         let (entries, bytes) = memo.release_insertion();
@@ -2029,7 +2066,13 @@ mod tests {
         assert_eq!(std::sync::Arc::strong_count(&table), 1);
         assert_eq!(memo.entries.load(Ordering::Relaxed), 1);
         assert_eq!(memo.bytes.load(Ordering::Relaxed), charged - bytes);
-        assert!(memo.get(&[7, 0], true, limits, |shard| &shard.insertion).is_none());
-        assert!(memo.get(&[8], false, limits, |shard| &shard.route).is_some());
+        assert!(
+            memo.get(&[7, 0], true, limits, |shard| &shard.insertion)
+                .is_none()
+        );
+        assert!(
+            memo.get(&[8], false, limits, |shard| &shard.route)
+                .is_some()
+        );
     }
 }
