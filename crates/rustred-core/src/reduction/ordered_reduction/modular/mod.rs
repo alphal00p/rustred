@@ -1407,15 +1407,17 @@ impl ModularRecorder {
                 self.entry_refs.len(),
             ));
         }
-        let guards_started = std::time::Instant::now();
+        // pbatch1 R1: the guard pass's wall seconds (0 without it).
+        let mut guard_seconds = 0.0;
         let (guards, expands) = match self.guard_log.take() {
             Some(log) => {
+                let started = std::time::Instant::now();
                 let (guards, expands) = self.channel_guards(&all, &patches, &log)?;
+                guard_seconds = started.elapsed().as_secs_f64();
                 (Some(guards), Some(expands))
             }
             None => (None, None),
         };
-        let guard_seconds = guards_started.elapsed().as_secs_f64();
         // opcount1 (piece 8): what only the forward pass and the guard pass
         // above read goes before the channel replays, as `finish` drops it
         // before a request's replay: the handle on the workers' shared
