@@ -29,7 +29,9 @@
 //!     (both: the sampled replay's bound on the points in flight, as `rustred tangent-sweep-data masters`; without them the
 //!     process default RUSTRED_REPLAY_MEMORY_GB=<G> / RUSTRED_REPLAY_POINTS=<P> applies; schedule only, same results)
 //!     (both: <threads> is the modular replay's; P5L_WALK_THREADS=<N> (default 1) runs the forward walk on N threads:
-//!     without RUSTRED_RESUME_DIR that is the journaled pass, with it the pipelined one; schedule only, same results)
+//!     the journaled pass, also with RUSTRED_RESUME_DIR (no saves inside the walk, its final state at its end), unless the
+//!     resume directory already holds a state (then the pipelined restore); schedule only, same results; a malformed
+//!     value is refused, exit 2)
 //!     needs-compose: one process, the package loaded once, the list's chunks `<inputs.tsv> TAB <output.txt>` reduced in order
 //!     (each one request, as reduce-file), one shared step cache (P_STEP_CACHE=<dir>: opened, populated and saved after each
 //!     chunk; unset = in memory). A chunk's output is written when it finishes (`.tmp` then renamed); a refusal is written as
@@ -627,9 +629,17 @@ fn reduce_files_cli(args: &[String]) {
     let binding = library.step_cache_binding().expect("step cache binding");
     let options = rustred::reduction::OrderedStepCacheOptions {
         populate: true,
-        max_resident_bytes: std::env::var("P_STEP_CACHE_MAX_GB")
-            .ok()
-            .map(|g| (g.parse::<f64>().unwrap() * 1e9) as usize),
+        // memint1 (batch 4, review note L-N10): a malformed value is refused
+        // (exit 2) instead of a panic.
+        max_resident_bytes: std::env::var("P_STEP_CACHE_MAX_GB").ok().map(|g| {
+            match g.trim().parse::<f64>() {
+                Ok(gb) if gb.is_finite() && gb >= 0.0 => (gb * 1e9) as usize,
+                _ => {
+                    eprintln!("p5l_library: P_STEP_CACHE_MAX_GB={g:?} is not a number of GB (e.g. 8 or 0.5)");
+                    std::process::exit(2);
+                }
+            }
+        }),
         ..Default::default()
     };
     let cache = match std::env::var("P_STEP_CACHE") {
@@ -1019,15 +1029,26 @@ fn exact() -> ExactAlgebraLimits {
 
 /// blowup1: the scheduler of reduce-file / reduce-files. Their THREADS argument
 /// sets the modular replay only; `P5L_WALK_THREADS=N` (default 1, the old
-/// behaviour) runs the forward walk on N threads, so that a walk without
-/// `RUSTRED_RESUME_DIR` takes the journaled pass (journal window, closure byte
-/// bound) instead of the one-thread sequential scheduler.
+/// behaviour) runs the forward walk on N threads, so that the walk takes the
+/// journaled pass (journal window, closure byte bound) instead of the
+/// one-thread sequential scheduler; with `RUSTRED_RESUME_DIR` too (memlow3,
+/// batch 3: no saves inside the walk, its final state at its end), unless the
+/// request's resume directory already holds a state (the pipelined restore).
 fn walk_scheduler() -> OrderedSchedulerOptions {
-    let threads = std::env::var("P5L_WALK_THREADS")
-        .ok()
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(1)
-        .max(1);
+    // memint1 (batch 4, review note W-N9a): a malformed value ("eight", "8x",
+    // "-1", "0") is refused (exit 2) instead of silently meaning 1.
+    let threads = match std::env::var("P5L_WALK_THREADS") {
+        Err(_) => 1,
+        Ok(text) => match text.trim().parse::<usize>() {
+            Ok(threads) if threads >= 1 => threads,
+            _ => {
+                eprintln!(
+                    "p5l_library: P5L_WALK_THREADS={text:?} is not a positive number of walk threads"
+                );
+                std::process::exit(2);
+            }
+        },
+    };
     OrderedSchedulerOptions::with_threads(threads)
 }
 

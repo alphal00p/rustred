@@ -648,10 +648,18 @@ output I/O.
 ## Engine switches (environment)
 
 The forward walk and the replay read these once per process. Unset means the
-default. A malformed value of the first four is refused (an error at the start of
-every ordered request naming the variable; `tangent-sweep-data masters` exits 4 and
-`p5l_library` exits 2 before any work), as `RUSTRED_REPLAY_MEMORY_GB` /
-`RUSTRED_REPLAY_POINTS` are. None of them changes a row.
+default. A malformed value (also a value that is not UTF-8) of the switches
+listed here and of `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE`,
+`RUSTRED_P_RELEASE_MEMOS_BY_PHASE`, `RUSTRED_SHARED_VALUES_SPILL`,
+`RUSTRED_P_COMPACT_TERMS` (`0`/`off`/`false`/`1`/`on`/`true`),
+`RUSTRED_P_SORTED_MERGE` (those or `map`), `RUSTRED_ORDERED_JOURNAL_WINDOW` (a
+number of keys), `RUSTRED_REPLAY_SIMD` (`off`/`0`/`scalar`/`mont`/`avx2`/`avx512`)
+and `RUSTRED_SAMPLED_KNOWN_DENOMINATOR` (empty/`0`/`1`/`mutate`) is refused: an
+error at the start of every ordered request naming the variable;
+`tangent-sweep-data masters` exits 4 before loading the library, and
+`p5l_library reduce-file` / `reduce-files` exit 2 after loading it, before any
+reduction; as `RUSTRED_REPLAY_MEMORY_GB` / `RUSTRED_REPLAY_POINTS` are. None of
+them changes a row.
 
 - `RUSTRED_P_ROUTE_STAGED`: `1`/`on`/`true` (default) runs every Route step of a
   key with two or more numerator powers in stages; `0`/`off`/`false` runs the

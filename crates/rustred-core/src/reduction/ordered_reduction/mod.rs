@@ -1247,6 +1247,10 @@ fn run_sequential<K: OrderedKernel>(
     arithmetic: OrderedWeightArithmetic,
     tail: TailOptions,
 ) -> Result<OrderedOutput, K::Error> {
+    // memint1 (batch 4, review note L-N5): the sequential scheduler refuses
+    // a malformed engine switch at its start too (the concurrent ones do in
+    // `OrderedSchedulerOptions::validate`).
+    switches::check().map_err(|detail| ReductionError::OrderedExecution { detail })?;
     #[cfg(test)]
     let arithmetic = test_override(arithmetic, kernel.context());
     let mut work = ReductionStatistics::default();
@@ -3120,8 +3124,9 @@ fn phase_refresh() -> bool {
 /// the saved count on resume).
 fn checkpoint_failed(dir: &std::path::Path, phase: usize, detail: &str) -> ReductionError {
     let message = format!(
-        "resume checkpoint in phase {phase} failed under {}: {detail} (the previous state and its trace prefix are \
-         kept; restart to continue from them)",
+        "resume checkpoint in phase {phase} failed under {}: {detail} (a previous state and its trace prefix, if \
+         any, are kept; restart to continue from them; a journaled walk saves only its final state and restarts \
+         from zero)",
         dir.display()
     );
     eprintln!("rustred resume: {message}");

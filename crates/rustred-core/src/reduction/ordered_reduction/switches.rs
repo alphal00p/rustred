@@ -12,7 +12,21 @@
 //! - `RUSTRED_REPLAY_PREFETCH`: a number of ops (0 = off).
 //! - `RUSTRED_P_ROUTE_STAGED`: `0`, `off`, `false` (off) or `1`, `on`, `true`.
 //!
-//! Unset is always valid (the default).
+//! memint1 (batch 4, review notes I-N5b, S-N1, L-N5): also the switches whose
+//! readers turned an unknown value into their default:
+//! - `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE`, `RUSTRED_P_RELEASE_MEMOS_BY_PHASE`,
+//!   `RUSTRED_SHARED_VALUES_SPILL`, `RUSTRED_P_COMPACT_TERMS`: `0`, `off`,
+//!   `false` or `1`, `on`, `true`.
+//! - `RUSTRED_P_SORTED_MERGE`: `0`, `off`, `false` (pairs), `map`, or `1`,
+//!   `on`, `true` (sorted, the default); surrounding spaces allowed.
+//! - `RUSTRED_ORDERED_JOURNAL_WINDOW`: a number of keys (0 = the default).
+//! - `RUSTRED_REPLAY_SIMD`: `off`, `0`, `scalar`, `mont`, `avx2`, `avx512`
+//!   (a kernel the CPU lacks still falls back to the detection).
+//! - `RUSTRED_SAMPLED_KNOWN_DENOMINATOR` (S1): empty, `0`, `1` or `mutate`;
+//!   refused here, at the request's start, not only when the replay starts.
+//!
+//! A value that is not UTF-8 is refused for every checked switch. Unset is
+//! always valid (the default).
 
 use std::sync::OnceLock;
 
@@ -20,8 +34,36 @@ use std::sync::OnceLock;
 pub(crate) fn check() -> Result<(), String> {
     static CHECKED: OnceLock<Result<(), String>> = OnceLock::new();
     CHECKED
-        .get_or_init(|| check_values(|name| std::env::var(name).ok()))
+        .get_or_init(|| {
+            for name in CHECKED_NAMES {
+                if std::env::var_os(name).is_some() && std::env::var(name).is_err() {
+                    return Err(format!("{name} is not UTF-8"));
+                }
+            }
+            check_values(|name| std::env::var(name).ok())
+        })
         .clone()
+}
+
+/// Every switch [`check`] reads.
+const CHECKED_NAMES: [&str; 12] = [
+    "RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES",
+    "RUSTRED_ORDERED_JOURNAL_CLOSURE_ORDER",
+    "RUSTRED_REPLAY_PREFETCH",
+    "RUSTRED_P_ROUTE_STAGED",
+    "RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE",
+    "RUSTRED_P_RELEASE_MEMOS_BY_PHASE",
+    "RUSTRED_SHARED_VALUES_SPILL",
+    "RUSTRED_P_COMPACT_TERMS",
+    "RUSTRED_P_SORTED_MERGE",
+    "RUSTRED_ORDERED_JOURNAL_WINDOW",
+    "RUSTRED_REPLAY_SIMD",
+    "RUSTRED_SAMPLED_KNOWN_DENOMINATOR",
+];
+
+/// `0`, `off`, `false`, `1`, `on`, `true`.
+fn on_off(text: &str) -> bool {
+    matches!(text, "0" | "off" | "false" | "1" | "on" | "true")
 }
 
 /// [`check`] of the values `get` returns (`None`: unset).
@@ -54,6 +96,51 @@ fn check_values(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
         return Err(format!(
             "RUSTRED_P_ROUTE_STAGED={text:?} is not one of 0, off, false (the one-step transport) or 1, on, true \
              (the staged Route, the default)"
+        ));
+    }
+    for name in [
+        "RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE",
+        "RUSTRED_P_RELEASE_MEMOS_BY_PHASE",
+        "RUSTRED_SHARED_VALUES_SPILL",
+        "RUSTRED_P_COMPACT_TERMS",
+    ] {
+        if let Some(text) = get(name)
+            && !on_off(&text)
+        {
+            return Err(format!(
+                "{name}={text:?} is not one of 0, off, false, 1, on, true"
+            ));
+        }
+    }
+    if let Some(text) = get("RUSTRED_P_SORTED_MERGE")
+        && !(on_off(text.trim()) || text.trim() == "map")
+    {
+        return Err(format!(
+            "RUSTRED_P_SORTED_MERGE={text:?} is not one of 0, off, false (pairs), map, 1, on, true (sorted)"
+        ));
+    }
+    if let Some(text) = get("RUSTRED_ORDERED_JOURNAL_WINDOW")
+        && text.trim().parse::<usize>().is_err()
+    {
+        return Err(format!(
+            "RUSTRED_ORDERED_JOURNAL_WINDOW={text:?} is not a number of keys (a non-negative integer; 0 = the default)"
+        ));
+    }
+    if let Some(text) = get("RUSTRED_REPLAY_SIMD")
+        && !matches!(
+            text.as_str(),
+            "off" | "0" | "scalar" | "mont" | "avx2" | "avx512"
+        )
+    {
+        return Err(format!(
+            "RUSTRED_REPLAY_SIMD={text:?} is not one of off, 0, scalar, mont, avx2, avx512"
+        ));
+    }
+    if let Some(text) = get("RUSTRED_SAMPLED_KNOWN_DENOMINATOR")
+        && !matches!(text.as_str(), "" | "0" | "1" | "mutate")
+    {
+        return Err(format!(
+            "RUSTRED_SAMPLED_KNOWN_DENOMINATOR={text:?}: expected 0, 1 or mutate"
         ));
     }
     Ok(())
@@ -91,6 +178,22 @@ mod tests {
                 "{staged}"
             );
         }
+        for (name, value) in [
+            ("RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE", "1"),
+            ("RUSTRED_P_RELEASE_MEMOS_BY_PHASE", "0"),
+            ("RUSTRED_SHARED_VALUES_SPILL", "off"),
+            ("RUSTRED_P_COMPACT_TERMS", "true"),
+            ("RUSTRED_P_SORTED_MERGE", " map "),
+            ("RUSTRED_P_SORTED_MERGE", "off"),
+            ("RUSTRED_ORDERED_JOURNAL_WINDOW", "4096"),
+            ("RUSTRED_ORDERED_JOURNAL_WINDOW", "0"),
+            ("RUSTRED_REPLAY_SIMD", "avx2"),
+            ("RUSTRED_REPLAY_SIMD", "off"),
+            ("RUSTRED_SAMPLED_KNOWN_DENOMINATOR", "mutate"),
+            ("RUSTRED_SAMPLED_KNOWN_DENOMINATOR", ""),
+        ] {
+            assert_eq!(with(&[(name, value)]), Ok(()), "{name}={value:?}");
+        }
     }
 
     #[test]
@@ -104,6 +207,15 @@ mod tests {
             ("RUSTRED_P_ROUTE_STAGED", "no"),
             ("RUSTRED_P_ROUTE_STAGED", "OFF"),
             ("RUSTRED_P_ROUTE_STAGED", ""),
+            ("RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE", "no"),
+            ("RUSTRED_P_RELEASE_MEMOS_BY_PHASE", "OFF"),
+            ("RUSTRED_P_RELEASE_MEMOS_BY_PHASE", ""),
+            ("RUSTRED_SHARED_VALUES_SPILL", "disk"),
+            ("RUSTRED_P_COMPACT_TERMS", "yes"),
+            ("RUSTRED_P_SORTED_MERGE", "pairs"),
+            ("RUSTRED_ORDERED_JOURNAL_WINDOW", "4k"),
+            ("RUSTRED_REPLAY_SIMD", "on"),
+            ("RUSTRED_SAMPLED_KNOWN_DENOMINATOR", "yes"),
         ] {
             let refused = with(&[(name, value)]).unwrap_err();
             assert!(refused.starts_with(name), "{name}={value:?}: {refused}");

@@ -730,8 +730,14 @@ fn main() {
         if spec == "mem" {
             rustred::reduction::OrderedStepCache::in_memory(binding, options)
         } else {
-            rustred::reduction::OrderedStepCache::open(&spec, binding, options)
-                .expect("open the step cache")
+            // memint1 (batch 4, review note L-N10): a refused cache (another
+            // program's binding) stops with its message, exit 2, not a panic.
+            rustred::reduction::OrderedStepCache::open(&spec, binding, options).unwrap_or_else(
+                |refused| {
+                    eprintln!("p_path_census: P_STEP_CACHE={spec}: {refused}");
+                    std::process::exit(2);
+                },
+            )
         }
     });
     let step_cache_stats = |label: &str| {

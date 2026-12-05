@@ -1636,6 +1636,35 @@ mod tests {
         assert_eq!(next_packed_id(3, "test entries"), 3);
     }
 
+    /// memint1 (batch 4, review note D-2): the interned priorities stop at
+    /// the same limit (the third distinct priority at a test limit of 2 is
+    /// refused before its slab entry is taken).
+    #[test]
+    fn a_packed_frontier_stops_at_its_priority_limit() {
+        let key = |i: i64| IntegralKey::try_new(vec![i, 1]).unwrap();
+        let pending = |priority: i64| Pending {
+            position: OrderedPosition { phase: 0, priority },
+            weight: 1_i64,
+        };
+        TEST_ENTRY_LIMIT.with(|limit| limit.set(Some(2)));
+        let mut packed: Frontier<IntegralKey, i64, i64> = Frontier::new(FrontierMode::Compact);
+        packed.insert(key(0), pending(7));
+        packed.insert(key(1), pending(8));
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            packed.insert(key(2), pending(9));
+        }));
+        TEST_ENTRY_LIMIT.with(|limit| limit.set(None));
+        let payload = refused.expect_err("a third priority beyond the limit of 2");
+        let message = payload
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .unwrap_or_default();
+        assert!(
+            message.contains("packed frontier: more than 2 interned priorities"),
+            "{message}"
+        );
+    }
+
     /// eng-mem: the chunked store indexes and iterates as a vector, keeps at
     /// most one chunk of spare room, and its first chunk stays small.
     #[test]
