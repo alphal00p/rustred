@@ -371,6 +371,41 @@ fn write_all_fd(fd: i32, mut bytes: &[u8]) -> bool {
 /// to a pipe and leaves with `_exit` (no destructor, no atexit handler, no
 /// buffered output of the parent flushed twice). A panic in the child is
 /// caught and reported as a failure.
+/// In a chunk's child process: close the inherited descriptors that carry a
+/// file lock (`flock` or open-file-description locks: `lock:` lines of
+/// `/proc/self/fdinfo/<fd>`), except `keep`. Such a lock belongs to the open
+/// file description the child shares with its parent, so while the child
+/// holds its copy the lock outlives the parent's release (measured in the
+/// full test run: another thread's checkpoint directory stayed "owned" for
+/// the child's life). Closing the child's copy takes nothing from the
+/// parent; descriptors without locks (payload stores read on demand) stay
+/// open. Locks of other threads' mutexes are not files: a child stuck on one
+/// is stopped by the stall watchdog ([`stall_seconds`]) and its chunk runs in
+/// the parent. Returns how many descriptors were closed.
+pub(crate) fn close_inherited_locks(keep: i32) -> usize {
+    let Ok(entries) = std::fs::read_dir("/proc/self/fd") else {
+        return 0;
+    };
+    let fds: Vec<i32> = entries
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse().ok())
+        .collect();
+    let mut closed = 0;
+    for fd in fds {
+        if fd <= 2 || fd == keep {
+            continue;
+        }
+        let Ok(info) = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")) else {
+            continue;
+        };
+        if info.lines().any(|line| line.starts_with("lock:")) {
+            // SAFETY: closing a descriptor of this (child) process.
+            unsafe { libc::close(fd) };
+            closed += 1;
+        }
+    }
+    closed
+}
+
 pub(crate) fn run_forked(
     bound: u64,
     simulated: Option<u64>,
@@ -396,6 +431,7 @@ pub(crate) fn run_forked(
     if pid == 0 {
         // SAFETY: the child's copy of the read end.
         unsafe { libc::close(fds[0]) };
+        close_inherited_locks(fds[1]);
         let probe = ChunkProbe::new(bound, simulated);
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_armed(&probe, work)));
@@ -1134,6 +1170,49 @@ mod tests {
             PresentationId(0),
             &IntegralKey::try_new(powers.iter().copied()).unwrap(),
         )
+    }
+
+    /// A child closes its copy of a locked descriptor; the parent's lock
+    /// then goes with the parent's own release (a new open of the file can
+    /// take the lock while the child still runs).
+    #[test]
+    fn a_forked_child_drops_inherited_locks() {
+        use std::os::fd::AsRawFd;
+        let dir = std::env::temp_dir().join(format!("rustred-chunk-lock-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("lock");
+        let held = std::fs::File::create(&path).unwrap();
+        // SAFETY: flock on a descriptor we own.
+        assert_eq!(unsafe { libc::flock(held.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let mut fds = [0i32; 2];
+        // SAFETY: a pipe into a local array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: the child only closes descriptors, writes one byte, sleeps and leaves with _exit.
+        let pid = unsafe { libc::fork() };
+        if pid == 0 {
+            unsafe { libc::close(fds[0]) };
+            let closed = close_inherited_locks(fds[1]) as u8;
+            unsafe {
+                libc::write(fds[1], (&closed as *const u8).cast(), 1);
+                libc::sleep(2);
+                libc::_exit(0);
+            }
+        }
+        unsafe { libc::close(fds[1]) };
+        let mut closed = 0u8;
+        // SAFETY: reading one byte into a local.
+        assert_eq!(unsafe { libc::read(fds[0], (&mut closed as *mut u8).cast(), 1) }, 1);
+        assert!(closed >= 1, "the child closed its copy of the locked descriptor");
+        drop(held);
+        let again = std::fs::File::open(&path).unwrap();
+        // The child still runs (it sleeps); the lock is free once the parent released it.
+        assert_eq!(unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) }, 0);
+        let mut status = 0;
+        unsafe {
+            libc::waitpid(pid, &mut status, 0);
+            libc::close(fds[0]);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

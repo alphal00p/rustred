@@ -569,7 +569,10 @@ environment:
   the step cache's exact polynomial codec. In one process a stopped chunk leaves most of its peak resident (pages pinned by
   caches made during its walk), which starves the chunks after it. The fork requires that no other thread of the process is
   inside RustRed (or holds the stderr lock) when a chunk starts: use `RUSTRED_P_CHUNK_ISOLATE=off` for a process that runs
-  several requests side by side.
+  several requests side by side. The child closes the inherited descriptors that hold a file lock (`lock:` in
+  `/proc/self/fdinfo`), so a lock another thread releases is not kept alive by the child; a child stuck on a mutex another
+  thread held at the fork is stopped by the stall watchdog and its chunk runs in the calling process. `rustred p-batch`
+  keeps chunking off (until gate 2) and says so on stderr when `RUSTRED_P_CHUNK_*` are set.
 - Result: terms equal to the unsplit request's term by term; nonzero conditions the union of the chunks' (a superset of the
   unsplit request's, in chunk order or sorted); statistics summed (peaks the largest). One stderr line per chunk
   (`rustred p-chunk ...`) and `chunking::last_report()` (cleared at the start of every call of the entries above).
