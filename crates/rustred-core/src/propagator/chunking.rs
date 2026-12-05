@@ -114,6 +114,13 @@ pub struct PChunkReport {
     /// chunks (a superset of the unsplit call's, ordered by
     /// [`PChunking::guards`]).
     pub split: Vec<usize>,
+    /// For each split result, its CUT: `(position, blake3 hex)` over its
+    /// input positions grouped by finished chunk (library.rs `cut_digest`).
+    /// Two split results with the same cut had the same chunk key sets, so
+    /// the same terms and (with `Sorted`) byte-identical guards; different
+    /// cuts give the same terms and guard sets that contain each other only
+    /// when one cut refines the other.
+    pub cuts: Vec<(usize, String)>,
 }
 
 impl PChunkReport {
@@ -121,6 +128,15 @@ impl PChunkReport {
     /// sum of more than one chunk.
     pub fn is_split(&self, position: usize) -> bool {
         self.split.binary_search(&position).is_ok()
+    }
+
+    /// The cut of split result `position` ([`Self::cuts`]); `None` for a
+    /// result of one chunk.
+    pub fn cut(&self, position: usize) -> Option<&str> {
+        self.cuts
+            .iter()
+            .find(|(at, _)| *at == position)
+            .map(|(_, cut)| cut.as_str())
     }
 }
 
@@ -144,14 +160,15 @@ pub(crate) fn clear_last_report() {
     LAST_REPORT.with(|last| *last.borrow_mut() = None);
 }
 
-/// Records which results of the call just made are sums of several chunks
-/// ([`PChunkReport::split`]).
-pub(crate) fn set_last_split(mut split: Vec<usize>) {
-    split.sort_unstable();
-    split.dedup();
+/// Records which results of the call just made are sums of several chunks,
+/// with their cuts ([`PChunkReport::split`], [`PChunkReport::cuts`]).
+pub(crate) fn set_last_split(mut cuts: Vec<(usize, String)>) {
+    cuts.sort();
+    cuts.dedup_by(|a, b| a.0 == b.0);
     LAST_REPORT.with(|last| {
         if let Some(report) = last.borrow_mut().as_mut() {
-            report.split = split;
+            report.split = cuts.iter().map(|(position, _)| *position).collect();
+            report.cuts = cuts;
         }
     });
 }

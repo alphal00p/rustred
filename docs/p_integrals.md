@@ -577,7 +577,10 @@ environment:
   the single run's order, also with `sorted`). A result summed from several chunks is listed in `last_report().split`
   (positions of the call's channels; `[0]` for `reduce`; `is_split(j)`): its conditions are the union (a superset), in
   chunk order or, with `sorted`, in a canonical order independent of the plan. A caller that digests conditions in order
-  (route B's `split=1`) takes `sorted`.
+  (route B's `split=1`) takes `sorted`. `last_report().cuts` / `cut(j)`: the CUT of each split result, a blake3 digest of its
+  input positions grouped by finished chunk (`rustred.p-chunk-cut.v1`). The same cut means the same chunk key sets: the same
+  terms and byte-identical `sorted` conditions. Different cuts: the same terms; condition sets that contain each other
+  only when one cut refines the other (every cut refines the unsplit call, so a split set contains the unsplit one).
 - `try_reduce_channels` (route B's joint call): one plan over the union of the channels' keys, ONE joint run per chunk
   over the channels restricted to it (a chunk with one channel reduces it alone), per channel the parts added; a decline
   met in any chunk declines the call (channel positions are the call's); echoes: each channel's position and

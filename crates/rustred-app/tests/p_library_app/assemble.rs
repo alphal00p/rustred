@@ -3915,11 +3915,8 @@ mod chunked {
         let report = last_report().unwrap();
         assert_eq!((report.planned, report.finished), (1, 1), "{report:?}");
         assert!(report.split.is_empty() && !report.is_split(0), "{report:?}");
-        same_result(
-            &whole,
-            &one,
-            "one chunk = the unsplit call, guards in its order",
-        );
+        same_result(&whole, &one, "one chunk = the unsplit call, guards in its order");
+        assert!(report.cuts.is_empty() && report.cut(0).is_none(), "{report:?}");
         let sorted = |max_keys| {
             let reduction = library
                 .reduce_chunked(
@@ -3933,15 +3930,14 @@ mod chunked {
                 "{report:?}"
             );
             same_terms(&whole, &reduction, &format!("sorted max_keys {max_keys}"));
-            reduction
+            (reduction, report.cut(0).unwrap().to_owned())
         };
-        let (a, b) = (sorted(2), sorted(5));
-        let set = |r: &PReduction| {
-            r.nonzero_conditions
-                .iter()
-                .map(|c| format!("{c:?}"))
-                .collect::<BTreeSet<_>>()
-        };
+        let ((a, cut_a), (b, cut_b), (c, cut_c)) = (sorted(2), sorted(5), sorted(2));
+        // The same cut: the same digest and byte-identical sorted guards.
+        assert_eq!(cut_a, cut_c);
+        same_result(&a, &c, "the same cut");
+        assert_ne!(cut_a, cut_b, "two plans, two cuts");
+        let set = |r: &PReduction| r.nonzero_conditions.iter().map(|c| format!("{c:?}")).collect::<BTreeSet<_>>();
         if set(&a) == set(&b) {
             assert_eq!(
                 a.nonzero_conditions, b.nonzero_conditions,
@@ -4022,6 +4018,7 @@ mod chunked {
                     assert_eq!(b.inputs_digest, p_inputs_digest(inputs), "{what}");
                     assert_eq!(a.reduction.terms, b.reduction.terms, "{what}: channel {j}");
                     if report.is_split(j) {
+                        assert!(report.cut(j).is_some(), "{what}: channel {j}");
                         for guard in &a.reduction.nonzero_conditions {
                             assert!(
                                 b.reduction.nonzero_conditions.contains(guard),
@@ -4029,10 +4026,8 @@ mod chunked {
                             );
                         }
                     } else {
-                        assert_eq!(
-                            a.reduction.nonzero_conditions, b.reduction.nonzero_conditions,
-                            "{what}: channel {j}"
-                        );
+                        assert!(report.cut(j).is_none(), "{what}: channel {j}");
+                        assert_eq!(a.reduction.nonzero_conditions, b.reduction.nonzero_conditions, "{what}: channel {j}");
                     }
                 }
             }

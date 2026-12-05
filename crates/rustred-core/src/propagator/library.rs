@@ -2696,8 +2696,9 @@ impl PLibrary {
         encode: impl Fn(&T) -> Vec<u8>,
         decode: impl Fn(&[u8]) -> Result<T, PError>,
         mut absorb: impl FnMut(T) -> Result<(), PError>,
-    ) -> Result<(), PError> {
+    ) -> Result<Vec<Vec<usize>>, PError> {
         use super::chunking::{ChildOutcome, gib, stopped_by_bound};
+        let mut finished_parts: Vec<Vec<usize>> = Vec::new();
         let bound = chunking.memory_bound_bytes;
         let slack = (bound / 50).max(256 << 20);
         let isolated = chunking.isolate;
@@ -2861,6 +2862,7 @@ impl PLibrary {
                     eprintln!("rustred p-chunk {ran} ok {describe} queued={}", queue.len());
                     report.finished += 1;
                     super::chunking::set_last_report(&report);
+                    finished_parts.push(chunk_inputs(&chunk));
                     absorb(value)?;
                 }
                 Outcome::Stopped(why) => {
@@ -2997,7 +2999,7 @@ impl PLibrary {
             gib(report.over_bound_bytes),
             all.elapsed().as_secs_f64()
         );
-        Ok(())
+        Ok(finished_parts)
     }
 
     /// chunk1: [`Self::reduce`] split into memory-bounded chunks with the
@@ -3034,7 +3036,7 @@ impl PLibrary {
         let mut sum = PChunkSum::new();
         let mut relation_cache = super::relation_entries::RelationCacheStatistics::default();
         let isolated = chunking.isolate;
-        self.run_chunks(
+        let finished = self.run_chunks(
             &inputs,
             chunking,
             chunks,
@@ -3074,7 +3076,11 @@ impl PLibrary {
                 sum.add(self, &limits, part, true)
             },
         )?;
-        super::chunking::set_last_split(if sum.split() { vec![0] } else { Vec::new() });
+        super::chunking::set_last_split(if sum.split() {
+            vec![(0, cut_digest(&finished))]
+        } else {
+            Vec::new()
+        });
         Ok(sum.into_reduction(
             i64::from(loops),
             chunking.guards,
@@ -3129,7 +3135,7 @@ impl PLibrary {
         let mut mixed = PChunkSum::new();
         let mut relation_cache = super::relation_entries::RelationCacheStatistics::default();
         let isolated = chunking.isolate;
-        self.run_chunks(
+        let finished = self.run_chunks(
             &union,
             chunking,
             chunks,
@@ -3216,13 +3222,14 @@ impl PLibrary {
                 Ok(())
             },
         )?;
-        super::chunking::set_last_split(if per_input {
-            (0..count).filter(|&id| sums[id].split()).collect()
-        } else if mixed.split_guards() {
-            (0..count).collect()
-        } else {
-            Vec::new()
-        });
+        super::chunking::set_last_split(split_cuts(
+            &finished,
+            &owner,
+            count,
+            per_input,
+            |id| sums[id].split(),
+            mixed.split_guards(),
+        ));
         let relation_cache = if isolated {
             relation_cache
         } else {
@@ -3412,14 +3419,15 @@ impl PLibrary {
         if let Some(reason) = declined {
             return Ok(PChannelOutcome::Declined { reason });
         }
-        ran?;
-        super::chunking::set_last_split(if per_input {
-            (0..count).filter(|&id| sums[id].split()).collect()
-        } else if mixed.split_guards() {
-            (0..count).collect()
-        } else {
-            Vec::new()
-        });
+        let finished = ran?;
+        super::chunking::set_last_split(split_cuts(
+            &finished,
+            &owner,
+            count,
+            per_input,
+            |id| sums[id].split(),
+            mixed.split_guards(),
+        ));
         let relation_cache = if isolated {
             relation_cache
         } else {
@@ -3772,6 +3780,67 @@ fn chunk_inputs(chunk: &Chunk) -> Vec<usize> {
     let mut inputs: Vec<usize> = chunk.keys.iter().map(|key| key.input).collect();
     inputs.sort_unstable();
     inputs
+}
+
+/// chunk1: the CUT of a split result ([`super::chunking::PChunkReport::cuts`]):
+/// blake3 over `rustred.p-chunk-cut.v1`, then one line per finished chunk
+/// with the result's input positions in it (as given to the call, sorted,
+/// comma-separated), chunks ordered by their smallest position. Two results
+/// of the same cut had the same chunk key sets.
+fn cut_digest(parts: &[Vec<usize>]) -> String {
+    let mut parts: Vec<&Vec<usize>> = parts.iter().filter(|part| !part.is_empty()).collect();
+    parts.sort();
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"rustred.p-chunk-cut.v1\n");
+    for part in parts {
+        let line: Vec<String> = part.iter().map(usize::to_string).collect();
+        hasher.update(line.join(",").as_bytes());
+        hasher.update(b"\n");
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// chunk1: the split results of a channel call and their cuts. Per input:
+/// channel `j` is split when its sum has several chunks, its cut over its
+/// own input positions; mixed guards: every channel is split when the call
+/// had several chunks, the cut over the positions of the union of the
+/// channels (in channel order).
+fn split_cuts(
+    finished: &[Vec<usize>],
+    owner: &[usize],
+    count: usize,
+    per_input: bool,
+    split: impl Fn(usize) -> bool,
+    mixed_split: bool,
+) -> Vec<(usize, String)> {
+    if !per_input {
+        if !mixed_split {
+            return Vec::new();
+        }
+        let cut = cut_digest(finished);
+        return (0..count).map(|id| (id, cut.clone())).collect();
+    }
+    let mut offsets = vec![0usize; count];
+    for (position, &channel) in owner.iter().enumerate() {
+        if channel < count && (position == 0 || owner[position - 1] != channel) {
+            offsets[channel] = position;
+        }
+    }
+    (0..count)
+        .filter(|&id| split(id))
+        .map(|id| {
+            let parts: Vec<Vec<usize>> = finished
+                .iter()
+                .map(|part| {
+                    part.iter()
+                        .filter(|&&input| owner[input] == id)
+                        .map(|&input| input - offsets[id])
+                        .collect()
+                })
+                .collect();
+            (id, cut_digest(&parts))
+        })
+        .collect()
 }
 
 /// chunk1: one chunk of a chunked [`PLibrary::try_reduce_channels`].
