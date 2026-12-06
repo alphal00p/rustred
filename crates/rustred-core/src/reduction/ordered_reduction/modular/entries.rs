@@ -214,14 +214,22 @@ impl Entries {
             .at
             .get(&(index as u32))
             .ok_or_else(|| error("a dictionary entry is missing"))?;
+        // memint1 (batch 5, EN-1; the B2 / D-Nf rule): a failed read of the
+        // spill file, or bytes read back that do not match their digest, is a
+        // storage stop for batch callers (marked, as the spill's write is; the
+        // error itself is unchanged).
+        let storage = |detail: String| {
+            super::super::resume::storage_stop(&detail);
+            error(detail)
+        };
         let mut bytes = vec![0u8; at.len as usize];
         spill
             .file
             .read_exact_at(&mut bytes, at.offset)
-            .map_err(|e| error(format!("dictionary spill read: {e}")))?;
+            .map_err(|e| storage(format!("dictionary spill read: {e}")))?;
         if digest(&bytes) != at.digest {
-            return Err(error(
-                "dictionary spill: an entry does not match its digest",
+            return Err(storage(
+                "dictionary spill: an entry does not match its digest".to_owned(),
             ));
         }
         let mut r = Reader::new(&bytes);
@@ -320,6 +328,57 @@ impl Entries {
 
 #[cfg(test)]
 mod tests {
+    /// memint1 (batch 5, EN-1): a spilled entry read back under a wrong
+    /// digest (a planted one-byte defect in the spill file) is an error AND a
+    /// storage stop, as the spill's write failure is; before the defect the
+    /// entry reads back as stored and no stop is set.
+    #[test]
+    fn a_dictionary_spill_read_failure_is_a_storage_stop() {
+        use super::super::super::resume::{STORAGE_STOP_TEST_LOCK, take_storage_stop};
+        let _serial = STORAGE_STOP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = take_storage_stop();
+        let context = crate::algebra::CoefficientContext::try_new(["d"]).unwrap();
+        let value =
+            context.coefficient_fixture("(123456789012345678901234567890*d^3-1)/(2*d^2-5*d+3)");
+        let dir =
+            std::env::temp_dir().join(format!("rustred-dict-spill-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dict.bin");
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut entries = super::Entries::default();
+        entries.spill = Some(super::DictSpill {
+            file,
+            path: path.clone(),
+            end: 0,
+            threshold: 0,
+            template: context.zero(),
+            at: Default::default(),
+        });
+        entries.push(&value).unwrap();
+        assert_eq!(*entries.get(0).unwrap(), value);
+        assert_eq!(take_storage_stop(), None);
+        let mut bytes = std::fs::read(&path).unwrap();
+        bytes[0] ^= 0xff;
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(entries.get(0).is_err());
+        let stop = take_storage_stop();
+        assert!(
+            stop.as_deref()
+                .is_some_and(|s| s.contains("does not match its digest")),
+            "{stop:?}"
+        );
+        drop(entries);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// memlow2: a dictionary slot is two words (tag + one pointer), whatever
     /// the size of a `Coefficient`; a shared-table entry is 64 bytes (its
     /// value encoded elsewhere, the probe error boxed).
