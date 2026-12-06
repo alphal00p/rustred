@@ -10,6 +10,9 @@ pub(crate) mod arithmetic;
 pub mod composition;
 mod frontier;
 mod journal;
+/// walk1 (batch-5 WK-1): the memory a job may use (also the cache budget's
+/// default, `cache_budget`).
+pub(crate) use journal::job_memory;
 mod layered;
 pub(crate) mod memstats;
 mod modular;

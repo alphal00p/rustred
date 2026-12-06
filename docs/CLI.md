@@ -685,8 +685,13 @@ for it compares rows, not statistics.
   rows (default 8, 0 = off).
 - `RUSTRED_ORDERED_JOURNAL_WINDOW=<keys>`: the journaled window's key count
   (default the scheduler's `window_keys`, 4,096, at every thread count).
-- `RUSTRED_P_CACHE_BUDGET_GB=<GB>` (decimal GB; unset: no bound, the default): a
-  byte bound on the value-neutral memos of a p reduction. Kernel memos (numerator
+- `RUSTRED_P_CACHE_BUDGET_GB=<GB>|off|auto` (decimal GB): a byte bound on the
+  value-neutral memos of a p reduction. DEFAULT in `tangent-sweep-data masters`
+  and `p5l_library reduce-file` / `reduce-files`: an eighth of the job's memory
+  (the smallest cgroup v2 `memory.max` above the process, else the host's
+  `MemTotal`: ~16.8 GB in a 125-GiB job), printed once on stderr; `off` (or
+  `none`) turns it off, a number sets it; `auto` asks for that default in a
+  process that has none (a library host: no bound unless set). Kernel memos (numerator
   tables, bubble ratios, carpet weights), the live numerator tables and the
   per-thread step memos are swept least recently used at key boundaries down to
   four fifths of the bound; the shared step memo of a multi-thread request takes
@@ -696,8 +701,12 @@ for it compares rows, not statistics.
   when one-thread and multi-thread requests share it); programs, rule bodies,
   prepared weights and the other caches named by the report line are outside
   it. Rows and programs are those of the unbounded run; an evicted entry is
-  computed again when needed (time only). A value that is not a number >= 0 is
-  ignored with a message (no bound).
+  computed again when needed (time only): an Apply phase whose tables do not
+  fit runs slower, but in bounded memory (T270 d0's 9-line apply at 16 GB:
+  15 M keys an hour instead of 36 M, resident memory flat at 93-99 GiB where
+  it died at 125 GiB without the bound; a heavy L6 key at 6 GB: +4 %). A value
+  that is not a number >= 0, `off` or `auto` is ignored with a message (no
+  bound).
 - `RUSTRED_P_CACHE_REPORT=1`: one line per forward pass with the covered bytes,
   the sweeps, the evictions and re-insertions and what is not covered; with
   `RUSTRED_P_RELEASE_MEMOS_BY_PHASE` on, one line per Apply phase end with what

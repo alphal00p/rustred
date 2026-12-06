@@ -277,6 +277,46 @@ const UNINIT: u64 = u64::MAX;
 const UNSET: u64 = u64::MAX - 1;
 static BUDGET: AtomicU64 = AtomicU64::new(UNINIT);
 
+/// walk1 (batch-5 WK-1): a process whose whole run is a CLI reduction
+/// (`tangent-sweep-data`, `p5l_library reduce-file(s)`) gets a budget of an
+/// eighth of the job's memory when `RUSTRED_P_CACHE_BUDGET_GB` is unset
+/// ([`set_budget_default_from_job_memory`]): the running Apply phase's
+/// numerator tables are then swept inside the phase instead of growing until
+/// the job dies (T270 d0: flat at 93-99 GiB at 16 GB, where it died at
+/// 125 GiB without). Off by default in library processes.
+static DEFAULT_FROM_JOB: AtomicBool = AtomicBool::new(false);
+
+/// walk1 (batch-5 WK-1): turn the job-memory default of the budget on or
+/// off for this process (before its first reduction).
+pub fn set_budget_default_from_job_memory(on: bool) {
+    DEFAULT_FROM_JOB.store(on, Relaxed);
+}
+
+/// walk1 (batch-5 WK-1): the budget a setting gives: `text` =
+/// `RUSTRED_P_CACHE_BUDGET_GB` (None: unset), `default` = the job-memory
+/// default when it applies (None: no default). `off` / `none`: no budget;
+/// `auto`: the job-memory default; a number of decimal GB >= 0: that bound.
+/// `Err` names a malformed value (no budget then).
+fn parse_budget(text: Option<&str>, default: Option<u64>) -> Result<u64, String> {
+    match text.map(str::trim) {
+        None | Some("") => Ok(default.unwrap_or(UNSET)),
+        Some(t) if t.eq_ignore_ascii_case("off") || t.eq_ignore_ascii_case("none") => Ok(UNSET),
+        Some(t) if t.eq_ignore_ascii_case("auto") => Ok(default.unwrap_or(UNSET)),
+        Some(t) => match t.parse::<f64>() {
+            Ok(gb) if gb.is_finite() && gb >= 0.0 => Ok(((gb * 1e9) as u64).min(UNSET - 1)),
+            _ => Err(format!(
+                "rustred cache budget: RUSTRED_P_CACHE_BUDGET_GB={t:?} is not a number of GB >= 0, off or auto: \
+                 no budget"
+            )),
+        },
+    }
+}
+
+/// The job-memory default: an eighth of [`crate::reduction::ordered_reduction::job_memory`].
+fn job_default() -> Option<u64> {
+    crate::reduction::ordered_reduction::job_memory().map(|bytes| bytes / 8)
+}
+
 /// The budget in bytes: `RUSTRED_P_CACHE_BUDGET_GB` (decimal GB = 1e9 B,
 /// read once) or [`set_budget`]; `None` (unset): today's behaviour.
 #[inline]
@@ -294,19 +334,29 @@ pub fn budget() -> Option<u64> {
 
 #[cold]
 fn budget_from_env() -> u64 {
-    let value = match std::env::var("RUSTRED_P_CACHE_BUDGET_GB") {
-        Ok(text) if !text.trim().is_empty() => match text.trim().parse::<f64>() {
-            Ok(gb) if gb.is_finite() && gb >= 0.0 => ((gb * 1e9) as u64).min(UNSET - 1),
-            _ => {
-                eprintln!(
-                    "rustred cache budget: RUSTRED_P_CACHE_BUDGET_GB={text:?} is not a number of GB >= 0: \
-                     no budget"
-                );
-                UNSET
-            }
-        },
-        _ => UNSET,
+    let text = std::env::var("RUSTRED_P_CACHE_BUDGET_GB").ok();
+    let wants_default = match text.as_deref().map(str::trim) {
+        None | Some("") => DEFAULT_FROM_JOB.load(Relaxed),
+        Some(t) => t.eq_ignore_ascii_case("auto"),
     };
+    let default = if wants_default { job_default() } else { None };
+    let value = match parse_budget(text.as_deref(), default) {
+        Ok(value) => value,
+        Err(message) => {
+            eprintln!("{message}");
+            UNSET
+        }
+    };
+    if let Some(bytes) = default
+        && value == bytes
+    {
+        eprintln!(
+            "rustred cache budget: {:.3} GB by default (an eighth of the job's memory, {:.3} GB); \
+             RUSTRED_P_CACHE_BUDGET_GB=off turns it off, =<GB> sets it",
+            bytes as f64 / 1e9,
+            (bytes * 8) as f64 / 1e9
+        );
+    }
     let _ = BUDGET.compare_exchange(UNINIT, value, Relaxed, Relaxed);
     BUDGET.load(Relaxed)
 }
@@ -1650,6 +1700,24 @@ mod tests {
                 "at {i} entries"
             );
         }
+    }
+
+    /// walk1 (batch-5 WK-1): the budget a setting gives, with and without
+    /// the job-memory default.
+    #[test]
+    fn the_budget_setting_and_its_job_memory_default() {
+        use super::{UNSET, parse_budget};
+        assert_eq!(parse_budget(None, None), Ok(UNSET));
+        assert_eq!(parse_budget(None, Some(16_000_000_000)), Ok(16_000_000_000));
+        assert_eq!(parse_budget(Some(" "), Some(7)), Ok(7));
+        assert_eq!(parse_budget(Some("off"), Some(7)), Ok(UNSET));
+        assert_eq!(parse_budget(Some("NONE"), Some(7)), Ok(UNSET));
+        assert_eq!(parse_budget(Some("auto"), Some(7)), Ok(7));
+        assert_eq!(parse_budget(Some("auto"), None), Ok(UNSET));
+        assert_eq!(parse_budget(Some("2.5"), Some(7)), Ok(2_500_000_000));
+        assert_eq!(parse_budget(Some("0"), None), Ok(0));
+        assert!(parse_budget(Some("-1"), Some(7)).is_err());
+        assert!(parse_budget(Some("lots"), None).is_err());
     }
 
     /// walk1 (batch-5 WK-3): a key boundary flushes the shared memo at most

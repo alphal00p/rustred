@@ -253,6 +253,11 @@ fn presentation(library: &PLibrary, family: &str) -> Result<PresentationId, CliE
 /// with `--rows`, rows already in that directory are not reduced again (a package
 /// without a content digest needs `--trust-identity` for that).
 fn masters(options: &Options) -> Result<String, CliError> {
+    // walk1 (batch-5 WK-1): the process's whole run is this reduction, so the
+    // cache budget defaults to an eighth of the job's memory
+    // (RUSTRED_P_CACHE_BUDGET_GB=off turns it off, =<GB> sets it). Set before
+    // the library loads: the budget is read once, at its first use.
+    rustred::propagator::cache_budget::set_budget_default_from_job_memory(true);
     // A bad RUSTRED_REPLAY_MEMORY_GB / RUSTRED_REPLAY_POINTS is refused before
     // any work (each request would refuse it at its start too).
     rustred::reduction::ModularCommon::check_replay_environment().map_err(input)?;
@@ -338,6 +343,7 @@ fn masters(options: &Options) -> Result<String, CliError> {
     if keys.len() == 1 || (group >= 2 && keys.len() <= group) {
         rustred::propagator::cache_budget::set_release_kernel_memos_default(true);
     }
+
     let reductions = library
         .sweep_terminals_with(
             id,

@@ -200,7 +200,7 @@ fn closure_budget() -> Option<ClosureBudget> {
 
 /// The memory a job may use: the smallest `memory.max` of the cgroups above
 /// this process (cgroup v2), else the host's `MemTotal`.
-fn job_memory() -> Option<u64> {
+pub(crate) fn job_memory() -> Option<u64> {
     let host = std::fs::read_to_string("/proc/meminfo")
         .ok()
         .and_then(|text| {

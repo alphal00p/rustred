@@ -627,6 +627,9 @@ fn durable_write(output: &str, text: &str) -> Result<(), String> {
 }
 
 fn reduce_files_cli(args: &[String]) {
+    // walk1 (batch-5 WK-1): the cache budget defaults to an eighth of the
+    // job's memory (RUSTRED_P_CACHE_BUDGET_GB=off turns it off).
+    rustred::propagator::cache_budget::set_budget_default_from_job_memory(true);
     // 12d2: a resumable request keeps its final state and trace until its
     // output file is durably written (a failed write re-launches as a replay).
     rustred::reduction::set_resume_caller_commit(true);
@@ -882,6 +885,9 @@ fn stdout_file() -> Option<std::path::PathBuf> {
 }
 
 fn reduce_file_cli(args: &[String]) {
+    // walk1 (batch-5 WK-1): the cache budget defaults to an eighth of the
+    // job's memory (RUSTRED_P_CACHE_BUDGET_GB=off turns it off).
+    rustred::propagator::cache_budget::set_budget_default_from_job_memory(true);
     // 12d2: the resume files stay until the result is printed to a regular
     // file and that file and its directory are fsynced; a resumable request
     // whose stdout is not a regular file (pipe, terminal) is refused up front:
