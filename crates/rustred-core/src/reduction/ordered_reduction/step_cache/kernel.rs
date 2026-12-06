@@ -894,6 +894,11 @@ impl<'k, 'c, K: ConcurrentStepCacheKernel> ConcurrentOrderedKernel for CachedKer
     type Account = CachedAccount<K::Account>;
     type Detached = DetachedCachedStepper<'c, K>;
 
+    /// A detached stepper may step a key ahead of its turn, also one that later
+    /// cancels; it records nothing itself (`absorb` records at the key's
+    /// sequential turn), so the saved cache does not depend on the thread
+    /// count, except through early shard loads under a resident-byte ceiling
+    /// (module docs).
     fn detached_stepper(&self) -> Option<DetachedCachedStepper<'c, K>> {
         Some(DetachedCachedStepper {
             inner: self.inner.detached_stepper()?,

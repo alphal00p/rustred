@@ -31,7 +31,11 @@
 //!     (both: <threads> is the modular replay's; P5L_WALK_THREADS=<N> (default 1) runs the forward walk on N threads:
 //!     the journaled pass, also with RUSTRED_RESUME_DIR (no saves inside the walk, its final state at its end), unless the
 //!     resume directory already holds a state (then the pipelined restore); schedule only, same results; a malformed
-//!     value is refused, exit 2)
+//!     value is refused, exit 2. With P_STEP_CACHE the saved records are the one-thread run's for every N: workers step
+//!     ahead, also for keys that later cancel, but a step is recorded only at its key's sequential turn (module docs of
+//!     rustred-core ordered_reduction/step_cache/kernel.rs). LIMIT: under P_STEP_CACHE_MAX_GB a worker can load a shard
+//!     early for a key that then cancels, which can change which shards and records fit the ceiling, so the SAVED CACHE
+//!     can then differ with N; the rows never do)
 //!     needs-compose: one process, the package loaded once, the list's chunks `<inputs.tsv> TAB <output.txt>` reduced in order
 //!     (each one request, as reduce-file), one shared step cache (P_STEP_CACHE=<dir>: opened, populated and saved after each
 //!     chunk; unset = in memory). A chunk's output is written when it finishes (`.tmp` then renamed); a refusal is written as
