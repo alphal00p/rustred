@@ -234,6 +234,9 @@ mod tests {
         let _serial = super::super::super::resume::STORAGE_STOP_TEST_LOCK
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // memint1 (batch 5, MI-6 / X.L10): a stop another test left behind
+        // must not fail the spill=false assertion below
+        let _ = super::super::super::resume::take_storage_stop();
         let context = CoefficientContext::try_new(["d"]).unwrap();
         let parse = |text: &str| context.coefficient_fixture(text);
         let values = [
