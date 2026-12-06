@@ -1094,6 +1094,9 @@ impl PLibrary {
     }
 
     /// The chunking in force ([`Self::set_chunking`], else the environment).
+    /// `None` both when chunking is off and when the environment is
+    /// malformed (every call then refuses): [`Self::chunking_setting`] tells
+    /// them apart (CH-7).
     pub fn chunking(&self) -> Option<PChunking> {
         self.chunking
             .read()
@@ -1101,10 +1104,15 @@ impl PLibrary {
             .unwrap_or_else(PChunking::from_environment)
     }
 
-    /// [`Self::chunking`] for a call: a setting made with
+    /// The chunking a call of this library uses: a setting made with
     /// [`Self::set_chunking`] wins; otherwise the environment's, and a
-    /// malformed `RUSTRED_P_CHUNK_*` value refuses the call (R-N12,
-    /// [`PChunking::environment_check`]).
+    /// malformed `RUSTRED_P_CHUNK_*` value is the error every call returns
+    /// (R-N12, CH-5, CH-7; [`PChunking::environment_check`]). A caller that
+    /// must refuse an unbounded run reads this, not [`Self::chunking`].
+    pub fn chunking_setting(&self) -> Result<Option<PChunking>, PError> {
+        self.chunking_checked()
+    }
+
     fn chunking_checked(&self) -> Result<Option<PChunking>, PError> {
         match *self
             .chunking
@@ -2197,6 +2205,8 @@ impl PLibrary {
         template: PReductionRequest<'_>,
         per_input: bool,
     ) -> Result<PChannelOutcome, PError> {
+        // CH-8: a refusal of the environment leaves no earlier report behind.
+        super::chunking::clear_last_report();
         self.try_reduce_channels_with(channels, template, per_input, self.chunking_checked()?)
     }
 

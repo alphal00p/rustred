@@ -547,27 +547,30 @@ environment:
 
 | variable | meaning |
 |---|---|
-| `RUSTRED_P_CHUNK_MEMORY_GB=<G>` | the bound in GiB; unset, `0` or `off`: no chunking |
+| `RUSTRED_P_CHUNK_MEMORY_GB=<G>` | the bound in GiB; unset, `0`, `0.0`, `off` or `false`: no chunking |
 | `RUSTRED_P_CHUNK_MAX_KEYS=<n>` | first plan: at most n keys per chunk (default 4096) |
 | `RUSTRED_P_CHUNK_MAX_WEIGHT=<w>` | first plan: at most this summed key weight per chunk (default: no cap) |
-| `RUSTRED_P_CHUNK_WEIGHT_BASE=<b>` | key weight `2^(lines-14) * b^(dots+rank)` (default 2) |
-| `RUSTRED_P_CHUNK_REPEAT_SPLIT=4` | a node stopped again is cut in four (default two) |
+| `RUSTRED_P_CHUNK_WEIGHT_BASE=<b>` | key weight `2^(lines-14) * b^(dots+rank)` (a number >= 1; default 2) |
+| `RUSTRED_P_CHUNK_REPEAT_SPLIT=2\|4` | a node stopped again is cut in two (default) or four |
 | `RUSTRED_P_CHUNK_GUARDS=chunk\|sorted` | order of the united nonzero conditions (default: chunk order) |
-| `RUSTRED_P_CHUNK_ISOLATE=off` | run the chunks in the calling process (default: each in a forked child) |
-| `RUSTRED_P_CHUNK_PROBE_HARDEST=off` | no probe of a stopped node's most complex key (default: probe, below) |
+| `RUSTRED_P_CHUNK_ISOLATE=on\|off` | `off`: run the chunks in the calling process (default on: each in a forked child, below) |
+| `RUSTRED_P_CHUNK_PROBE_HARDEST=on\|off` | `off`: no probe of a stopped node's most complex key (default on, below) |
 | `RUSTRED_P_CHUNK_STALL_SECONDS=<s>` | a child whose CPU time does not move for s seconds (default 1800) gets SIGTERM, then SIGKILL 30 s later, and its chunk runs in the calling process |
 
-- A malformed value of `RUSTRED_P_CHUNK_MEMORY_GB`, `_MAX_KEYS`, `_MAX_WEIGHT` or `_GUARDS` (for example `48G`) refuses every call
-  of the entries above (`PError::Unsupported`, naming the variable) until it is fixed, also with chunking off; a setting made with
-  `set_chunking` wins over the environment.
+- `on|off` also reads `1|0`, `true|false`, `yes|no`, in any case. A malformed value of ANY of these variables (for example
+  `48G`, `ISOLATE=maybe`, `REPEAT_SPLIT=3`, a value that is not UTF-8) refuses every call of the entries above
+  (`PError::Unsupported`, naming the variable) until it is fixed, also with chunking off; a setting made with `set_chunking`
+  wins over the environment. `PLibrary::chunking()` is `None` both for off and for a malformed environment;
+  `PLibrary::chunking_setting()` returns the error.
 - Plan: keys grouped by the owner class of their sector (the library node); a node that lies below another node of the
   request in the DAG joins its chunk (its keys are reached by that walk anyway); clusters are packed whole up to the caps; a
   node above the caps is cut by complexity (dots + rank).
 - Bound: checked in the walk every 1,024 popped keys and inside window closures, and by the replay, whose point budget is cut
   to 0.8 of the room left. A stopped chunk is dropped and halved; one key that exceeds the bound alone fails the request with
   `PError::ChunkOverBound` naming it. Fail fast: the first time a chunk of one node is stopped, its most complex key (dots +
-  rank) runs ALONE first, so that a key that cannot fit fails the call after two attempts instead of at the end of the
-  halving (a probe that fits counts as a finished chunk).
+  rank) runs ALONE first, so that a key that cannot fit fails the call after two attempts in child processes (three in the
+  calling process, where the key is retried once after a release) instead of at the end of the halving (a probe that fits
+  counts as a finished chunk).
 - Isolation: each chunk runs in a forked child (copy-on-write of the library) that returns its reduction through a pipe in
   the step cache's exact polynomial codec. In one process a stopped chunk leaves most of its peak resident (pages pinned by
   caches made during its walk), which starves the chunks after it. A chunk is forked only while NO OTHER RustRed call is in
@@ -587,9 +590,12 @@ environment:
   (positions of the call's channels; `[0]` for `reduce`; `is_split(j)`): its conditions are the union (a superset), in
   chunk order or, with `sorted`, in a canonical order independent of the plan. A caller that digests conditions in order
   (route B's `split=1`) takes `sorted`. `last_report().cuts` / `cut(j)`: the CUT of each split result, a blake3 digest of its
-  input positions grouped by finished chunk (`rustred.p-chunk-cut.v1`). The same cut means the same chunk key sets: the same
-  terms and byte-identical `sorted` conditions. Different cuts: the same terms; condition sets that contain each other
-  only when one cut refines the other (every cut refines the unsplit call, so a split set contains the unsplit one).
+  input positions grouped by finished chunk (`rustred.p-chunk-cut.v1`); in a mixed channel call (not per input) every
+  channel carries the cut of the whole call (the positions of the union of the channels), since its conditions are the
+  mixed walk's. The same cut means the same chunk key sets: the same terms and the same SET of conditions, byte-identical
+  with `sorted` (with `chunk` the order also follows the order in which the chunks ran). Different cuts: the same terms;
+  condition sets that contain each other only when one cut refines the other (every cut refines the unsplit call, so a
+  split set contains the unsplit one).
 - `try_reduce_channels` (route B's joint call): one plan over the union of the channels' keys, ONE joint run per chunk
   over the channels restricted to it (a chunk with one channel reduces it alone), per channel the parts added; a decline
   met in any chunk declines the call (channel positions are the call's); echoes: each channel's position and

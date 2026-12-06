@@ -174,11 +174,14 @@ pub struct PChunkReport {
     /// [`PChunking::guards`]).
     pub split: Vec<usize>,
     /// For each split result, its CUT: `(position, blake3 hex)` over its
-    /// input positions grouped by finished chunk (library.rs `cut_digest`).
-    /// Two split results with the same cut had the same chunk key sets, so
-    /// the same terms and (with `Sorted`) byte-identical guards; different
-    /// cuts give the same terms and guard sets that contain each other only
-    /// when one cut refines the other.
+    /// input positions grouped by finished chunk (library.rs `cut_digest`);
+    /// in a mixed channel call (not per input) every channel carries the cut
+    /// of the whole call's union. Two split results with the same cut had
+    /// the same chunk key sets, so the same terms and the same guard SET
+    /// (byte-identical with `Sorted`; with `ChunkOrder` the order also follows
+    /// the order the chunks ran in); different cuts give the same terms and
+    /// guard sets that contain each other only when one cut refines the
+    /// other.
     pub cuts: Vec<(usize, String)>,
 }
 
@@ -259,14 +262,16 @@ impl PChunking {
     /// `off` or `false`: no chunking), `RUSTRED_P_CHUNK_MAX_KEYS=<N>`
     /// (positive; default [`Self::DEFAULT_MAX_KEYS`]),
     /// `RUSTRED_P_CHUNK_MAX_WEIGHT=<w>` (finite, >= 0; default 0 = no cap),
-    /// `RUSTRED_P_CHUNK_GUARDS=chunk|sorted` (default `chunk`). Every set
-    /// variable is checked, also with chunking off. The library's entries
+    /// `RUSTRED_P_CHUNK_GUARDS=chunk|sorted` (default `chunk`), and the five
+    /// tuning variables of [`PChunkTuning`] (CH-5). Every set variable is
+    /// checked, also with chunking off; a value that is not UTF-8 is
+    /// refused; `0`, `0.0`, `off` or `false` for the bound mean off. The library's entries
     /// refuse a call while the environment is malformed and no setting was
     /// made with [`super::library::PLibrary::set_chunking`].
     pub fn environment_check() -> Result<Option<Self>, String> {
         static SETTING: OnceLock<Result<Option<PChunking>, String>> = OnceLock::new();
         SETTING
-            .get_or_init(|| Self::parse_environment(|name| std::env::var(name).ok()))
+            .get_or_init(|| Self::parse_environment(environment_lookup))
             .clone()
     }
 
@@ -279,10 +284,13 @@ impl PChunking {
                 .map(|text| text.trim().to_owned())
                 .filter(|text| !text.is_empty())
         };
+        // CH-5: the five tuning variables are checked as strictly.
+        let tuning = PChunkTuning::parse(&read)?;
         let bound = match read("RUSTRED_P_CHUNK_MEMORY_GB") {
             None => None,
-            Some(text) if matches!(text.as_str(), "0" | "off" | "false") => None,
+            Some(text) if matches!(text.to_ascii_lowercase().as_str(), "off" | "false") => None,
             Some(text) => match text.parse::<f64>() {
+                Ok(gib) if gib == 0.0 => None,
                 Ok(gib) if gib.is_finite() && gib > 0.0 => Some(gib),
                 _ => {
                     return Err(format!(
@@ -326,9 +334,107 @@ impl PChunking {
             max_keys,
             max_weight,
             guards,
+            isolate: cfg!(target_os = "linux") && tuning.isolate,
             ..Self::with_bound_gib(gib)
         }))
     }
+}
+
+/// The environment's lookup for the chunk variables: a value that is not
+/// UTF-8 reads with U+FFFD in it, so no check accepts it (CH-5).
+fn environment_lookup(name: &str) -> Option<String> {
+    std::env::var_os(name).map(|value| value.to_string_lossy().into_owned())
+}
+
+/// The five tuning variables of chunked calls (CH-5), read and checked once
+/// like the four of [`PChunking::environment_check`] (a malformed value
+/// refuses every call): `RUSTRED_P_CHUNK_ISOLATE` and
+/// `RUSTRED_P_CHUNK_PROBE_HARDEST` (`on|off`, also `1|0`, `true|false`,
+/// `yes|no`, any case; default on), `RUSTRED_P_CHUNK_WEIGHT_BASE` (finite,
+/// >= 1; default 2), `RUSTRED_P_CHUNK_REPEAT_SPLIT` (2 or 4; default 2),
+/// `RUSTRED_P_CHUNK_STALL_SECONDS` (positive whole seconds; default 1,800).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PChunkTuning {
+    pub isolate: bool,
+    pub probe_hardest: bool,
+    pub weight_base: f64,
+    pub repeat_split: usize,
+    pub stall_seconds: u64,
+}
+
+impl Default for PChunkTuning {
+    fn default() -> Self {
+        Self {
+            isolate: true,
+            probe_hardest: true,
+            weight_base: 2.0,
+            repeat_split: 2,
+            stall_seconds: 1800,
+        }
+    }
+}
+
+impl PChunkTuning {
+    /// The tuning over a variable lookup (values already trimmed; empty =
+    /// unset).
+    pub fn parse(read: &impl Fn(&str) -> Option<String>) -> Result<Self, String> {
+        let switch = |name: &str, default: bool| -> Result<bool, String> {
+            match read(name) {
+                None => Ok(default),
+                Some(text) => match text.to_ascii_lowercase().as_str() {
+                    "1" | "on" | "true" | "yes" => Ok(true),
+                    "0" | "off" | "false" | "no" => Ok(false),
+                    _ => Err(format!("{name}={text:?} is not on or off")),
+                },
+            }
+        };
+        let defaults = Self::default();
+        let weight_base = match read("RUSTRED_P_CHUNK_WEIGHT_BASE") {
+            None => defaults.weight_base,
+            Some(text) => match text.parse::<f64>() {
+                Ok(base) if base.is_finite() && base >= 1.0 => base,
+                _ => return Err(format!("RUSTRED_P_CHUNK_WEIGHT_BASE={text:?} is not a number >= 1")),
+            },
+        };
+        let repeat_split = match read("RUSTRED_P_CHUNK_REPEAT_SPLIT").as_deref() {
+            None | Some("2") => 2,
+            Some("4") => 4,
+            Some(text) => return Err(format!("RUSTRED_P_CHUNK_REPEAT_SPLIT={text:?} is not 2 or 4")),
+        };
+        let stall_seconds = match read("RUSTRED_P_CHUNK_STALL_SECONDS") {
+            None => defaults.stall_seconds,
+            Some(text) => match text.parse::<u64>() {
+                Ok(seconds) if seconds > 0 => seconds,
+                _ => {
+                    return Err(format!(
+                        "RUSTRED_P_CHUNK_STALL_SECONDS={text:?} is not a positive number of seconds"
+                    ));
+                }
+            },
+        };
+        Ok(Self {
+            isolate: switch("RUSTRED_P_CHUNK_ISOLATE", defaults.isolate)?,
+            probe_hardest: switch("RUSTRED_P_CHUNK_PROBE_HARDEST", defaults.probe_hardest)?,
+            weight_base,
+            repeat_split,
+            stall_seconds,
+        })
+    }
+}
+
+/// The tuning of this process, read once ([`PChunkTuning`]); the defaults
+/// when the environment is malformed (every call refuses it then:
+/// [`PChunking::environment_check`]).
+pub fn tuning() -> PChunkTuning {
+    static TUNING: OnceLock<PChunkTuning> = OnceLock::new();
+    *TUNING.get_or_init(|| {
+        let read = |name: &str| {
+            environment_lookup(name)
+                .map(|text| text.trim().to_owned())
+                .filter(|text| !text.is_empty())
+        };
+        PChunkTuning::parse(&read).unwrap_or_default()
+    })
 }
 
 /// [`super::error::PError::ChunkOverBound`]: one key whose own reduction
@@ -373,14 +479,7 @@ pub(crate) const KILL_GRACE_SECONDS: u64 = 30;
 /// SIGKILL after [`KILL_GRACE_SECONDS`]) and the chunk runs in the calling
 /// process instead.
 fn stall_seconds() -> u64 {
-    static SECONDS: OnceLock<u64> = OnceLock::new();
-    *SECONDS.get_or_init(|| {
-        std::env::var("RUSTRED_P_CHUNK_STALL_SECONDS")
-            .ok()
-            .and_then(|text| text.trim().parse().ok())
-            .filter(|seconds| *seconds > 0)
-            .unwrap_or(1800)
-    })
+    tuning().stall_seconds
 }
 
 /// User + system CPU ticks of process `pid` (fields 14 and 15 of
@@ -404,16 +503,7 @@ fn cpu_ticks_of(pid: i32) -> Option<u64> {
 /// and were cut down to single keys; in a child every chunk starts from
 /// the calling process's memory and gives all of its own back at exit.
 pub fn isolate_default() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        cfg!(target_os = "linux")
-            && !matches!(
-                std::env::var("RUSTRED_P_CHUNK_ISOLATE")
-                    .as_deref()
-                    .map(str::trim),
-                Ok("0" | "off" | "false")
-            )
-    })
+    cfg!(target_os = "linux") && tuning().isolate
 }
 
 /// What a chunk's child process ended with.
@@ -931,10 +1021,14 @@ fn release_free_memory() {
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     match hook {
         Some(hook) => hook(),
+        // CH-13: glibc only (musl and macOS have no malloc_trim).
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
         // SAFETY: malloc_trim only returns free heap pages to the system.
         None => unsafe {
             libc::malloc_trim(0);
         },
+        #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+        None => {}
     }
 }
 
@@ -996,14 +1090,7 @@ pub(crate) fn complexity(powers: &[i64]) -> (u32, u32, u32, u32) {
 /// 48 GiB while 41 keys of high dots + rank (1.5e4) stayed near 27 GiB, so
 /// a base nearer 1.5 balances memory better).
 pub(crate) fn weight(powers: &[i64]) -> f64 {
-    static BASE: OnceLock<f64> = OnceLock::new();
-    let base = *BASE.get_or_init(|| {
-        std::env::var("RUSTRED_P_CHUNK_WEIGHT_BASE")
-            .ok()
-            .and_then(|text| text.trim().parse::<f64>().ok())
-            .filter(|base| base.is_finite() && *base >= 1.0)
-            .unwrap_or(2.0)
-    });
+    let base = tuning().weight_base;
     let (dots_rank, _, _, lines) = complexity(powers);
     let lines = i32::try_from(lines.min(1000)).unwrap_or(1000) - 14;
     let dots_rank = i32::try_from(dots_rank.min(1000)).unwrap_or(1000);
@@ -1015,17 +1102,7 @@ pub(crate) fn weight(powers: &[i64]) -> f64 {
 /// is cut into `n` parts (2 or 4) instead of two; the node's cap falls to
 /// the stopped weight over `n`.
 pub(crate) fn repeat_split() -> usize {
-    static SPLIT: OnceLock<usize> = OnceLock::new();
-    *SPLIT.get_or_init(|| {
-        match std::env::var("RUSTRED_P_CHUNK_REPEAT_SPLIT")
-            .ok()
-            .as_deref()
-            .map(str::trim)
-        {
-            Some("4") => 4,
-            _ => 2,
-        }
-    })
+    tuning().repeat_split
 }
 
 /// `RUSTRED_P_CHUNK_PROBE_HARDEST` (default on; `0|off|false`: off): the
@@ -1035,16 +1112,7 @@ pub(crate) fn repeat_split() -> usize {
 /// half runs first and each stopped attempt of a template top's node costs
 /// about an hour at one core). A probe that fits counts as a finished chunk.
 pub(crate) fn probe_hardest() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        !matches!(
-            std::env::var("RUSTRED_P_CHUNK_PROBE_HARDEST")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("0" | "off" | "false")
-        )
-    })
+    tuning().probe_hardest
 }
 
 /// One input of the plan.
@@ -1473,6 +1541,48 @@ mod tests {
             ])
             .is_err()
         );
+        // CH-5: 0.0 is off; the five tuning variables refused alike; their
+        // words in any case; a value that is not UTF-8 (read with U+FFFD).
+        assert_eq!(parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "0.0")]), Ok(None));
+        for (name, value) in [
+            ("RUSTRED_P_CHUNK_ISOLATE", "maybe"),
+            ("RUSTRED_P_CHUNK_PROBE_HARDEST", "2"),
+            ("RUSTRED_P_CHUNK_WEIGHT_BASE", "0.5"),
+            ("RUSTRED_P_CHUNK_REPEAT_SPLIT", "3"),
+            ("RUSTRED_P_CHUNK_STALL_SECONDS", "0"),
+        ] {
+            let error = parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "48"), (name, value)]).unwrap_err();
+            assert!(error.contains(name), "{error}");
+        }
+        assert!(parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "4\u{FFFD}8")]).is_err());
+        let lookup = |pairs: &[(&str, &str)]| {
+            let map: BTreeMap<String, String> =
+                pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            PChunkTuning::parse(&move |name: &str| map.get(name).cloned())
+        };
+        let tuned = lookup(&[
+            ("RUSTRED_P_CHUNK_ISOLATE", "OFF"),
+            ("RUSTRED_P_CHUNK_PROBE_HARDEST", "no"),
+            ("RUSTRED_P_CHUNK_WEIGHT_BASE", "1.5"),
+            ("RUSTRED_P_CHUNK_REPEAT_SPLIT", "4"),
+            ("RUSTRED_P_CHUNK_STALL_SECONDS", "60"),
+        ])
+        .unwrap();
+        assert_eq!(
+            tuned,
+            PChunkTuning {
+                isolate: false,
+                probe_hardest: false,
+                weight_base: 1.5,
+                repeat_split: 4,
+                stall_seconds: 60,
+            }
+        );
+        assert_eq!(lookup(&[]).unwrap(), PChunkTuning::default());
+        let off = parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "48"), ("RUSTRED_P_CHUNK_ISOLATE", "Off")])
+            .unwrap()
+            .unwrap();
+        assert!(!off.isolate);
     }
 
     /// CH-1..CH-3: a chunk's child stuck on a lock another thread held at the
