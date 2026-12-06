@@ -53,6 +53,8 @@ pub struct PBatchRunOptions {
     /// (`run --memory-gb`).
     pub node_class: Option<String>,
     pub memory_gb: Option<f64>,
+    /// Batch 5 (fit-first): the key cap of a forced split (`run --chunk-keys N`), echoed in error.json beside the bound.
+    pub chunk_keys: Option<usize>,
 }
 
 /// One distinct right-hand side of a plan and the contributions that hold it.
@@ -449,6 +451,7 @@ impl PLibrary {
                     text: error.to_string(),
                     reproduce: self.request_context(inputs).reproduce,
                     bound_gib: options.memory_gb,
+                    chunk_keys: options.chunk_keys,
                     node_class: options.node_class.clone(),
                     runner: options.runner.clone(),
                     runner_sha256: options.runner_sha256.clone(),
@@ -982,11 +985,13 @@ fn read_call_stats(directory: &Path, digest: &str) -> Option<PBatchStatsCall> {
         .flatten()
 }
 
-/// Two refusals of one right-hand side are ONE refusal when equal apart from `reproduce`, `bound_gib` and `node_class`.
+/// Two refusals of one right-hand side are ONE refusal when equal apart from `reproduce`, `bound_gib`, `chunk_keys` and
+/// `node_class` (the run's resources and where it ran, not the refusal).
 fn same_refusal(a: &PBatchError, b: &PBatchError) -> bool {
     let core = |e: &PBatchError| PBatchError {
         reproduce: String::new(),
         bound_gib: None,
+        chunk_keys: None,
         node_class: None,
         ..e.clone()
     };
@@ -995,7 +1000,7 @@ fn same_refusal(a: &PBatchError, b: &PBatchError) -> bool {
 
 /// Gate 2 (FORMAT copy c §8, review N1): the deterministic failure of an RHS alone, `<directory>/<digest>.e`, written
 /// once (exclusive temporary, fsync, link). When an entry is there already (another job's), it stays: ONE refusal if
-/// equal apart from `reproduce`, `bound_gib` and `node_class`; otherwise an integrity stop (a deterministic refusal
+/// equal apart from `reproduce`, `bound_gib`, `chunk_keys` and `node_class`; otherwise an integrity stop (a deterministic refusal
 /// that changes is not deterministic). The runner itself writes a `.e` only for an RHS without a spool entry.
 #[doc(hidden)]
 pub fn batch_write_spool_failure(

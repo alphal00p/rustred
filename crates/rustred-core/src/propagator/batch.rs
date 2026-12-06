@@ -165,6 +165,10 @@ pub struct PBatchError {
     pub text: String,
     pub reproduce: String,
     pub bound_gib: Option<f64>,
+    /// Batch 5 (fit-first): `run --chunk-keys N`, echoed beside the bound; `null` without the flag. An error.json written
+    /// before the field existed reads as `null`.
+    #[serde(default)]
+    pub chunk_keys: Option<usize>,
     pub node_class: Option<String>,
     pub runner: String,
     pub runner_sha256: String,
@@ -429,7 +433,8 @@ impl PLibrary {
     /// Route (B)'s content digest of the library (`blake3:<hex>`): the one its package's `p-content.json` records
     /// ([`PLibrary::content_digest`]); for a package without that file (batch 5, Tier A), the digest of the same
     /// definition computed from the package's files once per process at the first call
-    /// ([`PLibrary::computed_content_digest`], set up by the package loader for a directory package). Refused when the
+    /// ([`PLibrary::computed_content_digest`], set up by the package loader for a package without one: a directory or
+    /// in-memory files). Refused when the
     /// library has neither (not loaded from a package directory) or the computation fails.
     pub fn batch_content(&self) -> Result<String, PError> {
         if let Some(content) = self.content_digest() {

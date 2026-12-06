@@ -235,6 +235,7 @@ fn a_result_round_trips_and_an_outcome_holds_one_file() {
         text: "a key outside the box".to_owned(),
         reproduce: "cargo run ...".to_owned(),
         bound_gib: None,
+        chunk_keys: None,
         node_class: None,
         runner: "test-revision".to_owned(),
         runner_sha256: "0".repeat(64),

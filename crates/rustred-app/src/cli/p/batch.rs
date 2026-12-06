@@ -36,7 +36,7 @@
 //! error without its stats.json, a stats.json that does not list the result's right-hand sides in order, a digest or
 //! echo mismatch); 6 the library was refused.
 //! `--memory-gb B` bounds every call of `run` (chunk1's chunked call, guards of a split result Sorted, split=1 and the
-//! cut recorded) and is echoed in error.json with `--node-class`; without it, chunking stays off whatever
+//! cut recorded) and is echoed in error.json with `--chunk-keys` and `--node-class`; without it, chunking stays off whatever
 //! `RUSTRED_P_CHUNK_*` say. Fit-first (batch 5, the engine's default, `PChunking::with_bound_gib`): a call that fits
 //! under B runs UNSPLIT (its result is the unbounded run's, split=0); only a call that hits B is split. `--chunk-keys N`
 //! (with `--memory-gb`) cuts every call into chunks of at most N keys instead, as `--memory-gb` alone did before batch 5
@@ -414,6 +414,7 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
         }),
         node_class: arguments.node_class.clone(),
         memory_gb: arguments.memory_gb,
+        chunk_keys: arguments.chunk_keys,
     };
     let plan = library
         .batch_plan(&pool, &root, &options)

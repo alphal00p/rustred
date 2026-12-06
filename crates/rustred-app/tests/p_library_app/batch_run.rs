@@ -88,6 +88,7 @@ fn options(root: &Path) -> PBatchRunOptions {
         work: root.join("spool"),
         node_class: Some("itphlies-64".to_owned()),
         memory_gb: Some(48.0),
+        chunk_keys: None,
     }
 }
 
@@ -1013,7 +1014,7 @@ fn usage_errors_exit_2_with_an_empty_stdout() {
 }
 
 /// Gate 2 (FORMAT copy c §8, review N1): a `.e` is written once; a second refusal of the same right-hand side that
-/// differs only in `reproduce`, `bound_gib` and `node_class` is the same refusal (the spool's bytes stay), one of
+/// differs only in `reproduce`, `bound_gib`, `chunk_keys` and `node_class` is the same refusal (the spool's bytes stay), one of
 /// another kind or text is an integrity stop (and the bytes stay too).
 #[test]
 fn a_second_refusal_is_kept_when_equal_and_an_integrity_stop_otherwise() {
@@ -1033,6 +1034,7 @@ fn a_second_refusal_is_kept_when_equal_and_an_integrity_stop_otherwise() {
         text: "inputs of two loop counts".to_owned(),
         reproduce: "p5l_library reduce ... (first)".to_owned(),
         bound_gib: Some(48.0),
+        chunk_keys: None,
         node_class: Some("itphlies-64".to_owned()),
         runner: "a".repeat(40),
         runner_sha256: "a".repeat(64),
@@ -1043,6 +1045,7 @@ fn a_second_refusal_is_kept_when_equal_and_an_integrity_stop_otherwise() {
     let same = PBatchError {
         reproduce: "p5l_library reduce ... (second)".to_owned(),
         bound_gib: Some(96.0),
+        chunk_keys: Some(4096),
         node_class: Some("ubelix-96".to_owned()),
         ..first.clone()
     };
@@ -1066,6 +1069,52 @@ fn a_second_refusal_is_kept_when_equal_and_an_integrity_stop_otherwise() {
             .to_string_lossy()
             .contains(".tmp.")
     }));
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Batch 5 (fit-first, the batch-5 defaults audit): error.json echoes `--chunk-keys N` beside the bound (`chunk_keys`), and
+/// an error.json written before the field existed reads with `chunk_keys` null.
+#[test]
+fn error_json_echoes_chunk_keys_and_reads_files_without_it() {
+    use rustred::propagator::batch::{
+        P_BATCH_ERROR_SCHEMA, PBatchError, PBatchErrorRhs, batch_read_error,
+    };
+    use rustred::propagator::batch_run::batch_write_spool_failure;
+    let root = scratch("chunk-keys-echo");
+    let digest = "e".repeat(64);
+    let error = PBatchError {
+        schema: P_BATCH_ERROR_SCHEMA.to_owned(),
+        contribution: String::new(),
+        reason: PBatchErrorReason::Deterministic,
+        rhs: PBatchErrorRhs {
+            tag: String::new(),
+            rhs_digest: digest.clone(),
+        },
+        kind: "MixedDimension".to_owned(),
+        text: "inputs of two loop counts".to_owned(),
+        reproduce: "p5l_library reduce ...".to_owned(),
+        bound_gib: Some(48.0),
+        chunk_keys: Some(4096),
+        node_class: Some("itphlies-64".to_owned()),
+        runner: "a".repeat(40),
+        runner_sha256: "a".repeat(64),
+    };
+    batch_write_spool_failure(&root, &digest, &error).unwrap();
+    let path = root.join(format!("{digest}.e"));
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(
+        text.contains("\"chunk_keys\": 4096") || text.contains("\"chunk_keys\":4096"),
+        "{text}"
+    );
+    assert_eq!(batch_read_error(&path).unwrap().chunk_keys, Some(4096));
+    // A file of an earlier runner, without the field.
+    let mut value: serde_json::Value = serde_json::from_str(&text).unwrap();
+    value.as_object_mut().unwrap().remove("chunk_keys");
+    let old = root.join("old-error.json");
+    std::fs::write(&old, serde_json::to_string_pretty(&value).unwrap()).unwrap();
+    let read = batch_read_error(&old).unwrap();
+    assert_eq!(read.chunk_keys, None);
+    assert_eq!(read.bound_gib, Some(48.0));
     std::fs::remove_dir_all(&root).unwrap();
 }
 
@@ -1288,6 +1337,7 @@ fn a_package_in_an_integrity_state_stops_the_run_before_it_writes() {
         text: "a resource stop".to_owned(),
         reproduce: String::new(),
         bound_gib: None,
+        chunk_keys: None,
         node_class: None,
         runner: "a".repeat(40),
         runner_sha256: "a".repeat(64),
