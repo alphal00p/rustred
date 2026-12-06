@@ -196,6 +196,9 @@ fn run(
         } else {
             0
         },
+        shared_flushes: after.shared_flushes - before.shared_flushes,
+        shared_closings: after.shared_closings - before.shared_closings,
+        shared_refused: after.shared_refused - before.shared_refused,
     };
     (
         Outcome {

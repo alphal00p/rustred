@@ -3207,7 +3207,7 @@ impl<'l> PStepper<'l> {
         memo_key.extend(powers.iter().map(|&p| p.min(0)));
         #[cfg(feature = "fwd-profile")]
         let memo_scope = crate::prof::Scope::enter(crate::prof::Cat::MemoRoute);
-        let expansion = super::step_memo::route(&memo_key, self.limits.exact_algebra, || {
+        let lookup = super::step_memo::route_lookup(&memo_key, self.limits.exact_algebra, || {
             crate::prof!(RouteTransport);
             let numerator: Vec<i64> = powers.iter().map(|&p| p.min(0)).collect();
             let mut base = Vec::new();
@@ -3232,9 +3232,51 @@ impl<'l> PStepper<'l> {
         })?;
         #[cfg(feature = "fwd-profile")]
         drop(memo_scope);
-        let Some(expansion) = expansion else {
-            direct(&mut step.terms)?;
-            return Ok(step);
+        let expansion = match lookup {
+            super::step_memo::RouteLookup::Held(expansion) => expansion,
+            super::step_memo::RouteLookup::Direct => {
+                direct(&mut step.terms)?;
+                return Ok(step);
+            }
+            // walk1 (batch-5 WK-3): computed and not kept by the memo (an
+            // offset beyond i8, or a coefficient or the entry refused under
+            // its bounds): the step is built from it as from a memo entry
+            // (the materialised path below), not transported a second time.
+            super::step_memo::RouteLookup::Computed(arity, offsets, coefficients) => {
+                let mut base = Vec::with_capacity(engine.width);
+                prepared.layered_base_powers(powers, &mut base)?;
+                if base.len() != arity {
+                    return Err(PError::MalformedLibrary(
+                        "a computed route expansion of another arity".to_owned(),
+                    ));
+                }
+                let mut target: SmallVec<[i64; 24]> = SmallVec::new();
+                let mut pairs: Vec<(PKey, Coefficient)> = Vec::with_capacity(coefficients.len());
+                for (relative, coefficient) in offsets.chunks(arity.max(1)).zip(coefficients) {
+                    target.clear();
+                    target.extend(base.iter().zip(relative).map(|(base, &relative)| base + relative));
+                    let target_support = shape.support(&target);
+                    if target_support != owner.support
+                        && self.raw_known_zero(owner.presentation, target_support)
+                        && !coefficient.is_zero()
+                    {
+                        continue;
+                    }
+                    let (child, coefficient) = child(&target, coefficient)?;
+                    if self.keep_canonical_child(&child, &coefficient)? {
+                        pairs.push((child, coefficient));
+                    }
+                }
+                step.terms = merge_all(context, &self.limits, pairs)?;
+                if mode == super::step_memo::MemoMode::Check {
+                    let mut reference = StepTerms::new();
+                    direct(&mut reference)?;
+                    if reference != step.terms {
+                        return Err(super::step_memo::mismatch("computed route expansion"));
+                    }
+                }
+                return Ok(step);
+            }
         };
         let mut base = Vec::with_capacity(engine.width);
         prepared.layered_base_powers(powers, &mut base)?;

@@ -733,34 +733,71 @@ pub(crate) fn insertion(
     })
 }
 
+/// walk1 (batch-5 WK-3): the outcome of a Route memo lookup.
+pub(crate) enum RouteLookup {
+    /// A memo entry (a hit, or the computed expansion just kept).
+    Held(Held<RouteExpansion>),
+    /// Computed and not kept (an offset beyond `i8`, a coefficient or the
+    /// entry refused by the memo's bounds): target arity, relative endpoint
+    /// powers and coefficients, for the caller to build the step from once,
+    /// so that the transport is not computed a second time.
+    Computed(usize, Vec<i64>, Vec<Coefficient>),
+    /// Not computed (this thread's memo is full): the caller transports
+    /// directly.
+    Direct,
+}
+
+impl RouteLookup {
+    fn into_held(self) -> Option<Held<RouteExpansion>> {
+        match self {
+            Self::Held(held) => Some(held),
+            Self::Computed(..) | Self::Direct => None,
+        }
+    }
+}
+
 /// The routed expansion of `key`, from this thread's memo or `compute`
-/// (target arity, relative endpoint powers and coefficients); `None` when an
-/// offset does not fit `i8` (the caller then transports directly).
+/// (target arity, relative endpoint powers and coefficients); `None` when it
+/// is not kept (the caller then transports directly). See [`route_lookup`].
 #[allow(clippy::type_complexity)]
 pub(crate) fn route(
     key: &[i64],
     limits: ExactAlgebraLimits,
     compute: impl FnOnce() -> Result<(usize, Vec<i64>, Vec<Coefficient>), PError>,
 ) -> Result<Option<Held<RouteExpansion>>, PError> {
+    route_lookup(key, limits, compute).map(RouteLookup::into_held)
+}
+
+/// [`route`], with the computed expansion handed back when the memo does
+/// not keep it ([`RouteLookup::Computed`]).
+#[allow(clippy::type_complexity)]
+pub(crate) fn route_lookup(
+    key: &[i64],
+    limits: ExactAlgebraLimits,
+    compute: impl FnOnce() -> Result<(usize, Vec<i64>, Vec<Coefficient>), PError>,
+) -> Result<RouteLookup, PError> {
     if shared_enabled() {
         return with_shared(|memo| {
             if let Some(value) = memo.get(key, false, limits, |shard| &shard.route) {
-                return Ok(Some(Held::Shared(value, std::sync::Arc::clone(memo))));
+                return Ok(RouteLookup::Held(Held::Shared(
+                    value,
+                    std::sync::Arc::clone(memo),
+                )));
             }
-            let (arity, offsets, coefficients) = compute()?;
-            let Ok(offsets) = offsets
+            let (arity, wide, values) = compute()?;
+            let Ok(offsets) = wide
                 .iter()
                 .map(|&o| i8::try_from(o))
                 .collect::<Result<Vec<i8>, _>>()
             else {
-                return Ok(None);
+                return Ok(RouteLookup::Computed(arity, wide, values));
             };
-            let Some(coefficients) = coefficients
+            let Some(coefficients) = values
                 .iter()
                 .map(|c| memo.intern(c))
                 .collect::<Option<Vec<_>>>()
             else {
-                return Ok(None);
+                return Ok(RouteLookup::Computed(arity, wide, values));
             };
             let value = std::sync::Arc::new(RouteExpansion {
                 arity,
@@ -774,7 +811,10 @@ pub(crate) fn route(
                 &value,
                 route_size(&value),
             );
-            Ok(Some(Held::Shared(value, std::sync::Arc::clone(memo))))
+            Ok(RouteLookup::Held(Held::Shared(
+                value,
+                std::sync::Arc::clone(memo),
+            )))
         });
     }
     STATE.with(|state| {
@@ -783,34 +823,34 @@ pub(crate) fn route(
             let room = state.admit(limits);
             if let Some(value) = state.route.entries.get(key).cloned() {
                 state.route.hits += 1;
-                return Ok(Some(Held::Local(value, generation())));
+                return Ok(RouteLookup::Held(Held::Local(value, generation())));
             }
             state.route.misses += 1;
             if !room {
-                // Full: transport directly (the caller's `None` path).
-                return Ok(None);
+                // Full: transport directly (the caller's direct path).
+                return Ok(RouteLookup::Direct);
             }
         }
-        let (arity, offsets, coefficients) = compute()?;
-        let Ok(offsets) = offsets
+        let (arity, wide, values) = compute()?;
+        let Ok(offsets) = wide
             .iter()
             .map(|&o| i8::try_from(o))
             .collect::<Result<Vec<i8>, _>>()
         else {
-            return Ok(None);
+            return Ok(RouteLookup::Computed(arity, wide, values));
         };
         // lane bytebound admission (budget set), as for Insertion entries.
         if super::cache_budget::active() {
             let mut size = Size::vec::<i8>(offsets.len());
-            for coefficient in &coefficients {
+            for coefficient in &values {
                 size += coefficient_heap(coefficient) + coefficient_heap(coefficient);
             }
             if !super::cache_budget::admits(size.charge()) {
-                return Ok(None);
+                return Ok(RouteLookup::Computed(arity, wide, values));
             }
         }
         let mut state = state.borrow_mut();
-        let coefficients = coefficients
+        let coefficients = values
             .iter()
             .map(|c| state.coefficients.intern(c))
             .collect();
@@ -821,7 +861,7 @@ pub(crate) fn route(
         });
         let delta = state.route.put(key, Rc::clone(&value), route_size);
         state.charge(delta);
-        Ok(Some(Held::Local(value, generation())))
+        Ok(RouteLookup::Held(Held::Local(value, generation())))
     })
 }
 

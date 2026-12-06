@@ -395,6 +395,15 @@ fn step_share(budget: u64) -> u64 {
 /// walk1 (lever B): budget flushes of the shared step memo's Insertion
 /// entries ([`key_boundary`]).
 static SHARED_FLUSHES: AtomicU64 = AtomicU64::new(0);
+/// walk1 (batch-5 WK-3): the shared step memo is closed for the rest of the
+/// phase (more than [`RESETS_PER_PHASE`] flushes in it: refilling and
+/// flushing again would thrash); reopened at the phase end.
+static SHARED_CLOSED: AtomicBool = AtomicBool::new(false);
+/// walk1 (batch-5 WK-3): phases in which the shared memo was closed so.
+static SHARED_CLOSINGS: AtomicU64 = AtomicU64::new(0);
+/// walk1 (batch-5 WK-3): entries and coefficients the shared memo refused
+/// under a budget (its share reached, or closed for the phase).
+static SHARED_REFUSED: AtomicU64 = AtomicU64::new(0);
 
 /// walk1 (lever B): under a budget, whether the shared step memo of
 /// multi-thread requests may take a new entry or coefficient: its charged
@@ -403,7 +412,20 @@ static SHARED_FLUSHES: AtomicU64 = AtomicU64::new(0);
 /// directly (the values of a full memo). Unset: always.
 #[inline]
 pub(crate) fn shared_memo_admits() -> bool {
-    shared_admits(budget(), SHARED_STEP_BYTES.load(Relaxed))
+    let budget = budget();
+    let admits = shared_admits(budget, SHARED_STEP_BYTES.load(Relaxed))
+        && !(budget.is_some() && SHARED_CLOSED.load(Relaxed));
+    if !admits {
+        SHARED_REFUSED.fetch_add(1, Relaxed);
+    }
+    admits
+}
+
+/// walk1 (batch-5 WK-3): whether a key boundary may flush the shared memo's
+/// Insertion entries: at most once per key window of the scheduler thread
+/// and not while the memo is closed for the phase.
+fn shared_flush_allowed(last_flush: Option<u64>, keys: u64, window: u64, closed: bool) -> bool {
+    !closed && last_flush.is_none_or(|last| keys - last >= window)
 }
 
 fn shared_admits(budget: Option<u64>, shared_bytes: i64) -> bool {
@@ -604,6 +626,10 @@ struct ThreadBudget {
     bypass: bool,
     /// The reset epoch this thread has acted on ([`RESET_EPOCH`]).
     epoch: u64,
+    /// walk1 (batch-5 WK-3): keys at this scheduler thread's last flush of
+    /// the shared memo, and its flushes in this phase.
+    last_flush: Option<u64>,
+    flushes_in_phase: u32,
 }
 
 thread_local! {
@@ -614,6 +640,8 @@ thread_local! {
             resets_in_phase: 0,
             bypass: false,
             epoch: 0,
+            last_flush: None,
+            flushes_in_phase: 0,
         })
     };
 }
@@ -707,11 +735,28 @@ fn key_boundary_budget(budget: u64, one_thread: bool) -> bool {
             // the tables its Insertion entries hold, and the sweep skipped
             // them: still over the budget, those entries go (computed again
             // on a later miss) and the sweep runs once more.
+            // walk1 (batch-5 WK-3): at most once per key window, and after
+            // more than RESETS_PER_PHASE flushes in a phase the shared memo
+            // is closed for the rest of it (refilling and flushing again
+            // would thrash); the phase end reopens it.
             if !one_thread
                 && covered() > budget
+                && shared_flush_allowed(
+                    thread.last_flush,
+                    keys,
+                    window,
+                    SHARED_CLOSED.load(Relaxed),
+                )
                 && super::step_memo::release_shared_insertion_for_budget() > 0
             {
                 SHARED_FLUSHES.fetch_add(1, Relaxed);
+                thread.last_flush = Some(keys);
+                thread.flushes_in_phase += 1;
+                if thread.flushes_in_phase > RESETS_PER_PHASE
+                    && !SHARED_CLOSED.swap(true, Relaxed)
+                {
+                    SHARED_CLOSINGS.fetch_add(1, Relaxed);
+                }
                 sweep(budget);
             }
             // Still over the budget while step memos hold bytes (their own,
@@ -748,10 +793,13 @@ pub fn phase_end(one_thread: bool) -> bool {
         thread.last_reset = None;
         thread.resets_in_phase = 0;
         thread.bypass = false;
+        thread.last_flush = None;
+        thread.flushes_in_phase = 0;
         // The memo goes now: the epochs bumped so far are served.
         thread.epoch = RESET_EPOCH.load(Relaxed);
     });
     if !one_thread {
+        SHARED_CLOSED.store(false, Relaxed);
         rearm(budget);
         return false;
     }
@@ -782,6 +830,12 @@ pub struct BudgetStats {
     /// The most one thread charged between two of its key boundaries (C of
     /// the bound), bytes.
     pub max_key_charge: u64,
+    /// walk1 (lever B, batch-5 WK-3): flushes of the shared step memo's
+    /// Insertion entries, phases in which it was closed after too many, and
+    /// the entries and coefficients it refused under the budget.
+    pub shared_flushes: u64,
+    pub shared_closings: u64,
+    pub shared_refused: u64,
 }
 
 pub fn budget_stats() -> BudgetStats {
@@ -799,6 +853,9 @@ pub fn budget_stats() -> BudgetStats {
         reinsertions: REINSERTIONS.load(Relaxed),
         bypassed_steps: BYPASSED_STEPS.load(Relaxed),
         max_key_charge: MAX_KEY_CHARGE.load(Relaxed),
+        shared_flushes: SHARED_FLUSHES.load(Relaxed),
+        shared_closings: SHARED_CLOSINGS.load(Relaxed),
+        shared_refused: SHARED_REFUSED.load(Relaxed),
     }
 }
 
@@ -866,7 +923,7 @@ pub fn report_line() -> String {
          (in kernel memos {}, pinned elsewhere {}) + step memo {} GB | sweeps {} evicted {} entries / {} GB \
          (pinned skipped {}), step memo resets {} (epoch {}, phase ends {}), bypasses {} ({} steps), refused {}, re-insertions {}, \
          max key inserts {} GB | \
-         shared step memo {} GB ({}; Insertion flushes {}) | \
+         shared step memo {} GB ({}; Insertion flushes {}, closed for {} phases, refused {}) | \
          not covered: prepared weights {} entries; zero certificates, canon / \
          order caches, recipe and custom caches not counted{}",
         b.budget.map_or("unset".to_owned(), |budget| format!(
@@ -900,6 +957,8 @@ pub fn report_line() -> String {
             "no budget: not bounded"
         },
         SHARED_FLUSHES.load(Relaxed),
+        SHARED_CLOSINGS.load(Relaxed),
+        SHARED_REFUSED.load(Relaxed),
         super::insertion::prepared_entries(),
         over,
     )
@@ -1591,6 +1650,16 @@ mod tests {
                 "at {i} entries"
             );
         }
+    }
+
+    /// walk1 (batch-5 WK-3): a key boundary flushes the shared memo at most
+    /// once per key window and not while it is closed for the phase.
+    #[test]
+    fn a_shared_flush_waits_a_key_window_and_never_while_closed() {
+        assert!(super::shared_flush_allowed(None, 1, 4096, false));
+        assert!(!super::shared_flush_allowed(Some(100), 4095, 4096, false));
+        assert!(super::shared_flush_allowed(Some(100), 4196, 4096, false));
+        assert!(!super::shared_flush_allowed(None, 1, 4096, true));
     }
 
     /// walk1 (lever B): without a budget the shared step memo always admits;
