@@ -454,6 +454,10 @@ fn assemble(args: &[String]) {
 /// `reduce <package dir> p<id>:<powers> ...` (vk5l WP1 reproduction line).
 fn reduce_cli(args: &[String]) {
     let (library, _) = load(&args[0], false);
+    // memint1 (batch 5, MI-4): a malformed engine switch, replay bound or
+    // RUSTRED_P_CHUNK_* is refused before any work, exit 2 (as in
+    // reduce-file / reduce-files; it exited 3 through the library's refusal)
+    refuse_malformed_environment();
     let one = library.coefficient_context().one();
     let inputs: Vec<Input> = args[1..]
         .iter()
@@ -1086,20 +1090,25 @@ fn walk_scheduler() -> OrderedSchedulerOptions {
 /// memint1: `--replay-memory-gb G` / `--replay-points P` after the positional arguments of reduce-file and reduce-files:
 /// the sampled replay's bound on the points in flight (`ModularCommon::replay_memory_mb` in MiB, `replay_points`); `(0, 0)`
 /// without them, and then the process default from the environment applies (`ModularCommon::replay_bounds`).
-fn replay_options(rest: &[String]) -> (usize, u64) {
-    // a bad RUSTRED_REPLAY_MEMORY_GB / RUSTRED_REPLAY_POINTS is refused before any work
+/// A malformed engine switch, replay bound (`ModularCommon::check_replay_environment`) or `RUSTRED_P_CHUNK_*`
+/// (`PChunking::environment_check`) stops the program before any work, exit 2.
+fn refuse_malformed_environment() {
     if let Err(refused) = ModularCommon::check_replay_environment() {
         eprintln!("p5l_library: {refused}");
         std::process::exit(2);
     }
-    // memint1 (batch 4): a malformed RUSTRED_P_CHUNK_* (chunk1's R-N12 refuses
-    // it in every call) is refused here, before any work: otherwise each
-    // input's output file would hold the refusal and a later run, which skips
-    // inputs whose output exists, would never reduce them.
     if let Err(refused) = rustred::propagator::chunking::PChunking::environment_check() {
         eprintln!("p5l_library: {refused}");
         std::process::exit(2);
     }
+}
+
+fn replay_options(rest: &[String]) -> (usize, u64) {
+    // a bad RUSTRED_REPLAY_MEMORY_GB / RUSTRED_REPLAY_POINTS is refused before any work
+    // (memint1, batch 4: also a malformed RUSTRED_P_CHUNK_*: otherwise each
+    // input's output file would hold the refusal and a later run, which skips
+    // inputs whose output exists, would never reduce them)
+    refuse_malformed_environment();
     let mut points = 0;
     let mut memory_mb = 0;
     let mut rest = rest.iter();
