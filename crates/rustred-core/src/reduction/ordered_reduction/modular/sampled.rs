@@ -34,6 +34,20 @@
 //! order of use never depends on the batching, so images and statistics
 //! (except replay timings and speculative images) are independent of the
 //! thread count.
+//!
+//! With S1 on that holds for the images only up to a false early termination,
+//! and not for the points per prime. A kept denominator refuted at a prime is
+//! dropped for the primes of LATER calls only (the primes of one call share
+//! the state they started with), so how the primes share a round, which
+//! follows the threads (`round_capacity`), decides at which primes an output
+//! still interpolates its numerator alone. Each way gives the same reduced
+//! image unless an interpolation stops on a wrong interpolant, which needs
+//! `verification_points` consecutive fresh points to agree by chance (about
+//! (degree / p)^2 ~ 1e-33 with two checks, as for Thiele alone; the lift's
+//! verification primes check the candidates again). So with S1 the rows are
+//! independent of the thread count with probability about 1 - 1e-33, while
+//! `points_per_prime` and `points_replayed` can move with it: a gate for S1
+//! compares rows, not statistics.
 use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Instant;
@@ -1632,7 +1646,9 @@ impl<'a> SampledSource<'a> {
                 })
                 .collect();
         }
-        // S1: a refuted denominator is not kept for the later primes.
+        // S1: a refuted denominator is not kept for the later primes (those of
+        // later calls: the primes of this call kept it; see the module docs on
+        // the thread count).
         for (index, state) in states.iter().enumerate() {
             let t = index % terminals.max(1);
             if matches!(state, Interpolation::FellBack(_))
@@ -1689,6 +1705,9 @@ impl<'a> ImageSource for SampledSource<'a> {
 
     /// One prime per round while its points can occupy every lane (the
     /// threads, or the batches the bound on the points in flight lets run).
+    /// With S1 `needed` is smaller after the first prime, so a round takes
+    /// more primes (and a refuted denominator reaches fewer of them: module
+    /// docs).
     fn round_capacity(&self, threads: usize) -> usize {
         match self.needed {
             None => 1,
