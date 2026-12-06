@@ -436,14 +436,8 @@ pub fn write_routes(directory: &Path) -> Result<(usize, usize), PError> {
     // mapping of the old file keeps the old bytes instead of seeing a file
     // truncated and rewritten in place (SIGBUS or mixed bytes).
     drop(library);
-    let target = directory.join(ROUTES_FILE);
-    let temporary = directory.join(format!(".{ROUTES_FILE}.tmp.{}", std::process::id()));
-    std::fs::write(&temporary, bytes)
-        .and_then(|()| std::fs::rename(&temporary, &target))
-        .map_err(|error| {
-            let _ = std::fs::remove_file(&temporary);
-            malformed(format!("{ROUTES_FILE}: {error}"))
-        })?;
+    replace_file(&directory.join(ROUTES_FILE), &bytes)
+        .map_err(|error| malformed(format!("{ROUTES_FILE}: {error}")))?;
     let path = directory.join(LIBRARY_FILE);
     let text = std::fs::read_to_string(&path)
         .map_err(|error| malformed(format!("{}: {error}", path.display())))?;
@@ -453,9 +447,71 @@ pub fn write_routes(directory: &Path) -> Result<(usize, usize), PError> {
     let mut out = serde_json::to_string_pretty(&manifest)
         .map_err(|error| malformed(format!("{LIBRARY_FILE}: {error}")))?;
     out.push('\n');
-    std::fs::write(&path, out).map_err(|error| malformed(format!("{LIBRARY_FILE}: {error}")))?;
+    replace_file(&path, out.as_bytes())
+        .map_err(|error| malformed(format!("{LIBRARY_FILE}: {error}")))?;
     refresh_p_content_if_present(directory)?;
     Ok((saved, skipped))
+}
+
+/// memint1 (batch 5, MI-5): replace `target` by `bytes` without ever
+/// rewriting it in place (a loaded library maps routes.rrbin): the bytes go
+/// to a new temporary file beside the real file (a symlink's target, so the
+/// link stays), created exclusively under a name unique to this process and
+/// call, with the old file's permission bits (else the umask's), synced; then
+/// renamed over the target, and the directory synced. A temporary left by a
+/// writer that died (its pid no longer running) is removed first. The owner
+/// is the writer's (a rename cannot keep another user's ownership).
+fn replace_file(target: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let real = std::fs::canonicalize(target).unwrap_or_else(|_| target.to_path_buf());
+    let dir = real
+        .parent()
+        .map_or_else(|| std::path::PathBuf::from("."), Path::to_path_buf);
+    let name = real
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let prefix = format!(".{name}.tmp.");
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let file = entry.file_name().to_string_lossy().into_owned();
+            let pid = file
+                .strip_prefix(&prefix)
+                .and_then(|rest| rest.split('.').next())
+                .and_then(|pid| pid.parse::<u32>().ok());
+            if let Some(pid) = pid
+                && pid != std::process::id()
+                && !Path::new(&format!("/proc/{pid}")).exists()
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    let temporary = dir.join(format!(
+        "{prefix}{}.{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        if let Ok(old) = std::fs::metadata(&real) {
+            file.set_permissions(old.permissions())?;
+        }
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&temporary, &real)?;
+        std::fs::File::open(&dir)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    result
 }
 
 /// Search and authenticate the automorphism group of every presentation and
@@ -488,4 +544,53 @@ pub fn write_orbits(directory: &Path) -> Result<(usize, usize), PError> {
     std::fs::write(&path, out).map_err(|error| malformed(format!("{LIBRARY_FILE}: {error}")))?;
     refresh_p_content_if_present(directory)?;
     Ok((saved, nontrivial))
+}
+
+#[cfg(test)]
+mod replace_file_tests {
+    use super::replace_file;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// memint1 (batch 5, MI-5): the file is replaced by a rename (a reader of
+    /// the old file keeps its bytes), through a symlink the link stays, the
+    /// old permission bits are kept, a dead writer's temporary is removed and
+    /// none is left behind.
+    #[test]
+    fn a_replaced_file_keeps_its_mode_its_link_and_old_readers() {
+        use std::io::Read;
+        let dir = std::env::temp_dir().join(format!("rustred-replace-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("routes.rrbin");
+        std::fs::write(&real, b"old bytes").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.join("link.rrbin");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let stale = dir.join(".routes.rrbin.tmp.4000000000.0");
+        std::fs::write(&stale, b"left by a dead writer").unwrap();
+        let mut reader = std::fs::File::open(&real).unwrap();
+        replace_file(&link, b"new bytes").unwrap();
+        let mut old = String::new();
+        reader.read_to_string(&mut old).unwrap();
+        assert_eq!(old, "old bytes");
+        assert_eq!(std::fs::read(&real).unwrap(), b"new bytes");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+        let left: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.contains(".tmp."))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

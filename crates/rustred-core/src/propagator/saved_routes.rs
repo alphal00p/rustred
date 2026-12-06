@@ -138,8 +138,11 @@ impl RouteBytes {
     }
 }
 
-/// A file mapped read-only and private (`mmap`); unmapped on drop. A package
-/// file is never written while a library is loaded from it.
+/// A file mapped read-only and private (`mmap`); unmapped on drop. The
+/// package writer (`write_routes` of rustred-app) never rewrites routes.rrbin
+/// in place: it replaces the file by a rename, so a mapping keeps the old
+/// file's bytes. Rewriting the file in place by other means while a library
+/// is loaded from it can SIGBUS the process or show it mixed bytes.
 #[cfg(unix)]
 struct Mapped {
     pointer: *const u8,
