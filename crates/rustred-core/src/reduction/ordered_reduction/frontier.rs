@@ -1599,8 +1599,9 @@ mod tests {
 
     /// memint1 (batch 3 review B1): a packed frontier refuses the entry after
     /// its limit (ids are u32) instead of wrapping onto id 0, and its entries
-    /// are live keys AND tombstones: here 3 live keys and 2 tombstones reach
-    /// the (test) limit of 4 at the fifth entry.
+    /// are live keys AND tombstones: here the 4 entries of the (test) limit
+    /// are 2 live keys and 2 tombstones (3 inserted, 2 removed, 1 inserted),
+    /// and the fifth entry is refused although only 2 keys are live.
     #[test]
     fn a_packed_frontier_stops_at_its_entry_limit_counting_tombstones() {
         let key = |i: i64| IntegralKey::try_new(vec![i, 1]).unwrap();

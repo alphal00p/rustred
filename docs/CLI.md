@@ -656,9 +656,11 @@ listed here and of `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE`,
 number of keys), `RUSTRED_REPLAY_SIMD` (`off`/`0`/`scalar`/`mont`/`avx2`/`avx512`)
 and `RUSTRED_SAMPLED_KNOWN_DENOMINATOR` (empty/`0`/`1`/`mutate`) is refused: an
 error at the start of every ordered request naming the variable;
-`tangent-sweep-data masters` exits 4 before loading the library, and
-`p5l_library reduce-file` / `reduce-files` exit 2 after loading it, before any
-reduction; as `RUSTRED_REPLAY_MEMORY_GB` / `RUSTRED_REPLAY_POINTS` are. None of
+`tangent-sweep-data masters` exits 4 before loading the library;
+`p5l_library reduce` / `reduce-file` / `reduce-files` exit 2 after loading it,
+before any reduction; `rustred p-batch plan` / `run` exit 6 before anything is
+read or written; as `RUSTRED_REPLAY_MEMORY_GB` / `RUSTRED_REPLAY_POINTS` are
+(also a value of theirs that is not UTF-8). None of
 them changes a row, with one qualification: under
 `RUSTRED_SAMPLED_KNOWN_DENOMINATOR=1` the rows equal those without it, and do not
 depend on the thread count, with probability about 1 - 1e-33 (an interpolation

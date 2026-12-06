@@ -1,4 +1,4 @@
-//! rows_run (lane rows-run scratch, NOT for main): the heavy five-loop rows through the tangent-field sweep, one sweep per top
+//! rows_run (lane rows-run's tool, in the tree since batch 3, memlow2 0d40333e2): the heavy five-loop rows through the tangent-field sweep, one sweep per top
 //! presentation. Every command loads the p library LIB (the release's `p_integral/p-library-1-5`).
 //!
 //! rows_run request LIB CAMPAIGN WORKERS DUMP...      what vakint's campaign route writes for an entry (rustred_p_sweep policy
