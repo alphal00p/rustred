@@ -685,6 +685,33 @@ for it compares rows, not statistics.
   rows (default 8, 0 = off).
 - `RUSTRED_ORDERED_JOURNAL_WINDOW=<keys>`: the journaled window's key count
   (default the scheduler's `window_keys`, 4,096, at every thread count).
+- `RUSTRED_P_CACHE_BUDGET_GB=<GB>` (decimal GB; unset: no bound, the default): a
+  byte bound on the value-neutral memos of a p reduction. Kernel memos (numerator
+  tables, bubble ratios, carpet weights), the live numerator tables and the
+  per-thread step memos are swept least recently used at key boundaries down to
+  four fifths of the bound; the shared step memo of a multi-thread request takes
+  no new entry past a quarter of it, and a sweep that cannot get under the bound
+  drops that memo's Insertion entries (which hold tables) and sweeps again. A
+  process holds about B + B/4 plus the overshoot between two sweeps (B/4 twice
+  when one-thread and multi-thread requests share it); programs, rule bodies,
+  prepared weights and the other caches named by the report line are outside
+  it. Rows and programs are those of the unbounded run; an evicted entry is
+  computed again when needed (time only). A value that is not a number >= 0 is
+  ignored with a message (no bound).
+- `RUSTRED_P_CACHE_REPORT=1`: one line per forward pass with the covered bytes,
+  the sweeps, the evictions and re-insertions and what is not covered; with
+  `RUSTRED_P_RELEASE_MEMOS_BY_PHASE` on, one line per Apply phase end with what
+  it released.
+- `RUSTRED_P_RELEASE_MEMOS_BY_PHASE=0|off|false`: turns off the release, at the
+  end of each Apply phase, of the step memos' Insertion entries and of every
+  kernel-memo entry nothing else holds (on by default where the forward end
+  releases kernel memos: a process whose whole run is one terminal or one
+  grouped request, or `RUSTRED_P_RELEASE_KERNEL_MEMOS=1`; skipped while another
+  request runs on the library). Rows are unchanged.
+- `RUSTRED_P_RELEASE_KERNEL_MEMOS=1|on|true` / `0|off|false`: forces / forbids the
+  release of the kernel memos at the forward end (and with it the per-phase
+  release above); unset, the process default decides (on for one-terminal
+  `tangent-sweep-data` runs).
 - `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE=0|off|false`: turns off the release of
   the lazy programs of dead owners at each phase end (on by default; skipped
   while two or more requests run on the library, and for exact requests). A

@@ -61,8 +61,13 @@
 //! covered bytes stay below B + max(0.05 B, 64 MB) + 2 N C, where C is the
 //! most one thread charges between two of its key boundaries (`max key
 //! inserts` in the report line; one request: N = 1); tables held by a
-//! running step or by the shared step memo of a multi-thread request are not
-//! evictable and lie outside it. A multi-thread request is outside the
+//! running step are not evictable and lie outside it (those held by the
+//! shared step memo of a multi-thread request are freed by its Insertion
+//! flush, below). The shared step memo is counted apart
+//! (`SHARED_STEP_BYTES`, not in the covered total) and kept to B/4, so a
+//! process holds about B + B/4 + the overshoot between two sweeps, and B/4
+//! twice (the per-thread memos' trigger and the shared memo's cap) when
+//! one-thread and multi-thread requests share it. A multi-thread request is outside the
 //! stated bound as a whole: its workers' inserts are charged to the covered
 //! total but not to C (C is folded at the scheduler thread's key boundaries
 //! only, so it reads 0 for such a request), and such a request alone has
@@ -223,7 +228,8 @@ pub(crate) static KERNEL_TABLE_BYTES: AtomicI64 = AtomicI64::new(0);
 pub(crate) static TABLES_LIVE: AtomicI64 = AtomicI64::new(0);
 /// Per-thread step memos, summed over threads.
 pub(crate) static STEP_BYTES: AtomicI64 = AtomicI64::new(0);
-/// The shared step memo of multi-thread requests (not covered by a budget).
+/// The shared step memo of multi-thread requests: counted apart from the
+/// covered total; under a budget it takes nothing new past B/4 (lever B).
 pub(crate) static SHARED_STEP_BYTES: AtomicI64 = AtomicI64::new(0);
 /// Highest covered total seen at a charge.
 static PEAK_COVERED: AtomicU64 = AtomicU64::new(0);
@@ -860,7 +866,7 @@ pub fn report_line() -> String {
          (in kernel memos {}, pinned elsewhere {}) + step memo {} GB | sweeps {} evicted {} entries / {} GB \
          (pinned skipped {}), step memo resets {} (epoch {}, phase ends {}), bypasses {} ({} steps), refused {}, re-insertions {}, \
          max key inserts {} GB | \
-         shared step memo {} GB (kept to the step memos' share under a budget; Insertion flushes {}) | \
+         shared step memo {} GB ({}; Insertion flushes {}) | \
          not covered: prepared weights {} entries; zero certificates, canon / \
          order caches, recipe and custom caches not counted{}",
         b.budget.map_or("unset".to_owned(), |budget| format!(
@@ -888,6 +894,11 @@ pub fn report_line() -> String {
         b.reinsertions,
         gb(b.max_key_charge as i64),
         gb(s.shared_step_bytes),
+        if b.budget.is_some() {
+            "kept to the step memos' share B/4"
+        } else {
+            "no budget: not bounded"
+        },
         SHARED_FLUSHES.load(Relaxed),
         super::insertion::prepared_entries(),
         over,
