@@ -54,6 +54,10 @@ struct OwnerEntry {
     map: u32,
 }
 
+/// memint1 (batch 5, ML2-2): the largest presentation id + 1 a census may
+/// name (the five-loop libraries have 6,650 presentations).
+const MAX_PRESENTATIONS: u32 = 1 << 22;
+
 /// The supports of one presentation.
 #[derive(Clone, Debug)]
 enum Table {
@@ -293,6 +297,17 @@ impl CompactCensusBuilder {
         support: u64,
         fate: Option<(OwnerClassId, SignedAffineLoopMap)>,
     ) -> Result<bool, PError> {
+        // memint1 (batch 5, ML2-2): a presentation id far above any library
+        // (6,650 presentations in the five-loop libraries) is a damaged file:
+        // refused here, before `flush` pads the tables up to it (which aborted
+        // the allocation instead of a typed refusal).
+        if presentation.0 >= MAX_PRESENTATIONS {
+            return Err(PError::MalformedLibrary(format!(
+                "presentation id {} above the limit {} (a damaged census)",
+                presentation.0,
+                MAX_PRESENTATIONS - 1
+            )));
+        }
         let key = (presentation.0, support);
         match self.last {
             Some(last) if key == last => {
@@ -441,6 +456,25 @@ impl Iterator for Sectors<'_> {
 mod tests {
     use super::*;
     use crate::propagator::class::OwnerClassKey;
+
+    /// memint1 (batch 5, ML2-2): a presentation id at the limit is refused
+    /// (typed) before any table is padded; one below it is accepted.
+    #[test]
+    fn a_presentation_id_above_the_limit_is_refused() {
+        let mut builder = CompactCensusBuilder::new(BTreeMap::new());
+        let refused = builder
+            .push(PresentationId(MAX_PRESENTATIONS), 1, None)
+            .unwrap_err();
+        assert!(
+            matches!(&refused, PError::MalformedLibrary(detail) if detail.contains("above the limit")),
+            "{refused:?}"
+        );
+        assert!(
+            CompactCensusBuilder::new(BTreeMap::new())
+                .push(PresentationId(7), 1, None)
+                .unwrap()
+        );
+    }
 
     fn record(owner: (PresentationId, u64)) -> PClassRecord {
         PClassRecord {

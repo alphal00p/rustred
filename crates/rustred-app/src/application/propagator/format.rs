@@ -427,7 +427,14 @@ pub fn decode_census_compact(bytes: &[u8]) -> Result<CompactCensus, PError> {
                 },
             )
         });
-        if !builder.push(PresentationId(sector.presentation), sector.support, fate)? {
+        // memint1 (batch 5, ML2-2): the builder's refusals name the file again
+        let pushed = builder
+            .push(PresentationId(sector.presentation), sector.support, fate)
+            .map_err(|error| match error {
+                PError::MalformedLibrary(detail) => fail(detail),
+                other => other,
+            })?;
+        if !pushed {
             return CompactCensus::new(decode_census(bytes)?);
         }
     }

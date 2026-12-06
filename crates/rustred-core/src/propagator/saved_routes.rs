@@ -332,7 +332,11 @@ impl PSavedRoutes {
         let offset = usize::try_from(self.index[at].2).ok()?;
         let (route, _): (RouteEntryRef<'_>, usize) =
             bincode::borrow_decode_from_slice(self.bytes.bytes().get(offset..)?, config).ok()?;
-        if (PresentationId(route.target), route.target_support) != (target.id, target_support)
+        // memint1 (batch 5, ML2-1): the record found by the index must be
+        // the record OF this sector (a damaged or crafted file could index
+        // another sector's record here).
+        if (PresentationId(route.presentation), route.support) != (source.id, support)
+            || (PresentationId(route.target), route.target_support) != (target.id, target_support)
             || route.map != SavedLoopMap::of(map)
         {
             return None;
