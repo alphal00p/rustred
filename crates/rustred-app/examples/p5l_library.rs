@@ -37,7 +37,9 @@
 //!     chunk; unset = in memory). A chunk's output is written when it finishes (`.tmp` then renamed); a refusal is written as
 //!     `error: ...` into its output and the loop continues. Chunks whose output exists are skipped (restartable).
 //!     A storage stop (low-disk pause, failed checkpoint / trace / dictionary spill write or sync, refused resume) is
-//!     not a refusal: the chunk's output is NOT written (it stays retryable) and the process exits 3.
+//!     not a refusal: the chunk's output is NOT written (it stays retryable) and the process exits 3. A refusal of RESOURCES
+//!     (a chunked call's key above its bound, a budget stop, an allocation failure, a Symbolica resource limit) writes no
+//!     output either (retryable with more memory); the other chunks go on and the process exits 4 at the end.
 //! p5l_library check <package dir> <top name> <dots> <rank> <ibp seeds> <laporta dots> <laporta rank>
 //!     the cell numerator of the benchmark grid (rank r = dot(k1,p) dot(k2,p) dot(k1,k3) ...) times the top at
 //!     powers 1 (first line 1 + dots): (A) the library reduction; (B) its top-sector part against a RustRed
@@ -656,6 +658,8 @@ fn reduce_files_cli(args: &[String]) {
         Err(_) => rustred::reduction::OrderedStepCache::in_memory(binding, options),
     };
     let list = std::fs::read_to_string(&args[1]).expect("list file");
+    // memint1 (batch 5, EN-2): chunks refused for RESOURCES (no output written)
+    let mut resource_refused = 0usize;
     for line in list.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -700,6 +704,20 @@ fn reduce_files_cli(args: &[String]) {
                     );
                     std::process::exit(3);
                 }
+                // memint1 (batch 5, EN-2): a refusal of RESOURCES (a chunked
+                // call's key above its bound, a budget stop, an allocation
+                // failure, a Symbolica resource limit) is not this chunk's
+                // result either: a later run with more memory may pass, and
+                // it skips chunks whose output exists. No output; the other
+                // chunks go on; exit 4 at the end.
+                if error.is_resource() {
+                    eprintln!(
+                        "reduce-files: chunk {input} refused for resources: {error}; output {output} NOT written \
+                         (retryable with more memory or a larger bound)"
+                    );
+                    resource_refused += 1;
+                    continue;
+                }
                 format!("error: {error}\n")
             }
         };
@@ -723,6 +741,12 @@ fn reduce_files_cli(args: &[String]) {
             stamp(),
             rustred::propagator::engine::target_pruned_count()
         );
+    }
+    if resource_refused > 0 {
+        eprintln!(
+            "reduce-files: {resource_refused} chunk(s) refused for resources, their outputs NOT written (retryable); exit 4"
+        );
+        std::process::exit(4);
     }
 }
 
