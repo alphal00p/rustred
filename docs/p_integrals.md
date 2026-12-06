@@ -570,15 +570,15 @@ environment:
   halving (a probe that fits counts as a finished chunk).
 - Isolation: each chunk runs in a forked child (copy-on-write of the library) that returns its reduction through a pipe in
   the step cache's exact polynomial codec. In one process a stopped chunk leaves most of its peak resident (pages pinned by
-  caches made during its walk), which starves the chunks after it. The fork requires that no other thread of the process is
-  inside RustRed (or holds the stderr lock) when a chunk starts: use `RUSTRED_P_CHUNK_ISOLATE=off` for a process that runs
-  several requests side by side. The child closes the inherited descriptors that hold a file lock (`lock:` in
-  `/proc/self/fdinfo`), so a lock another thread releases is not kept alive by the child; a child stuck on a mutex another
-  thread held at the fork is stopped by the stall watchdog and its chunk runs in the calling process. `rustred p-batch
-  run` keeps chunking off unless `--memory-gb B` is given, and then says nothing about chunking on stderr; it chunks with
-  that bound (`PChunking::with_bound_gib(B)`, guards sorted), and of `RUSTRED_P_CHUNK_*` it reads ISOLATE,
-  STALL_SECONDS, WEIGHT_BASE, REPEAT_SPLIT and PROBE_HARDEST (they change the schedule and the cut, not a term).
-  Without `--memory-gb` it says on stderr once which `RUSTRED_P_CHUNK_*` it ignores.
+  caches made during its walk), which starves the chunks after it. A chunk is forked only while NO OTHER RustRed call is in
+  progress in the process (the p library's entries and every engine run count; `chunking::other_calls_in_progress`):
+  otherwise it runs in the calling process with one stderr line (a child forked while another thread holds a lock can wait
+  for it for ever). RustRed sees only its own calls: a host thread doing other work at the fork is not seen. Safety net for
+  such a child: the stall watchdog (`RUSTRED_P_CHUNK_STALL_SECONDS`, default 1,800 s without CPU) sends SIGTERM, then
+  SIGKILL 30 s later, and the chunk reruns in the calling process; the child resets SIGTERM to the default, dies with the
+  thread that forked it (parent-death signal), closes the inherited descriptors that hold a file lock, and its result pipe
+  is close-on-exec. `last_report().ways` says for every chunk how it ran (forked; in process; in process beside other
+  calls; in process after its child). `rustred p-batch` bounds its calls with `--memory-gb`.
 - Result: terms equal to the unsplit request's term by term; nonzero conditions the union of the chunks' (a superset of the
   unsplit request's, in chunk order or sorted); statistics summed (peaks the largest). One stderr line per chunk
   (`rustred p-chunk ...`) and `chunking::last_report()` (cleared at the start of every call of the entries above).

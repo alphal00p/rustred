@@ -4123,6 +4123,40 @@ mod chunked {
         same_terms(&whole, &chunked, "probe that fits");
     }
 
+    /// CH-4: while another RustRed call is in progress in the process, every
+    /// chunk runs in the calling process (isolation on), the report says so,
+    /// and the result is the same.
+    #[test]
+    fn chunks_beside_another_call_run_in_this_process() {
+        use rustred::propagator::chunking::{PCallGuard, PChunkWay};
+        let assembled = scope_three();
+        let library = &assembled.library;
+        let inputs = crossing_request(assembled, 3, 12, 0xC4_9003);
+        let whole = library.reduce(with(&inputs, OrderedWeightArithmetic::Exact, 1)).unwrap();
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let _call = PCallGuard::enter();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+        let setting = PChunking {
+            isolate: true,
+            ..chunking(3, None, PChunkGuards::ChunkOrder)
+        };
+        let chunked = library
+            .reduce_chunked(with(&inputs, OrderedWeightArithmetic::Exact, 1), setting)
+            .unwrap();
+        let report = last_report().unwrap();
+        release_tx.send(()).unwrap();
+        other.join().unwrap();
+        assert!(report.ran > 1, "{report:?}");
+        assert_eq!(report.ways.len(), report.ran, "{report:?}");
+        assert!(report.ways.iter().all(|way| *way == PChunkWay::InProcessBesideOtherCalls), "{report:?}");
+        same_terms(&whole, &chunked, "beside another call");
+    }
+
     /// A chunked call's single key above the bound is a resource refusal.
     #[test]
     fn a_key_above_the_bound_is_a_resource_refusal() {

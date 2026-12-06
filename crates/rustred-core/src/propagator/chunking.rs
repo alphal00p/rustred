@@ -77,6 +77,61 @@ pub struct PChunking {
     pub test_trip_above_keys: Option<usize>,
 }
 
+/// How a chunk ran ([`PChunkReport::ways`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PChunkWay {
+    /// In a forked child process (isolation).
+    Forked,
+    /// In the calling process: isolation off (`RUSTRED_P_CHUNK_ISOLATE=off`,
+    /// a `Retain` request, no watchdog thread).
+    InProcess,
+    /// In the calling process although isolation is on: another RustRed call
+    /// was in progress in this process when the chunk started (CH-4).
+    InProcessBesideOtherCalls,
+    /// In the calling process after its child ended without a result
+    /// (stopped by the stall watchdog, lost, failed, or the fork failed).
+    InProcessAfterChild,
+}
+
+static CALLS_IN_PROGRESS: AtomicUsize = AtomicUsize::new(0);
+
+thread_local! {
+    static CALLS_HERE: Cell<usize> = const { Cell::new(0) };
+}
+
+/// One RustRed call in progress (CH-4): the entries of the p library
+/// (`reduce`, `reduce_channels*`, `try_reduce_channels`, the chunked forms)
+/// and every engine run hold one while they run. A chunk is forked only
+/// when no OTHER thread holds one ([`other_calls_in_progress`]). RustRed
+/// sees only its own calls: work a host does elsewhere (or calls outside
+/// these entries) is not counted; a child stuck on such a lock is ended by
+/// the stall watchdog.
+#[doc(hidden)]
+pub struct PCallGuard(());
+
+impl PCallGuard {
+    #[doc(hidden)]
+    pub fn enter() -> Self {
+        CALLS_IN_PROGRESS.fetch_add(1, Ordering::SeqCst);
+        CALLS_HERE.with(|here| here.set(here.get() + 1));
+        Self(())
+    }
+}
+
+impl Drop for PCallGuard {
+    fn drop(&mut self) {
+        CALLS_HERE.with(|here| here.set(here.get().saturating_sub(1)));
+        CALLS_IN_PROGRESS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Calls in progress on OTHER threads of this process ([`PCallGuard`]).
+pub fn other_calls_in_progress() -> usize {
+    CALLS_IN_PROGRESS
+        .load(Ordering::SeqCst)
+        .saturating_sub(CALLS_HERE.with(Cell::get))
+}
+
 /// What the last chunked call on this thread did ([`last_report`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct PChunkReport {
@@ -104,6 +159,10 @@ pub struct PChunkReport {
     /// Most complex keys run alone after the first stop of their node
     /// (`RUSTRED_P_CHUNK_PROBE_HARDEST`).
     pub probes: usize,
+    /// How each chunk ran, in run order (one entry per chunk run, stopped
+    /// ones included; a chunk rerun in the process after its child counts
+    /// once, as [`PChunkWay::InProcessAfterChild`]).
+    pub ways: Vec<PChunkWay>,
     /// Chunks whose results were added (stopped ones excluded).
     pub finished: usize,
     /// The results that are SUMS of more than one chunk: positions of the
@@ -1471,6 +1530,26 @@ mod tests {
         assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
         release_tx.send(()).unwrap();
         holder.join().unwrap();
+    }
+
+    /// CH-4: a call held on another thread counts as another call; the calls
+    /// of this thread never do.
+    #[test]
+    fn other_calls_are_those_of_other_threads() {
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let other = std::thread::spawn(move || {
+            let _call = PCallGuard::enter();
+            held_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        held_rx.recv().unwrap();
+        assert!(other_calls_in_progress() >= 1);
+        let _mine = PCallGuard::enter();
+        let _again = PCallGuard::enter();
+        assert_eq!(CALLS_HERE.with(Cell::get), 2);
+        release_tx.send(()).unwrap();
+        other.join().unwrap();
     }
 
     #[test]

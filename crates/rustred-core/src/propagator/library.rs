@@ -1700,6 +1700,7 @@ impl PLibrary {
     /// count and arithmetic returns the same terms and conditions.
     #[allow(clippy::mutable_key_type)] // PKey views cache their IntegralKey lazily; Hash/Ord read only the packed powers (rr-alloc)
     pub fn reduce(&self, mut request: PReductionRequest<'_>) -> Result<PReduction, PError> {
+        let _call = super::chunking::PCallGuard::enter();
         // chunk1: a memory-bounded split when chunking is on (not for the
         // t-adic arithmetic, refused below, nor under a path census).
         super::chunking::clear_last_report();
@@ -1772,6 +1773,8 @@ impl PLibrary {
         tadic: bool,
         variants: Option<&PTadicVariants>,
     ) -> Result<PRun<'_>, PError> {
+        // chunk1 (CH-4): an engine run is a RustRed call in progress.
+        let _call = super::chunking::PCallGuard::enter();
         let PReductionRequest {
             inputs,
             arithmetic,
@@ -2232,6 +2235,7 @@ impl PLibrary {
         per_input: bool,
         chunking: Option<PChunking>,
     ) -> Result<PChannelOutcome, PError> {
+        let _call = super::chunking::PCallGuard::enter();
         super::chunking::clear_last_report();
         let PReductionRequest {
             inputs,
@@ -2299,6 +2303,7 @@ impl PLibrary {
         template: PReductionRequest<'_>,
         per_input: bool,
     ) -> Result<Vec<PReduction>, PError> {
+        let _call = super::chunking::PCallGuard::enter();
         // chunk1: one plan over the union of the channels' keys.
         super::chunking::clear_last_report();
         let chunking = self.chunking_checked()?;
@@ -2833,15 +2838,29 @@ impl PLibrary {
                     Err(error) => Outcome::Failed(error),
                 }
             };
-            // CH-1: no chunk is forked without the stall watchdog.
-            let fork = isolated && sampler.has_watchdog();
+            // CH-4: fork only with a watchdog and while no other RustRed call
+            // is in progress in this process (a child forked while another
+            // thread holds a lock can wait for it for ever).
+            let others = super::chunking::other_calls_in_progress();
+            let fork = isolated && sampler.has_watchdog() && others == 0;
             if isolated && !fork {
                 eprintln!(
-                    "rustred p-chunk {}: no watchdog thread; the chunk runs in this process",
-                    report.ran + 1
+                    "rustred p-chunk {}: {}; the chunk runs in this process",
+                    report.ran + 1,
+                    if sampler.has_watchdog() {
+                        format!("{others} other RustRed call(s) in progress in this process")
+                    } else {
+                        "no watchdog thread".to_owned()
+                    }
                 );
             }
-            let mut forked = fork;
+            let mut way = if fork {
+                super::chunking::PChunkWay::Forked
+            } else if isolated && sampler.has_watchdog() {
+                super::chunking::PChunkWay::InProcessBesideOtherCalls
+            } else {
+                super::chunking::PChunkWay::InProcess
+            };
             let outcome = if fork {
                 match super::chunking::run_forked(bound, simulated, &sampler, || {
                     run(&chunk).map(|value| encode(&value))
@@ -2856,7 +2875,7 @@ impl PLibrary {
                         ..
                     }) => {
                         eprintln!("rustred p-chunk: {detail}; the chunk runs in this process");
-                        forked = false;
+                        way = super::chunking::PChunkWay::InProcessAfterChild;
                         in_process(&mut run, &mut probed)
                     }
                     Ok(ChildOutcome::Lost {
@@ -2866,31 +2885,32 @@ impl PLibrary {
                     }) => Outcome::Stopped(detail),
                     Ok(ChildOutcome::Lost { detail, .. }) => {
                         eprintln!("rustred p-chunk: {detail}; the chunk runs in this process");
-                        forked = false;
+                        way = super::chunking::PChunkWay::InProcessAfterChild;
                         in_process(&mut run, &mut probed)
                     }
                     Ok(ChildOutcome::Failed(text)) => {
                         eprintln!(
                             "rustred p-chunk: a chunk failed in its process ({text}); reproduced here for its typed error"
                         );
-                        forked = false;
+                        way = super::chunking::PChunkWay::InProcessAfterChild;
                         in_process(&mut run, &mut probed)
                     }
                     Err(error) => {
                         eprintln!(
                             "rustred p-chunk: fork failed ({error}); the chunk runs in this process"
                         );
-                        forked = false;
+                        way = super::chunking::PChunkWay::InProcessAfterChild;
                         in_process(&mut run, &mut probed)
                     }
                 }
             } else {
                 in_process(&mut run, &mut probed)
             };
+            report.ways.push(way);
             let seconds = started.elapsed().as_secs_f64();
             // A simulated reading (tests) is not a measurement.
             let peak = sampler.take_peak().max(probed).max(baseline);
-            let after = if forked {
+            let after = if way == super::chunking::PChunkWay::Forked {
                 super::chunking::anon_bytes().unwrap_or(0)
             } else {
                 super::chunking::settle(baseline, slack)
@@ -2997,7 +3017,7 @@ impl PLibrary {
                         }
                         continue;
                     }
-                    if !retry && !forked {
+                    if !retry && way != super::chunking::PChunkWay::Forked {
                         eprintln!(
                             "rustred p-chunk {ran} over-bound {describe}: one key, retried after releasing the kept state"
                         );
@@ -3024,7 +3044,7 @@ impl PLibrary {
                              stopped by: {why}",
                             self.chunk_group_name(group),
                             gib(bound.saturating_sub(baseline)),
-                            if forked {
+                            if way == super::chunking::PChunkWay::Forked {
                                 " (in its own process)"
                             } else {
                                 " (the anonymous memory then includes free memory the allocator keeps from earlier \
@@ -3070,6 +3090,7 @@ impl PLibrary {
         request: PReductionRequest<'_>,
         chunking: PChunking,
     ) -> Result<PReduction, PError> {
+        let _call = super::chunking::PCallGuard::enter();
         let PReductionRequest {
             inputs,
             arithmetic,
@@ -3162,6 +3183,7 @@ impl PLibrary {
         per_input: bool,
         chunking: PChunking,
     ) -> Result<Vec<PReduction>, PError> {
+        let _call = super::chunking::PCallGuard::enter();
         let PReductionRequest {
             arithmetic,
             scheduler,
