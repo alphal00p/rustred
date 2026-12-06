@@ -725,7 +725,9 @@ for it compares rows, not statistics.
   engine (since batch 5; the orbit totals were printed on every request, which
   blocks a process whose piped stderr nobody reads). Still printed by default:
   the replay's progress lines (`RUSTRED_REPLAY_PROGRESS=0` silences them) and,
-  when a cache budget is set, its report line.
+  when a cache budget is set, its report line at each forward-pass end (so by
+  default in `tangent-sweep-data masters` and `p5l_library reduce-file` /
+  `reduce-files`, which set the job-memory budget; not in a library host).
 - `RUSTRED_P_RELEASE_MEMOS_BY_PHASE=0|off|false`: turns off the release, at the
   end of each Apply phase, of the step memos' Insertion entries and of every
   kernel-memo entry nothing else holds (on by default where the forward end
