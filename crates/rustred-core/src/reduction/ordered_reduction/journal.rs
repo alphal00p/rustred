@@ -430,6 +430,29 @@ pub(super) fn eligible<K: ConcurrentOrderedKernel>(
         && kernel.detached_stepper().is_some()
 }
 
+/// memint1 (batch 5, ML3-2): the stderr line of a journaled walk with a
+/// resume directory when save settings of the other schedulers are set
+/// (`is_set` tells which): the journaled walk saves no state while it runs,
+/// only its final state when it has ended. `None` when none is set.
+fn ignored_resume_settings(is_set: impl Fn(&str) -> bool) -> Option<String> {
+    let set: Vec<&str> = [
+        "RUSTRED_RESUME_SECONDS",
+        "RUSTRED_RESUME_STOP_AFTER_PHASE",
+        "RUSTRED_RESUME_STOP_INPHASE",
+    ]
+    .into_iter()
+    .filter(|name| is_set(name))
+    .collect();
+    (!set.is_empty()).then(|| {
+        format!(
+            "rustred resume: {} not applied: the journaled walk saves no state while it runs, only its final \
+             state when it has ended (the replay resumes, the walk restarts from zero; RUSTRED_ORDERED_JOURNAL=off \
+             runs the pipelined walk, which saves by these settings)",
+            set.join(", ")
+        )
+    })
+}
+
 /// The trace slot of a pending weight: assigned, or still to be assigned by
 /// the `New` event `index` of window `window` (the current or the previous
 /// one, until step 5 of that window stored it).
@@ -752,6 +775,16 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
             .then_some(dir),
         None => None,
     };
+    // memint1 (batch 5, ML3-2): the walk's own save settings do not apply
+    // here; say so once per process instead of ignoring them silently.
+    if resume_dir.is_some() {
+        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if let Some(note) = ignored_resume_settings(|name| std::env::var_os(name).is_some())
+            && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            eprintln!("{note}");
+        }
+    }
     let table = recorder
         .shared_intern()
         .ok_or_else(|| invariant("journaled forward pass without its coefficient table"))?;
@@ -2349,5 +2382,27 @@ mod packed_slot_ref_tests {
             window: (1 << 31) - 1,
             index: 0,
         });
+    }
+}
+
+#[cfg(test)]
+mod ignored_resume_settings_tests {
+    use super::ignored_resume_settings;
+
+    #[test]
+    fn the_journaled_walk_names_the_save_settings_it_does_not_apply() {
+        assert_eq!(ignored_resume_settings(|_| false), None);
+        let note = ignored_resume_settings(|name| name == "RUSTRED_RESUME_SECONDS").unwrap();
+        assert!(
+            note.starts_with("rustred resume: RUSTRED_RESUME_SECONDS not applied"),
+            "{note}"
+        );
+        let note = ignored_resume_settings(|name| name != "RUSTRED_RESUME_SECONDS").unwrap();
+        assert!(
+            note.contains(
+                "RUSTRED_RESUME_STOP_AFTER_PHASE, RUSTRED_RESUME_STOP_INPHASE not applied"
+            ),
+            "{note}"
+        );
     }
 }

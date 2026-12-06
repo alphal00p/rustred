@@ -606,7 +606,9 @@ except with `RUSTRED_ORDERED_JOURNAL=off` or
 `RUSTRED_ORDERED_FRONTIER_MEMSTATS`: then it runs the pipelined pass, with the
 same rows; with `RUSTRED_RESUME_DIR` the journaled walk saves no state inside
 the walk but its final state when it has ended (the replay is resumable, the
-walk restarts from zero), and a request whose resume directory already holds a
+walk restarts from zero; `RUSTRED_RESUME_SECONDS` and
+`RUSTRED_RESUME_STOP_AFTER_PHASE` do not apply to it, one stderr line says so
+when they are set), and a request whose resume directory already holds a
 state continues on the pipelined pass; `--workers 0` shares the CPUs out among the terminals' requests,
 and an explicit `--workers` times `--threads` above the CPUs is said on
 stderr); `--replay-memory-gb G` and `--replay-points P`
