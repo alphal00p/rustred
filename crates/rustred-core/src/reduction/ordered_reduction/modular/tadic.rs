@@ -960,7 +960,9 @@ fn one_prime(
     seed: u64,
     prime: u64,
 ) -> Result<PrimeOutcome, ReductionError> {
-    let begun = Instant::now();
+    // EN-3: one prime runs on one thread: its thread CPU.
+    let begun = super::CpuClock::Thread.seconds();
+    let elapsed = || super::CpuClock::Thread.seconds() - begun;
     let field = Zp64::new(prime);
     let unusable = |seconds: f64, bad_points: usize| PrimeOutcome {
         image: None,
@@ -972,7 +974,7 @@ fn one_prime(
     };
     let Some((checks, bad_points)) = certify_erasures(trace, &field, seed, options.check_points)?
     else {
-        return Ok(unusable(begun.elapsed().as_secs_f64(), 0));
+        return Ok(unusable(elapsed(), 0));
     };
     let mut table = Table::new(&field, trace, orders, options.d0);
     match replay_series(trace, plan, &mut table, &field, outputs, options.max_length) {
@@ -991,9 +993,9 @@ fn one_prime(
             bad_points,
             peak_words: replayed.peak_words,
             max_length: replayed.max_length,
-            seconds: begun.elapsed().as_secs_f64(),
+            seconds: elapsed(),
         }),
-        Err(SeriesError::BadPrime) => Ok(unusable(begun.elapsed().as_secs_f64(), bad_points)),
+        Err(SeriesError::BadPrime) => Ok(unusable(elapsed(), bad_points)),
         Err(SeriesError::Failed(failure)) => Err(failure),
     }
 }

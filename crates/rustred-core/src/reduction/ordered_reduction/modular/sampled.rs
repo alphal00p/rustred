@@ -1241,10 +1241,11 @@ impl<'a> SampledSource<'a> {
             let width = job.points.len();
             let now = in_flight.fetch_add(width, Ordering::SeqCst) + width;
             most.fetch_max(now, Ordering::SeqCst);
-            let begun = Instant::now();
+            // EN-3: the job runs on this thread alone: its thread CPU.
+            let begun = super::CpuClock::Thread.seconds();
             let mut result = replay(trace, &job.field, &job.points);
             in_flight.fetch_sub(width, Ordering::SeqCst);
-            let replayed = begun.elapsed().as_secs_f64();
+            let replayed = super::CpuClock::Thread.seconds() - begun;
             if let (Ok(batch), Some(program)) = (&mut result, &job.program) {
                 let width = job.points.len();
                 let values = &batch.values;
@@ -1255,7 +1256,7 @@ impl<'a> SampledSource<'a> {
                 );
                 batch.values = composed;
             }
-            let composed = begun.elapsed().as_secs_f64() - replayed;
+            let composed = super::CpuClock::Thread.seconds() - begun - replayed;
             (job.owner, job.points, result, replayed, composed)
         })?;
         statistics.replay_seconds += started.elapsed().as_secs_f64();

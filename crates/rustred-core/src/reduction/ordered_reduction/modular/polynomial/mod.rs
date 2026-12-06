@@ -114,7 +114,8 @@ fn replay<R: Representation>(
     // volume only feed the requested statistics; otherwise skip their
     // per-op reads of the weights.
     let census = statistics_requested();
-    // Phase timing (diagnostics): one clock read per phase boundary.
+    // Phase timing (diagnostics): one clock read per phase boundary; EN-3:
+    // this replay runs on one thread, so its thread CPU.
     let mut segment_seconds = vec![0.0; trace.phase_starts.len() + 1];
     let mut segment_volume = vec![0usize; trace.phase_starts.len() + 1];
     let mut segment = 0usize;
@@ -122,7 +123,7 @@ fn replay<R: Representation>(
         .phase_starts
         .first()
         .map_or(usize::MAX, |start| start.1);
-    let mut clock = Instant::now();
+    let mut clock = super::CpuClock::Thread.seconds();
     let mut progress =
         super::replay::Progress::new(format!("polynomial ({lanes} lanes)"), trace.ops.len());
     for (index, op) in trace.ops.iter().enumerate() {
@@ -131,8 +132,8 @@ fn replay<R: Representation>(
             progress.at(index);
         }
         while index == next_boundary {
-            let now = Instant::now();
-            segment_seconds[segment] += now.duration_since(clock).as_secs_f64();
+            let now = super::CpuClock::Thread.seconds();
+            segment_seconds[segment] += now - clock;
             clock = now;
             segment += 1;
             next_boundary = trace
@@ -186,7 +187,7 @@ fn replay<R: Representation>(
             peak_words = peak_words.max(words);
         }
     }
-    segment_seconds[segment] += clock.elapsed().as_secs_f64();
+    segment_seconds[segment] += super::CpuClock::Thread.seconds() - clock;
     let images = (0..lanes)
         .map(|lane| {
             outputs
@@ -323,10 +324,18 @@ impl ImageSource for PolynomialSource<'_> {
         jobs.reverse();
         let started = Instant::now();
         let (compose, seed) = (self.compose, self.seed);
+        // EN-3: a job on one thread is timed by its thread CPU; on the pool the
+        // jobs run one at a time, each over the whole pool: the process CPU.
+        let cpu = if parallel_pool.is_some() {
+            super::CpuClock::Process
+        } else {
+            super::CpuClock::Thread
+        };
         let replay_job = |job: Vec<(usize, LaneTables)>| {
             #[cfg(feature = "fwd-profile")]
             let replay_scope = crate::prof::Scope::enter(crate::prof::Cat::FinReplay);
             let begun = Instant::now();
+            let cpu_begun = cpu.seconds();
             let (indices, tables): (Vec<usize>, Vec<LaneTables>) = job.into_iter().unzip();
             let parallel = parallel_pool.and_then(|pool| {
                 parallel::replay_parallel(
@@ -361,7 +370,8 @@ impl ImageSource for PolynomialSource<'_> {
                     ),
                 },
             };
-            let replay_seconds = begun.elapsed().as_secs_f64();
+            let replay_wall = begun.elapsed().as_secs_f64();
+            let replay_seconds = cpu.seconds() - cpu_begun;
             #[cfg(feature = "fwd-profile")]
             drop(replay_scope);
             crate::prof!(FinCompose);
@@ -378,8 +388,14 @@ impl ImageSource for PolynomialSource<'_> {
                 ),
                 _ => None,
             };
-            let compose_seconds = begun.elapsed().as_secs_f64() - replay_seconds;
-            (indices, replayed, composed, replay_seconds, compose_seconds)
+            let compose_seconds = cpu.seconds() - cpu_begun - replay_seconds;
+            (
+                indices,
+                replayed,
+                composed,
+                (replay_wall, replay_seconds),
+                compose_seconds,
+            )
         };
         let results = if parallel_pool.is_some() {
             // Jobs one after the other, each spread over the pool.
@@ -395,11 +411,11 @@ impl ImageSource for PolynomialSource<'_> {
         };
         statistics.replay_seconds += started.elapsed().as_secs_f64();
         let mut images: Vec<Option<PrimeImages<()>>> = primes.iter().map(|_| None).collect();
-        for (indices, replayed, composed, seconds, compose_seconds) in results {
+        for (indices, replayed, composed, (wall, seconds), compose_seconds) in results {
             let replayed = replayed?;
             if crate::reduction::ordered_reduction::parstats::enabled() {
                 crate::reduction::ordered_reduction::parstats::write(&format!(
-                    "{{\"stage\":\"replay_job\",\"lanes\":{},\"seconds\":{seconds:.6},\"jobs\":{}}}",
+                    "{{\"stage\":\"replay_job\",\"lanes\":{},\"seconds\":{wall:.6},\"jobs\":{}}}",
                     indices.len(),
                     primes.len()
                 ));

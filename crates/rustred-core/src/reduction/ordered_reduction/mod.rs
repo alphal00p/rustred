@@ -4018,6 +4018,35 @@ mod tests {
         (result, reported.pop().unwrap())
     }
 
+    /// EN-3 (batch 5): the replay's "cpu seconds" are CPU time, not sums of
+    /// wall times: the thread clock does not advance while its thread
+    /// sleeps (the wall clock does), and a sampled replay on 1 and 4 threads
+    /// reports a positive replay CPU no larger than the CPU the whole process
+    /// spent meanwhile (a wall sum exceeds it on a loaded host).
+    #[test]
+    fn replay_cpu_seconds_are_cpu_time() {
+        use modular::CpuClock;
+        let (thread, wall) = (CpuClock::Thread.seconds(), std::time::Instant::now());
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        let slept = CpuClock::Thread.seconds() - thread;
+        assert!(wall.elapsed().as_secs_f64() >= 0.06);
+        assert!(slept < 0.03, "a sleeping thread spent {slept} s of CPU");
+        for threads in [1, 4] {
+            let before = CpuClock::Process.seconds();
+            let (_, statistics) = run_reported(sampled(threads, 8));
+            let spent = CpuClock::Process.seconds() - before;
+            let cpu = statistics.replay_cpu_seconds + statistics.composition_cpu_seconds;
+            assert!(
+                statistics.replay_cpu_seconds > 0.0,
+                "{threads} threads: no replay CPU"
+            );
+            assert!(
+                cpu <= spent + 1e-3,
+                "{threads} threads: replay CPU {cpu} s above the process's {spent} s"
+            );
+        }
+    }
+
     #[test]
     fn modular_sampled_results_do_not_depend_on_the_thread_count() {
         let (mut kernel, initial, conditions) = ladder();

@@ -435,6 +435,38 @@ fn statistics_requested() -> bool {
     std::env::var_os("RUSTRED_ORDERED_MODULAR_STATS").is_some()
 }
 
+/// EN-3 (batch 5): the CPU clock a replay job is timed with
+/// (`replay_cpu_seconds`, `composition_cpu_seconds`,
+/// `replay_phase_cpu_seconds`): its own thread's for a job that runs on one
+/// thread (a sampled batch, a t-adic prime, a polynomial job without the
+/// pool), the whole process's for a polynomial job spread over the pool (the
+/// jobs then run one at a time). Before batch 5 these figures were sums of
+/// the jobs' wall times, which overstate CPU on a loaded node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CpuClock {
+    Thread,
+    Process,
+}
+
+impl CpuClock {
+    /// The CPU seconds of this clock so far (0 when the clock is refused).
+    pub(super) fn seconds(self) -> f64 {
+        let id = match self {
+            CpuClock::Thread => libc::CLOCK_THREAD_CPUTIME_ID,
+            CpuClock::Process => libc::CLOCK_PROCESS_CPUTIME_ID,
+        };
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: clock_gettime writes only the timespec it is given.
+        if unsafe { libc::clock_gettime(id, &mut now) } != 0 {
+            return 0.0;
+        }
+        now.tv_sec as f64 + now.tv_nsec as f64 * 1e-9
+    }
+}
+
 impl Trace {
     fn digest(&self) -> u64 {
         use std::hash::{DefaultHasher, Hash};
@@ -696,6 +728,9 @@ pub(crate) struct ModularStatistics {
     pub record_seconds: f64,
     pub prepare_seconds: f64,
     pub replay_seconds: f64,
+    /// EN-3: the CPU seconds of the replay jobs, summed over jobs (thread CPU
+    /// of a job on one thread, process CPU of a polynomial job spread over
+    /// the pool; [`CpuClock`]).
     pub replay_cpu_seconds: f64,
     pub interpolation_seconds: f64,
     pub lift_seconds: f64,
@@ -751,7 +786,9 @@ pub(crate) struct ModularStatistics {
     pub lanes_replayed: usize,
     pub peak_weight_words: usize,
     /// `ModularPolynomial`: replay CPU seconds per scheduler phase (summed
-    /// over jobs; phase `None` = input admission before the first phase).
+    /// over jobs; phase `None` = input admission before the first phase):
+    /// the thread CPU of each job run on one thread (EN-3); a job spread
+    /// over the pool adds nothing here.
     pub replay_phase_cpu_seconds: Vec<(Option<usize>, f64)>,
     /// `ModularPolynomial`: per phase, the field elements (per lane) of the
     /// active weight summed over its products: the replay's op volume.
@@ -764,7 +801,8 @@ pub(crate) struct ModularStatistics {
     /// Terminal composition (compose before lift): whether it ran, its
     /// outputs (the lifted coefficients), plan entries and distinct
     /// coefficients, the CPU seconds of the per-prime composition (summed
-    /// over jobs), the seconds to build the plan, and the points of the
+    /// over jobs, timed as `replay_cpu_seconds`), the seconds to build the
+    /// plan, and the points of the
     /// `ModularPolynomial` compositions.
     pub composed: bool,
     pub composed_outputs: usize,
