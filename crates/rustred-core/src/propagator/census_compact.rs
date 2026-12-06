@@ -457,6 +457,23 @@ mod tests {
     use super::*;
     use crate::propagator::class::OwnerClassKey;
 
+    /// memint1 (batch 5, ML2-3): the streamed builder refuses a sector seen
+    /// twice in a row (typed, naming it) and answers `false` for a sector out
+    /// of census order (the caller then decodes the whole file instead).
+    #[test]
+    fn the_builder_refuses_a_duplicate_and_flags_an_out_of_order_sector() {
+        let mut builder = CompactCensusBuilder::new(BTreeMap::new());
+        assert!(builder.push(PresentationId(3), 0b101, None).unwrap());
+        let refused = builder.push(PresentationId(3), 0b101, None).unwrap_err();
+        assert!(
+            matches!(&refused, PError::MalformedLibrary(detail) if detail.contains("appears twice")),
+            "{refused:?}"
+        );
+        let mut builder = CompactCensusBuilder::new(BTreeMap::new());
+        assert!(builder.push(PresentationId(3), 0b101, None).unwrap());
+        assert!(!builder.push(PresentationId(2), 0b1, None).unwrap());
+    }
+
     /// memint1 (batch 5, ML2-2): a presentation id at the limit is refused
     /// (typed) before any table is padded; one below it is accepted.
     #[test]
