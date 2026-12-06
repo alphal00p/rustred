@@ -650,7 +650,8 @@ output I/O.
 The forward walk and the replay read these once per process. Unset means the
 default. A malformed value (also a value that is not UTF-8) of the switches
 listed here and of `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE`,
-`RUSTRED_P_RELEASE_MEMOS_BY_PHASE`, `RUSTRED_SHARED_VALUES_SPILL`,
+`RUSTRED_P_RELEASE_MEMOS_BY_PHASE`, `RUSTRED_P_RELEASE_MEMOS_BY_OWNER`,
+`RUSTRED_SHARED_VALUES_SPILL`,
 `RUSTRED_P_COMPACT_TERMS` (`0`/`off`/`false`/`1`/`on`/`true`),
 `RUSTRED_P_SORTED_MERGE` (those or `map`), `RUSTRED_ORDERED_JOURNAL_WINDOW` (a
 number of keys), `RUSTRED_REPLAY_SIMD` (`off`/`0`/`scalar`/`mont`/`avx2`/`avx512`)
@@ -710,13 +711,21 @@ for it compares rows, not statistics.
 - `RUSTRED_P_CACHE_REPORT=1`: one line per forward pass with the covered bytes,
   the sweeps, the evictions and re-insertions and what is not covered; with
   `RUSTRED_P_RELEASE_MEMOS_BY_PHASE` on, one line per Apply phase end with what
-  it released.
+  it released (and one with what the releases at its owner changes gave back,
+  their number and their time).
 - `RUSTRED_P_RELEASE_MEMOS_BY_PHASE=0|off|false`: turns off the release, at the
   end of each Apply phase, of the step memos' Insertion entries and of every
   kernel-memo entry nothing else holds (on by default where the forward end
   releases kernel memos: a process whose whole run is one terminal or one
   grouped request, or `RUSTRED_P_RELEASE_KERNEL_MEMOS=1`; skipped while another
   request runs on the library). Rows are unchanged.
+- `RUSTRED_P_RELEASE_MEMOS_BY_OWNER=0|off|false`: turns off the same release at
+  each OWNER change inside an Apply phase (on by default with the release by
+  phase): an Apply phase steps its owners one after the other (by node rank) and
+  a finished owner's memos are never asked for again, so the running phase's
+  numerator tables stay bounded by its largest owner instead of growing to the
+  phase end, without the recomputation of a cache budget; what the workers built
+  ahead for the next owner is computed again on use. Rows are unchanged.
 - `RUSTRED_P_RELEASE_KERNEL_MEMOS=1|on|true` / `0|off|false`: forces / forbids the
   release of the kernel memos at the forward end (and with it the per-phase
   release above); unset, the process default decides (on for one-terminal

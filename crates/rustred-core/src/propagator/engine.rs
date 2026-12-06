@@ -362,6 +362,65 @@ fn release_memos_by_phase() -> bool {
     })
 }
 
+/// walk1 (batch-5 WK-1b): the release of the memo state of each finished
+/// OWNER inside an Apply phase (`PKernel::memos_at_owner_change`), with lever
+/// A's release by phase; `RUSTRED_P_RELEASE_MEMOS_BY_OWNER=0|off|false`: not
+/// (the memos of the running Apply phase then live until its end).
+fn release_memos_by_owner() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("RUSTRED_P_RELEASE_MEMOS_BY_OWNER").as_deref(),
+            Ok("0" | "off" | "false")
+        )
+    })
+}
+
+/// walk1 (batch-5 WK-1b): the lowest owner rank stepped so far in the
+/// current Apply phase. `Apply(t)` steps its owners by descending node rank
+/// ([`PPriority`]: ranks are unique), and no step of `Apply(t)` makes a key
+/// of another owner of `t` lines: a child on the owner's support is a key of
+/// the same class, any other child has fewer lines (a Route key, or an Apply
+/// key of a later phase). So an owner ranked above a stepped key of its
+/// phase is done for the rest of the walk.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct OwnerMark(Option<(usize, u32)>);
+
+impl OwnerMark {
+    /// Note a stepped Apply key of `rank` in `phase`: true when it lies below
+    /// every owner stepped before in that phase (one owner or more is done).
+    /// The first key of a phase finishes nothing; a key at or above the mark
+    /// (the same owner, or out of order) moves nothing.
+    fn passes(&mut self, phase: usize, rank: u32) -> bool {
+        match self.0 {
+            Some((at, low)) if at == phase => {
+                if rank < low {
+                    self.0 = Some((phase, rank));
+                    true
+                } else {
+                    false
+                }
+            }
+            _ => {
+                self.0 = Some((phase, rank));
+                false
+            }
+        }
+    }
+}
+
+/// walk1 (batch-5 WK-1b): what the releases at owner changes gave back in the
+/// running Apply phase (reported at its end with `RUSTRED_P_CACHE_REPORT=1`).
+#[derive(Clone, Copy, Debug, Default)]
+struct OwnerReleases {
+    changes: u64,
+    insertion: u64,
+    insertion_bytes: u64,
+    kernel: u64,
+    kernel_bytes: u64,
+    seconds: f64,
+}
+
 /// `Route(t)` and `Apply(t)` of `t` lines.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct PhasePlan {
@@ -1372,6 +1431,8 @@ impl PEngine {
                 .program_budget()
                 .map(super::payload_cache::PProgramBudget::enter_request),
             forward_end_release: ends_with_forward_release(&arithmetic),
+            owner_mark: OwnerMark::default(),
+            owner_releases: OwnerReleases::default(),
         };
         let output = run_with_step_cache_and_options(
             &mut kernel,
@@ -4522,6 +4583,10 @@ struct PKernel<'l, 'r> {
     /// release of the unheld programs ([`ends_with_forward_release`]); only
     /// such a request releases programs by phase.
     forward_end_release: bool,
+    /// walk1 (batch-5 WK-1b): the owner mark of the running Apply phase.
+    owner_mark: OwnerMark,
+    /// walk1 (batch-5 WK-1b): the releases at owner changes of the phase.
+    owner_releases: OwnerReleases,
 }
 
 /// memlow1: whether the forward pass of a request with this arithmetic ends
@@ -4642,6 +4707,7 @@ impl OrderedKernel for PKernel<'_, '_> {
         request: &mut ReductionRequest,
         work: &mut ReductionStatistics,
     ) -> Result<OrderedStep<PKey>, PError> {
+        self.memos_at_owner_change(key);
         let (result, account) = OrderedStepper::step(&self.stepper, key);
         self.account(account, request, work)?;
         if result.is_ok() {
@@ -4988,6 +5054,51 @@ impl PKernel<'_, '_> {
         self.memos_at_phase_end(phase, memos, report, shared);
     }
 
+    /// walk1 (batch-5 WK-1b): at an owner change inside an Apply phase
+    /// ([`OwnerMark`]), lever A's release of [`Self::memos_at_phase_end`]
+    /// comes at the end of each owner instead of the phase's: the step memos'
+    /// Insertion entries, then every kernel-memo slot nothing else holds
+    /// (numerator tables, bubble ratios, carpet weights; a finished owner's
+    /// are never asked for again). Value-neutral, as lever A and lever B's
+    /// sweeps and flushes in the middle of a phase: a step that holds an
+    /// entry keeps its own `Arc`, and what the workers built ahead for the
+    /// next owner (keys of the window) is computed again on use. Under lever
+    /// A's conditions; off with `RUSTRED_P_RELEASE_MEMOS_BY_OWNER=0` (or
+    /// lever A's switch). Called with each key in walk order: before its
+    /// step on one thread, at its absorption on several.
+    fn memos_at_owner_change(&mut self, key: &PKey) {
+        let PKey::Apply { class, .. } = key else {
+            return;
+        };
+        let Ok(slot) = self.stepper.engine.owner(*class) else {
+            return;
+        };
+        let phase = self.stepper.engine.phases.apply(slot.t);
+        if !self.owner_mark.passes(phase, slot.rank)
+            || !release_memos_by_owner()
+            || !release_memos_by_phase()
+            || !self.forward_end_release
+            || !super::cache_budget::release_kernel_memos_requested()
+            || self
+                .stepper
+                .library
+                .program_budget()
+                .is_some_and(|budget| budget.active_requests() > 1)
+        {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let (insertion, insertion_bytes) = super::step_memo::release_insertion_entries();
+        let (kernel, kernel_bytes) = super::cache_budget::release_kernel_memos();
+        let releases = &mut self.owner_releases;
+        releases.changes += 1;
+        releases.insertion += insertion;
+        releases.insertion_bytes += insertion_bytes;
+        releases.kernel += kernel;
+        releases.kernel_bytes += kernel_bytes;
+        releases.seconds += started.elapsed().as_secs_f64();
+    }
+
     /// walk1 (lever A): at the end of an Apply phase (with the programs of
     /// [`Self::programs_at_phase_end`]), the memo state of the finished phase
     /// goes: the step memos' Insertion entries
@@ -5006,6 +5117,19 @@ impl PKernel<'_, '_> {
     /// process-wide; off with `RUSTRED_P_RELEASE_MEMOS_BY_PHASE=0|off|false`.
     fn memos_at_phase_end(&mut self, phase: usize, memos: bool, report: bool, shared: bool) {
         let apply = !phase.is_multiple_of(2);
+        let owners = std::mem::take(&mut self.owner_releases);
+        if report && owners.changes > 0 {
+            eprintln!(
+                "rustred memos at {} owner changes of phase {phase}: released {} step-memo Insertion entries / {:.3} GB \
+                 and {} kernel-memo entries / {:.3} GB (their numerator tables included), {:.1} s",
+                owners.changes,
+                owners.insertion,
+                owners.insertion_bytes as f64 / 1e9,
+                owners.kernel,
+                owners.kernel_bytes as f64 / 1e9,
+                owners.seconds,
+            );
+        }
         if !(memos && apply)
             || shared
             || !self.forward_end_release
@@ -5051,6 +5175,7 @@ impl<'l> ConcurrentOrderedKernel for PKernel<'l, '_> {
     ) -> Result<(), PError> {
         self.account(account, request, work)?;
         self.note_outside(key);
+        self.memos_at_owner_change(key);
         Ok(())
     }
 }
@@ -5365,6 +5490,25 @@ mod tests {
         assert!(ends_with_forward_release(
             &OrderedWeightArithmetic::ModularPolynomial(Default::default(), Default::default())
         ));
+    }
+
+    /// walk1 (batch-5 WK-1b): an owner is done when a key of its Apply phase
+    /// lies below every owner stepped before in that phase; the first key of
+    /// a phase, keys of the same owner and keys out of order finish nothing.
+    #[test]
+    fn an_owner_is_done_when_its_phase_passes_below_it() {
+        let mut mark = OwnerMark::default();
+        assert!(!mark.passes(3, 90), "the first key of a phase");
+        assert!(!mark.passes(3, 90), "the same owner");
+        assert!(mark.passes(3, 70), "below owner 90");
+        assert!(!mark.passes(3, 80), "above the mark: nothing moves");
+        assert!(!mark.passes(3, 70));
+        assert!(mark.passes(3, 12));
+        assert_eq!(mark, OwnerMark(Some((3, 12))));
+        assert!(!mark.passes(5, 60), "a new phase starts its own mark");
+        assert!(mark.passes(5, 59));
+        assert!(!mark.passes(3, 1), "a key of another phase restarts the mark");
+        assert_eq!(mark, OwnerMark(Some((3, 1))));
     }
 
     fn presentation(

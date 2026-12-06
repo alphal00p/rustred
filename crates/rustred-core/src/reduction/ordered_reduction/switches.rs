@@ -16,7 +16,8 @@
 //! readers turned an unknown value into their default:
 //! - `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE`, `RUSTRED_P_RELEASE_MEMOS_BY_PHASE`,
 //!   `RUSTRED_SHARED_VALUES_SPILL`, `RUSTRED_P_COMPACT_TERMS`: `0`, `off`,
-//!   `false` or `1`, `on`, `true`.
+//!   `false` or `1`, `on`, `true`; also `RUSTRED_P_RELEASE_MEMOS_BY_OWNER`
+//!   (walk1, batch-5 WK-1b).
 //! - `RUSTRED_P_SORTED_MERGE`: `0`, `off`, `false` (pairs), `map`, or `1`,
 //!   `on`, `true` (sorted, the default); surrounding spaces allowed.
 //! - `RUSTRED_ORDERED_JOURNAL_WINDOW`: a number of keys (0 = the default).
@@ -46,13 +47,14 @@ pub(crate) fn check() -> Result<(), String> {
 }
 
 /// Every switch [`check`] reads.
-const CHECKED_NAMES: [&str; 12] = [
+const CHECKED_NAMES: [&str; 13] = [
     "RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES",
     "RUSTRED_ORDERED_JOURNAL_CLOSURE_ORDER",
     "RUSTRED_REPLAY_PREFETCH",
     "RUSTRED_P_ROUTE_STAGED",
     "RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE",
     "RUSTRED_P_RELEASE_MEMOS_BY_PHASE",
+    "RUSTRED_P_RELEASE_MEMOS_BY_OWNER",
     "RUSTRED_SHARED_VALUES_SPILL",
     "RUSTRED_P_COMPACT_TERMS",
     "RUSTRED_P_SORTED_MERGE",
@@ -101,6 +103,7 @@ fn check_values(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
     for name in [
         "RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE",
         "RUSTRED_P_RELEASE_MEMOS_BY_PHASE",
+        "RUSTRED_P_RELEASE_MEMOS_BY_OWNER",
         "RUSTRED_SHARED_VALUES_SPILL",
         "RUSTRED_P_COMPACT_TERMS",
     ] {
@@ -181,6 +184,7 @@ mod tests {
         for (name, value) in [
             ("RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE", "1"),
             ("RUSTRED_P_RELEASE_MEMOS_BY_PHASE", "0"),
+            ("RUSTRED_P_RELEASE_MEMOS_BY_OWNER", "off"),
             ("RUSTRED_SHARED_VALUES_SPILL", "off"),
             ("RUSTRED_P_COMPACT_TERMS", "true"),
             ("RUSTRED_P_SORTED_MERGE", " map "),
@@ -210,6 +214,7 @@ mod tests {
             ("RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE", "no"),
             ("RUSTRED_P_RELEASE_MEMOS_BY_PHASE", "OFF"),
             ("RUSTRED_P_RELEASE_MEMOS_BY_PHASE", ""),
+            ("RUSTRED_P_RELEASE_MEMOS_BY_OWNER", "no"),
             ("RUSTRED_SHARED_VALUES_SPILL", "disk"),
             ("RUSTRED_P_COMPACT_TERMS", "yes"),
             ("RUSTRED_P_SORTED_MERGE", "pairs"),
