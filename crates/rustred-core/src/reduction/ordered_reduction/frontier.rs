@@ -776,7 +776,13 @@ impl<K: FrontierKey, P: Clone + Ord + Hash, W> Packed<K, P, W> {
             key: packed,
             priority,
             phase: u16::try_from(phase)
-                .expect("a phase beyond PACKED_PHASE_LIMIT (refused at the walk's start)"),
+                // walk1 (batch-5 WK-7): only the journaled walk refuses a
+                // walk of more phases at its start (journal.rs); the other
+                // packed walks would stop here, which no p walk reaches.
+                .expect(
+                    "a phase beyond PACKED_PHASE_LIMIT (the journaled walk refuses such a walk at its start; \
+                     the other packed walks stop here)",
+                ),
             weight: Some(pending.weight),
         };
         let id = match self.free.pop() {
