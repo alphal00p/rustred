@@ -815,8 +815,7 @@ fn key_boundary_budget(budget: u64, one_thread: bool) -> bool {
                 SHARED_FLUSHES.fetch_add(1, Relaxed);
                 thread.last_flush = Some(keys);
                 thread.flushes_in_phase += 1;
-                if thread.flushes_in_phase > RESETS_PER_PHASE
-                    && !SHARED_CLOSED.swap(true, Relaxed)
+                if thread.flushes_in_phase > RESETS_PER_PHASE && !SHARED_CLOSED.swap(true, Relaxed)
                 {
                     SHARED_CLOSINGS.fetch_add(1, Relaxed);
                 }

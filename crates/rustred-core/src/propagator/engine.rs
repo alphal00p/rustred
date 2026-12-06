@@ -3316,7 +3316,11 @@ impl<'l> PStepper<'l> {
                 let mut pairs: Vec<(PKey, Coefficient)> = Vec::with_capacity(coefficients.len());
                 for (relative, coefficient) in offsets.chunks(arity.max(1)).zip(coefficients) {
                     target.clear();
-                    target.extend(base.iter().zip(relative).map(|(base, &relative)| base + relative));
+                    target.extend(
+                        base.iter()
+                            .zip(relative)
+                            .map(|(base, &relative)| base + relative),
+                    );
                     let target_support = shape.support(&target);
                     if target_support != owner.support
                         && self.raw_known_zero(owner.presentation, target_support)
@@ -5510,7 +5514,10 @@ mod tests {
         assert_eq!(mark, OwnerMark(Some((3, 12))));
         assert!(!mark.passes(5, 60), "a new phase starts its own mark");
         assert!(mark.passes(5, 59));
-        assert!(!mark.passes(3, 1), "a key of another phase restarts the mark");
+        assert!(
+            !mark.passes(3, 1),
+            "a key of another phase restarts the mark"
+        );
         assert_eq!(mark, OwnerMark(Some((3, 1))));
     }
 

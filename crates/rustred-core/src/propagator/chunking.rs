@@ -401,13 +401,21 @@ impl PChunkTuning {
             None => defaults.weight_base,
             Some(text) => match text.parse::<f64>() {
                 Ok(base) if base.is_finite() && base >= 1.0 => base,
-                _ => return Err(format!("RUSTRED_P_CHUNK_WEIGHT_BASE={text:?} is not a number >= 1")),
+                _ => {
+                    return Err(format!(
+                        "RUSTRED_P_CHUNK_WEIGHT_BASE={text:?} is not a number >= 1"
+                    ));
+                }
             },
         };
         let repeat_split = match read("RUSTRED_P_CHUNK_REPEAT_SPLIT").as_deref() {
             None | Some("2") => 2,
             Some("4") => 4,
-            Some(text) => return Err(format!("RUSTRED_P_CHUNK_REPEAT_SPLIT={text:?} is not 2 or 4")),
+            Some(text) => {
+                return Err(format!(
+                    "RUSTRED_P_CHUNK_REPEAT_SPLIT={text:?} is not 2 or 4"
+                ));
+            }
         };
         let stall_seconds = match read("RUSTRED_P_CHUNK_STALL_SECONDS") {
             None => defaults.stall_seconds,
@@ -640,7 +648,13 @@ pub(crate) fn run_forked(
             // SIGKILL or the memory killer), and leaves at once when the
             // parent is already gone (the race between fork and prctl).
             #[cfg(target_os = "linux")]
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0);
+            libc::prctl(
+                libc::PR_SET_PDEATHSIG,
+                libc::SIGKILL as libc::c_ulong,
+                0,
+                0,
+                0,
+            );
             if libc::getppid() != parent {
                 libc::_exit(4);
             }
@@ -712,7 +726,11 @@ pub(crate) fn run_forked(
                 detail: format!(
                     "the chunk's process was killed by signal {}{}",
                     libc::WTERMSIG(status),
-                    if stalled { " from the stall watchdog" } else { "" }
+                    if stalled {
+                        " from the stall watchdog"
+                    } else {
+                        ""
+                    }
                 ),
             }
         } else {
@@ -997,7 +1015,10 @@ impl AnonSampler {
     /// Sample process `pid` (0: this process) from now on. Under the signal
     /// lock: once this returns, no signal reaches the pid watched before.
     pub(crate) fn watch(&self, pid: i32) {
-        let _held = self.signal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _held = self
+            .signal
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         self.target.store(pid, Ordering::Relaxed);
     }
 }
@@ -1475,7 +1496,9 @@ mod tests {
     /// waits for it at most 30 s, then kills it and fails.
     #[test]
     fn a_forked_child_drops_inherited_locks() {
-        let _alone = FORKING_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _alone = FORKING_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         use std::os::fd::AsRawFd;
         let dir = std::env::temp_dir().join(format!("rustred-chunk-lock-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1608,7 +1631,10 @@ mod tests {
         // Fit-first: no key cap by default, from the constructor and the environment.
         assert_eq!(PChunking::with_bound_gib(48.0).max_keys, usize::MAX);
         assert_eq!(
-            parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "48")]).unwrap().unwrap().max_keys,
+            parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "48")])
+                .unwrap()
+                .unwrap()
+                .max_keys,
             usize::MAX
         );
         for (name, value) in [
@@ -1623,8 +1649,10 @@ mod tests {
         }
         assert!(parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "4\u{FFFD}8")]).is_err());
         let lookup = |pairs: &[(&str, &str)]| {
-            let map: BTreeMap<String, String> =
-                pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
+            let map: BTreeMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                .collect();
             PChunkTuning::parse(&move |name: &str| map.get(name).cloned())
         };
         let tuned = lookup(&[
@@ -1646,9 +1674,12 @@ mod tests {
             }
         );
         assert_eq!(lookup(&[]).unwrap(), PChunkTuning::default());
-        let off = parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "48"), ("RUSTRED_P_CHUNK_ISOLATE", "Off")])
-            .unwrap()
-            .unwrap();
+        let off = parse(&[
+            ("RUSTRED_P_CHUNK_MEMORY_GB", "48"),
+            ("RUSTRED_P_CHUNK_ISOLATE", "Off"),
+        ])
+        .unwrap()
+        .unwrap();
         assert!(!off.isolate);
     }
 
@@ -1658,18 +1689,26 @@ mod tests {
     /// child ignores SIGTERM itself. Both within seconds (stall 1 s, grace 1 s).
     #[test]
     fn a_stuck_child_is_ended_by_the_watchdog() {
-        let _alone = FORKING_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _alone = FORKING_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let describe = |outcome: &ChildOutcome| match outcome {
             ChildOutcome::Done(_) => "done".to_owned(),
             ChildOutcome::Stopped => "stopped".to_owned(),
             ChildOutcome::Failed(text) => format!("failed: {text}"),
-            ChildOutcome::Lost { signal, stalled, detail } => format!("lost {signal:?} stalled {stalled}: {detail}"),
+            ChildOutcome::Lost {
+                signal,
+                stalled,
+                detail,
+            } => format!("lost {signal:?} stalled {stalled}: {detail}"),
         };
         let (locked_tx, locked_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
-            let _guard = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _guard = HELD
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             locked_tx.send(()).unwrap();
             let _ = release_rx.recv();
         });
@@ -1688,7 +1727,14 @@ mod tests {
         // SAFETY: restoring the disposition saved above.
         unsafe { libc::signal(libc::SIGTERM, previous) };
         assert!(
-            matches!(outcome, ChildOutcome::Lost { signal: Some(libc::SIGTERM), stalled: true, .. }),
+            matches!(
+                outcome,
+                ChildOutcome::Lost {
+                    signal: Some(libc::SIGTERM),
+                    stalled: true,
+                    ..
+                }
+            ),
             "{}",
             describe(&outcome)
         );
@@ -1701,7 +1747,14 @@ mod tests {
         })
         .unwrap();
         assert!(
-            matches!(outcome, ChildOutcome::Lost { signal: Some(libc::SIGKILL), stalled: true, .. }),
+            matches!(
+                outcome,
+                ChildOutcome::Lost {
+                    signal: Some(libc::SIGKILL),
+                    stalled: true,
+                    ..
+                }
+            ),
             "{}",
             describe(&outcome)
         );
@@ -1832,17 +1885,36 @@ mod tests {
             key.cluster = cluster;
         }
         let (left, right) = Chunk { keys, depth: 0 }.halves().unwrap();
-        assert_eq!(left.keys.iter().map(|k| k.group).collect::<Vec<_>>(), [1, 2, 2]);
+        assert_eq!(
+            left.keys.iter().map(|k| k.group).collect::<Vec<_>>(),
+            [1, 2, 2]
+        );
         assert_eq!(right.keys.iter().map(|k| k.group).collect::<Vec<_>>(), [3]);
         // A whole-call plan (fit-first: max_keys usize::MAX) is one chunk
         // whose keys carry their clusters.
-        let keys = vec![key(0, 1, &[1, 1, 0]), key(1, 2, &[1, 1, 0]), key(2, 3, &[1, 1, 0])];
+        let keys = vec![
+            key(0, 1, &[1, 1, 0]),
+            key(1, 2, &[1, 1, 0]),
+            key(2, 3, &[1, 1, 0]),
+        ];
         let mut covers = BTreeMap::new();
-        covers.insert(1u64, [2u64].into_iter().collect::<std::collections::BTreeSet<u64>>());
+        covers.insert(
+            1u64,
+            [2u64]
+                .into_iter()
+                .collect::<std::collections::BTreeSet<u64>>(),
+        );
         let chunks = plan(keys, usize::MAX, 0.0, &covers);
         assert_eq!(chunks.len(), 1);
         let clusters: Vec<u32> = chunks[0].keys.iter().map(|k| k.cluster).collect();
-        assert_eq!(clusters.iter().collect::<std::collections::BTreeSet<_>>().len(), 2, "{clusters:?}");
+        assert_eq!(
+            clusters
+                .iter()
+                .collect::<std::collections::BTreeSet<_>>()
+                .len(),
+            2,
+            "{clusters:?}"
+        );
     }
 
     #[test]

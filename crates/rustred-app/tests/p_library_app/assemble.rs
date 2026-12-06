@@ -3830,20 +3830,32 @@ mod chunked {
             use rustred::propagator::chunking::PChunkWay;
             let (node, most) = one_node_inputs(assembled);
             let error = library
-                .reduce_chunked(with(&node, OrderedWeightArithmetic::Exact, 1), forked(4096, Some(0)))
+                .reduce_chunked(
+                    with(&node, OrderedWeightArithmetic::Exact, 1),
+                    forked(4096, Some(0)),
+                )
                 .unwrap_err();
             let report = last_report().unwrap();
             let PError::ChunkOverBound(refusal) = &error else {
                 panic!("not a chunk refusal: {error}");
             };
             assert_eq!(report.probes, 1, "{report:?}");
-            assert_eq!(dots_rank(&refusal.powers), most, "the probe names the most complex key");
+            assert_eq!(
+                dots_rank(&refusal.powers),
+                most,
+                "the probe names the most complex key"
+            );
             if report.ways.iter().all(|way| *way == PChunkWay::Forked) {
                 assert_eq!(report.ran, 2, "forked: no retry ({report:?})");
             }
-            let whole = library.reduce(with(&node, OrderedWeightArithmetic::Exact, 1)).unwrap();
+            let whole = library
+                .reduce(with(&node, OrderedWeightArithmetic::Exact, 1))
+                .unwrap();
             let chunked = library
-                .reduce_chunked(with(&node, OrderedWeightArithmetic::Exact, 1), forked(4096, Some(1)))
+                .reduce_chunked(
+                    with(&node, OrderedWeightArithmetic::Exact, 1),
+                    forked(4096, Some(1)),
+                )
                 .unwrap();
             assert_eq!(last_report().unwrap().probes, 1);
             same_terms(&whole, &chunked, "forked probe that fits");
@@ -4155,7 +4167,9 @@ mod chunked {
         let assembled = scope_three();
         let library = &assembled.library;
         let inputs = crossing_request(assembled, 3, 12, 0xC4_9003);
-        let whole = library.reduce(with(&inputs, OrderedWeightArithmetic::Exact, 1)).unwrap();
+        let whole = library
+            .reduce(with(&inputs, OrderedWeightArithmetic::Exact, 1))
+            .unwrap();
         let (held_tx, held_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
         let other = std::thread::spawn(move || {
@@ -4176,7 +4190,13 @@ mod chunked {
         other.join().unwrap();
         assert!(report.ran > 1, "{report:?}");
         assert_eq!(report.ways.len(), report.ran, "{report:?}");
-        assert!(report.ways.iter().all(|way| *way == PChunkWay::InProcessBesideOtherCalls), "{report:?}");
+        assert!(
+            report
+                .ways
+                .iter()
+                .all(|way| *way == PChunkWay::InProcessBesideOtherCalls),
+            "{report:?}"
+        );
         same_terms(&whole, &chunked, "beside another call");
     }
 
@@ -4190,9 +4210,14 @@ mod chunked {
         let assembled = scope_three();
         let library = &assembled.library;
         let inputs = crossing_request(assembled, 3, 24, 0xC4_C003);
-        let whole = library.reduce(with(&inputs, OrderedWeightArithmetic::Exact, 1)).unwrap();
+        let whole = library
+            .reduce(with(&inputs, OrderedWeightArithmetic::Exact, 1))
+            .unwrap();
         let fits = library
-            .reduce_chunked(with(&inputs, OrderedWeightArithmetic::Exact, 1), chunking(usize::MAX, None, PChunkGuards::Sorted))
+            .reduce_chunked(
+                with(&inputs, OrderedWeightArithmetic::Exact, 1),
+                chunking(usize::MAX, None, PChunkGuards::Sorted),
+            )
             .unwrap();
         let report = last_report().unwrap();
         assert_eq!((report.planned, report.finished), (1, 1), "{report:?}");
@@ -4212,16 +4237,33 @@ mod chunked {
 
     /// Five keys of one sector (one node) of a 3-loop top, and the largest
     /// dots + rank among them.
-    fn one_node_inputs(assembled: &AssembledLibrary) -> (Vec<(PresentationId, IntegralKey, Coefficient)>, i64) {
-        let (presentation, key, coefficient) = crossing_request(assembled, 3, 1, 0xC4_8003).remove(0);
-        let lines: Vec<usize> = key.powers().iter().enumerate().filter(|(_, p)| **p > 0).map(|(i, _)| i).collect();
+    fn one_node_inputs(
+        assembled: &AssembledLibrary,
+    ) -> (Vec<(PresentationId, IntegralKey, Coefficient)>, i64) {
+        let (presentation, key, coefficient) =
+            crossing_request(assembled, 3, 1, 0xC4_8003).remove(0);
+        let lines: Vec<usize> = key
+            .powers()
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| **p > 0)
+            .map(|(i, _)| i)
+            .collect();
         let mut inputs = vec![(presentation, key.clone(), coefficient.clone())];
         for (slot, extra) in [(0, 1), (1, 1), (2, 1), (0, 2)] {
             let mut powers = key.powers().to_vec();
             powers[lines[slot % lines.len()]] += extra;
-            inputs.push((presentation, IntegralKey::try_new(powers).unwrap(), coefficient.clone()));
+            inputs.push((
+                presentation,
+                IntegralKey::try_new(powers).unwrap(),
+                coefficient.clone(),
+            ));
         }
-        let most = inputs.iter().map(|(_, key, _)| dots_rank(key.powers())).max().unwrap();
+        let most = inputs
+            .iter()
+            .map(|(_, key, _)| dots_rank(key.powers()))
+            .max()
+            .unwrap();
         (inputs, most)
     }
 
@@ -4234,14 +4276,23 @@ mod chunked {
     /// process) and requires that it passed.
     fn run_helper(name: &str, environment: &[(&str, &str)]) {
         let mut command = Command::new(std::env::current_exe().unwrap());
-        command.args([name, "--exact", "--include-ignored", "--test-threads", "1", "--nocapture"]);
+        command.args([
+            name,
+            "--exact",
+            "--include-ignored",
+            "--test-threads",
+            "1",
+            "--nocapture",
+        ]);
         for (variable, value) in environment {
             command.env(variable, value);
         }
         let output = command.output().unwrap();
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            output.status.success() && stdout.contains("1 passed") && stdout.contains("chunk1 helper ran"),
+            output.status.success()
+                && stdout.contains("1 passed")
+                && stdout.contains("chunk1 helper ran"),
             "{name}: {stdout}\n{}",
             String::from_utf8_lossy(&output.stderr)
         );
@@ -4267,15 +4318,18 @@ mod chunked {
             return;
         }
         println!("chunk1 helper ran");
-        let refused = |error: &PError| {
-            matches!(error, PError::Unsupported(text) if text.contains("RUSTRED_P_CHUNK_ISOLATE"))
-        };
+        let refused = |error: &PError| matches!(error, PError::Unsupported(text) if text.contains("RUSTRED_P_CHUNK_ISOLATE"));
         // (Only libraries whose assembly runs no reduction: scope_two / scope_three.)
         // A library with its own setting runs, and leaves a report.
         let three = scope_three();
         let inputs = crossing_request(three, 3, 8, 0xC4_B003);
-        three.library.set_chunking(Some(chunking(3, None, PChunkGuards::Sorted)));
-        three.library.reduce(with(&inputs, OrderedWeightArithmetic::Exact, 1)).unwrap();
+        three
+            .library
+            .set_chunking(Some(chunking(3, None, PChunkGuards::Sorted)));
+        three
+            .library
+            .reduce(with(&inputs, OrderedWeightArithmetic::Exact, 1))
+            .unwrap();
         assert!(last_report().is_some());
         // A library left to the environment refuses every call, a channel
         // call included, which leaves no earlier report behind (CH-8).
@@ -4293,11 +4347,15 @@ mod chunked {
             .unwrap_err();
         assert!(refused(&error), "{error}");
         assert!(last_report().is_none(), "a refused call leaves no report");
-        let error = library.reduce(with(&all, OrderedWeightArithmetic::Exact, 1)).unwrap_err();
+        let error = library
+            .reduce(with(&all, OrderedWeightArithmetic::Exact, 1))
+            .unwrap_err();
         assert!(refused(&error), "{error}");
         // A setting wins over the environment.
         library.set_chunking(None);
-        library.reduce(with(&all, OrderedWeightArithmetic::Exact, 1)).unwrap();
+        library
+            .reduce(with(&all, OrderedWeightArithmetic::Exact, 1))
+            .unwrap();
     }
 
     /// CH-11: `RUSTRED_P_CHUNK_PROBE_HARDEST=off`: no probe; the one-node
@@ -4322,7 +4380,10 @@ mod chunked {
         let (inputs, _) = one_node_inputs(assembled);
         let error = assembled
             .library
-            .reduce_chunked(with(&inputs, OrderedWeightArithmetic::Exact, 1), chunking(4096, Some(0), PChunkGuards::ChunkOrder))
+            .reduce_chunked(
+                with(&inputs, OrderedWeightArithmetic::Exact, 1),
+                chunking(4096, Some(0), PChunkGuards::ChunkOrder),
+            )
             .unwrap_err();
         assert!(matches!(error, PError::ChunkOverBound(_)), "{error}");
         let report = last_report().unwrap();

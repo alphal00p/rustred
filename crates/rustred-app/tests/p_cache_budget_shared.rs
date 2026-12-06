@@ -114,7 +114,11 @@ fn a_multi_thread_request_under_a_budget_gives_the_unbounded_terms() {
     let set = inputs(&assembled, 0x5eed_3000, 600);
     let unbounded = reduce(library, set.clone(), 4);
     assert!(!unbounded.is_empty());
-    assert_eq!(unbounded, reduce(library, set.clone(), 1), "4 threads vs 1 thread, unbounded");
+    assert_eq!(
+        unbounded,
+        reduce(library, set.clone(), 1),
+        "4 threads vs 1 thread, unbounded"
+    );
     // A zero budget (the shared memo refuses everything), a small one (its
     // share B/4 is reached, sweeps run), and one above the request's needs.
     for budget in [0_u64, 200_000, 50_000_000] {
@@ -138,7 +142,10 @@ fn a_multi_thread_request_under_a_budget_gives_the_unbounded_terms() {
             after.shared_closings - before.shared_closings,
             after.shared_refused - before.shared_refused,
         );
-        assert_eq!(bounded, unbounded, "budget {budget} B: bounded vs unbounded terms");
+        assert_eq!(
+            bounded, unbounded,
+            "budget {budget} B: bounded vs unbounded terms"
+        );
         if budget <= 200_000 {
             assert!(
                 after.shared_refused > before.shared_refused,
