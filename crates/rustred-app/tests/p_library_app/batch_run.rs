@@ -1591,3 +1591,171 @@ fn a_package_without_its_content_manifest_runs_route_b_on_the_computed_digest() 
     );
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Batch 5 PB-5 (R4-N11): input errors exit 2 with an empty stdout before anything is loaded: an argument that is not
+/// UTF-8 (it used to end the options silently, so the `--calls 0` after it was dropped and the job assembled), an option
+/// of `run` given to `plan`, any option given to `check`, a missing pool.json (was exit 6) or package directory (was 1),
+/// and a subnormal `--memory-gb` (above 0, was a 1-byte bound).
+#[test]
+fn misplaced_or_unreadable_arguments_and_missing_inputs_exit_2() {
+    use std::os::unix::ffi::OsStringExt;
+    let root = scratch("pb5");
+    let four = four_channels();
+    let (_, package, pool_file) = own_pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let (package_arg, pool_arg) = (
+        package.display().to_string(),
+        pool_file.display().to_string(),
+    );
+    let contribution_dir = root.join("3L-pbatch-0").display().to_string();
+    let missing_pool = root.join("no-pool.json").display().to_string();
+    let missing_package = root.join("no-package").display().to_string();
+    let cases: Vec<Vec<&str>> = vec![
+        vec!["plan", &package_arg, &pool_arg, "--calls", "0"],
+        vec!["plan", &package_arg, &pool_arg, "--memory-gb", "48"],
+        vec![
+            "plan",
+            &package_arg,
+            &pool_arg,
+            "--node-class",
+            "itphlies-64",
+        ],
+        vec!["plan", &package_arg, &pool_arg, "--spill-dir", "/tmp"],
+        vec!["check", &package_arg, &contribution_dir, "--max-rhs", "2"],
+        vec!["plan", &package_arg, &missing_pool],
+        vec!["run", &package_arg, &missing_pool, "--calls", "0"],
+        vec!["check", &package_arg, &missing_package],
+        vec!["run", &package_arg, &pool_arg, "--memory-gb", "1e-320"],
+    ];
+    for case in &cases {
+        let (code, stdout, stderr) = cli_with(case, &[]);
+        assert_eq!(code, Some(2), "{case:?}: {stderr}");
+        assert!(stdout.is_empty(), "{case:?}");
+    }
+    // A word that is not UTF-8 among the options.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustred"))
+        .args(["p-batch", "run", &package_arg, &pool_arg])
+        .arg(std::ffi::OsString::from_vec(b"\xff".to_vec()))
+        .args(["--calls", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(2),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert!(!root.join("spool").exists(), "nothing was written");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The ELF interpreter (PT_INTERP) of a 64-bit little-endian executable, if it has one.
+fn elf_interpreter(path: &Path) -> Option<PathBuf> {
+    let bytes = std::fs::read(path).ok()?;
+    if bytes.get(..6)? != b"\x7fELF\x02\x01" {
+        return None;
+    }
+    let word = |at: usize, n: usize| -> Option<u64> {
+        let mut value = 0u64;
+        for (i, byte) in bytes.get(at..at + n)?.iter().enumerate() {
+            value |= u64::from(*byte) << (8 * i);
+        }
+        Some(value)
+    };
+    let (phoff, phentsize, phnum) = (
+        word(0x20, 8)? as usize,
+        word(0x36, 2)? as usize,
+        word(0x38, 2)?,
+    );
+    for index in 0..phnum as usize {
+        let header = phoff + index * phentsize;
+        if word(header, 4)? == 3 {
+            let (offset, size) = (
+                word(header + 8, 8)? as usize,
+                word(header + 32, 8)? as usize,
+            );
+            let name = bytes.get(offset..offset + size)?;
+            let name = name.strip_suffix(b"\0").unwrap_or(name);
+            return Some(PathBuf::from(std::str::from_utf8(name).ok()?));
+        }
+    }
+    None
+}
+
+/// Batch 5 PB-8 (R4-N9, R4-N17): started through its dynamic loader with `--argv0` naming ANOTHER file, the runner
+/// still hashes the program that runs (the mapping of its own code), not the file argv[0] names.
+#[test]
+fn started_through_the_loader_the_runner_hashes_the_mapped_program_whatever_argv0_names() {
+    let binary = PathBuf::from(env!("CARGO_BIN_EXE_rustred"));
+    let Some(loader) = elf_interpreter(&binary).filter(|loader| loader.is_file()) else {
+        eprintln!("p-batch loader test skipped: the binary has no usable ELF interpreter");
+        return;
+    };
+    let root = scratch("pb8");
+    let four = four_channels();
+    let (_, package, pool_file) = own_pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let output = std::process::Command::new(&loader)
+        .args(["--argv0", "/bin/sh"])
+        .arg(&binary)
+        .args(["p-batch", "plan"])
+        .arg(&package)
+        .arg(&pool_file)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() != Some(0) && stderr.contains("argv0") {
+        eprintln!("p-batch loader test skipped: this loader has no --argv0 ({stderr})");
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    assert_eq!(output.status.code(), Some(0), "{stderr}");
+    let printed: Vec<serde_json::Value> = serde_json::Deserializer::from_slice(&output.stdout)
+        .into_iter::<serde_json::Value>()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    let own = rustred::propagator::relation_entries::sha256_hex(&std::fs::read(&binary).unwrap());
+    assert_eq!(printed.last().unwrap()["runner_sha256"], own);
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Batch 5 PB-9 (R-N15b): a RELATIVE `work` in pool.json is pool.json's directory's (as its contributions are), whatever
+/// the runner's current directory: a `--calls` run started elsewhere writes its spool entries beside pool.json.
+#[test]
+fn a_relative_work_of_pool_json_is_beside_pool_json() {
+    let root = scratch("pb9");
+    let four = four_channels();
+    let (_, package, pool_file) = own_pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    if dirty_binary(&package, &pool_file) {
+        std::fs::remove_dir_all(&root).unwrap();
+        return;
+    }
+    let mut pool = rustred::propagator::batch::batch_read_pool(&pool_file).unwrap();
+    pool.work = "spool-rel".to_owned();
+    std::fs::remove_file(&pool_file).unwrap(); // pool.json is written once
+    batch_write_pool(&pool_file, &pool).unwrap();
+    let elsewhere = root.join("elsewhere");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_rustred"))
+        .current_dir(&elsewhere)
+        .args(["p-batch", "run"])
+        .arg(&package)
+        .arg(&pool_file)
+        .args(["--calls", "0"])
+        .output()
+        .unwrap();
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        root.join("spool-rel").is_dir(),
+        "the spool is beside pool.json"
+    );
+    assert!(
+        !elsewhere.join("spool-rel").exists(),
+        "not in the current directory"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}

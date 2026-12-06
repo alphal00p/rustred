@@ -16,19 +16,28 @@
 //! rustred p-batch check <library dir> <package dir>
 //!     re-verifies the package's outcomes against its contribution (reading rule, digests, echoes, terms digests).
 //! ```
-//! Exit codes (every verb: 2 a usage or input error, message on stderr, empty stdout). run: 0 every contribution of
-//! the pool has a result (assembling run) / the listed calls are in the spool (--calls); 3 some contributions are
-//! refused (their error.json); 4 a storage stop (nothing written for the running call; rerun), a contribution still
-//! without an outcome, or (--calls) a listed call stopped by a resource limit (no spool entry; rerun it); 6 the
-//! library, the pool or a contribution was refused, a package is in an INTEGRITY state, the spool holds a `.r` and a
-//! `.e` for one right-hand side or two different `.e` refusals of it, or the binary was built from a dirty or unknown
-//! tree (no error.json anywhere). plan: 0, or 6 as run. check: 0 the
-//! highest outcome is a verified result.rpb; 3 it is an error.json; 4 MISSING (no outcome, or an empty highest one);
-//! 1 any fault (integrity: two files in one outcome, a result followed by a higher outcome, a result or error
-//! without its stats.json, a stats.json that does not list the result's right-hand sides in order, a digest or echo
-//! mismatch); 6 the library was refused. `--memory-gb B` bounds every call of `run` (chunk1's chunked call, guards
-//! of a split result Sorted, split=1 and the cut recorded) and is echoed in error.json with `--node-class`; without it,
-//! chunking stays off whatever `RUSTRED_P_CHUNK_*` say. `--spill-dir` sets the trace spill directory of this process.
+//! Exit codes. Every verb: 2 a usage or input error, message on stderr, empty stdout: an unknown verb or option, an
+//! option that is not the verb's (`--calls`, `--spill-dir`, `--memory-gb`, `--node-class` are `run`'s; `check` takes
+//! none), an argument that is not UTF-8, a value that does not parse, `--memory-gb` not a finite number of at least
+//! 1/1024 GiB (0, negative, nan, inf, a subnormal), a `--calls` id the plan does not have, a pool.json (plan, run) or
+//! package directory (check) that is not there.
+//! run: 0 every contribution of the pool has a result (assembling run) / the listed calls are in the spool (--calls);
+//! 3 some contributions are refused (their error.json); 4 a storage stop (nothing written for the running call, while
+//! the call's earlier complete entries stay; rerun), a contribution still without an outcome, or (--calls) a listed
+//! call stopped by a resource limit (no spool entry; rerun it); 6 a refusal of the run, with no error.json anywhere:
+//! a malformed engine switch (checked before anything is read or written), the library, the pool or a contribution
+//! refused, a package in an INTEGRITY state, a spool `.e` that fails its content check when it is read, a `.r` and a
+//! `.e` for one right-hand side or two different `.e` refusals of it, a binary without an owner arity the library
+//! needs, or a binary built from a dirty or unknown tree.
+//! plan: 0, or 6 as run (the engine switches, the library, the pool, the arities).
+//! check: 0 the highest outcome is a verified result.rpb; 3 it is an error.json; 4 MISSING (no outcome, or an empty
+//! highest one); 1 any fault (integrity: two files in one outcome, a result followed by a higher outcome, a result or
+//! error without its stats.json, a stats.json that does not list the result's right-hand sides in order, a digest or
+//! echo mismatch); 6 the library was refused.
+//! `--memory-gb B` bounds every call of `run` (chunk1's chunked call, guards of a split result Sorted, split=1 and the
+//! cut recorded) and is echoed in error.json with `--node-class`; without it, chunking stays off whatever
+//! `RUSTRED_P_CHUNK_*` say. `--spill-dir` sets the trace spill directory of this process (before anything is loaded).
+//! A relative `work` of pool.json is relative to pool.json's directory; `--work` to the current directory.
 //! The library's content digest (pool.json `library.content_digest`, every header's `content`) is the one its
 //! `p-content.json` records; a package without that file gets it computed from its files with the same definition
 //! (`rustred p-content`, version 1) once per process at the first use, announced by one stderr line (batch 5, Tier A).
@@ -68,6 +77,9 @@ struct Arguments {
     node_class: Option<String>,
 }
 
+/// The smallest `--memory-gb` (GiB): 1 MiB.
+const MIN_MEMORY_GB: f64 = 1.0 / 1024.0;
+
 fn usage(detail: impl Into<String>) -> CliError {
     CliError::Input(format!(
         "rustred p-batch: {} (usage: p-batch plan|run|check <library dir> <pool.json | package dir> [options])",
@@ -80,11 +92,15 @@ fn parse(arguments: Vec<OsString>) -> Result<Arguments, CliError> {
         word.into_string()
             .map_err(|_| usage("an argument is not UTF-8"))
     });
-    let mut next = |what: &str| -> Result<String, CliError> {
+    fn take(
+        words: &mut impl Iterator<Item = Result<String, CliError>>,
+        what: &str,
+    ) -> Result<String, CliError> {
         words
             .next()
             .ok_or_else(|| usage(format!("missing {what}")))?
-    };
+    }
+    let mut next = |what: &str| take(&mut words, what);
     let action = next("the action")?;
     if !matches!(action.as_str(), "plan" | "run" | "check") {
         return Err(usage(format!("unknown action '{action}'")));
@@ -104,8 +120,22 @@ fn parse(arguments: Vec<OsString>) -> Result<Arguments, CliError> {
         memory_gb: None,
         node_class: None,
     };
-    while let Ok(flag) = next("an option") {
-        let mut value = || next(&format!("the value of {flag}"));
+    // Batch 5 PB-5 (R4-N11): the end of the arguments ends the options; a word that is not UTF-8 is an input error
+    // (it used to end the options silently, so `--calls 3` after it was dropped and the job became an assembling run).
+    while let Some(flag) = words.next() {
+        let flag = flag?;
+        let mut value = || take(&mut words, &format!("the value of {flag}"));
+        // PB-5: an option of `run` alone is refused by `plan`; `check` takes no option (they were accepted and ignored).
+        let run_only = matches!(
+            flag.as_str(),
+            "--calls" | "--spill-dir" | "--memory-gb" | "--node-class"
+        );
+        if parsed.action == "check" || (run_only && parsed.action != "run") {
+            return Err(usage(format!(
+                "{flag} is not an option of {}",
+                parsed.action
+            )));
+        }
         match flag.as_str() {
             "--calls" => {
                 let list = value()?;
@@ -129,11 +159,12 @@ fn parse(arguments: Vec<OsString>) -> Result<Arguments, CliError> {
             "--work" => parsed.work = Some(PathBuf::from(value()?)),
             "--spill-dir" => parsed.spill_dir = Some(PathBuf::from(value()?)),
             "--memory-gb" => {
-                // Review R4-N5: a bound is a finite number of GiB above 0 (0, negative, nan, inf: exit 2).
+                // Review R4-N5: a bound is a finite number of GiB (0, negative, nan, inf: exit 2). Batch 5 PB-5: at
+                // least MIN_MEMORY_GB, so a subnormal such as 1e-320 (above 0) no longer gives a 1-byte bound.
                 let bound: f64 = value()?.parse().map_err(|_| usage("--memory-gb"))?;
-                if !(bound.is_finite() && bound > 0.0) {
+                if !(bound.is_finite() && bound >= MIN_MEMORY_GB) {
                     return Err(usage(format!(
-                        "--memory-gb {bound}: a finite number of GiB above 0"
+                        "--memory-gb {bound}: a finite number of GiB, at least {MIN_MEMORY_GB}"
                     )));
                 }
                 parsed.memory_gb = Some(bound);
@@ -172,30 +203,47 @@ fn load(directory: &Path) -> Arc<PLibrary> {
     }
 }
 
-/// The sha256 of this binary file (bound in every result and spool entry, F8). Started through an explicit loader
-/// (`ld-linux-x86-64.so.2 --library-path <glibc> <path>/rustred`, as on the cluster with a shipped glibc) the process
-/// image is the loader: the program path it was given (argv[0], when it names a file by a path) is hashed then; a bare
-/// command name (found on PATH) falls back to the process image.
+/// The sha256 of the running program's file (bound in every result and spool entry, F8), taken at the start of `plan`
+/// and `run`, before the library load (batch 5 PB-8, R4-N9). The program is the file this function's code was mapped
+/// from (`/proc/self/maps`), never argv[0]: started directly that is `/proc/self/exe`, read through the link so that the
+/// inode that RUNS is hashed even if its path was replaced; started through an explicit loader
+/// (`ld-linux-x86-64.so.2 --library-path <glibc> [--argv0 <name>] <path>/rustred`, as on the cluster with a shipped
+/// glibc) it is the mapped program, read through `/proc/self/map_files/<range>` when the kernel allows it, else by the
+/// path the mapping names. `--argv0` cannot name another file.
 fn binary_sha256() -> String {
-    // Review N7: the running program (current_exe), unless that is the dynamic loader of an explicit
-    // `ld-linux*.so* --library-path ... <program>` start: then the program named by argv[0].
-    let exe =
-        std::env::current_exe().unwrap_or_else(|error| refuse(format!("own binary: {error}")));
-    let loader = exe
-        .file_name()
-        .and_then(|name| name.to_str())
-        .is_some_and(|name| name.starts_with("ld-") && name.contains(".so"));
-    let path = if loader {
-        std::env::args_os()
-            .next()
-            .map(PathBuf::from)
-            .filter(|path| path.components().count() > 1 && path.is_file())
-            .unwrap_or_else(|| refuse("started by the dynamic loader without the program's path"))
+    let address = binary_sha256 as *const () as usize;
+    let maps = std::fs::read_to_string("/proc/self/maps")
+        .unwrap_or_else(|error| refuse(format!("own binary: /proc/self/maps: {error}")));
+    let (range, path) = maps
+        .lines()
+        .find_map(|line| {
+            let range = line.split_whitespace().next()?;
+            let (start, end) = range.split_once('-')?;
+            let (start, end) = (
+                usize::from_str_radix(start, 16).ok()?,
+                usize::from_str_radix(end, 16).ok()?,
+            );
+            if !(start <= address && address < end) {
+                return None;
+            }
+            // address perms offset dev inode path (the path may hold spaces; a replaced file ends " (deleted)").
+            let mut rest = line;
+            for _ in 0..5 {
+                rest = rest.trim_start().split_once(' ')?.1;
+            }
+            Some((range.to_owned(), rest.trim_start().to_owned()))
+        })
+        .unwrap_or_else(|| refuse("own binary: this program's code is in no file mapping"));
+    let exe = std::fs::read_link("/proc/self/exe").ok();
+    let bytes = if exe.as_deref() == Some(Path::new(&path)) {
+        std::fs::read("/proc/self/exe")
     } else {
-        exe
-    };
-    let bytes =
-        std::fs::read(&path).unwrap_or_else(|error| refuse(format!("{}: {error}", path.display())));
+        std::fs::read(format!("/proc/self/map_files/{range}")).or_else(|_| {
+            let path = path.strip_suffix(" (deleted)").unwrap_or(&path);
+            std::fs::read(path)
+        })
+    }
+    .unwrap_or_else(|error| refuse(format!("own binary {path}: {error}")));
     rustred::propagator::relation_entries::sha256_hex(&bytes)
 }
 
@@ -275,9 +323,32 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
         eprintln!("{error}");
         std::process::exit(2)
     });
+    // Batch 5 PB-5 (R4-N11): a pool.json (plan, run) or package directory (check) that is not there is an input
+    // error, exit 2 (a missing pool.json exited 6, a missing package 1).
+    let (present, what) = if arguments.action == "check" {
+        (arguments.target.is_dir(), "the package directory")
+    } else {
+        (arguments.target.is_file(), "the pool file")
+    };
+    if !present {
+        eprintln!(
+            "rustred p-batch: {what} {} does not exist",
+            arguments.target.display()
+        );
+        std::process::exit(2);
+    }
+    // Batch 5 PB-10 (R-N11): `--spill-dir` is set first, before the library load can start a thread of this process
+    // (a set_var concurrent with a getenv of another thread is undefined behaviour).
+    if let Some(directory) = &arguments.spill_dir {
+        // SAFETY: no thread of this process has been started yet: nothing is loaded or run before this point.
+        unsafe { std::env::set_var("RUSTRED_TRACE_SPILL_DIR", directory) };
+    }
     if arguments.action == "check" {
         return check(&arguments);
     }
+    // Batch 5 PB-8 (R4-N9): the binary is hashed BEFORE the library load (minutes on a five-loop library), so a file
+    // replaced meanwhile cannot lend its hash to this program's results.
+    let runner_sha256 = binary_sha256();
     // Review R4-N2: a malformed engine switch refuses plan and run before anything is read or written (exit 6), never
     // a deterministic refusal of every right-hand side.
     if let Err(error) = rustred::reduction::ModularCommon::check_replay_environment() {
@@ -318,11 +389,17 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
         max_keys: arguments.max_keys,
         mode: arguments.mode,
         runner: BUILD_COMMIT.to_owned(),
-        runner_sha256: binary_sha256(),
-        work: arguments
-            .work
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(&pool.work)),
+        runner_sha256,
+        // Batch 5 PB-9 (R-N15b): a relative `work` of pool.json is pool.json's directory's, as its contributions
+        // are (it resolved against the process's current directory, so jobs started elsewhere used other spools).
+        work: arguments.work.clone().unwrap_or_else(|| {
+            let work = PathBuf::from(&pool.work);
+            if work.is_relative() {
+                root.join(work)
+            } else {
+                work
+            }
+        }),
         node_class: arguments.node_class.clone(),
         memory_gb: arguments.memory_gb,
     };
@@ -355,10 +432,6 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
         if let Err(fault) = package_state(directory) {
             refuse(format!("integrity: {}: {fault}", directory.display()));
         }
-    }
-    if let Some(directory) = &arguments.spill_dir {
-        // SAFETY: before this process starts any thread of its own.
-        unsafe { std::env::set_var("RUSTRED_TRACE_SPILL_DIR", directory) };
     }
     let report = match library.batch_run(&plan, arguments.calls.as_ref(), &options) {
         Ok(report) => report,
