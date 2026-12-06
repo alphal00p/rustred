@@ -548,7 +548,7 @@ environment:
 | variable | meaning |
 |---|---|
 | `RUSTRED_P_CHUNK_MEMORY_GB=<G>` | the bound in GiB; unset, `0`, `0.0`, `off` or `false`: no chunking |
-| `RUSTRED_P_CHUNK_MAX_KEYS=<n>` | first plan: at most n keys per chunk (default 4096) |
+| `RUSTRED_P_CHUNK_MAX_KEYS=<n>` | first plan: at most n keys per chunk (default: no cap, fit-first; batches 3-4 used 4096) |
 | `RUSTRED_P_CHUNK_MAX_WEIGHT=<w>` | first plan: at most this summed key weight per chunk (default: no cap) |
 | `RUSTRED_P_CHUNK_WEIGHT_BASE=<b>` | key weight `2^(lines-14) * b^(dots+rank)` (a number >= 1; default 2) |
 | `RUSTRED_P_CHUNK_REPEAT_SPLIT=2\|4` | a node stopped again is cut in two (default) or four |
@@ -564,8 +564,9 @@ environment:
   `PLibrary::chunking_setting()` returns the error.
 - Plan: keys grouped by the owner class of their sector (the library node); a node that lies below another node of the
   request in the DAG joins its chunk (its keys are reached by that walk anyway); clusters are packed whole up to the caps; a
-  node above the caps is cut by complexity (dots + rank). With `max_keys = usize::MAX` (fit-first, `rustred p-batch run
-  --memory-gb` without `--chunk-keys`) the plan is the whole call: if it fits the bound it IS the unsplit call; if the bound
+  node above the caps is cut by complexity (dots + rank). By default there is no key cap (FIT-FIRST: `PChunking::DEFAULT_MAX_KEYS
+  = usize::MAX`, which `with_bound_gib`, `rustred p-batch run --memory-gb` and vakint's `RustRedPMemoryBound` take), so the plan is
+  the whole call: if it fits the bound it IS the unsplit call; if the bound
   stops it, it is halved: whole DAG clusters first, then whole nodes, then one node's keys by weight. A stopped attempt costs
   the time the call takes to reach the bound (measured: about 1 h at 48 GiB, 14.5 h at 110 GiB on a call far above it), so
   under fit-first a LARGE bound on a call far above it costs a long failed attempt: such a caller forces the split from the

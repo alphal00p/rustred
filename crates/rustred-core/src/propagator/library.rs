@@ -2797,7 +2797,11 @@ impl PLibrary {
             inputs.len(),
             groups.len(),
             chunks.len(),
-            chunking.max_keys,
+            if chunking.max_keys == usize::MAX {
+                "none (fit-first)".to_owned()
+            } else {
+                chunking.max_keys.to_string()
+            },
             chunking.max_weight,
             gib(bound),
             chunking.guards,

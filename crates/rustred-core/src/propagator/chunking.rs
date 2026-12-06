@@ -236,7 +236,15 @@ pub(crate) fn set_last_split(mut cuts: Vec<(usize, String)>) {
 }
 
 impl PChunking {
-    pub const DEFAULT_MAX_KEYS: usize = 4096;
+    /// FIT-FIRST (batch 5): no key cap by default. The first plan is the
+    /// whole call (one chunk); if it fits the bound it IS the unsplit call,
+    /// and only a stop by the bound splits it (halving: DAG clusters, then
+    /// nodes, then one node's keys by weight). A caller that wants the split
+    /// from the start sets a cap (p-batch `--chunk-keys`, vakint
+    /// `RustRedPMemoryBound::with_max_keys`, `RUSTRED_P_CHUNK_MAX_KEYS`);
+    /// the cap of batches 3-4 was 4,096. Measured on a 140,138-key call that
+    /// fits: 35 chunks of 4,096 keys cost 2.2 x the unsplit CPU.
+    pub const DEFAULT_MAX_KEYS: usize = usize::MAX;
 
     /// A bound in GiB (fractional allowed), the default key cap, chunk-order guards.
     pub fn with_bound_gib(gib: f64) -> Self {
@@ -1597,6 +1605,12 @@ mod tests {
         // CH-5: 0.0 is off; the five tuning variables refused alike; their
         // words in any case; a value that is not UTF-8 (read with U+FFFD).
         assert_eq!(parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "0.0")]), Ok(None));
+        // Fit-first: no key cap by default, from the constructor and the environment.
+        assert_eq!(PChunking::with_bound_gib(48.0).max_keys, usize::MAX);
+        assert_eq!(
+            parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "48")]).unwrap().unwrap().max_keys,
+            usize::MAX
+        );
         for (name, value) in [
             ("RUSTRED_P_CHUNK_ISOLATE", "maybe"),
             ("RUSTRED_P_CHUNK_PROBE_HARDEST", "2"),
