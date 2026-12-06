@@ -353,15 +353,17 @@ mod tests {
             .write(true)
             .open(&path)
             .unwrap();
-        let mut entries = super::Entries::default();
-        entries.spill = Some(super::DictSpill {
-            file,
-            path: path.clone(),
-            end: 0,
-            threshold: 0,
-            template: context.zero(),
-            at: Default::default(),
-        });
+        let mut entries = super::Entries {
+            spill: Some(super::DictSpill {
+                file,
+                path: path.clone(),
+                end: 0,
+                threshold: 0,
+                template: context.zero(),
+                at: Default::default(),
+            }),
+            ..Default::default()
+        };
         entries.push(&value).unwrap();
         assert_eq!(*entries.get(0).unwrap(), value);
         assert_eq!(take_storage_stop(), None);

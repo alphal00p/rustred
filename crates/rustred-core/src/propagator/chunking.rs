@@ -298,7 +298,7 @@ impl PChunking {
             None => None,
             Some(text) if matches!(text.to_ascii_lowercase().as_str(), "off" | "false") => None,
             Some(text) => match text.parse::<f64>() {
-                Ok(gib) if gib == 0.0 => None,
+                Ok(0.0) => None,
                 Ok(gib) if gib.is_finite() && gib > 0.0 => Some(gib),
                 _ => {
                     return Err(format!(
@@ -358,8 +358,8 @@ fn environment_lookup(name: &str) -> Option<String> {
 /// like the four of [`PChunking::environment_check`] (a malformed value
 /// refuses every call): `RUSTRED_P_CHUNK_ISOLATE` and
 /// `RUSTRED_P_CHUNK_PROBE_HARDEST` (`on|off`, also `1|0`, `true|false`,
-/// `yes|no`, any case; default on), `RUSTRED_P_CHUNK_WEIGHT_BASE` (finite,
-/// >= 1; default 2), `RUSTRED_P_CHUNK_REPEAT_SPLIT` (2 or 4; default 2),
+/// `yes|no`, any case; default on), `RUSTRED_P_CHUNK_WEIGHT_BASE` (finite
+/// and at least 1; default 2), `RUSTRED_P_CHUNK_REPEAT_SPLIT` (2 or 4; default 2),
 /// `RUSTRED_P_CHUNK_STALL_SECONDS` (positive whole seconds; default 1,800).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PChunkTuning {

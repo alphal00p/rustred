@@ -1483,7 +1483,7 @@ impl PLibrary {
     /// behaves on a package without `p-content.json` exactly as before.
     pub fn computed_content_digest(&self) -> Option<Result<&str, &str>> {
         let computer = self.content_computer.get()?;
-        Some(match self.computed_content.get_or_init(|| computer()) {
+        Some(match self.computed_content.get_or_init(computer) {
             Ok(digest) => Ok(digest.as_str()),
             Err(error) => Err(error.as_str()),
         })
