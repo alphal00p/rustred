@@ -464,6 +464,8 @@ impl<'a, const N: usize> SectorSolver<'a, N> {
                         independent_rows,
                         exact_trace_rows: trace.len(),
                         direct_hit: false,
+                        // the numerical tail lifts exactly (numerical_exact_backend), never sampled
+                        sampled_lift: false,
                         elapsed: start.elapsed(),
                         exact_materialization: exact_elapsed,
                         discovery: stats.discovery,

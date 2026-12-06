@@ -232,6 +232,16 @@ fn exact_backend_of(value: &str) -> Result<rustred::solver::SymbolicExactBackend
     }
 }
 
+/// The header's `exact_backend` field: absent for the default `sparse` (tables of the default backend keep their
+/// bytes), the value as given otherwise.
+fn backend_header_field(exact_backend: &str) -> String {
+    if exact_backend == "sparse" {
+        String::new()
+    } else {
+        format!(",\"exact_backend\":{}", q(exact_backend))
+    }
+}
+
 fn cli() -> (Cli, IntegralFamily) {
     let args: Vec<String> = std::env::args().collect();
     if args.len() < 5 {
@@ -457,7 +467,7 @@ fn write_rule<const N: usize>(
     seeds.dedup();
     writeln!(
         f,
-        "{{\"type\":\"rule\",\"chart\":{},\"index\":{},\"case\":{},\"fixed\":[{}],\"equations\":{},\"target\":{},\"rhs\":[{}],\"exceptions\":[{}],\"dispatch\":{},\"nsources\":{},\"seeds\":{},\"direct_hit\":{},\"seconds_search\":{:.6}}}",
+        "{{\"type\":\"rule\",\"chart\":{},\"index\":{},\"case\":{},\"fixed\":[{}],\"equations\":{},\"target\":{},\"rhs\":[{}],\"exceptions\":[{}],\"dispatch\":{},\"nsources\":{},\"seeds\":{},\"direct_hit\":{}{},\"seconds_search\":{:.6}}}",
         q(chart),
         index,
         q(&format!("{:?}", c.case)),
@@ -470,10 +480,22 @@ fn write_rule<const N: usize>(
         c.sources.len(),
         strings(seeds.iter()),
         c.stats.direct_hit,
+        lift_field(c.stats.sampled_lift),
         c.stats.elapsed.as_secs_f64()
     )
     .unwrap();
     c.rhs.len()
+}
+
+/// The rule record's `lift` field: `"lift":"sampled"` for a row the modular-sampled backend reconstructed (a
+/// probabilistic certificate: `--cert` must still certify it exactly), absent for an exact lift or a direct hit, so
+/// the records of exact tables keep their bytes.
+fn lift_field(sampled_lift: bool) -> &'static str {
+    if sampled_lift {
+        ",\"lift\":\"sampled\""
+    } else {
+        ""
+    }
 }
 
 /// `fixed` (without brackets) and `equations` of a case, as in `rule` records.
@@ -1091,11 +1113,7 @@ fn run<const N: usize>(cli: &Cli, fam: &IntegralFamily) -> i32 {
             .map(|b| format!("{b:02x}"))
             .collect()
     });
-    let backend_field = if cli.exact_backend == "sparse" {
-        String::new()
-    } else {
-        format!(",\"exact_backend\":{}", q(&cli.exact_backend))
-    };
+    let backend_field = backend_header_field(&cli.exact_backend);
     let defer_field = if cli.case_gsplit {
         ",\"defer_unsupported\":true,\"case_gsplit\":true"
     } else if cli.defer_unsupported {
@@ -1569,4 +1587,68 @@ fn main() {
         other => panic!("arity {other} is not compiled into table_dump (2, 5, 9, 14, 20)"),
     };
     std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{backend_header_field, exact_backend_of, lift_field};
+    use rustred::solver::SymbolicExactBackend;
+
+    #[test]
+    fn exact_backend_names_and_refusals() {
+        assert_eq!(exact_backend_of("sparse"), Ok(SymbolicExactBackend::Sparse));
+        assert_eq!(
+            exact_backend_of("factorized"),
+            Ok(SymbolicExactBackend::SparseFactorized)
+        );
+        assert_eq!(
+            exact_backend_of("targetonly"),
+            Ok(SymbolicExactBackend::SparseTargetOnly)
+        );
+        assert_eq!(
+            exact_backend_of("targetonlyfactorized"),
+            Ok(SymbolicExactBackend::SparseTargetOnlyFactorized)
+        );
+        let refused = |value: &str, why: &str| {
+            let error = exact_backend_of(value).expect_err(value);
+            assert!(error.contains(why), "{value}: {error}");
+        };
+        refused("bogus", "unknown exact backend");
+        refused("Sparse", "unknown exact backend");
+        #[cfg(feature = "reconstruction")]
+        {
+            let sampled = |threads, min_rows| SymbolicExactBackend::Sampled {
+                threads,
+                seed: 20261205,
+                min_rows,
+            };
+            assert_eq!(exact_backend_of("sampled"), Ok(sampled(2, 0)));
+            assert_eq!(exact_backend_of("sampled:0"), Ok(sampled(2, 0)));
+            assert_eq!(exact_backend_of("sampled:2000"), Ok(sampled(2, 2000)));
+            assert_eq!(exact_backend_of("sampled:5:3"), Ok(sampled(3, 5)));
+            refused("sampled:1:2:3", "at most sampled:<min_rows>:<threads>");
+            refused("sampled:x", "\"x\" is not a number");
+            refused("sampled:0:0", "threads must be at least 1");
+            refused("sampled:", "\"\" is not a number");
+        }
+    }
+
+    #[test]
+    fn only_a_sampled_row_carries_the_lift_field() {
+        assert_eq!(lift_field(true), ",\"lift\":\"sampled\"");
+        assert_eq!(lift_field(false), "");
+    }
+
+    #[test]
+    fn header_names_only_a_non_default_backend() {
+        assert_eq!(backend_header_field("sparse"), "");
+        assert_eq!(
+            backend_header_field("sampled:0"),
+            ",\"exact_backend\":\"sampled:0\""
+        );
+        assert_eq!(
+            backend_header_field("targetonlyfactorized"),
+            ",\"exact_backend\":\"targetonlyfactorized\""
+        );
+    }
 }

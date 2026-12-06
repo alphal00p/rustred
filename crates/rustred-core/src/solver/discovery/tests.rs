@@ -517,6 +517,61 @@ fn sampled_strict_refuses_actual_dense_box_without_exact_fallback() {
     );
 }
 
+/// TO-2 (batch 5): the witness says whether the modular-sampled backend made the row; an exact backend, and a
+/// sampled lift that fell back to the exact target-only lift, never claim it.
+#[cfg(feature = "reconstruction")]
+#[test]
+fn the_witness_names_a_sampled_row() {
+    let context = CoefficientContext::new(["a"]);
+    let small = vec![vec![
+        Term {
+            integral: integral(1),
+            coefficient: context.coefficient_fixture("a+2"),
+        },
+        Term {
+            integral: integral(0),
+            coefficient: context.coefficient_fixture("a+1"),
+        },
+    ]];
+    let lift = |rows: &Vec<ExactRow<1>>, backend| {
+        exact_materialize_witnessed(
+            rows,
+            &order(),
+            integral(1),
+            backend,
+            CoefficientVariableOrder::Original,
+            &[],
+            |_| {},
+        )
+        .unwrap()
+    };
+    let sampled = SymbolicExactBackend::Sampled {
+        threads: 1,
+        seed: 0x5eed,
+        min_rows: 0,
+    };
+    let (row, witness) = lift(&small, sampled);
+    let (exact_row, exact_witness) = lift(&small, SymbolicExactBackend::SparseTargetOnlyFactorized);
+    assert_eq!(row, exact_row);
+    assert!(witness.recorded && witness.sampled_row, "{witness:?}");
+    assert!(exact_witness.recorded && !exact_witness.sampled_row);
+    assert!(!lift(&small, SymbolicExactBackend::Sparse).1.sampled_row);
+    // a dense box beyond the sampler: the legacy sampled backend falls back to the exact lift, not a sampled row
+    let context = CoefficientContext::new(["a", "b", "c", "d"]);
+    let dense = vec![vec![
+        Term {
+            integral: integral(1),
+            coefficient: context.one(),
+        },
+        Term {
+            integral: integral(0),
+            coefficient: context.coefficient_fixture("a^16+b^16+c^16+d^16"),
+        },
+    ]];
+    let (_, fallback) = lift(&dense, sampled);
+    assert!(fallback.recorded && !fallback.sampled_row, "{fallback:?}");
+}
+
 /// Deterministic pseudo-random rows over a small symbolic column space.
 fn random_rows(field: &Zp64, rows: usize, seed: u64) -> Vec<Vec<Term<1, NumericalCoefficient>>> {
     let mut state = seed;

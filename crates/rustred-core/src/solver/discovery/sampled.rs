@@ -418,13 +418,21 @@ pub(super) fn materialize<const N: usize>(
         threads,
         rng.next(),
     ) {
-        Ok(witness) => {
+        Ok((witness, primes_used)) => {
+            // The witness's own prime count against the cap: its numerator is taller than the row's (62-bit
+            // multipliers), so it may need more primes than the row ("SAMPLED verify ... primes_used=").
             eprintln!(
-                "SAMPLED witness poles={} t={:.1}s",
+                "SAMPLED witness poles={} primes_used={primes_used} of {WITNESS_PRIME_CAP} t={:.1}s",
                 witness.denominators.len(),
                 start.elapsed().as_secs_f64()
             );
-            Ok((output, witness))
+            Ok((
+                output,
+                WitnessPoles {
+                    sampled_row: true,
+                    ..witness
+                },
+            ))
         }
         Err(e) if strict => Err(err(format!(
             "strict sampled refused: source-weight poles not reconstructed ({e}); targetonlyfactorized fallback disabled"
@@ -528,8 +536,47 @@ impl Oracle for WeightOracle<'_> {
     }
 }
 
+/// Most primes the witness of the source weights may take (the row's own lift has the same cap).
+const WITNESS_PRIME_CAP: usize = 12;
+
+/// The witness's fixed integer multipliers, one per frame row, in 1 ..= 2^62 - 1. 62-bit multipliers (batch-3 review
+/// note N8): a weight pole whose principal part cancels in the random combination escapes the witness with probability
+/// <= 2^-62 per pole factor instead of 1/(2^31 - 1). Every multiplier is reduced mod p (< 2^62) in the oracle.
+fn witness_multipliers(count: usize, rng: &mut Rng) -> Vec<u64> {
+    (0..count)
+        .map(|_| 1 + rng.next() % ((1 << 62) - 1))
+        .collect()
+}
+
+/// The CRT lift of the witness combination over at most `cap` of `primes`, in order: the lift (its `primes` are the
+/// primes it used) and whether the last prime confirmed the candidate of the earlier ones. Each prime draws its seed
+/// from `rng`, one `rng.next()` per prime, as before.
+fn witness_lift<O: Oracle>(
+    oracle: &O,
+    primes: &[u64],
+    cap: usize,
+    boxes: &recon::Boxes,
+    probe_weights: &[u64],
+    threads: usize,
+    rng: &mut Rng,
+) -> Result<(recon::Lift, bool), String> {
+    let mut lift = recon::Lift::new();
+    let mut norm = None;
+    for &p in primes.iter().take(cap) {
+        let f = Fp { p };
+        let weights: Vec<u64> = probe_weights.iter().map(|&w| w % p).collect();
+        let image =
+            recon::prime_image(oracle, &f, boxes, &weights, &mut norm, rng.next(), threads)?;
+        if lift.add(p, &image) {
+            return Ok((lift, true));
+        }
+    }
+    Ok((lift, false))
+}
+
 /// The common denominator of the source weights of the sampled row (modular reconstruction of one random
-/// combination, verified at a fresh prime like the row), plus the input denominators of the frame rows.
+/// combination, verified at a fresh prime like the row), plus the input denominators of the frame rows, and the
+/// number of primes the reconstruction used (0 for polynomial weights).
 fn weight_denominator<const N: usize>(
     rows: &[ExactRow<N>],
     frame: &Frame,
@@ -538,14 +585,9 @@ fn weight_denominator<const N: usize>(
     variables: &FrameVariables,
     threads: usize,
     seed: u64,
-) -> Result<WitnessPoles, String> {
+) -> Result<(WitnessPoles, usize), String> {
     let mut rng = Rng(seed | 1);
-    // 62-bit multipliers (batch-3 review note N8): a weight pole whose principal part cancels in the random combination
-    // escapes the witness with probability <= 2^-62 per pole factor instead of 1/(2^31 - 1). Every multiplier is
-    // reduced mod p (< 2^62) in the oracle, as before.
-    let multipliers: Vec<u64> = (0..frame.rows.len())
-        .map(|_| 1 + rng.next() % ((1 << 62) - 1))
-        .collect();
+    let multipliers = witness_multipliers(frame.rows.len(), &mut rng);
     let oracle = WeightOracle {
         frame,
         pivots,
@@ -563,30 +605,22 @@ fn weight_denominator<const N: usize>(
         .collect();
     if info.f_total.1 == 0 {
         // polynomial weights: no weight pole at all
-        return Ok(WitnessPoles::recorded(extra));
+        return Ok((WitnessPoles::recorded(extra), 0));
     }
-    let mut lift = recon::Lift::new();
-    let mut norm = None;
-    let mut confirmed = false;
-    for &p in primes.iter().take(12) {
-        let f = Fp { p };
-        let weights: Vec<u64> = info.weights.iter().map(|&w| w % p).collect();
-        let image = recon::prime_image(
-            &oracle,
-            &f,
-            &boxes,
-            &weights,
-            &mut norm,
-            rng.next(),
-            threads,
-        )?;
-        confirmed = lift.add(p, &image);
-        if confirmed {
-            break;
-        }
-    }
+    let (lift, confirmed) = witness_lift(
+        &oracle,
+        &primes,
+        WITNESS_PRIME_CAP,
+        &boxes,
+        &info.weights,
+        threads,
+        &mut rng,
+    )?;
     if !confirmed {
-        return Err("weight denominator not confirmed after 12 primes".into());
+        return Err(format!(
+            "weight denominator not confirmed after {} primes",
+            lift.primes.len()
+        ));
     }
     let coeffs = lift.candidate.clone().ok_or("no weight candidate")?;
     let vp = recon::primes_below_2_62(1, 41)[0];
@@ -614,7 +648,7 @@ fn weight_denominator<const N: usize>(
         .restore_coefficient(&Coefficient::from_num_den(l_poly.one(), l_poly, &Z, false))
         .map_err(|e| e.to_string())?;
     extra.push(restored.denominator);
-    Ok(WitnessPoles::recorded(extra))
+    Ok((WitnessPoles::recorded(extra), lift.primes.len()))
 }
 
 /// Lift pre-screen (rr-consolidate): a cheap modular estimate of the target row of a fixed trace BEFORE any exact
@@ -716,4 +750,68 @@ pub(crate) fn screen<const N: usize>(
     measure.seconds = start.elapsed().as_secs_f64();
     measure.replay_seconds = measure.seconds / measure.points.max(1) as f64;
     Ok(measure)
+}
+
+#[cfg(test)]
+mod witness_prime_tests {
+    use super::recon::{self, Fp, Oracle, Rng};
+    use super::{WITNESS_PRIME_CAP, witness_lift, witness_multipliers};
+    use symbolica::domains::integer::Integer;
+
+    #[test]
+    fn witness_multipliers_are_62_bit_and_never_zero() {
+        let m = witness_multipliers(4096, &mut Rng(20261205 | 1));
+        assert_eq!(m.len(), 4096);
+        assert!(m.iter().all(|&x| (1..1u64 << 62).contains(&x)));
+        // 62-bit, not 31-bit: about half of them use bit 61 (a 31-bit draw never would)
+        let high = m.iter().filter(|&&x| x >= 1 << 61).count();
+        assert!(
+            (1024..3072).contains(&high),
+            "{high} of 4096 at or above 2^61"
+        );
+        // the same seed gives the same multipliers (the witness is reproducible)
+        assert_eq!(m, witness_multipliers(4096, &mut Rng(20261205 | 1)));
+    }
+
+    /// One variable x, one column c(x) = (a + x) / (1 + x).
+    struct Toy {
+        a: Integer,
+    }
+
+    impl Oracle for Toy {
+        fn nvars(&self) -> usize {
+            1
+        }
+        fn ncols(&self) -> usize {
+            1
+        }
+        fn eval(&self, p: u64, point: &[u64]) -> Option<Vec<u64>> {
+            let f = Fp { p };
+            let den = f.add(1, point[0]);
+            (den != 0).then(|| vec![f.mul(f.add(f.of_integer(&self.a), point[0]), f.inv(den))])
+        }
+    }
+
+    /// (primes used, confirmed) of the witness lift of the toy column under `cap`.
+    fn lift_of(a: Integer, cap: usize) -> (usize, bool) {
+        let toy = Toy { a };
+        let primes = recon::primes_below_2_62(14, 0);
+        let mut rng = Rng(7);
+        let info = recon::probe_degrees(&toy, &Fp { p: primes[0] }, rng.next(), 1, 4000).unwrap();
+        let boxes = recon::boxes(&info);
+        let (lift, confirmed) =
+            witness_lift(&toy, &primes, cap, &boxes, &info.weights, 1, &mut rng).unwrap();
+        (lift.primes.len(), confirmed)
+    }
+
+    #[test]
+    fn a_witness_31_bits_taller_takes_one_more_prime_and_the_cap_holds() {
+        // small coefficients: a candidate at the first prime, confirmed by the second
+        assert_eq!(lift_of(Integer::from(12345), WITNESS_PRIME_CAP), (2, true));
+        // a coefficient about 2^93 (31 bits above the ~2^62 primes): CRT over two primes, confirmed by the third
+        let tall = Integer::from(1u64 << 61) * Integer::from(1u64 << 32) + Integer::from(5);
+        assert_eq!(lift_of(tall.clone(), WITNESS_PRIME_CAP), (3, true));
+        // under a cap of 2 the same witness stops unconfirmed after exactly 2 primes
+        assert_eq!(lift_of(tall, 2), (2, false));
+    }
 }

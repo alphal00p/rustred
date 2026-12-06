@@ -177,6 +177,10 @@ pub struct SearchStats {
     pub independent_rows: usize,
     pub exact_trace_rows: usize,
     pub direct_hit: bool,
+    /// The rule's row came from the modular-sampled backend (see
+    /// `WitnessPoles::sampled_row`): a probabilistic certificate, not an exact
+    /// lift. False for direct hits and every exact backend.
+    pub sampled_lift: bool,
     pub elapsed: Duration,
     pub exact_materialization: Duration,
     pub discovery: Option<DiscoveryStats>,
@@ -1011,6 +1015,7 @@ impl<'a, const N: usize> SectorSolver<'a, N> {
                             exact = lifted;
                             witness = lifted_witness;
                         }
+                        stats.sampled_lift = witness.sampled_row;
                         let hidden_poles = if self.config.witness_guards {
                             let head = exact.first().ok_or_else(|| {
                                 SolverError::ExactReplay("empty winning row".into())

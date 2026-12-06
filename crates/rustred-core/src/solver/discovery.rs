@@ -103,6 +103,11 @@ pub struct WitnessPoles {
     /// False when the backend kept no witness (diagnostic backends: dense
     /// fraction-free, semi-numerical). Such a row is only generically proven.
     pub recorded: bool,
+    /// The row was reconstructed by the modular-sampled backend: checked at
+    /// fresh points of a fresh prime with a mutation control (a probabilistic
+    /// certificate), not lifted exactly. False for every exact backend and for
+    /// a sampled lift that fell back to the exact target-only lift.
+    pub sampled_row: bool,
 }
 
 impl WitnessPoles {
@@ -114,6 +119,7 @@ impl WitnessPoles {
         Self {
             denominators,
             recorded: true,
+            sampled_row: false,
         }
     }
 
