@@ -738,6 +738,12 @@ for it compares rows, not statistics.
   numerator tables stay bounded by its largest owner instead of growing to the
   phase end, without the recomputation of a cache budget; what the workers built
   ahead for the next owner is computed again on use. Rows are unchanged.
+  Measured (batch 5, 8 threads): what it buys is memory in the WALK, not at the
+  process peak (T241 rep A: the walk's high-water 0.4 GiB lower, the typical
+  level of its long Apply phases 0.4-1.5 GiB lower; the process peak, in the
+  replay, unchanged); what it costs is up to about 1.5 % CPU on a package of
+  many owners (p55: +1.5 % user CPU, 40 % more kernel-memo entries computed
+  again; nothing measurable on T241 rep A, and nothing at one thread).
 - `RUSTRED_P_RELEASE_KERNEL_MEMOS=1|on|true` / `0|off|false`: forces / forbids the
   release of the kernel memos at the forward end (and with it the per-phase
   release above); unset, the process default decides (on for one-terminal
