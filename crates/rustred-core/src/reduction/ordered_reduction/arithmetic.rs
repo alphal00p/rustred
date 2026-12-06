@@ -318,6 +318,13 @@ fn environment_replay_bounds() -> Result<(usize, u64), String> {
     static BOUNDS: std::sync::OnceLock<Result<(usize, u64), String>> = std::sync::OnceLock::new();
     BOUNDS
         .get_or_init(|| {
+            // memint1 (batch 5, MI-1): a value that is not UTF-8 is refused,
+            // as for the engine switches (it was read as unset).
+            for name in ["RUSTRED_REPLAY_POINTS", "RUSTRED_REPLAY_MEMORY_GB"] {
+                if std::env::var_os(name).is_some() && std::env::var(name).is_err() {
+                    return Err(format!("{name} is not UTF-8"));
+                }
+            }
             parse_replay_environment(
                 std::env::var("RUSTRED_REPLAY_POINTS").ok().as_deref(),
                 std::env::var("RUSTRED_REPLAY_MEMORY_GB").ok().as_deref(),
@@ -380,11 +387,12 @@ impl ModularCommon {
     }
 
     /// Whether `RUSTRED_REPLAY_POINTS` / `RUSTRED_REPLAY_MEMORY_GB` and the
-    /// engine switches `RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES`,
-    /// `RUSTRED_ORDERED_JOURNAL_CLOSURE_ORDER`, `RUSTRED_REPLAY_PREFETCH` and
-    /// `RUSTRED_P_ROUTE_STAGED` are unset or valid; a program can call it at
-    /// its start to refuse a bad value before any work (every request refuses
-    /// it anyway).
+    /// twelve engine switches of [`super::switches`] (window bytes, closure
+    /// order, prefetch, staged Route, release of programs / memos by phase,
+    /// shared-values spill, compact terms, sorted merge, journal window,
+    /// replay SIMD, S1) are unset or valid (also: UTF-8); a program can call
+    /// it at its start to refuse a bad value before any work (every request
+    /// refuses it anyway).
     pub fn check_replay_environment() -> Result<(), String> {
         environment_replay_bounds()?;
         super::switches::check()

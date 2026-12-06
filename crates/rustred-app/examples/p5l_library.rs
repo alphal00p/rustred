@@ -633,7 +633,9 @@ fn reduce_files_cli(args: &[String]) {
         populate: true,
         // memint1 (batch 4, review note L-N10): a malformed value is refused
         // (exit 2) instead of a panic.
-        max_resident_bytes: std::env::var("P_STEP_CACHE_MAX_GB").ok().map(|g| {
+        max_resident_bytes: std::env::var_os("P_STEP_CACHE_MAX_GB").map(|g| {
+            // memint1 (batch 5, MI-1): a non-UTF-8 value is refused too
+            let g = g.to_string_lossy().into_owned();
             match g.trim().parse::<f64>() {
                 Ok(gb) if gb.is_finite() && gb >= 0.0 => (gb * 1e9) as usize,
                 _ => {
@@ -1061,9 +1063,10 @@ fn exact() -> ExactAlgebraLimits {
 fn walk_scheduler() -> OrderedSchedulerOptions {
     // memint1 (batch 4, review note W-N9a): a malformed value ("eight", "8x",
     // "-1", "0") is refused (exit 2) instead of silently meaning 1.
-    let threads = match std::env::var("P5L_WALK_THREADS") {
-        Err(_) => 1,
-        Ok(text) => match text.trim().parse::<usize>() {
+    let threads = match std::env::var_os("P5L_WALK_THREADS") {
+        None => 1,
+        // memint1 (batch 5, MI-1): a non-UTF-8 value is refused too
+        Some(text) => match text.to_string_lossy().trim().parse::<usize>() {
             Ok(threads) if threads >= 1 => threads,
             _ => {
                 eprintln!(
