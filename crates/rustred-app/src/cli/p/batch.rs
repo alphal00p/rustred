@@ -254,30 +254,17 @@ fn pretty(value: &serde_json::Value) {
     );
 }
 
-/// The `outcome-<k>` directories of a package by k (`*.tmp.*` files are never looked at).
-fn outcomes(package: &Path) -> BTreeMap<u64, PathBuf> {
-    std::fs::read_dir(package)
-        .map(|entries| {
-            entries
-                .filter_map(Result::ok)
-                .filter_map(|entry| {
-                    let k: u64 = entry
-                        .file_name()
-                        .to_str()?
-                        .strip_prefix("outcome-")?
-                        .parse()
-                        .ok()?;
-                    Some((k, entry.path()))
-                })
-                .collect()
-        })
-        .unwrap_or_default()
+/// The `outcome-<k>` directories of a package by k (`*.tmp.*` files are never looked at). Batch 5 PB-11: the runner's
+/// own reading ([`rustred::propagator::batch_run::batch_outcomes`]): a name like `outcome-+1` or `outcome-01` is an
+/// integrity fault, never a second name of outcome 1.
+fn outcomes(package: &Path) -> Result<BTreeMap<u64, PathBuf>, String> {
+    rustred::propagator::batch_run::batch_outcomes(package).map_err(|error| error.to_string())
 }
 
 /// The state of a package by FORMAT.md §1's reading rule: `Ok(Some(true))` result, `Ok(Some(false))` refused,
 /// `Ok(None)` MISSING, `Err` an integrity fault.
 fn package_state(package: &Path) -> Result<Option<bool>, String> {
-    let outcomes = outcomes(package);
+    let outcomes = outcomes(package)?;
     let mut result_at = None;
     for (&k, outcome) in &outcomes {
         let (result, error) = (
@@ -509,7 +496,11 @@ fn check(arguments: &Arguments) -> Result<(), CliError> {
         .unwrap_or_else(|error| fault(package, format!("contribution: {error}")));
     let state = package_state(package)
         .unwrap_or_else(|problem| fault(package, format!("integrity: {problem}")));
-    let Some(highest) = outcomes(package).into_values().next_back() else {
+    let Some(highest) = outcomes(package)
+        .unwrap_or_else(|problem| fault(package, format!("integrity: {problem}")))
+        .into_values()
+        .next_back()
+    else {
         eprintln!(
             "rustred p-batch check: {}: no outcome (MISSING)",
             package.display()

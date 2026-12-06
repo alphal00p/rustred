@@ -202,6 +202,13 @@ impl PLibrary {
         options: &PBatchRunOptions,
         compiled: &[usize],
     ) -> Result<PBatchPlan, PError> {
+        // Batch 5 PB-1 (X.L9, R4-N14, D-Nb): the engine switches and RUSTRED_P_CHUNK_* are checked here, for every
+        // caller (F2 lived in the CLI only): a malformed one is a refusal of the run before anything is read or
+        // written, never a deterministic `.e` for every right-hand side.
+        crate::reduction::ModularCommon::check_replay_environment()
+            .map_err(|error| refusal(format!("a malformed engine switch: {error}")))?;
+        self.chunking_setting()
+            .map_err(|error| refusal(format!("a malformed RUSTRED_P_CHUNK_* setting: {error}")))?;
         if pool.library.identity != self.identity() {
             return Err(refused("the pool names another library"));
         }
@@ -467,6 +474,9 @@ impl PLibrary {
         let started = std::time::Instant::now();
         let cpu_started = process_cpu_seconds();
         let sampler = AnonSampler::start();
+        // Batch 5 PB-7 (R4-N8): the largest anonymous memory of the call's chunks (chunk1's reports; forked chunks
+        // included), which the sampler of THIS process does not see.
+        let chunk_peak = std::cell::Cell::new(0u64);
         // Gate 2 part 3: whether a result is a sum of several chunks, and its cut, from chunk1's report of the call
         // just made (chunking off: never split).
         let chunked = |position: usize| -> (bool, Option<String>) {
@@ -474,6 +484,7 @@ impl PLibrary {
                 return (false, None);
             }
             super::chunking::last_report().map_or((false, None), |report| {
+                chunk_peak.set(chunk_peak.get().max(report.anon_peak_bytes));
                 (
                     report.is_split(position),
                     report.cut(position).map(str::to_owned),
@@ -622,7 +633,7 @@ impl PLibrary {
             outcome,
             seconds: started.elapsed().as_secs_f64(),
             cpu_seconds: (process_cpu_seconds() - cpu_started).max(0.0),
-            anon_peak_bytes: sampler.finish(),
+            anon_peak_bytes: sampler.finish().max(chunk_peak.get()),
             walk_seconds,
             guard_seconds,
             outside: outside.into_iter().collect(),
@@ -650,6 +661,23 @@ impl PLibrary {
         only: Option<&BTreeSet<u64>>,
         options: &PBatchRunOptions,
     ) -> Result<PBatchRunReport, PError> {
+        // Batch 5 PB-1: a split result is written with Sorted guards only (FORMAT, gate 2 part 3): chunking from the
+        // environment (ChunkOrder guards by default) would write split=1 results whose guards depend on the plan.
+        // `rustred p-batch` sets None or Sorted itself; any other setting is a refusal of the run.
+        match self
+            .chunking_setting()
+            .map_err(|error| refusal(format!("a malformed RUSTRED_P_CHUNK_* setting: {error}")))?
+        {
+            None => {}
+            Some(chunking) if chunking.guards == super::chunking::PChunkGuards::Sorted => {}
+            Some(chunking) => {
+                return Err(refusal(format!(
+                    "route (B) writes chunked results with Sorted guards only; this library's chunking has {:?} \
+                     guards (set it with set_chunking, or run without RUSTRED_P_CHUNK_*); nothing was run or written",
+                    chunking.guards
+                )));
+            }
+        }
         // FORMAT copy c §8: a `.r` and a `.e` for one right-hand side is an integrity stop, before anything is written.
         if let Some(digest) = batch_spool_conflicts(plan, options).first() {
             return Err(integrity(format!(
@@ -825,23 +853,47 @@ impl PLibrary {
     }
 }
 
-/// The `outcome-<k>` directories of a package, by k.
-fn outcomes(package: &Path) -> Result<BTreeMap<u64, PathBuf>, PError> {
+/// The k of an outcome directory name: `outcome-<k>`, k written in decimal without a sign or a leading zero.
+/// `Some(Err(..))` for a name that reads as a number but not in that form (`outcome-+1`, `outcome-01`): two such names
+/// could stand for one outcome (batch 5 PB-11, R-N8). `None` for every other name (`*.tmp.*` files included).
+pub fn batch_outcome_index(name: &str) -> Option<Result<u64, String>> {
+    let digits = name.strip_prefix("outcome-")?;
+    let unsigned = digits.strip_prefix('+').unwrap_or(digits);
+    if unsigned.is_empty() || !unsigned.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(match digits.parse::<u64>() {
+        Ok(k) if k.to_string() == digits => Ok(k),
+        _ => Err(format!(
+            "{name}: an outcome directory must be named outcome-<k> with k in plain decimal"
+        )),
+    })
+}
+
+/// The `outcome-<k>` directories of a package, by k. A directory named like an outcome but not in the canonical form
+/// ([`batch_outcome_index`]) is an integrity stop.
+pub fn batch_outcomes(package: &Path) -> Result<BTreeMap<u64, PathBuf>, PError> {
     let mut out = BTreeMap::new();
     let entries = std::fs::read_dir(package)
         .map_err(|error| refused(format!("{}: {error}", package.display())))?;
     for entry in entries {
         let entry = entry.map_err(|error| refused(format!("{}: {error}", package.display())))?;
         let name = entry.file_name();
-        if let Some(k) = name
-            .to_str()
-            .and_then(|n| n.strip_prefix("outcome-"))
-            .and_then(|k| k.parse::<u64>().ok())
-        {
-            out.insert(k, entry.path());
+        match name.to_str().and_then(batch_outcome_index) {
+            Some(Ok(k)) => {
+                out.insert(k, entry.path());
+            }
+            Some(Err(problem)) => {
+                return Err(integrity(format!("{}: {problem}", package.display())));
+            }
+            None => {}
         }
     }
     Ok(out)
+}
+
+fn outcomes(package: &Path) -> Result<BTreeMap<u64, PathBuf>, PError> {
+    batch_outcomes(package)
 }
 
 /// F1: a contribution gets a new outcome unless an outcome holds a result.rpb or its highest outcome holds a
@@ -863,12 +915,17 @@ fn needs_outcome(package: &Path) -> Result<bool, PError> {
 /// C1: a NEW outcome directory above every existing one, claimed by an exclusive mkdir (never reused: an outcome
 /// left with stats.json alone by a stopped writer stays EMPTY).
 fn claim_outcome(package: &Path) -> Result<PathBuf, PError> {
-    let mut k = outcomes(package)?.keys().next_back().copied().unwrap_or(0) + 1;
+    // Batch 5 PB-11: k + 1 is checked (an outcome-18446744073709551615 would overflow it).
+    let next = |k: u64| {
+        k.checked_add(1)
+            .ok_or_else(|| integrity(format!("{}: no outcome index above {k}", package.display())))
+    };
+    let mut k = next(outcomes(package)?.keys().next_back().copied().unwrap_or(0))?;
     loop {
         let directory = package.join(format!("outcome-{k}"));
         match std::fs::create_dir(&directory) {
             Ok(()) => return Ok(directory),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => k += 1,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => k = next(k)?,
             Err(error) => return Err(refused(format!("{}: {error}", directory.display()))),
         }
     }

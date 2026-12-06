@@ -666,6 +666,19 @@ fn a_bounded_run_writes_split_results_with_their_cut_and_repeats_its_bytes() {
         let report = library.batch_run(&plan, None, &options).unwrap();
         library.set_chunking(None);
         assert_eq!(report.results.len(), 2);
+        // Batch 5 PB-7: a call's anon peak is at least its chunks' (chunk1's report of the last call, this thread).
+        let chunk_peak =
+            rustred::propagator::chunking::last_report().map_or(0, |r| r.anon_peak_bytes);
+        assert!(
+            report
+                .calls
+                .iter()
+                .map(|call| call.anon_peak_bytes)
+                .max()
+                .unwrap_or(0)
+                >= chunk_peak,
+            "the call figures hold the chunks' peak"
+        );
         let mut bytes = Vec::new();
         for (index, contribution) in plan.contributions.iter().enumerate() {
             let outcome = plan.directories[index].join("outcome-1");
@@ -1756,6 +1769,186 @@ fn a_relative_work_of_pool_json_is_beside_pool_json() {
     assert!(
         !elsewhere.join("spool-rel").exists(),
         "not in the current directory"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Batch 5 PB-1 (X.L9, R4-N14): a LIBRARY caller of `batch_run` (vakint's runner, tests) whose chunking is not Sorted
+/// (here ChunkOrder, the environment's default) is refused before anything is run or written: a split result must
+/// never carry plan-dependent guards.
+#[test]
+fn a_library_caller_with_chunk_order_guards_is_refused_before_any_write() {
+    use rustred::propagator::batch_run::batch_is_refusal_stop;
+    use rustred::propagator::chunking::{PChunkGuards, PChunking};
+    let root = scratch("pb1-guards");
+    let four = four_channels();
+    let (library, _, pool_file) = own_pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let pool = rustred::propagator::batch::batch_read_pool(&pool_file).unwrap();
+    let options = options(&root);
+    let plan = library.batch_plan(&pool, &root, &options).unwrap();
+    library.set_chunking(Some(PChunking {
+        max_keys: 2,
+        guards: PChunkGuards::ChunkOrder,
+        isolate: false,
+        ..PChunking::with_bound_gib(48.0)
+    }));
+    let Err(error) = library.batch_run(&plan, None, &options) else {
+        panic!("a run with ChunkOrder guards was not refused");
+    };
+    library.set_chunking(None);
+    assert!(batch_is_refusal_stop(&error), "{error}");
+    assert!(error.to_string().contains("Sorted"), "{error}");
+    assert!(spool_entries(&root).is_empty());
+    assert!(!root.join("3L-pbatch-0/outcome-1").exists());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// The child of [`a_library_caller_under_a_malformed_engine_switch_is_refused_at_planning`] (runs only there, with
+/// PBATCH_PB1_CHILD set and the malformed switch in its own environment).
+#[test]
+#[ignore = "run by its parent test in a child process"]
+fn pb1_child_plans_under_a_malformed_switch() {
+    use rustred::propagator::batch_run::batch_is_refusal_stop;
+    let Some(root) = std::env::var_os("PBATCH_PB1_CHILD") else {
+        return;
+    };
+    let root = PathBuf::from(root);
+    let pool_file = root.join("pool.json");
+    let library = rustred_app::propagator::load_p_library(
+        rustred_app::propagator::PLibrarySource::Directory(root.join("p-library")),
+        &rustred_app::propagator::PLibraryOptions {
+            verify_descent: false,
+        },
+    )
+    .unwrap();
+    let pool = rustred::propagator::batch::batch_read_pool(&pool_file).unwrap();
+    let Err(error) = library.batch_plan(&pool, &root, &options(&root)) else {
+        panic!("planned under a malformed engine switch");
+    };
+    assert!(batch_is_refusal_stop(&error), "{error}");
+    assert!(
+        error.to_string().contains("malformed engine switch"),
+        "{error}"
+    );
+}
+
+/// Batch 5 PB-1: `batch_plan` itself (not only the CLI, F2) refuses a malformed engine switch, for every library
+/// caller. Run in a child process (the switch is read from the process environment).
+#[test]
+fn a_library_caller_under_a_malformed_engine_switch_is_refused_at_planning() {
+    let root = scratch("pb1-switch");
+    let four = four_channels();
+    own_pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "batch_run::pb1_child_plans_under_a_malformed_switch",
+            "--exact",
+            "--ignored",
+            "--test-threads",
+            "1",
+        ])
+        .env("PBATCH_PB1_CHILD", &root)
+        .env("RUSTRED_P_SORTED_MERGE", "not-a-mode")
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(stdout.contains("1 passed"), "the child test ran: {stdout}");
+    assert!(spool_entries(&root).is_empty());
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Batch 5 PB-11 (R-N8): an outcome directory is `outcome-<k>` with k in plain decimal. `outcome-+1` or `outcome-01`
+/// (which named outcome 1 a second time) is an integrity fault for the runner and for `check` (exit 1); other names,
+/// temporary files among them, are not outcomes.
+#[test]
+fn outcome_names_are_plain_decimal_or_an_integrity_fault() {
+    use rustred::propagator::batch_run::{
+        batch_is_integrity_stop, batch_outcome_index, batch_outcomes,
+    };
+    assert_eq!(batch_outcome_index("outcome-1"), Some(Ok(1)));
+    assert_eq!(batch_outcome_index("outcome-0"), Some(Ok(0)));
+    assert_eq!(
+        batch_outcome_index("outcome-18446744073709551615"),
+        Some(Ok(u64::MAX))
+    );
+    for name in [
+        "outcome-01",
+        "outcome-+1",
+        "outcome-00",
+        "outcome-18446744073709551616",
+    ] {
+        assert!(matches!(batch_outcome_index(name), Some(Err(_))), "{name}");
+    }
+    for name in [
+        "outcome-",
+        "outcome-1.tmp.7.0",
+        "outcome-x",
+        "contribution.rpb",
+        "outcome--1",
+    ] {
+        assert_eq!(batch_outcome_index(name), None, "{name}");
+    }
+    let root = scratch("pb11");
+    let four = four_channels();
+    let (_, package, _) = own_pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let contribution_dir = root.join("3L-pbatch-0");
+    std::fs::create_dir(contribution_dir.join("outcome-1")).unwrap();
+    std::fs::write(contribution_dir.join("outcome-1.tmp.7.0"), b"").unwrap();
+    assert_eq!(batch_outcomes(&contribution_dir).unwrap().len(), 1);
+    std::fs::create_dir(contribution_dir.join("outcome-01")).unwrap();
+    let error = batch_outcomes(&contribution_dir).unwrap_err();
+    assert!(batch_is_integrity_stop(&error), "{error}");
+    let (code, _, stderr) = cli_with(
+        &[
+            "check",
+            &package.display().to_string(),
+            &contribution_dir.display().to_string(),
+        ],
+        &[],
+    );
+    assert_eq!(code, Some(1), "{stderr}");
+    assert!(stderr.contains("outcome-01"), "{stderr}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Batch 5 PB-12 (R-N9): bytes after the end of the zlib stream, inside the body length a file declares, are refused
+/// (they left the content and the digest unchanged, so they were read as the same file).
+#[test]
+fn bytes_after_the_compressed_body_inside_its_declared_length_are_refused() {
+    let root = scratch("pb12");
+    let four = four_channels();
+    let directory = root.join("3L-pbatch-0");
+    std::fs::create_dir_all(&directory).unwrap();
+    library()
+        .batch_write_contribution(&contribution("A", vec![four[0].clone()]), &directory)
+        .unwrap();
+    let path = directory.join(CONTRIBUTION_FILE);
+    assert!(library().batch_read_contribution(&path).is_ok());
+    let bytes = std::fs::read(&path).unwrap();
+    let marker = bytes.windows(6).position(|w| w == b"\nbody ").unwrap() + 1;
+    let line_end = marker + bytes[marker..].iter().position(|&b| b == b'\n').unwrap();
+    let length: usize = std::str::from_utf8(&bytes[marker + 5..line_end])
+        .unwrap()
+        .parse()
+        .unwrap();
+    let body_end = line_end + 1 + length;
+    let mut patched = bytes[..marker].to_vec();
+    patched.extend_from_slice(format!("body {}\n", length + 3).as_bytes());
+    patched.extend_from_slice(&bytes[line_end + 1..body_end]);
+    patched.extend_from_slice(b"XYZ");
+    patched.extend_from_slice(&bytes[body_end..]);
+    std::fs::write(&path, &patched).unwrap();
+    let error = library().batch_read_contribution(&path).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("after the end of the compressed body"),
+        "{error}"
     );
     std::fs::remove_dir_all(&root).unwrap();
 }

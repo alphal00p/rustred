@@ -1261,9 +1261,17 @@ fn decode_frame(bytes: &[u8], skip: Option<&str>) -> Result<Frame, PError> {
         .ok_or_else(|| refused("the closing blake3 line"))?
         .to_owned();
     let mut body = String::new();
-    flate2::read::ZlibDecoder::new(deflated)
+    // Batch 5 PB-12 (R-N9): the zlib stream must end exactly at the declared body length; bytes after its end inside
+    // that length were ignored (content and digest unchanged).
+    let mut decoder = flate2::bufread::ZlibDecoder::new(deflated);
+    decoder
         .read_to_string(&mut body)
         .map_err(|error| refused(format!("inflate: {error}")))?;
+    if !decoder.into_inner().is_empty() {
+        return Err(refused(
+            "bytes after the end of the compressed body, inside its declared length",
+        ));
+    }
     if frame_digest(&header, &body, skip) != digest {
         return Err(refused("the closing blake3 does not match the content"));
     }
