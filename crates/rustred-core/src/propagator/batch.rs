@@ -165,9 +165,10 @@ pub struct PBatchError {
     pub text: String,
     pub reproduce: String,
     pub bound_gib: Option<f64>,
-    /// Batch 5 (fit-first): `run --chunk-keys N`, echoed beside the bound; `null` without the flag. An error.json written
-    /// before the field existed reads as `null`.
-    #[serde(default)]
+    /// Batch 5 (fit-first): `run --chunk-keys N`, echoed beside the bound. Without the flag the field is NOT WRITTEN (an
+    /// error.json / spool `.e` then has the bytes an older runner writes, and an older reader still reads it); a file
+    /// without the field reads as `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chunk_keys: Option<usize>,
     pub node_class: Option<String>,
     pub runner: String,

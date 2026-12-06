@@ -1118,6 +1118,117 @@ fn error_json_echoes_chunk_keys_and_reads_files_without_it() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Batch 5 (C11): without `--chunk-keys` the field is NOT written: error.json and the spool `.e` have the bytes 09ab6ddc3
+/// (batch 4, before the field) writes for the same refusal, so a reader older than the field still reads them; with the
+/// flag the field is written beside the bound.
+#[test]
+fn without_chunk_keys_an_error_file_has_the_bytes_of_the_runner_before_the_field() {
+    use rustred::propagator::batch::{
+        P_BATCH_ERROR_SCHEMA, PBatchError, PBatchErrorRhs, batch_write_error,
+    };
+    use rustred::propagator::batch_run::batch_write_spool_failure;
+    let root = scratch("chunk-keys-omitted");
+    let digest = "e".repeat(64);
+    let (runner, runner_sha256) = ("a".repeat(40), "a".repeat(64));
+    let error = PBatchError {
+        schema: P_BATCH_ERROR_SCHEMA.to_owned(),
+        contribution: String::new(),
+        reason: PBatchErrorReason::Deterministic,
+        rhs: PBatchErrorRhs {
+            tag: String::new(),
+            rhs_digest: digest.clone(),
+        },
+        kind: "MixedDimension".to_owned(),
+        text: "inputs of two loop counts".to_owned(),
+        reproduce: "p5l_library reduce ...".to_owned(),
+        bound_gib: Some(48.0),
+        chunk_keys: None,
+        node_class: Some("itphlies-64".to_owned()),
+        runner: runner.clone(),
+        runner_sha256: runner_sha256.clone(),
+    };
+    // 09ab6ddc3's bytes: serde_json::to_string_pretty of its PBatchError (these fields, in this order, no chunk_keys)
+    // and a newline (its write_json_once).
+    let with = |chunk_keys: &str| {
+        format!(
+            "{{\n  \"schema\": \"rustred.p-batch-error.v1\",\n  \"contribution\": \"\",\n  \"reason\": \"deterministic\",\n  \
+             \"rhs\": {{\n    \"tag\": \"\",\n    \"rhs_digest\": \"{digest}\"\n  }},\n  \"kind\": \"MixedDimension\",\n  \
+             \"text\": \"inputs of two loop counts\",\n  \"reproduce\": \"p5l_library reduce ...\",\n  \"bound_gib\": 48.0,\n\
+             {chunk_keys}  \"node_class\": \"itphlies-64\",\n  \"runner\": \"{runner}\",\n  \"runner_sha256\": \
+             \"{runner_sha256}\"\n}}\n"
+        )
+    };
+    let before_the_field = with("");
+    batch_write_spool_failure(&root, &digest, &error).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(root.join(format!("{digest}.e"))).unwrap(),
+        before_the_field
+    );
+    let outcome = root.join("outcome-1");
+    std::fs::create_dir_all(&outcome).unwrap();
+    batch_write_error(&outcome, &error).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(outcome.join(ERROR_FILE)).unwrap(),
+        before_the_field
+    );
+    // With the flag: the same bytes and the field after the bound.
+    let flagged = root.join("outcome-2");
+    std::fs::create_dir_all(&flagged).unwrap();
+    batch_write_error(
+        &flagged,
+        &PBatchError {
+            chunk_keys: Some(4096),
+            ..error.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(flagged.join(ERROR_FILE)).unwrap(),
+        with("  \"chunk_keys\": 4096,\n")
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Batch 5 (C12): `RUSTRED_P_CHECK_CONTENT=off` is not applied by p-batch (it verifies a recorded manifest anyway), and
+/// one stderr line says so, naming the variable; no such line when the variable is unset, `present` or `require` (both
+/// applied).
+#[test]
+fn p_check_content_off_is_named_on_stderr_as_not_applied() {
+    let root = scratch("content-off");
+    let four = four_channels();
+    let (_, package, pool_file) = own_pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let (package_arg, pool_arg) = (
+        package.display().to_string(),
+        pool_file.display().to_string(),
+    );
+    let plan = |value: Option<&str>| {
+        let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_rustred"));
+        command.args(["p-batch", "plan", &package_arg, &pool_arg]);
+        match value {
+            Some(value) => command.env("RUSTRED_P_CHECK_CONTENT", value),
+            None => command.env_remove("RUSTRED_P_CHECK_CONTENT"),
+        };
+        let output = command.output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert_eq!(output.status.code(), Some(0), "{value:?}: {stderr}");
+        stderr
+    };
+    let stderr = plan(Some("off"));
+    assert_eq!(stderr.matches("not applied").count(), 1, "{stderr}");
+    assert!(
+        stderr.contains(
+            "rustred p-batch: RUSTRED_P_CHECK_CONTENT=off not applied: p-batch verifies a recorded p-content.json at \
+             load (present)"
+        ),
+        "{stderr}"
+    );
+    for value in [None, Some("present"), Some("require")] {
+        let stderr = plan(value);
+        assert!(!stderr.contains("not applied"), "{value:?}: {stderr}");
+    }
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Batch 5 EN-5: `rustred p-batch` verifies a RECORDED content manifest at load, without RUSTRED_P_CHECK_CONTENT: a package
 /// whose p-content.json does not match its files is refused (exit 6, empty stdout); the same package with the true manifest,
 /// and without one (the digest computed from the files), plans.

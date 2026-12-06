@@ -44,6 +44,7 @@
 //! A relative `work` of pool.json is relative to pool.json's directory; `--work` to the current directory.
 //! The library is loaded with the content check `present` (a recorded `p-content.json` is verified against the package's
 //! files; `RUSTRED_P_CHECK_CONTENT=require` also refuses a package without one): a mismatch refuses the run, exit 6.
+//! `RUSTRED_P_CHECK_CONTENT=off` (or `0`, or empty) is not applied here: one stderr line per process says so.
 //! The library's content digest (pool.json `library.content_digest`, every header's `content`) is the one its
 //! `p-content.json` records; a package without that file gets it computed from its files with the same definition
 //! (`rustred p-content`, version 1) once per process at the first use, announced by one stderr line (batch 5, Tier A).
@@ -63,7 +64,9 @@ use rustred::propagator::chunking::{PChunkGuards, PChunking};
 use rustred::propagator::library::PLibrary;
 
 use super::super::error::CliError;
-use crate::propagator::{PContentCheck, PLibraryOptions, PLibrarySource, load_p_library_checked};
+use crate::propagator::{
+    P_CONTENT_CHECK_ENV, PContentCheck, PLibraryOptions, PLibrarySource, load_p_library_checked,
+};
 
 /// The commit this binary was built from (build.rs) and whether tracked files differed from it.
 const BUILD_COMMIT: &str = env!("RUSTRED_BUILD_COMMIT");
@@ -209,7 +212,16 @@ fn load(directory: &Path) -> Arc<PLibrary> {
     // load of a five-loop library (0.3-0.8 % of a single five-loop call). A package without the file gets its digest
     // computed from the files (Tier A), which is a verification by construction.
     let check = match PContentCheck::from_env() {
-        Ok(PContentCheck::Off) => PContentCheck::WhenPresent,
+        Ok(PContentCheck::Off) => {
+            // Batch 5 (C12): a valid value that this path does not apply says so, once per process, on stderr (the
+            // precedent af1164a9f, "rustred resume: ... not applied"); refusals are for malformed values only.
+            if let Some(note) =
+                content_check_off_not_applied(std::env::var(P_CONTENT_CHECK_ENV).ok())
+            {
+                eprintln!("{note}");
+            }
+            PContentCheck::WhenPresent
+        }
         Ok(check) => check,
         Err(error) => refuse(format!("the content check: {error}")),
     };
@@ -233,6 +245,18 @@ fn load(directory: &Path) -> Arc<PLibrary> {
             directory.display()
         )),
     }
+}
+
+/// Batch 5 (C12): the stderr line of `load` when RUSTRED_P_CHECK_CONTENT is SET to a value meaning off (`off`, `0` or
+/// empty; `value` = the variable as set, `None` when unset): p-batch verifies anyway, so the setting is not applied.
+/// Nothing when the variable is unset (`present` and `require` are applied and never reach here).
+fn content_check_off_not_applied(value: Option<String>) -> Option<String> {
+    value.map(|value| {
+        format!(
+            "rustred p-batch: {P_CONTENT_CHECK_ENV}={value} not applied: p-batch verifies a recorded p-content.json at \
+             load (present); `require` also refuses a package without one"
+        )
+    })
 }
 
 /// The sha256 of the running program's file (bound in every result and spool entry, F8), taken at the start of `plan`
