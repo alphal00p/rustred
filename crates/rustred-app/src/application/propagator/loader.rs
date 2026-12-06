@@ -78,7 +78,7 @@ use rustred::propagator::{
     P_OWNER_LIBRARY_SEMANTICS, PTerminalId, PresentationId, p_versions,
 };
 
-use super::content::PContentCheck;
+use super::content::{P_CONTENT_FILE, PContentCheck, compute_p_content};
 use super::format::{
     CENSUS_FILE, CENSUS_JSON_FILE, CountsRecord, FAMILIES_FILE, LAYER_FILE, LIBRARY_FILE,
     TERMINAL_MAP_FILE,
@@ -953,15 +953,39 @@ pub fn load_p_library(
 /// package without `p-content.json` loads under `Off` and `WhenPresent`
 /// exactly as before. The digest is then available as
 /// `PLibrary::content_digest` (`verified` when it was recomputed).
+///
+/// Batch 5 (Tier A): a package without a recorded digest gets a computer of
+/// it instead (`PLibrary::set_content_computer`: the digest of the same
+/// definition, computed from the package's files by [`compute_p_content`]
+/// at route (B)'s first call, once per process). It never enters
+/// `PLibrary::content_digest`, so nothing but route (B) sees it.
 pub fn load_p_library_checked(
     source: PLibrarySource,
     options: &PLibraryOptions,
     check: PContentCheck,
 ) -> Result<Arc<PLibrary>, PError> {
     let content = check.record(&source)?;
+    let package = content.is_none().then(|| source.clone());
     let library = load_unchecked(source, options)?;
     if let Some(digest) = content {
         library.set_content_digest(digest);
+    }
+    if let Some(package) = package {
+        library.set_content_computer(move || {
+            let started = std::time::Instant::now();
+            let manifest = compute_p_content(&package).map_err(|error| error.to_string())?;
+            if let PLibrarySource::Directory(directory) = &package {
+                eprintln!(
+                    "rustred: {}: no {P_CONTENT_FILE}; route (B)'s content digest computed from its {} covered files \
+                     in {:.1} s: {}",
+                    directory.display(),
+                    manifest.files.len(),
+                    started.elapsed().as_secs_f64(),
+                    manifest.digest
+                );
+            }
+            Ok(manifest.digest)
+        });
     }
     Ok(library)
 }

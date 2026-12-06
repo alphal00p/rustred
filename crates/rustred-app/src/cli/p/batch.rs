@@ -29,6 +29,9 @@
 //! mismatch); 6 the library was refused. `--memory-gb B` bounds every call of `run` (chunk1's chunked call, guards
 //! of a split result Sorted, split=1 and the cut recorded) and is echoed in error.json with `--node-class`; without it,
 //! chunking stays off whatever `RUSTRED_P_CHUNK_*` say. `--spill-dir` sets the trace spill directory of this process.
+//! The library's content digest (pool.json `library.content_digest`, every header's `content`) is the one its
+//! `p-content.json` records; a package without that file gets it computed from its files with the same definition
+//! (`rustred p-content`, version 1) once per process at the first use, announced by one stderr line (batch 5, Tier A).
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};

@@ -426,11 +426,24 @@ impl PLibrary {
             .map_err(|error| refused(format!("coefficient: {error}")))
     }
 
-    /// The library's content digest (route (B) refuses a library without one).
-    pub(crate) fn batch_content(&self) -> Result<String, PError> {
-        self.content_digest()
-            .map(|content| content.digest.clone())
-            .ok_or_else(|| refused("the library has no content digest (p-content.json)"))
+    /// Route (B)'s content digest of the library (`blake3:<hex>`): the one its package's `p-content.json` records
+    /// ([`PLibrary::content_digest`]); for a package without that file (batch 5, Tier A), the digest of the same
+    /// definition computed from the package's files once per process at the first call
+    /// ([`PLibrary::computed_content_digest`], set up by the package loader for a directory package). Refused when the
+    /// library has neither (not loaded from a package directory) or the computation fails.
+    pub fn batch_content(&self) -> Result<String, PError> {
+        if let Some(content) = self.content_digest() {
+            return Ok(content.digest.clone());
+        }
+        match self.computed_content_digest() {
+            Some(Ok(digest)) => Ok(digest.to_owned()),
+            Some(Err(error)) => Err(refused(format!(
+                "the library's content digest (no p-content.json; computed from the package's files): {error}"
+            ))),
+            None => Err(refused(
+                "the library has no content digest (no p-content.json and not loaded from a package directory)",
+            )),
+        }
     }
 
     /// `rhs_digest`: blake3 over `rustred.p-batch-rhs.v1\n`, `content <hex>\n`, `options <line>\n`, then R1's input

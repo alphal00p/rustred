@@ -681,6 +681,12 @@ pub struct PLibrary {
     /// The content digest of the package it was loaded from (the loader's
     /// record of `p-content.json`), see [`Self::content_digest`].
     content: OnceLock<PContentDigest>,
+    /// Batch 5 (Tier A): route (B)'s content digest of a package WITHOUT
+    /// `p-content.json`, computed from its files at the first call of
+    /// [`Self::computed_content_digest`] by the computer the loader set
+    /// ([`Self::set_content_computer`]); never written into `content`.
+    computed_content: OnceLock<Result<String, String>>,
+    content_computer: OnceLock<PContentComputer>,
     engine: super::memo::Memo<PEngine>,
     /// owner1 (r5): the test-only control of the terminal map (`true`: the
     /// map is NOT applied and the identity carries the control suffix).
@@ -1452,6 +1458,35 @@ impl PLibrary {
     /// packages with different tables have different digests.
     pub fn content_digest(&self) -> Option<&PContentDigest> {
         self.content.get()
+    }
+
+    /// Batch 5 (Tier A): how to compute this library's content digest from
+    /// its package's files (`blake3:<hex>`, the definition of `p-content.json`,
+    /// version 1) when the package ships no `p-content.json`. The package
+    /// loader sets it for a directory package without one; the first call
+    /// wins. Nothing runs here: see [`Self::computed_content_digest`].
+    pub fn set_content_computer(
+        &self,
+        computer: impl Fn() -> Result<String, String> + Send + Sync + 'static,
+    ) {
+        let _ = self.content_computer.set(Box::new(computer));
+    }
+
+    /// Batch 5 (Tier A): the content digest computed from the package's files
+    /// by the computer the loader set ([`Self::set_content_computer`]), at
+    /// the first call and once per process (later calls return the same
+    /// result, a failure included). `None` when no computer was set: the
+    /// package ships `p-content.json` ([`Self::content_digest`]) or the
+    /// library was not loaded from a package directory. Only route (B) reads
+    /// it (`batch_content`); it never enters [`Self::content_digest`], so
+    /// whatever reads that (the sweep's row keeping, the terminal-row stores)
+    /// behaves on a package without `p-content.json` exactly as before.
+    pub fn computed_content_digest(&self) -> Option<Result<&str, &str>> {
+        let computer = self.content_computer.get()?;
+        Some(match self.computed_content.get_or_init(|| computer()) {
+            Ok(digest) => Ok(digest.as_str()),
+            Err(error) => Err(error.as_str()),
+        })
     }
 
     /// vk5l WP1: the original request of a typed refusal and its
@@ -4375,6 +4410,10 @@ pub const RECIPE_CHAIN_BUDGET: usize = 200_000;
 /// p5l-library-6: the identity key of a package content revision.
 pub const P_PACKAGE_REVISION_KEY: &str = "P_PACKAGE_REVISION";
 
+/// Batch 5 (Tier A): computes a package's content digest from its files
+/// ([`PLibrary::set_content_computer`]).
+type PContentComputer = Box<dyn Fn() -> Result<String, String> + Send + Sync>;
+
 /// The content digest of a package as its loader recorded it
 /// ([`PLibrary::content_digest`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4703,6 +4742,8 @@ impl PLibraryBuilder {
             retained: Default::default(),
             source: OnceLock::new(),
             content: OnceLock::new(),
+            computed_content: OnceLock::new(),
+            content_computer: OnceLock::new(),
             engine: super::memo::Memo::new(),
             terminal_map_off: AtomicBool::new(
                 has_terminal_map && super::terminal_map::control_off_from_env(),

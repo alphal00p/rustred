@@ -1479,3 +1479,115 @@ fn only_the_process_that_links_an_entry_writes_its_figures() {
     assert!(!second, "the second writer finds it there");
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Batch 5 (Tier A): a package WITHOUT `p-content.json` runs route (B) on the content digest computed from its files.
+/// The same package written twice, once with its manifest and once without: the computed digest is the manifest's (the
+/// definition of `rustred p-content`, version 1); `content_digest()` stays `None` without the manifest (so the sweep's
+/// row keeping is unchanged); contributions, the plan and every result.rpb are byte-identical on both; `require` still
+/// refuses the package without the manifest; a library not loaded from a package has no computed digest.
+#[test]
+fn a_package_without_its_content_manifest_runs_route_b_on_the_computed_digest() {
+    use rustred_app::propagator::{
+        P_CONTENT_FILE, PContentCheck, PLibraryOptions, PLibrarySource, load_p_library,
+        load_p_library_checked, write_p_library,
+    };
+    let root = scratch("computed-content");
+    let options_load = PLibraryOptions {
+        verify_descent: false,
+    };
+    let (with, without) = (root.join("with"), root.join("without"));
+    write_p_library(super::basis::assembled_three(), &with).unwrap();
+    write_p_library(super::basis::assembled_three(), &without).unwrap();
+    std::fs::remove_file(without.join(P_CONTENT_FILE)).unwrap();
+    let with_library =
+        load_p_library(PLibrarySource::Directory(with.clone()), &options_load).unwrap();
+    let without_library =
+        load_p_library(PLibrarySource::Directory(without.clone()), &options_load).unwrap();
+    let recorded = with_library.content_digest().unwrap().digest.clone();
+    // The manifest's package needs no computation; the other has no recorded digest and computes the same one.
+    assert!(with_library.computed_content_digest().is_none());
+    assert!(without_library.content_digest().is_none());
+    assert_eq!(
+        without_library.computed_content_digest(),
+        Some(Ok(recorded.as_str()))
+    );
+    assert_eq!(without_library.batch_content().unwrap(), recorded);
+    assert_eq!(with_library.batch_content().unwrap(), recorded);
+    // `require` still refuses the package without its manifest; `present` loads it and computes the digest.
+    assert!(
+        load_p_library_checked(
+            PLibrarySource::Directory(without.clone()),
+            &options_load,
+            PContentCheck::Required
+        )
+        .is_err()
+    );
+    let present = load_p_library_checked(
+        PLibrarySource::Directory(without.clone()),
+        &options_load,
+        PContentCheck::WhenPresent,
+    )
+    .unwrap();
+    assert_eq!(present.batch_content().unwrap(), recorded);
+    // A library not loaded from a package (the shared test instance) still has none: route (B) refuses it.
+    assert!(
+        super::basis::mapped_three()
+            .computed_content_digest()
+            .is_none()
+    );
+    assert!(super::basis::mapped_three().batch_content().is_err());
+    // Route (B) on both packages: byte-identical contributions, plans and results.
+    let four = four_channels();
+    let contributions = [
+        contribution("A", vec![four[0].clone(), four[1].clone()]),
+        contribution("B", vec![four[2].clone(), four[1].clone()]),
+    ];
+    let mut results = Vec::new();
+    for (name, library) in [("with", &with_library), ("without", &without_library)] {
+        let side = root.join(format!("runs-{name}"));
+        let mut members = Vec::new();
+        for (index, contribution) in contributions.iter().enumerate() {
+            let directory = side.join(format!("3L-pbatch-{index}"));
+            std::fs::create_dir_all(&directory).unwrap();
+            let digest = library
+                .batch_write_contribution(contribution, &directory)
+                .unwrap();
+            members.push(PBatchPoolMember {
+                directory: format!("3L-pbatch-{index}"),
+                digest,
+            });
+        }
+        members.sort_by(|a, b| a.digest.cmp(&b.digest));
+        let pool = PBatchPool {
+            schema: P_BATCH_POOL_SCHEMA.to_owned(),
+            level: 3,
+            library: PBatchPoolLibrary {
+                identity: library.identity(),
+                content_digest: library.batch_content().unwrap(),
+            },
+            contributions: members,
+            work: side.join("spool").display().to_string(),
+        };
+        let run_options = options(&side);
+        let plan = library.batch_plan(&pool, &side, &run_options).unwrap();
+        let report = library.batch_run(&plan, None, &run_options).unwrap();
+        assert_eq!(report.results.len(), 2, "{name}");
+        assert!(report.refused.is_empty(), "{name}");
+        let files: Vec<(Vec<u8>, Vec<u8>)> = (0..2)
+            .map(|index| {
+                let directory = side.join(format!("3L-pbatch-{index}"));
+                (
+                    std::fs::read(directory.join(CONTRIBUTION_FILE)).unwrap(),
+                    std::fs::read(directory.join("outcome-1").join(RESULT_FILE)).unwrap(),
+                )
+            })
+            .collect();
+        results.push((plan.calls.clone(), files));
+    }
+    assert_eq!(results[0].0, results[1].0, "the same calls");
+    assert_eq!(
+        results[0].1, results[1].1,
+        "byte-identical contributions and results"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}

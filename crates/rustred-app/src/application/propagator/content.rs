@@ -55,7 +55,13 @@
 //! when asked ([`PContentCheck`], `RUSTRED_P_CHECK_CONTENT`; off by default:
 //! a package without the manifest, and every package with the check off,
 //! loads exactly as before) and records the digest for
-//! `PLibrary::content_digest`.
+//! `PLibrary::content_digest`. For a package without a recorded digest the
+//! loader sets a computer instead (batch 5, Tier A): route (B) (`rustred
+//! p-batch`, vakint's staged route) takes the digest computed from the files
+//! with this definition at its first call, once per process
+//! (`PLibrary::computed_content_digest`); `PLibrary::content_digest` stays
+//! `None`, so the sweep's row keeping and the terminal-row stores are
+//! unchanged on such a package.
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::io::Read;
