@@ -575,8 +575,10 @@ pub(crate) fn register(memo: Weak<dyn Sweep>) {
 /// recomputes what it uses. `RUSTRED_P_RELEASE_KERNEL_MEMOS=1|on|true` forces
 /// it, `0|off|false` forbids it; unset, the process default decides
 /// ([`set_release_kernel_memos_default`], off unless the process's whole run
-/// is one terminal reduction). Any other value (`yes`, `2`, ...) is not
-/// recognised and behaves like unset: the default decides.
+/// is one terminal reduction). Any other value (`yes`, `2`, `of`, ...) is
+/// refused at the start of every ordered request
+/// ([`crate::reduction::ordered_reduction`]'s switch check, batch 5), so the
+/// reader's fallback to the default is not reached by a misspelling.
 pub(crate) fn release_kernel_memos_requested() -> bool {
     static FORCED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
     FORCED

@@ -651,7 +651,7 @@ The forward walk and the replay read these once per process. Unset means the
 default. A malformed value (also a value that is not UTF-8) of the switches
 listed here and of `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE`,
 `RUSTRED_P_RELEASE_MEMOS_BY_PHASE`, `RUSTRED_P_RELEASE_MEMOS_BY_OWNER`,
-`RUSTRED_SHARED_VALUES_SPILL`,
+`RUSTRED_P_RELEASE_KERNEL_MEMOS`, `RUSTRED_SHARED_VALUES_SPILL`,
 `RUSTRED_P_COMPACT_TERMS` (`0`/`off`/`false`/`1`/`on`/`true`),
 `RUSTRED_P_SORTED_MERGE` (those or `map`), `RUSTRED_ORDERED_JOURNAL_WINDOW` (a
 number of keys), `RUSTRED_REPLAY_SIMD` (`off`/`0`/`scalar`/`mont`/`avx2`/`avx512`)
@@ -725,8 +725,12 @@ for it compares rows, not statistics.
   end of each Apply phase, of the step memos' Insertion entries and of every
   kernel-memo entry nothing else holds (on by default where the forward end
   releases kernel memos: a process whose whole run is one terminal or one
-  grouped request, or `RUSTRED_P_RELEASE_KERNEL_MEMOS=1`; skipped while another
-  request runs on the library). Rows are unchanged.
+  grouped request, or `RUSTRED_P_RELEASE_KERNEL_MEMOS=1`). Skipped while another
+  request of the process is in its forward pass on the library ONLY when the
+  library has a program budget (`RUSTRED_P_PROGRAM_BUDGET_GB`): without one a
+  second request is not seen, and the release (also the one at owner changes
+  and at the forward end) drops what that request's walk still uses (computed
+  again on use: time, not values). Rows are unchanged.
 - `RUSTRED_P_RELEASE_MEMOS_BY_OWNER=0|off|false`: turns off the same release at
   each OWNER change inside an Apply phase (on by default with the release by
   phase): an Apply phase steps its owners one after the other (by node rank) and
