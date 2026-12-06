@@ -1952,3 +1952,183 @@ fn bytes_after_the_compressed_body_inside_its_declared_length_are_refused() {
     );
     std::fs::remove_dir_all(&root).unwrap();
 }
+
+/// Batch 5 Tier A (fit-first) through the CLI: under `--memory-gb` a call that fits runs UNSPLIT (result.rpb byte-identical
+/// to a run without `--memory-gb`, split=0); `--chunk-keys 2` cuts it (split=1, a cut, the same terms, guards a superset);
+/// `--chunk-keys` is refused without `--memory-gb`, at 0, and by `plan`.
+#[test]
+fn under_a_bound_a_call_that_fits_runs_unsplit_and_chunk_keys_forces_the_split() {
+    let four = four_channels();
+    let contributions = [contribution("A", vec![four[0].clone(), four[1].clone()])];
+    let probe = scratch("fit-first-probe");
+    let (_, probe_package, probe_pool) = own_pool(&probe, &contributions);
+    for case in [
+        vec!["run", "x", "y", "--chunk-keys", "4"],
+        vec!["run", "x", "y", "--memory-gb", "48", "--chunk-keys", "0"],
+        vec!["plan", "x", "y", "--chunk-keys", "4"],
+    ] {
+        let (code, stdout, stderr) = cli_with(&case, &[]);
+        assert_eq!(code, Some(2), "{case:?}: {stderr}");
+        assert!(stdout.is_empty());
+    }
+    if dirty_binary(&probe_package, &probe_pool) {
+        std::fs::remove_dir_all(&probe).unwrap();
+        return;
+    }
+    std::fs::remove_dir_all(&probe).unwrap();
+    let mut outputs = Vec::new();
+    for (name, flags) in [
+        ("fit-unbounded", vec![]),
+        ("fit-bounded", vec!["--memory-gb", "48"]),
+        ("fit-forced", vec!["--memory-gb", "48", "--chunk-keys", "2"]),
+    ] {
+        let root = scratch(name);
+        let (library, package, pool_file) = own_pool(&root, &contributions);
+        let mut arguments = vec![
+            "run".to_owned(),
+            package.display().to_string(),
+            pool_file.display().to_string(),
+        ];
+        arguments.extend(flags.iter().map(|flag| (*flag).to_owned()));
+        let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+        let (code, _, stderr) = cli_with(&arguments, &[]);
+        assert_eq!(code, Some(0), "{name}: {stderr}");
+        let outcome = root.join("3L-pbatch-0").join("outcome-1");
+        let bytes = std::fs::read(outcome.join(RESULT_FILE)).unwrap();
+        let (result, _) = library
+            .batch_read_result(&outcome.join(RESULT_FILE))
+            .unwrap();
+        let stats = batch_read_stats(&outcome.join(STATS_FILE)).unwrap();
+        outputs.push((name, bytes, result, stats));
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+    let (_, unbounded, unbounded_result, _) = &outputs[0];
+    let (_, bounded, _, bounded_stats) = &outputs[1];
+    assert_eq!(
+        bounded, unbounded,
+        "a call that fits the bound runs unsplit: the unbounded bytes"
+    );
+    assert!(bounded_stats.rhs.iter().all(|rhs| rhs.cut.is_none()));
+    assert!(bounded_stats.calls.iter().all(|call| !call.split));
+    let (_, _, forced_result, forced_stats) = &outputs[2];
+    assert!(
+        forced_stats.calls.iter().any(|call| call.split),
+        "--chunk-keys 2 cuts the call"
+    );
+    for (forced, unsplit) in forced_result.rhs.iter().zip(&unbounded_result.rhs) {
+        assert_eq!(forced.terms, unsplit.terms, "{}", unsplit.tag);
+        assert!(
+            unsplit
+                .guards
+                .iter()
+                .all(|guard| forced.guards.contains(guard))
+        );
+    }
+}
+
+/// Batch 5 Tier A (fit-first) in process: a whole call that does NOT fit (a bound hit simulated above 2 keys by chunk1's
+/// test trip, i.e. a small B) is halved from the whole call until its parts fit: stopped chunks are reported, the result
+/// is split, its terms are the unsplit call's.
+#[test]
+fn a_whole_call_that_does_not_fit_is_halved_until_its_parts_fit() {
+    use rustred::propagator::chunking::{PChunkGuards, PChunking, last_report};
+    let root = scratch("fit-first-halving");
+    let four = four_channels();
+    let contributions = [contribution("A", vec![four[0].clone()])];
+    let (library, _, pool_file) = own_pool(&root, &contributions);
+    let pool = rustred::propagator::batch::batch_read_pool(&pool_file).unwrap();
+    let options = options(&root);
+    let plan = library.batch_plan(&pool, &root, &options).unwrap();
+    library.set_chunking(Some(PChunking {
+        max_keys: usize::MAX,
+        guards: PChunkGuards::Sorted,
+        isolate: false,
+        test_trip_above_keys: Some(2),
+        ..PChunking::with_bound_gib(48.0)
+    }));
+    let report = library.batch_run(&plan, None, &options).unwrap();
+    library.set_chunking(None);
+    assert_eq!(report.results.len(), 1);
+    let chunks = last_report().expect("a chunk report");
+    assert!(
+        chunks.stopped >= 1,
+        "the whole call was stopped first: {chunks:?}"
+    );
+    assert!(chunks.is_split(0), "{chunks:?}");
+    let outcome = plan.directories[0].join("outcome-1");
+    let (result, _) = library
+        .batch_read_result(&outcome.join(RESULT_FILE))
+        .unwrap();
+    // The unsplit reduction by THIS library (own_pool's package; `single` reduces with another test library).
+    let alone = library
+        .reduce(rustred::propagator::library::PReductionRequest {
+            inputs: contributions[0].rhs[0].inputs.clone(),
+            ..super::channels::template(modular_sampled())
+        })
+        .unwrap();
+    assert_eq!(result.rhs[0].terms, alone.terms);
+    assert!(
+        alone
+            .nonzero_conditions
+            .iter()
+            .all(|guard| result.rhs[0].guards.contains(guard))
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+/// Batch 5 Tier A: `--chunk-keys N` reproduces the fixed split of before batch 5: the CLI's `--memory-gb 48 --chunk-keys 2`
+/// gives the reduced content (terms, guards in order, split flags) of an in-process run with `with_bound_gib(48)` capped at 2
+/// keys, the code path `--memory-gb` alone took with 4,096 keys (on real data: the gate row's split mode against the landed
+/// engine's split run).
+#[test]
+fn chunk_keys_reproduces_the_fixed_split_bytes() {
+    use rustred::propagator::chunking::{PChunkGuards, PChunking};
+    let four = four_channels();
+    let contributions = [contribution("A", vec![four[0].clone(), four[1].clone()])];
+    let cli_root = scratch("chunk-keys-cli");
+    let (_, package, pool_file) = own_pool(&cli_root, &contributions);
+    if dirty_binary(&package, &pool_file) {
+        std::fs::remove_dir_all(&cli_root).unwrap();
+        return;
+    }
+    let (code, _, stderr) = cli_with(
+        &[
+            "run",
+            &package.display().to_string(),
+            &pool_file.display().to_string(),
+            "--memory-gb",
+            "48",
+            "--chunk-keys",
+            "2",
+        ],
+        &[],
+    );
+    assert_eq!(code, Some(0), "{stderr}");
+    let root = scratch("chunk-keys-in-process");
+    let (library, _, pool_file) = own_pool(&root, &contributions);
+    let pool = rustred::propagator::batch::batch_read_pool(&pool_file).unwrap();
+    let run_options = options(&root);
+    let plan = library.batch_plan(&pool, &root, &run_options).unwrap();
+    library.set_chunking(Some(PChunking {
+        max_keys: 2,
+        guards: PChunkGuards::Sorted,
+        ..PChunking::with_bound_gib(48.0)
+    }));
+    library.batch_run(&plan, None, &run_options).unwrap();
+    library.set_chunking(None);
+    let (cli_result, _) = library
+        .batch_read_result(&cli_root.join("3L-pbatch-0/outcome-1").join(RESULT_FILE))
+        .unwrap();
+    let (own_result, _) = library
+        .batch_read_result(&root.join("3L-pbatch-0/outcome-1").join(RESULT_FILE))
+        .unwrap();
+    // The runner identity in the headers differs (the CLI binary against the test's options); the reduced content —
+    // terms, guards in order, the split flags and the cuts — is the same byte for byte.
+    for (a, b) in cli_result.rhs.iter().zip(&own_result.rhs) {
+        assert_eq!(a.terms, b.terms, "{}", a.tag);
+        assert_eq!(a.guards, b.guards, "{}", a.tag);
+        assert_eq!(a.split, b.split, "{}", a.tag);
+    }
+    std::fs::remove_dir_all(&cli_root).unwrap();
+    std::fs::remove_dir_all(&root).unwrap();
+}

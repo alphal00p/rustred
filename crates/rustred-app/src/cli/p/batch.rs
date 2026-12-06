@@ -8,6 +8,7 @@
 //!     spool holds. Nothing is reduced or written.
 //! rustred p-batch run   <library dir> <pool.json> [--calls ID,ID,...] [--max-rhs K] [--max-keys N]
 //!                       [--mode across|within] [--work DIR] [--spill-dir DIR] [--memory-gb B] [--node-class NAME]
+//!     [--chunk-keys N]
 //!     with --calls (decimal ids, comma-separated): reduces those calls' right-hand sides without a spool entry into the
 //!     spool and writes NO outcome. Without --calls: reduces every right-hand side still missing, then writes the
 //!     outcomes (a new outcome-<k>/ with stats.json and result.rpb or error.json) of every contribution without a result
@@ -36,7 +37,10 @@
 //! echo mismatch); 6 the library was refused.
 //! `--memory-gb B` bounds every call of `run` (chunk1's chunked call, guards of a split result Sorted, split=1 and the
 //! cut recorded) and is echoed in error.json with `--node-class`; without it, chunking stays off whatever
-//! `RUSTRED_P_CHUNK_*` say. `--spill-dir` sets the trace spill directory of this process (before anything is loaded).
+//! `RUSTRED_P_CHUNK_*` say. Fit-first (batch 5, the engine's default, `PChunking::with_bound_gib`): a call that fits
+//! under B runs UNSPLIT (its result is the unbounded run's, split=0); only a call that hits B is split. `--chunk-keys N`
+//! (with `--memory-gb`) cuts every call into chunks of at most N keys instead, as `--memory-gb` alone did before batch 5
+//! with N = 4096. `--spill-dir` sets the trace spill directory of this process (before anything is loaded).
 //! A relative `work` of pool.json is relative to pool.json's directory; `--work` to the current directory.
 //! The library's content digest (pool.json `library.content_digest`, every header's `content`) is the one its
 //! `p-content.json` records; a package without that file gets it computed from its files with the same definition
@@ -74,6 +78,7 @@ struct Arguments {
     work: Option<PathBuf>,
     spill_dir: Option<PathBuf>,
     memory_gb: Option<f64>,
+    chunk_keys: Option<usize>,
     node_class: Option<String>,
 }
 
@@ -118,6 +123,7 @@ fn parse(arguments: Vec<OsString>) -> Result<Arguments, CliError> {
         work: None,
         spill_dir: None,
         memory_gb: None,
+        chunk_keys: None,
         node_class: None,
     };
     // Batch 5 PB-5 (R4-N11): the end of the arguments ends the options; a word that is not UTF-8 is an input error
@@ -128,7 +134,7 @@ fn parse(arguments: Vec<OsString>) -> Result<Arguments, CliError> {
         // PB-5: an option of `run` alone is refused by `plan`; `check` takes no option (they were accepted and ignored).
         let run_only = matches!(
             flag.as_str(),
-            "--calls" | "--spill-dir" | "--memory-gb" | "--node-class"
+            "--calls" | "--spill-dir" | "--memory-gb" | "--chunk-keys" | "--node-class"
         );
         if parsed.action == "check" || (run_only && parsed.action != "run") {
             return Err(usage(format!(
@@ -169,9 +175,22 @@ fn parse(arguments: Vec<OsString>) -> Result<Arguments, CliError> {
                 }
                 parsed.memory_gb = Some(bound);
             }
+            // Batch 5 Tier A (fit-first): `--chunk-keys N` forces chunks of at most N keys under `--memory-gb`.
+            "--chunk-keys" => {
+                let keys: usize = value()?.parse().map_err(|_| usage("--chunk-keys"))?;
+                if keys == 0 {
+                    return Err(usage("--chunk-keys 0: a number of keys of at least 1"));
+                }
+                parsed.chunk_keys = Some(keys);
+            }
             "--node-class" => parsed.node_class = Some(value()?),
             other => return Err(usage(format!("unknown option '{other}'"))),
         }
+    }
+    if parsed.chunk_keys.is_some() && parsed.memory_gb.is_none() {
+        return Err(usage(
+            "--chunk-keys needs --memory-gb (it cuts the calls that bound)",
+        ));
     }
     Ok(parsed)
 }
@@ -347,10 +366,16 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
     if arguments.action == "run"
         && let Some(bound) = arguments.memory_gb
     {
-        library.set_chunking(Some(PChunking {
+        let mut chunking = PChunking {
             guards: PChunkGuards::Sorted,
             ..PChunking::with_bound_gib(bound)
-        }));
+        };
+        // Batch 5 (fit-first lives in the engine's default, chunk1): `--chunk-keys N` caps the chunks at N keys instead
+        // (N = 4096 = the split every call above 4,096 keys got before batch 5).
+        if let Some(keys) = arguments.chunk_keys {
+            chunking.max_keys = keys;
+        }
+        library.set_chunking(Some(chunking));
     } else {
         // chunk1 (batch 4), review C L5: without --memory-gb chunking stays off; say so once when the environment asks
         // for it (never under --memory-gb, where chunking is on).

@@ -587,7 +587,9 @@ environment:
   SIGKILL 30 s later, and the chunk reruns in the calling process; the child resets SIGTERM to the default, dies with the
   thread that forked it (parent-death signal), closes the inherited descriptors that hold a file lock, and its result pipe
   is close-on-exec. `last_report().ways` says for every chunk how it ran (forked; in process; in process beside other
-  calls; in process after its child). `rustred p-batch` bounds its calls with `--memory-gb`.
+  calls; in process after its child). `rustred p-batch` bounds its calls with `--memory-gb B` (the engine's fit-first
+  default: a call that fits under B runs unsplit, split=0); to cut every call into chunks of at most N keys regardless (what
+  `--memory-gb` alone did before batch 5, with N = 4096), add `--chunk-keys N`.
 - Result: terms equal to the unsplit request's term by term; nonzero conditions the union of the chunks' (a superset of the
   unsplit request's, in chunk order or sorted); statistics summed (peaks the largest). One stderr line per chunk
   (`rustred p-chunk ...`) and `chunking::last_report()` (cleared at the start of every call of the entries above).
