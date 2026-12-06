@@ -469,7 +469,7 @@ pub(crate) fn local_value(index: u32) -> Option<Coefficient> {
 
 /// [`coefficients`] for the indices of `held`: the table of the memo that
 /// issued them (the mode is decided once per lookup, by [`insertion`] or
-/// [`route`]).
+/// [`route_lookup`]).
 pub(crate) fn coefficients_of<V, R>(
     held: &Held<V>,
     f: impl FnOnce(&dyn Fn(u32) -> Coefficient) -> R,
@@ -748,6 +748,7 @@ pub(crate) enum RouteLookup {
 }
 
 impl RouteLookup {
+    #[cfg(test)]
     fn into_held(self) -> Option<Held<RouteExpansion>> {
         match self {
             Self::Held(held) => Some(held),
@@ -758,7 +759,9 @@ impl RouteLookup {
 
 /// The routed expansion of `key`, from this thread's memo or `compute`
 /// (target arity, relative endpoint powers and coefficients); `None` when it
-/// is not kept (the caller then transports directly). See [`route_lookup`].
+/// is not kept (the caller then transports directly). See [`route_lookup`]:
+/// the walk calls that one since walk1's WK-3, this form serves the tests.
+#[cfg(test)]
 #[allow(clippy::type_complexity)]
 pub(crate) fn route(
     key: &[i64],
@@ -768,8 +771,10 @@ pub(crate) fn route(
     route_lookup(key, limits, compute).map(RouteLookup::into_held)
 }
 
-/// [`route`], with the computed expansion handed back when the memo does
-/// not keep it ([`RouteLookup::Computed`]).
+/// The routed expansion of `key`, from this thread's memo or `compute`
+/// (target arity, relative endpoint powers and coefficients), with the
+/// computed expansion handed back when the memo does not keep it
+/// ([`RouteLookup::Computed`]).
 #[allow(clippy::type_complexity)]
 pub(crate) fn route_lookup(
     key: &[i64],

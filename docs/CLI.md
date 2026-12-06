@@ -655,7 +655,9 @@ listed here and of `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE`,
 `RUSTRED_P_COMPACT_TERMS` (`0`/`off`/`false`/`1`/`on`/`true`),
 `RUSTRED_P_SORTED_MERGE` (those or `map`), `RUSTRED_ORDERED_JOURNAL_WINDOW` (a
 number of keys), `RUSTRED_REPLAY_SIMD` (`off`/`0`/`scalar`/`mont`/`avx2`/`avx512`)
-and `RUSTRED_SAMPLED_KNOWN_DENOMINATOR` (empty/`0`/`1`/`mutate`) is refused: an
+`RUSTRED_SAMPLED_KNOWN_DENOMINATOR` (empty/`0`/`1`/`mutate`) and
+`RUSTRED_P_CACHE_BUDGET_GB` (a number of decimal GB >= 0, `off`/`none`/`auto`)
+is refused: an
 error at the start of every ordered request naming the variable;
 `tangent-sweep-data masters` exits 4 before loading the library;
 `p5l_library reduce` / `reduce-file` / `reduce-files` exit 2 after loading it,
@@ -706,8 +708,9 @@ for it compares rows, not statistics.
   fit runs slower, but in bounded memory (T270 d0's 9-line apply at 16 GB:
   15 M keys an hour instead of 36 M, resident memory flat at 93-99 GiB where
   it died at 125 GiB without the bound; a heavy L6 key at 6 GB: +4 %). A value
-  that is not a number >= 0, `off` or `auto` is ignored with a message (no
-  bound).
+  that is not a number >= 0, `off`, `none` or `auto` (e.g. `16G`, or one that
+  is not UTF-8) is refused like a malformed engine switch (next section; since
+  batch 5: it used to mean no bound, after a message).
 - `RUSTRED_P_CACHE_REPORT=1`: one line per forward pass with the covered bytes,
   the sweeps, the evictions and re-insertions and what is not covered; with
   `RUSTRED_P_RELEASE_MEMOS_BY_PHASE` on, one line per Apply phase end with what

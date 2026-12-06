@@ -296,7 +296,8 @@ pub fn set_budget_default_from_job_memory(on: bool) {
 /// `RUSTRED_P_CACHE_BUDGET_GB` (None: unset), `default` = the job-memory
 /// default when it applies (None: no default). `off` / `none`: no budget;
 /// `auto`: the job-memory default; a number of decimal GB >= 0: that bound.
-/// `Err` names a malformed value (no budget then).
+/// `Err` names a malformed value (no budget then; requests and the CLIs
+/// refuse it first, see [`budget_text_is_valid`]).
 fn parse_budget(text: Option<&str>, default: Option<u64>) -> Result<u64, String> {
     match text.map(str::trim) {
         None | Some("") => Ok(default.unwrap_or(UNSET)),
@@ -310,6 +311,16 @@ fn parse_budget(text: Option<&str>, default: Option<u64>) -> Result<u64, String>
             )),
         },
     }
+}
+
+/// memint1 (batch 5, for walk1's WK-1): whether `text` is a valid
+/// `RUSTRED_P_CACHE_BUDGET_GB` (a number of decimal GB >= 0, `off`, `none`,
+/// `auto`, or empty = unset); the switch check refuses any other value at the
+/// start of every ordered request and in the CLIs, before any work (a
+/// malformed value used to run with no budget, which since WK-1 also dropped
+/// the job-memory default).
+pub(crate) fn budget_text_is_valid(text: &str) -> bool {
+    parse_budget(Some(text), None).is_ok()
 }
 
 /// The job-memory default: an eighth of [`crate::reduction::ordered_reduction::job_memory`].

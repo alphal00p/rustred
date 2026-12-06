@@ -26,6 +26,9 @@
 //!   (a kernel the CPU lacks still falls back to the detection).
 //! - `RUSTRED_SAMPLED_KNOWN_DENOMINATOR` (S1): empty, `0`, `1` or `mutate`;
 //!   refused here, at the request's start, not only when the replay starts.
+//! - `RUSTRED_P_CACHE_BUDGET_GB` (batch 5): a number of decimal GB >= 0,
+//!   `off`, `none` or `auto` (surrounding spaces allowed, empty = unset); a
+//!   malformed value (e.g. `16G`) ran with no budget after a warning.
 //!
 //! A value that is not UTF-8 is refused for every checked switch. Unset is
 //! always valid (the default).
@@ -48,7 +51,7 @@ pub(crate) fn check() -> Result<(), String> {
 }
 
 /// Every switch [`check`] reads.
-const CHECKED_NAMES: [&str; 14] = [
+const CHECKED_NAMES: [&str; 15] = [
     "RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES",
     "RUSTRED_ORDERED_JOURNAL_CLOSURE_ORDER",
     "RUSTRED_REPLAY_PREFETCH",
@@ -63,6 +66,7 @@ const CHECKED_NAMES: [&str; 14] = [
     "RUSTRED_ORDERED_JOURNAL_WINDOW",
     "RUSTRED_REPLAY_SIMD",
     "RUSTRED_SAMPLED_KNOWN_DENOMINATOR",
+    "RUSTRED_P_CACHE_BUDGET_GB",
 ];
 
 /// `0`, `off`, `false`, `1`, `on`, `true`.
@@ -149,6 +153,13 @@ fn check_values(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
             "RUSTRED_SAMPLED_KNOWN_DENOMINATOR={text:?}: expected 0, 1 or mutate"
         ));
     }
+    if let Some(text) = get("RUSTRED_P_CACHE_BUDGET_GB")
+        && !crate::propagator::cache_budget::budget_text_is_valid(&text)
+    {
+        return Err(format!(
+            "RUSTRED_P_CACHE_BUDGET_GB={text:?} is not a number of decimal GB >= 0 (e.g. 16), off, none or auto"
+        ));
+    }
     Ok(())
 }
 
@@ -200,6 +211,13 @@ mod tests {
             ("RUSTRED_REPLAY_SIMD", "off"),
             ("RUSTRED_SAMPLED_KNOWN_DENOMINATOR", "mutate"),
             ("RUSTRED_SAMPLED_KNOWN_DENOMINATOR", ""),
+            ("RUSTRED_P_CACHE_BUDGET_GB", "16"),
+            ("RUSTRED_P_CACHE_BUDGET_GB", " 0.5 "),
+            ("RUSTRED_P_CACHE_BUDGET_GB", "0"),
+            ("RUSTRED_P_CACHE_BUDGET_GB", "off"),
+            ("RUSTRED_P_CACHE_BUDGET_GB", "None"),
+            ("RUSTRED_P_CACHE_BUDGET_GB", "auto"),
+            ("RUSTRED_P_CACHE_BUDGET_GB", ""),
         ] {
             assert_eq!(with(&[(name, value)]), Ok(()), "{name}={value:?}");
         }
@@ -228,6 +246,11 @@ mod tests {
             ("RUSTRED_ORDERED_JOURNAL_WINDOW", "4k"),
             ("RUSTRED_REPLAY_SIMD", "on"),
             ("RUSTRED_SAMPLED_KNOWN_DENOMINATOR", "yes"),
+            ("RUSTRED_P_CACHE_BUDGET_GB", "16G"),
+            ("RUSTRED_P_CACHE_BUDGET_GB", "-1"),
+            ("RUSTRED_P_CACHE_BUDGET_GB", "inf"),
+            ("RUSTRED_P_CACHE_BUDGET_GB", "NaN"),
+            ("RUSTRED_P_CACHE_BUDGET_GB", "unbounded"),
         ] {
             let refused = with(&[(name, value)]).unwrap_err();
             assert!(refused.starts_with(name), "{name}={value:?}: {refused}");
