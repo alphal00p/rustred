@@ -1122,6 +1122,9 @@ pub(crate) struct PlanKey {
     pub(crate) input: usize,
     /// The owner class of the key's sector (`u64::MAX`: none).
     pub(crate) group: u64,
+    /// The plan's cluster of its group (a covering node and the nodes it
+    /// covers in the library DAG; set by [`plan`]).
+    pub(crate) cluster: u32,
     pub(crate) weight: f64,
     pub(crate) order: ((u32, u32, u32, u32), u32, Vec<i64>),
 }
@@ -1137,6 +1140,7 @@ impl PlanKey {
         Self {
             input,
             group,
+            cluster: 0,
             weight: weight(powers),
             order: (complexity(powers), presentation.0, powers.to_vec()),
         }
@@ -1168,27 +1172,38 @@ impl Chunk {
         self.keys.iter().map(|key| key.weight).sum()
     }
 
-    /// Two halves: whole groups when it holds several, else its
+    /// Two halves: whole DAG clusters when it holds several (fit-first: the
+    /// first halving of a whole call keeps a covering node with the nodes it
+    /// covers), else whole groups when it holds several, else its
     /// complexity-sorted keys cut at half the weight. `None` for one key.
     pub(crate) fn halves(&self) -> Option<(Chunk, Chunk)> {
         if self.keys.len() < 2 {
             return None;
         }
         let total = self.weight();
-        let cut = if self.groups() > 1 {
-            // Group boundaries; cut at the boundary nearest half the weight.
+        // The boundary nearest half the weight among the positions where
+        // `boundary(previous, next)` holds.
+        let nearest = |boundary: &dyn Fn(&PlanKey, &PlanKey) -> bool| {
             let mut best: Option<(f64, usize)> = None;
             let mut prefix = 0.0;
             for at in 1..self.keys.len() {
                 prefix += self.keys[at - 1].weight;
-                if self.keys[at].group != self.keys[at - 1].group {
+                if boundary(&self.keys[at - 1], &self.keys[at]) {
                     let distance = (prefix - total / 2.0).abs();
                     if best.is_none_or(|(d, _)| distance < d) {
                         best = Some((distance, at));
                     }
                 }
             }
-            best.map_or(self.keys.len() / 2, |(_, at)| at)
+            best.map(|(_, at)| at)
+        };
+        // Whole DAG clusters first (a covering node keeps the nodes it
+        // covers: its walk reaches their keys anyway), then whole groups,
+        // then one group's complexity-sorted keys at half the weight.
+        let cut = if let Some(at) = nearest(&|a, b| a.cluster != b.cluster) {
+            at
+        } else if let Some(at) = nearest(&|a, b| a.group != b.group) {
+            at
         } else {
             let mut prefix = 0.0;
             let mut at = self.keys.len() - 1;
@@ -1285,11 +1300,15 @@ pub(crate) fn plan(
         }
         None => chunks.push(Open { keys: part, weight }),
     };
-    for (members, _) in clusters {
+    for (cluster, (members, _)) in clusters.into_iter().enumerate() {
+        let cluster = u32::try_from(cluster).unwrap_or(u32::MAX);
         let parts: Vec<(Vec<PlanKey>, f64)> = members
             .iter()
             .map(|id| {
-                let keys = groups.remove(id).unwrap_or_default();
+                let mut keys = groups.remove(id).unwrap_or_default();
+                for key in &mut keys {
+                    key.cluster = cluster;
+                }
                 let weight = keys.iter().map(|key| key.weight).sum();
                 (keys, weight)
             })
@@ -1783,6 +1802,33 @@ mod tests {
             .map(|c| c.keys.iter().map(|k| k.group).collect())
             .collect();
         assert_eq!(shape, vec![vec![5, 5, 6, 6], vec![8, 8]]);
+    }
+
+    #[test]
+    fn halves_keep_clusters_whole_before_groups() {
+        // Clusters 0 = {groups 1, 2} and 1 = {group 3}: the group boundary
+        // 1|2 is nearer half the weight, the cut takes the cluster one.
+        let mut keys = vec![
+            key(0, 1, &[1, 1, 0]),
+            key(1, 2, &[1, 1, 0]),
+            key(2, 2, &[1, 1, 0]),
+            key(3, 3, &[1, 1, 0]),
+        ];
+        for (key, cluster) in keys.iter_mut().zip([0, 0, 0, 1]) {
+            key.cluster = cluster;
+        }
+        let (left, right) = Chunk { keys, depth: 0 }.halves().unwrap();
+        assert_eq!(left.keys.iter().map(|k| k.group).collect::<Vec<_>>(), [1, 2, 2]);
+        assert_eq!(right.keys.iter().map(|k| k.group).collect::<Vec<_>>(), [3]);
+        // A whole-call plan (fit-first: max_keys usize::MAX) is one chunk
+        // whose keys carry their clusters.
+        let keys = vec![key(0, 1, &[1, 1, 0]), key(1, 2, &[1, 1, 0]), key(2, 3, &[1, 1, 0])];
+        let mut covers = BTreeMap::new();
+        covers.insert(1u64, [2u64].into_iter().collect::<std::collections::BTreeSet<u64>>());
+        let chunks = plan(keys, usize::MAX, 0.0, &covers);
+        assert_eq!(chunks.len(), 1);
+        let clusters: Vec<u32> = chunks[0].keys.iter().map(|k| k.cluster).collect();
+        assert_eq!(clusters.iter().collect::<std::collections::BTreeSet<_>>().len(), 2, "{clusters:?}");
     }
 
     #[test]

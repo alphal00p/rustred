@@ -4180,6 +4180,36 @@ mod chunked {
         same_terms(&whole, &chunked, "beside another call");
     }
 
+    /// Fit-first (`p-batch run --memory-gb` without `--chunk-keys`):
+    /// `max_keys = usize::MAX` plans the whole call as ONE chunk; a call that
+    /// fits is the unsplit call (no split, its guards in order); one stopped
+    /// by the (simulated) bound is halved (DAG clusters, then groups kept
+    /// whole) and its terms are the unsplit call's.
+    #[test]
+    fn fit_first_runs_the_whole_call_then_halves() {
+        let assembled = scope_three();
+        let library = &assembled.library;
+        let inputs = crossing_request(assembled, 3, 24, 0xC4_C003);
+        let whole = library.reduce(with(&inputs, OrderedWeightArithmetic::Exact, 1)).unwrap();
+        let fits = library
+            .reduce_chunked(with(&inputs, OrderedWeightArithmetic::Exact, 1), chunking(usize::MAX, None, PChunkGuards::Sorted))
+            .unwrap();
+        let report = last_report().unwrap();
+        assert_eq!((report.planned, report.finished), (1, 1), "{report:?}");
+        assert!(report.split.is_empty(), "{report:?}");
+        same_result(&whole, &fits, "fit-first: the whole call fits");
+        let halved = library
+            .reduce_chunked(
+                with(&inputs, OrderedWeightArithmetic::Exact, 1),
+                chunking(usize::MAX, Some(inputs.len() / 3), PChunkGuards::Sorted),
+            )
+            .unwrap();
+        let report = last_report().unwrap();
+        assert_eq!(report.planned, 1, "{report:?}");
+        assert!(report.stopped >= 1 && report.is_split(0), "{report:?}");
+        same_terms(&whole, &halved, "fit-first: halved after a stop");
+    }
+
     /// Five keys of one sector (one node) of a 3-loop top, and the largest
     /// dots + rank among them.
     fn one_node_inputs(assembled: &AssembledLibrary) -> (Vec<(PresentationId, IntegralKey, Coefficient)>, i64) {
