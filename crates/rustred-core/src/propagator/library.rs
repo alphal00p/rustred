@@ -2833,7 +2833,16 @@ impl PLibrary {
                     Err(error) => Outcome::Failed(error),
                 }
             };
-            let outcome = if isolated {
+            // CH-1: no chunk is forked without the stall watchdog.
+            let fork = isolated && sampler.has_watchdog();
+            if isolated && !fork {
+                eprintln!(
+                    "rustred p-chunk {}: no watchdog thread; the chunk runs in this process",
+                    report.ran + 1
+                );
+            }
+            let mut forked = fork;
+            let outcome = if fork {
                 match super::chunking::run_forked(bound, simulated, &sampler, || {
                     run(&chunk).map(|value| encode(&value))
                 }) {
@@ -2842,23 +2851,36 @@ impl PLibrary {
                         Outcome::Stopped("the bound (in its process)".to_owned())
                     }
                     Ok(ChildOutcome::Lost {
+                        stalled: true,
+                        detail,
+                        ..
+                    }) => {
+                        eprintln!("rustred p-chunk: {detail}; the chunk runs in this process");
+                        forked = false;
+                        in_process(&mut run, &mut probed)
+                    }
+                    Ok(ChildOutcome::Lost {
                         signal: Some(9),
                         detail,
+                        ..
                     }) => Outcome::Stopped(detail),
                     Ok(ChildOutcome::Lost { detail, .. }) => {
                         eprintln!("rustred p-chunk: {detail}; the chunk runs in this process");
+                        forked = false;
                         in_process(&mut run, &mut probed)
                     }
                     Ok(ChildOutcome::Failed(text)) => {
                         eprintln!(
                             "rustred p-chunk: a chunk failed in its process ({text}); reproduced here for its typed error"
                         );
+                        forked = false;
                         in_process(&mut run, &mut probed)
                     }
                     Err(error) => {
                         eprintln!(
                             "rustred p-chunk: fork failed ({error}); the chunk runs in this process"
                         );
+                        forked = false;
                         in_process(&mut run, &mut probed)
                     }
                 }
@@ -2868,7 +2890,7 @@ impl PLibrary {
             let seconds = started.elapsed().as_secs_f64();
             // A simulated reading (tests) is not a measurement.
             let peak = sampler.take_peak().max(probed).max(baseline);
-            let after = if isolated {
+            let after = if forked {
                 super::chunking::anon_bytes().unwrap_or(0)
             } else {
                 super::chunking::settle(baseline, slack)
@@ -2975,7 +2997,7 @@ impl PLibrary {
                         }
                         continue;
                     }
-                    if !retry && !isolated {
+                    if !retry && !forked {
                         eprintln!(
                             "rustred p-chunk {ran} over-bound {describe}: one key, retried after releasing the kept state"
                         );
@@ -3002,7 +3024,7 @@ impl PLibrary {
                              stopped by: {why}",
                             self.chunk_group_name(group),
                             gib(bound.saturating_sub(baseline)),
-                            if isolated {
+                            if forked {
                                 " (in its own process)"
                             } else {
                                 " (the anonymous memory then includes free memory the allocator keeps from earlier \

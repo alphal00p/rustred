@@ -555,7 +555,7 @@ environment:
 | `RUSTRED_P_CHUNK_GUARDS=chunk\|sorted` | order of the united nonzero conditions (default: chunk order) |
 | `RUSTRED_P_CHUNK_ISOLATE=off` | run the chunks in the calling process (default: each in a forked child) |
 | `RUSTRED_P_CHUNK_PROBE_HARDEST=off` | no probe of a stopped node's most complex key (default: probe, below) |
-| `RUSTRED_P_CHUNK_STALL_SECONDS=<s>` | a child whose CPU time does not move for s seconds (default 1800) is stopped and its chunk runs in the calling process |
+| `RUSTRED_P_CHUNK_STALL_SECONDS=<s>` | a child whose CPU time does not move for s seconds (default 1800) gets SIGTERM, then SIGKILL 30 s later, and its chunk runs in the calling process |
 
 - A malformed value of `RUSTRED_P_CHUNK_MEMORY_GB`, `_MAX_KEYS`, `_MAX_WEIGHT` or `_GUARDS` (for example `48G`) refuses every call
   of the entries above (`PError::Unsupported`, naming the variable) until it is fixed, also with chunking off; a setting made with

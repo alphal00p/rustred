@@ -304,9 +304,15 @@ fn anon_bytes_of(pid: i32) -> Result<u64, String> {
     parse_anon(&status)
 }
 
+/// A chunk's child that is still alive this long after the stall watchdog's
+/// SIGTERM is killed (SIGKILL): a host that handles or ignores SIGTERM
+/// cannot keep a stuck child alive (CH-1).
+pub(crate) const KILL_GRACE_SECONDS: u64 = 30;
+
 /// `RUSTRED_P_CHUNK_STALL_SECONDS` (default 1800): a chunk's child process
-/// whose CPU time does not move for this long is stopped (SIGTERM) and the
-/// chunk runs in the calling process instead.
+/// whose CPU time does not move for this long is stopped (SIGTERM, then
+/// SIGKILL after [`KILL_GRACE_SECONDS`]) and the chunk runs in the calling
+/// process instead.
 fn stall_seconds() -> u64 {
     static SECONDS: OnceLock<u64> = OnceLock::new();
     *SECONDS.get_or_init(|| {
@@ -360,8 +366,13 @@ pub(crate) enum ChildOutcome {
     /// Another error (its text; the caller reproduces the typed error).
     Failed(String),
     /// No result: the process ended without one (`signal`: the signal that
-    /// ended it; SIGKILL is the kernel's memory killer).
-    Lost { signal: Option<i32>, detail: String },
+    /// ended it; SIGKILL is the kernel's memory killer unless `stalled`:
+    /// the stall watchdog signalled it).
+    Lost {
+        signal: Option<i32>,
+        stalled: bool,
+        detail: String,
+    },
 }
 
 /// Whether `error` is a memory refusal of a budget with this bound (a check
@@ -437,10 +448,23 @@ pub(crate) fn run_forked(
     work: impl FnOnce() -> Result<Vec<u8>, super::error::PError>,
 ) -> std::io::Result<ChildOutcome> {
     let mut fds = [0i32; 2];
+    // CH-2: close-on-exec, so a program the host spawns does not keep the
+    // write end open (the parent's read would wait for its EOF).
+    #[cfg(target_os = "linux")]
     // SAFETY: plain system calls on a local array.
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+    let made = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } == 0;
+    #[cfg(not(target_os = "linux"))]
+    // SAFETY: plain system calls on a local array and the two new descriptors.
+    let made = unsafe {
+        libc::pipe(fds.as_mut_ptr()) == 0
+            && libc::fcntl(fds[0], libc::F_SETFD, libc::FD_CLOEXEC) == 0
+            && libc::fcntl(fds[1], libc::F_SETFD, libc::FD_CLOEXEC) == 0
+    };
+    if !made {
         return Err(std::io::Error::last_os_error());
     }
+    // SAFETY: getpid has no preconditions (read before the fork for CH-3).
+    let parent = unsafe { libc::getpid() };
     // SAFETY: the child runs only the chunk on this thread and leaves with _exit.
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -453,8 +477,26 @@ pub(crate) fn run_forked(
         return Err(error);
     }
     if pid == 0 {
-        // SAFETY: the child's copy of the read end.
-        unsafe { libc::close(fds[0]) };
+        // SAFETY: async-signal-safe calls on this (child) process only.
+        unsafe {
+            // CH-3: the child dies with the thread that forked it (also on
+            // SIGKILL or the memory killer), and leaves at once when the
+            // parent is already gone (the race between fork and prctl).
+            #[cfg(target_os = "linux")]
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong, 0, 0, 0);
+            if libc::getppid() != parent {
+                libc::_exit(4);
+            }
+            // CH-1: the watchdog's SIGTERM ends the child whatever the host
+            // installed for it (handler or ignore) or blocked on its thread.
+            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+            // The child's copy of the read end.
+            libc::close(fds[0]);
+        }
         close_inherited_locks(fds[1]);
         let probe = ChunkProbe::new(bound, simulated);
         let result =
@@ -494,6 +536,9 @@ pub(crate) fn run_forked(
         bytes.extend_from_slice(&buffer[..read as usize]);
     }
     let mut status = 0i32;
+    // CH-1: stop watching BEFORE the child is reaped, so the watchdog never
+    // signals a pid that may already belong to another process.
+    sampler.watch(0);
     // SAFETY: closing our read end and reaping our own child.
     unsafe {
         libc::close(fds[0]);
@@ -501,19 +546,22 @@ pub(crate) fn run_forked(
             && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
         {}
     }
-    sampler.watch(0);
+    let stalled = sampler.take_stalled();
     let lost = || {
         if libc::WIFSIGNALED(status) {
             ChildOutcome::Lost {
                 signal: Some(libc::WTERMSIG(status)),
+                stalled,
                 detail: format!(
-                    "the chunk's process was killed by signal {}",
-                    libc::WTERMSIG(status)
+                    "the chunk's process was killed by signal {}{}",
+                    libc::WTERMSIG(status),
+                    if stalled { " from the stall watchdog" } else { "" }
                 ),
             }
         } else {
             ChildOutcome::Lost {
                 signal: None,
+                stalled,
                 detail: format!("the chunk's process ended (status {status}) without a result"),
             }
         }
@@ -675,26 +723,44 @@ pub(crate) struct AnonSampler {
     peak: Arc<AtomicU64>,
     stop: Arc<AtomicBool>,
     /// The process whose memory is sampled: 0 = this one, else a chunk's
-    /// child process ([`run_forked`]).
+    /// child process ([`run_forked`]). Changed and signalled under `signal`
+    /// (no signal reaches a pid after [`Self::watch`] left it).
     target: Arc<std::sync::atomic::AtomicI32>,
+    signal: Arc<std::sync::Mutex<()>>,
+    /// Set when the watchdog signalled the watched child.
+    stalled: Arc<AtomicBool>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl AnonSampler {
     pub(crate) fn start() -> Self {
+        Self::start_with(stall_seconds(), KILL_GRACE_SECONDS)
+    }
+
+    /// [`Self::start`] with the stall and grace periods given (tests).
+    pub(crate) fn start_with(stall: u64, grace: u64) -> Self {
         let peak = Arc::new(AtomicU64::new(0));
         let stop = Arc::new(AtomicBool::new(false));
         let target = Arc::new(std::sync::atomic::AtomicI32::new(0));
+        let signal = Arc::new(std::sync::Mutex::new(()));
+        let stalled = Arc::new(AtomicBool::new(false));
         let thread = {
-            let (peak, stop, target) = (Arc::clone(&peak), Arc::clone(&stop), Arc::clone(&target));
+            let (peak, stop, target, signal, stalled) = (
+                Arc::clone(&peak),
+                Arc::clone(&stop),
+                Arc::clone(&target),
+                Arc::clone(&signal),
+                Arc::clone(&stalled),
+            );
             std::thread::Builder::new()
                 .name("rustred-p-chunk-anon".to_owned())
                 .spawn(move || {
-                    // Stall watchdog of a chunk's child process: its CPU time
-                    // unchanged for `stall` seconds (a lock inherited at the
-                    // fork) -> SIGTERM; the parent then runs the chunk itself.
-                    let stall = stall_seconds();
+                    // Stall watchdog of a chunk's child process (CH-1): its CPU
+                    // time unchanged for `stall` seconds (a lock inherited at
+                    // the fork) -> SIGTERM; still there `grace` seconds later
+                    // -> SIGKILL. The parent then runs the chunk itself.
                     let mut watched = (0i32, 0u64, Instant::now());
+                    let mut terminated: Option<Instant> = None;
                     while !stop.load(Ordering::Relaxed) {
                         let pid = target.load(Ordering::Relaxed);
                         if let Ok(anon) = anon_bytes_of(pid) {
@@ -702,15 +768,41 @@ impl AnonSampler {
                         }
                         if pid > 0 {
                             let cpu = cpu_ticks_of(pid).unwrap_or(0);
-                            if watched.0 != pid || watched.1 != cpu {
+                            if watched.0 != pid {
                                 watched = (pid, cpu, Instant::now());
-                            } else if watched.2.elapsed().as_secs() >= stall {
-                                eprintln!(
-                                    "rustred p-chunk: the chunk's process {pid} used no CPU for {stall} s: stopped (SIGTERM)"
-                                );
-                                // SAFETY: signalling our own child process.
-                                unsafe { libc::kill(pid, libc::SIGTERM) };
-                                watched.2 = Instant::now();
+                                terminated = None;
+                            } else if watched.1 != cpu && terminated.is_none() {
+                                watched = (pid, cpu, Instant::now());
+                            } else {
+                                let action = match terminated {
+                                    None if watched.2.elapsed().as_secs() >= stall => Some(libc::SIGTERM),
+                                    Some(at) if at.elapsed().as_secs() >= grace => Some(libc::SIGKILL),
+                                    _ => None,
+                                };
+                                if let Some(sig) = action {
+                                    // Signal first, under the lock, and only the
+                                    // pid still watched; print after (a print
+                                    // that fails must not stop the kill).
+                                    let sent = {
+                                        let _held = signal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                                        // SAFETY: signalling our own, not yet reaped, child.
+                                        target.load(Ordering::Relaxed) == pid && unsafe { libc::kill(pid, sig) } == 0
+                                    };
+                                    if sent {
+                                        stalled.store(true, Ordering::Relaxed);
+                                        use std::io::Write;
+                                        let _ = writeln!(
+                                            std::io::stderr(),
+                                            "rustred p-chunk: the chunk's process {pid} used no CPU for {stall} s: {}",
+                                            if sig == libc::SIGKILL { "killed (SIGKILL)" } else { "stopped (SIGTERM)" }
+                                        );
+                                    }
+                                    if sig == libc::SIGTERM {
+                                        terminated = Some(Instant::now());
+                                    } else {
+                                        terminated = Some(Instant::now() + std::time::Duration::from_secs(3600));
+                                    }
+                                }
                             }
                         }
                         std::thread::sleep(std::time::Duration::from_millis(200));
@@ -722,8 +814,21 @@ impl AnonSampler {
             peak,
             stop,
             target,
+            signal,
+            stalled,
             thread,
         }
+    }
+
+    /// Whether the watchdog signalled the child watched last (and reset).
+    pub(crate) fn take_stalled(&self) -> bool {
+        self.stalled.swap(false, Ordering::Relaxed)
+    }
+
+    /// Whether the watchdog thread runs: no chunk is forked without one
+    /// (CH-1).
+    pub(crate) fn has_watchdog(&self) -> bool {
+        self.thread.is_some()
     }
 
     /// The peak since the last call (and restart from the current value).
@@ -732,8 +837,10 @@ impl AnonSampler {
         self.peak.swap(now, Ordering::Relaxed).max(now)
     }
 
-    /// Sample process `pid` (0: this process) from now on.
+    /// Sample process `pid` (0: this process) from now on. Under the signal
+    /// lock: once this returns, no signal reaches the pid watched before.
     pub(crate) fn watch(&self, pid: i32) {
+        let _held = self.signal.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         self.target.store(pid, Ordering::Relaxed);
     }
 }
@@ -1307,6 +1414,63 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    /// CH-1..CH-3: a chunk's child stuck on a lock another thread held at the
+    /// fork is ended by the watchdog: by SIGTERM in a host that ignores
+    /// SIGTERM (the child resets it), by SIGKILL after the grace when the
+    /// child ignores SIGTERM itself. Both within seconds (stall 1 s, grace 1 s).
+    #[test]
+    fn a_stuck_child_is_ended_by_the_watchdog() {
+        static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let describe = |outcome: &ChildOutcome| match outcome {
+            ChildOutcome::Done(_) => "done".to_owned(),
+            ChildOutcome::Stopped => "stopped".to_owned(),
+            ChildOutcome::Failed(text) => format!("failed: {text}"),
+            ChildOutcome::Lost { signal, stalled, detail } => format!("lost {signal:?} stalled {stalled}: {detail}"),
+        };
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = HELD.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv();
+        });
+        locked_rx.recv().unwrap();
+        let sampler = AnonSampler::start_with(1, 1);
+        assert!(sampler.has_watchdog());
+        let started = Instant::now();
+        // (a) The host ignores SIGTERM.
+        // SAFETY: setting and restoring this process's disposition.
+        let previous = unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+        let outcome = run_forked(u64::MAX, None, &sampler, || {
+            let _guard = HELD.lock();
+            Ok(Vec::new())
+        })
+        .unwrap();
+        // SAFETY: restoring the disposition saved above.
+        unsafe { libc::signal(libc::SIGTERM, previous) };
+        assert!(
+            matches!(outcome, ChildOutcome::Lost { signal: Some(libc::SIGTERM), stalled: true, .. }),
+            "{}",
+            describe(&outcome)
+        );
+        // (b) The child ignores SIGTERM itself.
+        let outcome = run_forked(u64::MAX, None, &sampler, || {
+            // SAFETY: this child's own disposition.
+            unsafe { libc::signal(libc::SIGTERM, libc::SIG_IGN) };
+            let _guard = HELD.lock();
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert!(
+            matches!(outcome, ChildOutcome::Lost { signal: Some(libc::SIGKILL), stalled: true, .. }),
+            "{}",
+            describe(&outcome)
+        );
+        assert!(started.elapsed().as_secs() < 60, "{:?}", started.elapsed());
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
     }
 
     #[test]
