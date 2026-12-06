@@ -42,6 +42,8 @@
 //! (with `--memory-gb`) cuts every call into chunks of at most N keys instead, as `--memory-gb` alone did before batch 5
 //! with N = 4096. `--spill-dir` sets the trace spill directory of this process (before anything is loaded).
 //! A relative `work` of pool.json is relative to pool.json's directory; `--work` to the current directory.
+//! The library is loaded with the content check `present` (a recorded `p-content.json` is verified against the package's
+//! files; `RUSTRED_P_CHECK_CONTENT=require` also refuses a package without one): a mismatch refuses the run, exit 6.
 //! The library's content digest (pool.json `library.content_digest`, every header's `content`) is the one its
 //! `p-content.json` records; a package without that file gets it computed from its files with the same definition
 //! (`rustred p-content`, version 1) once per process at the first use, announced by one stderr line (batch 5, Tier A).
@@ -61,7 +63,7 @@ use rustred::propagator::chunking::{PChunkGuards, PChunking};
 use rustred::propagator::library::PLibrary;
 
 use super::super::error::CliError;
-use crate::propagator::{PLibraryOptions, PLibrarySource, load_p_library};
+use crate::propagator::{PContentCheck, PLibraryOptions, PLibrarySource, load_p_library_checked};
 
 /// The commit this binary was built from (build.rs) and whether tracked files differed from it.
 const BUILD_COMMIT: &str = env!("RUSTRED_BUILD_COMMIT");
@@ -201,12 +203,23 @@ fn refuse(detail: impl std::fmt::Display) -> ! {
 }
 
 fn load(directory: &Path) -> Arc<PLibrary> {
+    // Batch 5 EN-5 (R4-N10): the content digest keys the spool and binds every result, so p-batch VERIFIES a recorded
+    // p-content.json against the package's files at load (`present`), whatever RUSTRED_P_CHECK_CONTENT says, unless it asks
+    // for more (`require`: a package without the file is refused too); a malformed value is refused. Measured: +10-12 s per
+    // load of a five-loop library (0.3-0.8 % of a single five-loop call). A package without the file gets its digest
+    // computed from the files (Tier A), which is a verification by construction.
+    let check = match PContentCheck::from_env() {
+        Ok(PContentCheck::Off) => PContentCheck::WhenPresent,
+        Ok(check) => check,
+        Err(error) => refuse(format!("the content check: {error}")),
+    };
     // The descent certificate is the package's (checked when it was gated); the runner loads like a reduce job.
-    match load_p_library(
+    match load_p_library_checked(
         PLibrarySource::Directory(directory.to_path_buf()),
         &PLibraryOptions {
             verify_descent: false,
         },
+        check,
     ) {
         Ok(library) => {
             // Review B1: chunk1's chunking stays off whatever RUSTRED_P_CHUNK_* say, until gate 2 bounds the calls

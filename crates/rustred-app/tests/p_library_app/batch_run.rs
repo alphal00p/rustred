@@ -1118,6 +1118,48 @@ fn error_json_echoes_chunk_keys_and_reads_files_without_it() {
     std::fs::remove_dir_all(&root).unwrap();
 }
 
+/// Batch 5 EN-5: `rustred p-batch` verifies a RECORDED content manifest at load, without RUSTRED_P_CHECK_CONTENT: a package
+/// whose p-content.json does not match its files is refused (exit 6, empty stdout); the same package with the true manifest,
+/// and without one (the digest computed from the files), plans.
+#[test]
+fn the_runner_verifies_a_recorded_content_manifest_at_load() {
+    use rustred_app::propagator::P_CONTENT_FILE;
+    let root = scratch("en5");
+    let four = four_channels();
+    let (_, package, pool_file) = own_pool(&root, &[contribution("A", vec![four[0].clone()])]);
+    let (package_arg, pool_arg) = (
+        package.display().to_string(),
+        pool_file.display().to_string(),
+    );
+    let (code, _, stderr) = cli_with(&["plan", &package_arg, &pool_arg], &[]);
+    assert_eq!(code, Some(0), "the true manifest: {stderr}");
+    let manifest_path = package.join(P_CONTENT_FILE);
+    let original = std::fs::read_to_string(&manifest_path).unwrap();
+    let mut manifest: serde_json::Value = serde_json::from_str(&original).unwrap();
+    manifest["files"][0]["blake3"] = serde_json::Value::String("0".repeat(64));
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let (code, stdout, stderr) = cli_with(&["plan", &package_arg, &pool_arg], &[]);
+    assert_eq!(
+        code,
+        Some(6),
+        "a wrong manifest is refused at load: {stderr}"
+    );
+    assert!(stdout.is_empty());
+    assert!(
+        stderr.contains("refused at load") && stderr.contains(P_CONTENT_FILE),
+        "{stderr}"
+    );
+    // Without the manifest: the digest is computed from the files (the same as the true manifest's), the pool plans.
+    std::fs::remove_file(&manifest_path).unwrap();
+    let (code, _, stderr) = cli_with(&["plan", &package_arg, &pool_arg], &[]);
+    assert_eq!(code, Some(0), "without the manifest: {stderr}");
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
 /// Gate 2 (FORMAT copy c §8): a `.r` and a `.e` for one right-hand side in the spool is an integrity stop: `run`
 /// exits 6 before anything is written (no new outcome).
 #[test]
