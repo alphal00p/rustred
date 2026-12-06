@@ -242,7 +242,8 @@ const SLOT_BITS: u32 = 18;
 const SLOT_BITS: u32 = 29;
 /// The split of this build (29 in production): the resume request
 /// directory of a `slot-split-test` build carries it (batch-3 review W-N5).
-#[cfg_attr(not(feature = "slot-split-test"), allow(dead_code))]
+// walk1 (batch-5 WK-6): read only by a non-test build with the feature.
+#[cfg_attr(any(test, not(feature = "slot-split-test")), allow(dead_code))]
 pub(crate) const SLOT_SPLIT_BITS: u32 = SLOT_BITS;
 const SLOT_MASK: u32 = (1 << SLOT_BITS) - 1;
 const SLOT_HIGH_BITS: u32 = 3;
