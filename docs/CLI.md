@@ -713,6 +713,14 @@ for it compares rows, not statistics.
   `RUSTRED_P_RELEASE_MEMOS_BY_PHASE` on, one line per Apply phase end with what
   it released (and one with what the releases at its owner changes gave back,
   their number and their time).
+- `RUSTRED_P_PHASE_STATS=1`: one line per phase end (and one every 2^20 popped
+  keys) with the scheduler's counters, and at the end of each forward pass the
+  process totals of the orbit canonicalisation (keys computed / moved, Apply and
+  Route). Off by default: a request at default settings prints no line of the p
+  engine (since batch 5; the orbit totals were printed on every request, which
+  blocks a process whose piped stderr nobody reads). Still printed by default:
+  the replay's progress lines (`RUSTRED_REPLAY_PROGRESS=0` silences them) and,
+  when a cache budget is set, its report line.
 - `RUSTRED_P_RELEASE_MEMOS_BY_PHASE=0|off|false`: turns off the release, at the
   end of each Apply phase, of the step memos' Insertion entries and of every
   kernel-memo entry nothing else holds (on by default where the forward end

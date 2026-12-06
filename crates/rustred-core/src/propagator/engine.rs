@@ -1657,7 +1657,8 @@ pub(crate) fn orbit_across_sectors() -> bool {
 /// eng-stage: counters of the staged route transport (process totals; one
 /// relaxed add per staged step, nothing on today's path) and the opt-in
 /// `RUSTRED_P_PHASE_STATS=1` (either mode): one stderr line per phase end and
-/// one every 2^20 popped keys with the scheduler's own counters.
+/// one every 2^20 popped keys with the scheduler's own counters, and at the
+/// end of each forward pass the process totals of the orbit canonicalisation.
 pub(crate) mod stage_stats {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -4872,7 +4873,9 @@ impl OrderedKernel for PKernel<'_, '_> {
         if let Some(budget) = self.stepper.library.program_budget() {
             budget.release_unheld();
         }
-        if self.stepper.canonical {
+        // memint1 (batch 5): opt-in (`RUSTRED_P_PHASE_STATS=1`): a line on
+        // every request blocks the request once nobody reads a piped stderr.
+        if self.stepper.canonical && stage_stats::enabled() {
             let (apply, apply_moved, route, route_moved) = canon_counts::report();
             eprintln!(
                 "rustred orbit canonicalisation (process totals): apply {apply} computed / {apply_moved} moved, \
