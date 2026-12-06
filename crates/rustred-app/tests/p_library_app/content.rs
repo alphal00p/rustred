@@ -347,6 +347,44 @@ fn the_in_place_writers_refresh_the_manifest() {
     assert!(!bare.join(P_CONTENT_FILE).exists());
 }
 
+/// memint1 (batch 5, MI-5): `write_routes` replaces routes.rrbin and
+/// library.json by a rename: a reader holding the old routes.rrbin keeps its
+/// bytes, the old permission bits stay, no temporary is left, a dead writer's
+/// temporary is removed.
+#[test]
+fn write_routes_replaces_its_files_by_rename() {
+    use rustred_app::propagator::ordering::write_routes;
+    use std::io::Read;
+    use std::os::unix::fs::PermissionsExt;
+    let (_scratch, directory) = written(scope_two(), "routes-rename");
+    write_routes(&directory).unwrap();
+    let routes = directory.join("routes.rrbin");
+    let old_bytes = std::fs::read(&routes).unwrap();
+    std::fs::set_permissions(&routes, std::fs::Permissions::from_mode(0o640)).unwrap();
+    std::fs::write(directory.join(".routes.rrbin.tmp.4000000000.0"), b"stale").unwrap();
+    let mut reader = std::fs::File::open(&routes).unwrap();
+    let inode = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&routes).unwrap());
+    write_routes(&directory).unwrap();
+    let mut held = Vec::new();
+    reader.read_to_end(&mut held).unwrap();
+    assert_eq!(held, old_bytes, "the old reader keeps the old file's bytes");
+    let after = std::fs::metadata(&routes).unwrap();
+    assert_ne!(
+        std::os::unix::fs::MetadataExt::ino(&after),
+        inode,
+        "a new file, renamed"
+    );
+    assert_eq!(after.permissions().mode() & 0o777, 0o640);
+    let left: Vec<_> = std::fs::read_dir(&directory)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp."))
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(load_with(&directory, PContentCheck::WhenPresent).is_ok());
+}
+
 // ---------------------------------------------------------------------------
 // rustred p-content
 // ---------------------------------------------------------------------------
