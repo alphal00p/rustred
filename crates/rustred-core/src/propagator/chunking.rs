@@ -1424,6 +1424,12 @@ pub(crate) fn gib(bytes: u64) -> f64 {
 mod tests {
     use super::*;
 
+    /// The two forking tests of this module never run side by side: a
+    /// child forked by one would inherit the other's descriptor between
+    /// its open and its flock, a lock no scan in the child can see (the
+    /// limit stated in the docs; measured once in the parallel run).
+    static FORKING_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     fn key(input: usize, group: u64, powers: &[i64]) -> PlanKey {
         PlanKey::new(
             input,
@@ -1437,14 +1443,12 @@ mod tests {
     /// then goes with the parent's own release (a new open of the file can
     /// take the lock while the child still runs).
     ///
-    /// memint1 (batch 4, review F6): ignored in the default run, like the
-    /// forking test of p_library_app: a fork while other test threads of the
-    /// binary hold a mutex can leave the child waiting on it (measured on the
-    /// batch-4 interim in the full p_library_app run). Run it alone:
-    /// `--ignored --exact propagator::chunking::tests::a_forked_child_drops_inherited_locks --test-threads 1`.
+    /// In the default run since batch 5 (CH-10): its child only lists and
+    /// closes descriptors (glibc's allocator is fork-safe) and the parent
+    /// waits for it at most 30 s, then kills it and fails.
     #[test]
-    #[ignore = "forks: run alone with --ignored --exact ... --test-threads 1"]
     fn a_forked_child_drops_inherited_locks() {
+        let _alone = FORKING_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         use std::os::fd::AsRawFd;
         let dir = std::env::temp_dir().join(format!("rustred-chunk-lock-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1465,11 +1469,27 @@ mod tests {
             let closed = close_inherited_locks(fds[1]) as u8;
             unsafe {
                 libc::write(fds[1], (&closed as *const u8).cast(), 1);
-                libc::sleep(2);
+                libc::sleep(10);
                 libc::_exit(0);
             }
         }
         unsafe { libc::close(fds[1]) };
+        // CH-10: a child that does not answer in 30 s is killed and the test
+        // fails (it never waits for ever).
+        let mut ready = libc::pollfd {
+            fd: fds[0],
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: poll on one descriptor we own.
+        if unsafe { libc::poll(&mut ready, 1, 30_000) } != 1 {
+            // SAFETY: killing and reaping our own child.
+            unsafe {
+                libc::kill(pid, libc::SIGKILL);
+                libc::waitpid(pid, std::ptr::null_mut(), 0);
+            }
+            panic!("the forked child did not answer within 30 s");
+        }
         let mut closed = 0u8;
         // SAFETY: reading one byte into a local.
         assert_eq!(
@@ -1482,16 +1502,30 @@ mod tests {
         );
         drop(held);
         let again = std::fs::File::open(&path).unwrap();
-        // The child still runs (it sleeps); the lock is free once the parent released it.
-        assert_eq!(
-            unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0
-        );
-        let mut status = 0;
+        // The child still runs (it sleeps 10 s); the lock is free once the
+        // parent released it. Up to 5 s: a sibling child forked by another
+        // test between the open and the flock above holds a copy no scan can
+        // see, until it ends.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let free = loop {
+            // SAFETY: flock on a descriptor we own.
+            if unsafe { libc::flock(again.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0 {
+                break true;
+            }
+            if std::time::Instant::now() >= deadline {
+                break false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        };
+        // SAFETY: our own child: still alive (it sleeps), killed and reaped.
+        let alive = unsafe { libc::kill(pid, 0) } == 0;
         unsafe {
-            libc::waitpid(pid, &mut status, 0);
+            libc::kill(pid, libc::SIGKILL);
+            libc::waitpid(pid, std::ptr::null_mut(), 0);
             libc::close(fds[0]);
         }
+        assert!(free, "the lock is free while the child runs");
+        assert!(alive, "the child was still running when the lock was taken");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1591,6 +1625,7 @@ mod tests {
     /// child ignores SIGTERM itself. Both within seconds (stall 1 s, grace 1 s).
     #[test]
     fn a_stuck_child_is_ended_by_the_watchdog() {
+        let _alone = FORKING_TESTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         static HELD: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let describe = |outcome: &ChildOutcome| match outcome {
             ChildOutcome::Done(_) => "done".to_owned(),

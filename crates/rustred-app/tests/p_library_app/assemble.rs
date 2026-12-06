@@ -3778,17 +3778,15 @@ mod chunked {
     /// Each chunk in its own forked process: the results come back through
     /// the codec exactly (terms term by term, every guard of the whole run),
     /// the bound stops a chunk in its process, and one key over the bound is
-    /// refused naming it. One test thread forks; nothing else runs in it.
+    /// refused naming it.
     ///
-    /// memint1 (batch 3): ignored in the default run. A fork while the other
-    /// test threads of the binary hold locks can leave the child waiting on
-    /// one of them (the default parallel run of p_library_app hung here for
-    /// 10 minutes on af204fab8; alone it passes in 44 s). Run it alone:
-    /// `p_library_app --ignored --exact
-    /// assemble::chunked::chunks_in_their_own_processes_return_the_same_result
-    /// --test-threads 1`.
+    /// In the default run since batch 5 (CH-10): batch 3 ignored it because a
+    /// fork while other test threads held locks left a child waiting (10 min
+    /// on af204fab8). Now a chunk is forked only while no other RustRed call
+    /// is in progress (CH-4: in the full parallel run most chunks here run in
+    /// process) and a stuck child ends by the watchdog (CH-1); measured: the
+    /// full parallel p_library_app run with this test ended twice (436 / 445 s).
     #[test]
-    #[ignore = "forks: run alone with --ignored --exact ... --test-threads 1"]
     fn chunks_in_their_own_processes_return_the_same_result() {
         let assembled = scope_three();
         let library = &assembled.library;
@@ -3825,6 +3823,31 @@ mod chunked {
             )
             .unwrap_err();
         assert!(matches!(error, PError::ChunkOverBound(_)), "{error}");
+        // CH-11: the fail-fast probe under fork isolation: one node's keys,
+        // every chunk above the (simulated) bound: the whole chunk, then its
+        // most complex key alone, refused naming it (no retry in a child).
+        {
+            use rustred::propagator::chunking::PChunkWay;
+            let (node, most) = one_node_inputs(assembled);
+            let error = library
+                .reduce_chunked(with(&node, OrderedWeightArithmetic::Exact, 1), forked(4096, Some(0)))
+                .unwrap_err();
+            let report = last_report().unwrap();
+            let PError::ChunkOverBound(refusal) = &error else {
+                panic!("not a chunk refusal: {error}");
+            };
+            assert_eq!(report.probes, 1, "{report:?}");
+            assert_eq!(dots_rank(&refusal.powers), most, "the probe names the most complex key");
+            if report.ways.iter().all(|way| *way == PChunkWay::Forked) {
+                assert_eq!(report.ran, 2, "forked: no retry ({report:?})");
+            }
+            let whole = library.reduce(with(&node, OrderedWeightArithmetic::Exact, 1)).unwrap();
+            let chunked = library
+                .reduce_chunked(with(&node, OrderedWeightArithmetic::Exact, 1), forked(4096, Some(1)))
+                .unwrap();
+            assert_eq!(last_report().unwrap().probes, 1);
+            same_terms(&whole, &chunked, "forked probe that fits");
+        }
         // Channel calls: several reductions per chunk through the pipe.
         {
             use rustred::propagator::library::{PChannelOutcome, p_inputs_digest};
@@ -4155,6 +4178,126 @@ mod chunked {
         assert_eq!(report.ways.len(), report.ran, "{report:?}");
         assert!(report.ways.iter().all(|way| *way == PChunkWay::InProcessBesideOtherCalls), "{report:?}");
         same_terms(&whole, &chunked, "beside another call");
+    }
+
+    /// Five keys of one sector (one node) of a 3-loop top, and the largest
+    /// dots + rank among them.
+    fn one_node_inputs(assembled: &AssembledLibrary) -> (Vec<(PresentationId, IntegralKey, Coefficient)>, i64) {
+        let (presentation, key, coefficient) = crossing_request(assembled, 3, 1, 0xC4_8003).remove(0);
+        let lines: Vec<usize> = key.powers().iter().enumerate().filter(|(_, p)| **p > 0).map(|(i, _)| i).collect();
+        let mut inputs = vec![(presentation, key.clone(), coefficient.clone())];
+        for (slot, extra) in [(0, 1), (1, 1), (2, 1), (0, 2)] {
+            let mut powers = key.powers().to_vec();
+            powers[lines[slot % lines.len()]] += extra;
+            inputs.push((presentation, IntegralKey::try_new(powers).unwrap(), coefficient.clone()));
+        }
+        let most = inputs.iter().map(|(_, key, _)| dots_rank(key.powers())).max().unwrap();
+        (inputs, most)
+    }
+
+    fn dots_rank(powers: &[i64]) -> i64 {
+        powers.iter().map(|&p| if p > 0 { p - 1 } else { -p }).sum()
+    }
+
+    /// Runs the ignored helper test `name` of this binary alone in a child
+    /// process with `environment` set (the chunk variables are read once per
+    /// process) and requires that it passed.
+    fn run_helper(name: &str, environment: &[(&str, &str)]) {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command.args([name, "--exact", "--include-ignored", "--test-threads", "1", "--nocapture"]);
+        for (variable, value) in environment {
+            command.env(variable, value);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed") && stdout.contains("chunk1 helper ran"),
+            "{name}: {stdout}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    /// CH-11 (R-N12, CH-5, CH-7, CH-8): a malformed chunk variable refuses
+    /// every call of a library left to the environment, naming it;
+    /// `chunking_setting` returns the error while `chunking` is None; a
+    /// refused channel call leaves no earlier report; `set_chunking` wins.
+    #[test]
+    fn a_malformed_chunk_environment_refuses_every_call() {
+        run_helper(
+            "assemble::chunked::helper_malformed_chunk_environment",
+            &[("RUSTRED_P_CHUNK_ISOLATE", "maybe")],
+        );
+    }
+
+    #[test]
+    #[ignore = "run by a_malformed_chunk_environment_refuses_every_call in a child process"]
+    fn helper_malformed_chunk_environment() {
+        // Run directly (an --include-ignored run): nothing to check.
+        if std::env::var("RUSTRED_P_CHUNK_ISOLATE").as_deref() != Ok("maybe") {
+            return;
+        }
+        println!("chunk1 helper ran");
+        let refused = |error: &PError| {
+            matches!(error, PError::Unsupported(text) if text.contains("RUSTRED_P_CHUNK_ISOLATE"))
+        };
+        // (Only libraries whose assembly runs no reduction: scope_two / scope_three.)
+        // A library with its own setting runs, and leaves a report.
+        let three = scope_three();
+        let inputs = crossing_request(three, 3, 8, 0xC4_B003);
+        three.library.set_chunking(Some(chunking(3, None, PChunkGuards::Sorted)));
+        three.library.reduce(with(&inputs, OrderedWeightArithmetic::Exact, 1)).unwrap();
+        assert!(last_report().is_some());
+        // A library left to the environment refuses every call, a channel
+        // call included, which leaves no earlier report behind (CH-8).
+        let two = scope_two();
+        let library = &two.library;
+        assert_eq!(library.chunking(), None);
+        let error = library.chunking_setting().unwrap_err();
+        assert!(refused(&error), "{error}");
+        let all = crossing_request(two, 2, 6, 0xC4_B002);
+        assert!(all.len() >= 2);
+        let mut first = all.clone();
+        let second = first.split_off(all.len() / 2);
+        let error = library
+            .try_reduce_channels(vec![first, second], with(&[], modular_sampled(1), 1), true)
+            .unwrap_err();
+        assert!(refused(&error), "{error}");
+        assert!(last_report().is_none(), "a refused call leaves no report");
+        let error = library.reduce(with(&all, OrderedWeightArithmetic::Exact, 1)).unwrap_err();
+        assert!(refused(&error), "{error}");
+        // A setting wins over the environment.
+        library.set_chunking(None);
+        library.reduce(with(&all, OrderedWeightArithmetic::Exact, 1)).unwrap();
+    }
+
+    /// CH-11: `RUSTRED_P_CHUNK_PROBE_HARDEST=off`: no probe; the one-node
+    /// request above the bound is halved down to a single key before it is
+    /// refused.
+    #[test]
+    fn the_probe_can_be_switched_off() {
+        run_helper(
+            "assemble::chunked::helper_probe_switched_off",
+            &[("RUSTRED_P_CHUNK_PROBE_HARDEST", "off")],
+        );
+    }
+
+    #[test]
+    #[ignore = "run by the_probe_can_be_switched_off in a child process"]
+    fn helper_probe_switched_off() {
+        if std::env::var("RUSTRED_P_CHUNK_PROBE_HARDEST").as_deref() != Ok("off") {
+            return;
+        }
+        println!("chunk1 helper ran");
+        let assembled = scope_three();
+        let (inputs, _) = one_node_inputs(assembled);
+        let error = assembled
+            .library
+            .reduce_chunked(with(&inputs, OrderedWeightArithmetic::Exact, 1), chunking(4096, Some(0), PChunkGuards::ChunkOrder))
+            .unwrap_err();
+        assert!(matches!(error, PError::ChunkOverBound(_)), "{error}");
+        let report = last_report().unwrap();
+        assert_eq!(report.probes, 0, "{report:?}");
+        assert!(report.ran > 3, "halved down to one key first: {report:?}");
     }
 
     /// A chunked call's single key above the bound is a resource refusal.
