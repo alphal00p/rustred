@@ -1446,58 +1446,12 @@ impl ModularRecorder {
         patched: &std::collections::HashMap<u32, Coefficient>,
         entry_of: &std::collections::HashMap<u32, u32>,
     ) -> Result<Self, ReductionError> {
-        let mut renumber = std::collections::HashMap::<u32, u32>::new();
-        // Equal channel inputs share one entry (as the interning of an
-        // ordinary request would).
-        let mut by_value = std::collections::HashMap::<Coefficient, u32>::new();
-        let mut entries = Vec::new();
-        let mut entry_refs = Vec::new();
-        let (mut constants, mut polynomials) = (0u32, 0u32);
+        let mut compactor = ChannelCompactor::new(patched, entry_of);
         for op in &mut ops {
-            if matches!(op.tag(), OpTag::Pop | OpTag::Cancel | OpTag::TermCancel) {
-                continue;
-            }
-            let old = op.coefficient().0;
-            let new = match renumber.get(&old) {
-                Some(&new) => new,
-                None => {
-                    let entry = *entry_of
-                        .get(&old)
-                        .ok_or_else(|| error("a trace op names no interned coefficient"))?;
-                    if let Some(value) = patched.get(&entry)
-                        && let Some(&shared) = by_value.get(value)
-                    {
-                        renumber.insert(old, shared);
-                        op.set_coefficient(CoefRef(shared));
-                        continue;
-                    }
-                    let reference = if op.coefficient().is_constant() {
-                        constants += 1;
-                        (constants - 1) | CONSTANT_FLAG
-                    } else {
-                        polynomials += 1;
-                        polynomials - 1
-                    };
-                    entries.push(match patched.get(&entry) {
-                        Some(value) => {
-                            by_value.insert(value.clone(), reference);
-                            value.clone()
-                        }
-                        None => self.entries.get(entry as usize)?.into_owned(),
-                    });
-                    entry_refs.push(CoefRef(reference));
-                    renumber.insert(old, reference);
-                    reference
-                }
-            };
-            op.set_coefficient(CoefRef(new));
+            compactor.renumber(self, op)?;
         }
-        let mut copy = self.clone_for_channel();
+        let mut copy = compactor.into_channel(self);
         copy.ops = ops;
-        copy.entries = entries::Entries::from_vec(entries);
-        copy.entry_refs = entry_refs;
-        copy.constant_count = constants;
-        copy.polynomial_count = polynomials;
         Ok(copy)
     }
 
@@ -1643,37 +1597,61 @@ impl ModularRecorder {
                 return Err(error("a channel patch of another length"));
             }
             let live: Vec<bool> = patch.iter().map(|c| !c.is_zero()).collect();
-            let sliced = slice_channel(
-                &all,
-                &live,
-                self.next_slot as usize,
-                self.terminal_slots as usize,
-                expands.as_ref().map(|bits| bits[channel].as_slice()),
-            )?;
-            let ops = sliced.ops;
-            let mut patched: std::collections::HashMap<u32, Coefficient> =
-                std::collections::HashMap::new();
-            for (&index, coefficient) in inputs.iter().zip(patch) {
-                self.context
-                    .validate_with_limits(&coefficient, self.limits)
-                    .map_err(ReductionError::from)?;
-                patched.insert(index, coefficient);
-            }
-            let mut copy = self.compact_for_channel(ops, &patched, &entry_of)?;
-            copy.next_slot = sliced.slots;
-            copy.terminal_slots = sliced.terminal_slots;
+            let channel_expands = expands.as_ref().map(|bits| bits[channel].as_slice());
+            let (slots, terminal_slots) = (self.next_slot as usize, self.terminal_slots as usize);
+            let validate = |patch: &[Coefficient]| -> Result<(), ReductionError> {
+                for coefficient in patch {
+                    self.context
+                        .validate_with_limits(coefficient, self.limits)
+                        .map_err(ReductionError::from)?;
+                }
+                Ok(())
+            };
+            let patched: std::collections::HashMap<u32, Coefficient> =
+                inputs.iter().copied().zip(patch.iter().cloned()).collect();
             // opcount1 grouped rows: with a trace spill directory, the
             // channel's sliced trace goes to a spill file too and the replay
             // maps it, as a single request's trace (no in-memory copy of a
-            // channel's trace during its replay).
-            if guards.is_some()
+            // channel's trace during its replay). walk1 (batch-5 EN-4): the
+            // slice streams there through the coefficient renumbering, one
+            // block of ops at a time, instead of being collected whole first
+            // (node 178: 54.5 GiB of sliced ops resident before the flush);
+            // the same ops in the same order, so the same file.
+            let (mut copy, sliced) = if guards.is_some()
                 && let Some(dir) = spill::spill_dir()
             {
                 let mut channel_spill = spill::Spill::create(dir)?;
-                channel_spill.flush(&mut copy.ops)?;
-                copy.ops = Vec::new();
+                let mut compactor = ChannelCompactor::new(&patched, &entry_of);
+                let block_ops = spill::block_ops();
+                let mut block = Vec::with_capacity(block_ops.min(all.len()));
+                let sliced = slice_channel_into(
+                    &all,
+                    &live,
+                    slots,
+                    terminal_slots,
+                    channel_expands,
+                    |mut op| {
+                        compactor.renumber(&self, &mut op)?;
+                        block.push(op);
+                        if block.len() >= block_ops {
+                            channel_spill.flush(&mut block)?;
+                        }
+                        Ok(())
+                    },
+                )?;
+                validate(&patch)?;
+                channel_spill.flush(&mut block)?;
+                let mut copy = compactor.into_channel(&self);
                 copy.spill = Some(std::sync::Arc::new(std::sync::Mutex::new(channel_spill)));
-            }
+                (copy, sliced)
+            } else {
+                let sliced = slice_channel(&all, &live, slots, terminal_slots, channel_expands)?;
+                validate(&patch)?;
+                let copy = self.compact_for_channel(sliced.ops, &patched, &entry_of)?;
+                (copy, sliced.shape)
+            };
+            copy.next_slot = sliced.slots;
+            copy.terminal_slots = sliced.terminal_slots;
             let channel_terms: BTreeMap<IntegralKey, ModularWeight> = terms
                 .iter()
                 .filter_map(|(key, weight)| {
@@ -3782,6 +3760,109 @@ pub(super) const ZERO_DECISION_REPLAY: &str =
 pub(super) const ZERO_DECISION_POLYNOMIAL: &str =
     "a key erased as exactly zero in the recording pass is nonzero in a polynomial replay";
 
+/// walk1 (batch-5 EN-4): the coefficient renumbering of
+/// [`ModularRecorder::compact_for_channel`] as state carried from op to op, so
+/// that a channel's slice can stream through it: coefficients renumbered
+/// densely in first-use order (constants and polynomials apart; equal
+/// channel inputs share one entry, as the interning of an ordinary request
+/// would), inputs replaced by the channel's (`patched`, by entry index).
+struct ChannelCompactor<'a> {
+    patched: &'a std::collections::HashMap<u32, Coefficient>,
+    entry_of: &'a std::collections::HashMap<u32, u32>,
+    renumber: std::collections::HashMap<u32, u32>,
+    by_value: std::collections::HashMap<Coefficient, u32>,
+    entries: Vec<Coefficient>,
+    entry_refs: Vec<CoefRef>,
+    constants: u32,
+    polynomials: u32,
+}
+
+impl<'a> ChannelCompactor<'a> {
+    fn new(
+        patched: &'a std::collections::HashMap<u32, Coefficient>,
+        entry_of: &'a std::collections::HashMap<u32, u32>,
+    ) -> Self {
+        Self {
+            patched,
+            entry_of,
+            renumber: std::collections::HashMap::new(),
+            by_value: std::collections::HashMap::new(),
+            entries: Vec::new(),
+            entry_refs: Vec::new(),
+            constants: 0,
+            polynomials: 0,
+        }
+    }
+
+    /// Renumber the coefficient of the next op of the channel (in order).
+    fn renumber(&mut self, recorder: &ModularRecorder, op: &mut Op) -> Result<(), ReductionError> {
+        if matches!(op.tag(), OpTag::Pop | OpTag::Cancel | OpTag::TermCancel) {
+            return Ok(());
+        }
+        let old = op.coefficient().0;
+        if let Some(&new) = self.renumber.get(&old) {
+            op.set_coefficient(CoefRef(new));
+            return Ok(());
+        }
+        let entry = *self
+            .entry_of
+            .get(&old)
+            .ok_or_else(|| error("a trace op names no interned coefficient"))?;
+        if let Some(value) = self.patched.get(&entry)
+            && let Some(&shared) = self.by_value.get(value)
+        {
+            self.renumber.insert(old, shared);
+            op.set_coefficient(CoefRef(shared));
+            return Ok(());
+        }
+        let reference = if op.coefficient().is_constant() {
+            self.constants += 1;
+            (self.constants - 1) | CONSTANT_FLAG
+        } else {
+            self.polynomials += 1;
+            self.polynomials - 1
+        };
+        self.entries.push(match self.patched.get(&entry) {
+            Some(value) => {
+                self.by_value.insert(value.clone(), reference);
+                value.clone()
+            }
+            None => recorder.entries.get(entry as usize)?.into_owned(),
+        });
+        self.entry_refs.push(CoefRef(reference));
+        self.renumber.insert(old, reference);
+        op.set_coefficient(CoefRef(reference));
+        Ok(())
+    }
+
+    /// The channel's recorder: everything `finish` reads, the renumbered
+    /// entries, no ops (the caller sets them or the spill).
+    fn into_channel(self, recorder: &ModularRecorder) -> ModularRecorder {
+        let mut copy = recorder.clone_for_channel();
+        copy.entries = entries::Entries::from_vec(self.entries);
+        copy.entry_refs = self.entry_refs;
+        copy.constant_count = self.constants;
+        copy.polynomial_count = self.polynomials;
+        copy
+    }
+}
+
+/// [`slice_channel`] collecting the ops in memory.
+fn slice_channel(
+    ops: &[Op],
+    live: &[bool],
+    slots: usize,
+    terminal_slots: usize,
+    expands: Option<&[u64]>,
+) -> Result<SlicedChannel, ReductionError> {
+    let mut out = Vec::with_capacity(ops.len() / 2);
+    let shape = slice_channel_into(ops, live, slots, terminal_slots, expands, |op| {
+        out.push(op);
+        Ok(())
+    })?;
+    Ok(SlicedChannel { ops: out, shape })
+}
+
 /// vk5l-physrun channel replay: the ops of a trace recorded over mixed inputs
 /// that one channel needs: `live[k]` tells whether the k-th admitted input
 /// (the k-th `Init`) is nonzero for the channel. An op whose source is zero
@@ -3790,8 +3871,9 @@ pub(super) const ZERO_DECISION_POLYNOMIAL: &str =
 /// that are zero for the channel are dropped. The replayed values are those
 /// of the full trace with the channel's inputs, exactly. A terminal slot that
 /// would have to be reset to zero after a live write is refused (the caller
-/// falls back).
-fn slice_channel(
+/// falls back). walk1 (batch-5 EN-4): each op of the slice goes to `emit`,
+/// in order, as it is made.
+fn slice_channel_into(
     ops: &[Op],
     live: &[bool],
     slots: usize,
@@ -3802,7 +3884,8 @@ fn slice_channel(
     // structurally zero for it (its step adds nothing for the channel).
     // `None`: structural slicing only.
     expands: Option<&[u64]>,
-) -> Result<SlicedChannel, ReductionError> {
+    mut emit: impl FnMut(Op) -> Result<(), ReductionError>,
+) -> Result<SlicedShape, ReductionError> {
     let mut pops = 0usize;
     // Liveness per union slot, and the channel's own dense slot numbering.
     let mut slot_live = vec![false; slots];
@@ -3816,7 +3899,6 @@ fn slice_channel(
     let mut active = false;
     let mut popped: Option<usize> = None;
     let mut inputs = live.iter();
-    let mut out = Vec::with_capacity(ops.len() / 2);
     let map =
         |slot: usize, slot_map: &mut Vec<u32>, free: &mut Vec<u32>, next_slot: &mut u32| -> u32 {
             if slot_map[slot] == u32::MAX {
@@ -3850,7 +3932,7 @@ fn slice_channel(
                 slot_live[slot] = on;
                 if on {
                     let s = map(slot, &mut slot_map, &mut free, &mut next_slot);
-                    out.push(Op::new(OpTag::Init, s, op.coefficient()));
+                    emit(Op::new(OpTag::Init, s, op.coefficient()))?;
                 }
             }
             OpTag::Pop => {
@@ -3864,14 +3946,14 @@ fn slice_channel(
                     && expands.is_none_or(|bits| bits[pops / 64] >> (pops % 64) & 1 == 1);
                 pops += 1;
                 if active {
-                    out.push(Op::bare(OpTag::Pop, slot_map[slot]));
+                    emit(Op::bare(OpTag::Pop, slot_map[slot]))?;
                 } else if slot_live[slot] {
                     // opcount1 (review SF-1): a live slot whose step the
                     // channel does not expand (its weight is zero at the probe
                     // points: `channel_guards`) is an erasure for the channel,
                     // as a request of its inputs alone records it: a `Cancel`
                     // that every replay point checks, then the slot is free.
-                    out.push(Op::bare(OpTag::Cancel, slot_map[slot]));
+                    emit(Op::bare(OpTag::Cancel, slot_map[slot]))?;
                     release(slot, &mut slot_map, &mut free);
                     slot_live[slot] = false;
                 }
@@ -3879,7 +3961,7 @@ fn slice_channel(
             OpTag::New => {
                 if active {
                     let s = map(slot, &mut slot_map, &mut free, &mut next_slot);
-                    out.push(Op::new(OpTag::New, s, op.coefficient()));
+                    emit(Op::new(OpTag::New, s, op.coefficient()))?;
                     slot_live[slot] = true;
                 } else {
                     release(slot, &mut slot_map, &mut free);
@@ -3894,13 +3976,13 @@ fn slice_channel(
                         OpTag::New
                     };
                     let s = map(slot, &mut slot_map, &mut free, &mut next_slot);
-                    out.push(Op::new(tag, s, op.coefficient()));
+                    emit(Op::new(tag, s, op.coefficient()))?;
                     slot_live[slot] = true;
                 }
             }
             OpTag::Cancel => {
                 if slot_live[slot] {
-                    out.push(Op::bare(OpTag::Cancel, slot_map[slot]));
+                    emit(Op::bare(OpTag::Cancel, slot_map[slot]))?;
                 }
                 release(slot, &mut slot_map, &mut free);
                 slot_live[slot] = false;
@@ -3908,7 +3990,7 @@ fn slice_channel(
             OpTag::TermNew => {
                 if active {
                     let t = term(slot, &mut term_map, &mut next_term);
-                    out.push(Op::new(OpTag::TermNew, t, op.coefficient()));
+                    emit(Op::new(OpTag::TermNew, t, op.coefficient()))?;
                     term_live[slot] = true;
                     term_written[slot] = true;
                 } else {
@@ -3926,14 +4008,14 @@ fn slice_channel(
                         OpTag::TermNew
                     };
                     let t = term(slot, &mut term_map, &mut next_term);
-                    out.push(Op::new(tag, t, op.coefficient()));
+                    emit(Op::new(tag, t, op.coefficient()))?;
                     term_live[slot] = true;
                     term_written[slot] = true;
                 }
             }
             OpTag::TermCancel => {
                 if term_live[slot] {
-                    out.push(Op::bare(OpTag::TermCancel, term_map[slot]));
+                    emit(Op::bare(OpTag::TermCancel, term_map[slot]))?;
                 }
             }
         }
@@ -3941,8 +4023,7 @@ fn slice_channel(
     if inputs.next().is_some() {
         return Err(error("fewer inputs in the trace than in the channel"));
     }
-    Ok(SlicedChannel {
-        ops: out,
+    Ok(SlicedShape {
         slots: next_slot,
         terminal_slots: next_term,
         term_map,
@@ -3952,6 +4033,11 @@ fn slice_channel(
 /// One channel's slice of a mixed trace ([`slice_channel`]).
 struct SlicedChannel {
     ops: Vec<Op>,
+    shape: SlicedShape,
+}
+
+/// The slots of a channel's slice ([`slice_channel_into`]).
+struct SlicedShape {
     slots: u32,
     terminal_slots: u32,
     /// union terminal slot -> channel terminal slot (`u32::MAX`: never written).
@@ -3993,10 +4079,10 @@ mod channel_slice_tests {
                 OpTag::TermAdd
             ]
         );
-        assert_eq!(sliced.terminal_slots, 1);
-        assert_eq!(sliced.term_map[1], 0);
-        assert_eq!(sliced.term_map[0], u32::MAX);
-        assert!(sliced.slots <= 2);
+        assert_eq!(sliced.shape.terminal_slots, 1);
+        assert_eq!(sliced.shape.term_map[1], 0);
+        assert_eq!(sliced.shape.term_map[0], u32::MAX);
+        assert!(sliced.shape.slots <= 2);
     }
 
     /// opcount1 (review SF-1): numeric slicing. Both inputs are live for the
@@ -4005,6 +4091,50 @@ mod channel_slice_tests {
     /// that erasure as a `Cancel` of the key's slot, which every replay point
     /// checks (as a request of the channel's inputs alone records it), drops
     /// the key's step, and keeps the second key's.
+    /// walk1 (batch-5 EN-4): the streamed slice (ops handed out one by one,
+    /// cut into blocks as the spill writes them) is the collected slice, op
+    /// for op, with the same slots.
+    #[test]
+    fn a_streamed_channel_slice_is_the_collected_one() {
+        let c = CoefRef(0);
+        let ops = vec![
+            Op::new(OpTag::Init, 0, c),
+            Op::new(OpTag::Init, 1, c),
+            Op::bare(OpTag::Pop, 0),
+            Op::new(OpTag::New, 2, c),
+            Op::new(OpTag::TermNew, 0, c),
+            Op::bare(OpTag::Pop, 1),
+            Op::new(OpTag::Add, 2, c),
+            Op::new(OpTag::TermNew, 1, c),
+            Op::bare(OpTag::Pop, 2),
+            Op::new(OpTag::TermAdd, 1, c),
+        ];
+        for live in [[true, true], [false, true], [true, false]] {
+            let collected = slice_channel(&ops, &live, 3, 2, None).unwrap();
+            let (mut blocks, mut block) = (Vec::new(), Vec::new());
+            let shape = slice_channel_into(&ops, &live, 3, 2, None, |op| {
+                block.push(op);
+                if block.len() == 2 {
+                    blocks.push(std::mem::take(&mut block));
+                }
+                Ok(())
+            })
+            .unwrap();
+            blocks.push(block);
+            let raw = |ops: &[Op]| ops.iter().map(|op| op.raw()).collect::<Vec<_>>();
+            assert_eq!(raw(&blocks.concat()), raw(&collected.ops), "{live:?}");
+            assert_eq!(
+                (shape.slots, shape.terminal_slots, &shape.term_map),
+                (
+                    collected.shape.slots,
+                    collected.shape.terminal_slots,
+                    &collected.shape.term_map
+                ),
+                "{live:?}"
+            );
+        }
+    }
+
     #[test]
     fn an_unexpanded_live_key_is_an_erasure_check_of_the_channel() {
         let c = CoefRef(0);
@@ -4036,9 +4166,9 @@ mod channel_slice_tests {
         assert_eq!(sliced.ops[3].slot(), sliced.ops[1].slot());
         assert_ne!(sliced.ops[2].slot(), sliced.ops[3].slot());
         // The first key's step (a child and a terminal) is gone.
-        assert_eq!(sliced.terminal_slots, 1);
-        assert_eq!(sliced.term_map[0], u32::MAX);
-        assert_eq!(sliced.term_map[1], 0);
+        assert_eq!(sliced.shape.terminal_slots, 1);
+        assert_eq!(sliced.shape.term_map[0], u32::MAX);
+        assert_eq!(sliced.shape.term_map[1], 0);
         // Structural slicing alone (no probe verdicts) keeps both steps.
         let structural = slice_channel(&ops, &[true, true], 3, 2, None).unwrap();
         assert!(structural.ops.iter().all(|op| op.tag() != OpTag::Cancel));
