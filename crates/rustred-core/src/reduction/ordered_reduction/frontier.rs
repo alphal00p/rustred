@@ -1645,33 +1645,54 @@ mod tests {
 
     /// memint1 (batch 5, MI-6): the orphan path of a packed frontier: a key
     /// removed (a tombstone) and inserted again at ANOTHER position leaves
-    /// its old entry as an orphan popped as a tombstone; the pops equal the
-    /// classic frontier's (the key once, at its new position, new weight).
+    /// its old entry as an orphan popped as a tombstone, so the key pops
+    /// once, at its new position, with its new weight. The classic frontier
+    /// differs here: it pops the key at its EARLIER order entry (with the new
+    /// weight) and skips the later one. The engine's position is a pure
+    /// function of the key, so a walk never re-positions a key and the two
+    /// frontiers pop alike; this test pins both behaviours.
     #[test]
-    fn a_key_reinserted_at_another_position_pops_as_the_classic_frontier() {
+    fn a_key_reinserted_at_another_position_pops_once_at_its_new_position() {
         let key = |i: i64| IntegralKey::try_new(vec![i, 1]).unwrap();
         let pending = |priority: i64, weight: i64| Pending {
             position: OrderedPosition { phase: 0, priority },
             weight,
         };
+        let popped = |priority: i64, i: i64, weight: i64| {
+            Some((
+                Scheduled {
+                    phase: Reverse(0),
+                    priority,
+                    key: key(i),
+                },
+                weight,
+            ))
+        };
+        let pops = |mode: FrontierMode| {
+            let mut frontier: Frontier<IntegralKey, i64, i64> = Frontier::new(mode);
+            frontier.insert(key(0), pending(5, 1));
+            frontier.insert(key(1), pending(2, 1));
+            assert_eq!(frontier.remove(&key(0)), Some(1));
+            frontier.insert(key(0), pending(3, 7));
+            frontier.insert(key(2), pending(4, 1));
+            let mut pops = Vec::new();
+            while let Some(pop) = frontier.pop_in_phase(0) {
+                pops.push(Some(pop));
+            }
+            assert_eq!(frontier.len(), 0, "{mode:?}");
+            pops
+        };
         for mode in [FrontierMode::Compact, FrontierMode::Phased] {
-            let mut classic: Frontier<IntegralKey, i64, i64> = Frontier::new(FrontierMode::Classic);
-            let mut packed: Frontier<IntegralKey, i64, i64> = Frontier::new(mode);
-            for frontier in [&mut classic, &mut packed] {
-                frontier.insert(key(0), pending(5, 1));
-                frontier.insert(key(1), pending(2, 1));
-                assert_eq!(frontier.remove(&key(0)), Some(1));
-                frontier.insert(key(0), pending(3, 7));
-                frontier.insert(key(2), pending(4, 1));
-            }
-            loop {
-                let (a, b) = (classic.pop_in_phase(0), packed.pop_in_phase(0));
-                assert_eq!(a, b, "{mode:?}");
-                if a.is_none() {
-                    break;
-                }
-            }
+            assert_eq!(
+                pops(mode),
+                vec![popped(4, 2, 1), popped(3, 0, 7), popped(2, 1, 1)],
+                "{mode:?}"
+            );
         }
+        assert_eq!(
+            pops(FrontierMode::Classic),
+            vec![popped(5, 0, 7), popped(4, 2, 1), popped(2, 1, 1)]
+        );
     }
 
     /// memint1 (batch 4, review note D-2): the interned priorities stop at
