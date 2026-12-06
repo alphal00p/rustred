@@ -698,6 +698,11 @@ pub(crate) trait OrderedWeights {
     fn resume_save(&mut self, _w: &mut resume::StateWriter) -> Result<(), ReductionError> {
         Err(invariant("this arithmetic keeps no resume state"))
     }
+    /// walk1 (batch-5 WK-9): whether the saved trace holds slots at or above
+    /// 2^29 (the state is then written as [`resume::STATE_FORMAT_WIDE`]).
+    fn resume_wide_slots(&self) -> bool {
+        false
+    }
     /// `digest`: the state is of format v3 (a 32-byte trace digest follows
     /// the op count). eng-mem: the section is read item by item
     /// ([`resume::StateReader::item`]).
@@ -3212,8 +3217,13 @@ fn resume_save_parts<K: OrderedKernel, A: OrderedWeights>(
     phase: usize,
     path: &std::path::Path,
 ) -> Result<Result<u64, String>, resume::StateFailure<ReductionError>> {
+    let format = if weights.resume_wide_slots() {
+        resume::STATE_FORMAT_WIDE
+    } else {
+        resume::STATE_FORMAT
+    };
     resume::write_state(path, |w| {
-        w.raw(resume::STATE_FORMAT.as_bytes());
+        w.raw(format.as_bytes());
         w.varint(phase as u64);
         weights.resume_save(w)?;
         w.len(nonzero_conditions.len());
@@ -3491,7 +3501,8 @@ fn resume_restore<K: OrderedKernel, A: OrderedWeights>(
     // 12d2 (format v3): the file ends with its own BLAKE3 and, before it, the
     // BLAKE3 of the program identity that saved it; both are checked before
     // anything of the file (or the trace) is used.
-    let current = head.starts_with(resume::STATE_FORMAT.as_bytes());
+    let current = head.starts_with(resume::STATE_FORMAT.as_bytes())
+        || head.starts_with(resume::STATE_FORMAT_WIDE.as_bytes());
     if !current && !head.starts_with(resume::RESUME_VERSION.as_bytes()) {
         return Err(format!(
             "{} is not a resume state of this format ({} expected)",
@@ -3554,7 +3565,9 @@ fn resume_restore<K: OrderedKernel, A: OrderedWeights>(
     let mut r = resume::StateReader::new(file, body);
     // format v3 (trace digest) or v1 (none: the trace is length-checked only)
     let magic = r.item(|r| r.take(resume::STATE_FORMAT.len()).map(<[u8]>::to_vec))?;
-    let v2 = if magic == resume::STATE_FORMAT.as_bytes() {
+    let v2 = if magic == resume::STATE_FORMAT.as_bytes()
+        || magic == resume::STATE_FORMAT_WIDE.as_bytes()
+    {
         true
     } else if magic == resume::RESUME_VERSION.as_bytes() {
         false

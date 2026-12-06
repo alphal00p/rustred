@@ -2944,6 +2944,12 @@ impl OrderedWeights for ModularRecorder {
         Ok(true)
     }
 
+    fn resume_wide_slots(&self) -> bool {
+        // Slots at or above 2^SLOT_BITS use the high-bit field (29 in
+        // production; 12 in unit tests, so their larger walks write it).
+        u64::from(self.next_slot) > 1u64 << SLOT_BITS
+    }
+
     fn resume_save(&mut self, w: &mut super::resume::StateWriter) -> Result<(), ReductionError> {
         let spill = self
             .spill

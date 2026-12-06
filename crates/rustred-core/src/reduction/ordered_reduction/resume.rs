@@ -43,6 +43,11 @@ pub(crate) const RESUME_VERSION: &str = "rustred.resume-state.v1";
 /// digest, ...), scheduler sections, BLAKE3 of the program identity, and last
 /// the BLAKE3 of every preceding byte of the file (the state's own digest).
 pub(crate) const STATE_FORMAT: &str = "rustred.resume-state.v3";
+/// walk1 (batch-5 WK-9): the same format, written when the trace holds slots
+/// at or above 2^SLOT_BITS (2^29: the W1 slot field's high bits): a binary from before W1
+/// refuses such a state by its magic instead of misreading those ops. Read
+/// as [`STATE_FORMAT`]. Same length.
+pub(crate) const STATE_FORMAT_WIDE: &str = "rustred.resume-state.v4";
 
 pub(crate) fn dir() -> Option<PathBuf> {
     #[cfg(test)]
