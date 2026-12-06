@@ -566,7 +566,10 @@ environment:
   request in the DAG joins its chunk (its keys are reached by that walk anyway); clusters are packed whole up to the caps; a
   node above the caps is cut by complexity (dots + rank). With `max_keys = usize::MAX` (fit-first, `rustred p-batch run
   --memory-gb` without `--chunk-keys`) the plan is the whole call: if it fits the bound it IS the unsplit call; if the bound
-  stops it, it is halved: whole DAG clusters first, then whole nodes, then one node's keys by weight.
+  stops it, it is halved: whole DAG clusters first, then whole nodes, then one node's keys by weight. A stopped attempt costs
+  the time the call takes to reach the bound (measured: about 1 h at 48 GiB, 14.5 h at 110 GiB on a call far above it), so
+  under fit-first a LARGE bound on a call far above it costs a long failed attempt: such a caller forces the split from the
+  start with `--chunk-keys N` (`max_keys`).
 - Bound: checked in the walk every 1,024 popped keys and inside window closures, and by the replay, whose point budget is cut
   to 0.8 of the room left. A stopped chunk is dropped and halved; one key that exceeds the bound alone fails the request with
   `PError::ChunkOverBound` naming it. Fail fast: the first time a chunk of one node is stopped, its most complex key (dots +
