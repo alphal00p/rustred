@@ -40,6 +40,9 @@ mod polynomial;
 mod reorder;
 mod replay;
 mod sampled;
+/// Tests: the sampled first round's width per thread (review G3).
+#[cfg(test)]
+pub(crate) use sampled::FIRST_TEST as SAMPLED_FIRST_TEST;
 /// Tests: the sampled replay's stop-after hook per thread (batch 6).
 #[cfg(test)]
 pub(crate) use sampled::STOP_AFTER_TEST as SAMPLED_STOP_AFTER_TEST;
@@ -2414,18 +2417,21 @@ impl ModularRecorder {
             |program: Option<&compose::Program>, statistics: &mut ModularStatistics| match lifter {
                 Lifter::Sampled(options) => {
                     // Resumable replay: a point store bound to the final saved
-                    // state of this request (its own digest) and the seed.
+                    // state of this request (its own digest), the seed and the
+                    // lift (composed or raw: review W7).
                     let store = match &point_store_dir {
-                        Some(dir) => Some(sampled::PointStore::open(dir, {
+                        Some(dir) => {
                             let state = std::fs::read(dir.join("state.bin"))
                                 .map_err(|e| error(format!("sample store binding: {e}")))?;
                             let own = &state[state.len().saturating_sub(32)..];
-                            let mut hasher = blake3::Hasher::new();
-                            hasher.update(b"rustred.sampled-points.v1");
-                            hasher.update(own);
-                            hasher.update(&self.common.seed.to_le_bytes());
-                            *hasher.finalize().as_bytes()
-                        })?),
+                            let seed = self.common.seed;
+                            let composed = program.is_some();
+                            Some(sampled::PointStore::open(
+                                dir,
+                                sampled::store_binding(own, seed, composed),
+                                Some(sampled::store_binding(own, seed, !composed)),
+                            )?)
+                        }
                         None => None,
                     };
                     let mut source = SampledSource::new(

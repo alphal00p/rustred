@@ -666,6 +666,10 @@ fn min_width(options: &SampledOptions, floor: usize) -> usize {
 
 /// `RUSTRED_SAMPLED_FIRST` (0 / unset: half of batch_points).
 fn first_round() -> usize {
+    #[cfg(test)]
+    if let Some(n) = FIRST_TEST.with(std::cell::Cell::get) {
+        return n;
+    }
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("RUSTRED_SAMPLED_FIRST")
@@ -822,6 +826,14 @@ const VERIFICATION_POINTS_SALT: u64 = 0x7665_7269_6670;
 /// are all stored is not replayed; the values enter the interpolation exactly
 /// as fresh ones (and the lift's verification prime stays). A line of another
 /// binding, or an altered line, is refused (hard error naming the file).
+/// The binding also tells the composed lift from the raw terminals' lift
+/// ([`store_binding`], review W7): both write the same file (the raw lift
+/// runs after a composed one that failed closed), and each skips the other's
+/// lines, never importing composed values as terminal values or the other
+/// way round. The raw binding is the one of batch 5 and before, so their
+/// stores restart; a composed line written before batch 6 carries it too and
+/// is the one case still imported by the raw lift (the verification prime
+/// checks its result).
 ///
 /// Failure handling (third gate): a write or fsync error of the store stops
 /// the replay loudly, naming the file, with the store and the saved state
@@ -852,12 +864,27 @@ pub(super) struct PointStore {
     /// Low-disk rule, read at open: minimum free GB and the flag file.
     disk_min_gb: u64,
     disk_flag: Option<std::path::PathBuf>,
+    /// An append of this process failed: every later append is refused
+    /// (batch 6, review G2). The workers of a round append concurrently, so
+    /// without it a short write could be followed by another worker's
+    /// complete line: the torn line would then sit in the middle of the
+    /// store, which open() refuses, instead of at its end, which open()
+    /// drops.
+    failed: bool,
 }
 
 impl PointStore {
-    pub(super) fn open(dir: &std::path::Path, binding: [u8; 32]) -> Result<Self, ReductionError> {
+    /// `binding` is this lift's ([`store_binding`]); lines bound to `other`
+    /// (the same request's other lift) are skipped, not imported.
+    pub(super) fn open(
+        dir: &std::path::Path,
+        binding: [u8; 32],
+        other: Option<[u8; 32]>,
+    ) -> Result<Self, ReductionError> {
         let path = dir.join("samples.jsonl");
         let binding = blake3::Hash::from_bytes(binding).to_hex().to_string();
+        let other = other.map(|other| blake3::Hash::from_bytes(other).to_hex().to_string());
+        let mut skipped = 0usize;
         let mut points = std::collections::HashMap::new();
         // A missing store is empty; any other read error is refused (a store
         // that exists but cannot be read is never taken as empty).
@@ -914,6 +941,10 @@ impl PointStore {
                 let record: serde_json::Value =
                     serde_json::from_str(body).map_err(|e| refuse(&e.to_string()))?;
                 if record["binding"].as_str() != Some(binding.as_str()) {
+                    if other.is_some() && record["binding"].as_str() == other.as_deref() {
+                        skipped += 1;
+                        continue;
+                    }
                     return Err(refuse("written for another record (binding mismatch)"));
                 }
                 let prime = record["prime"].as_u64().ok_or_else(|| refuse("prime"))?;
@@ -929,6 +960,13 @@ impl PointStore {
                 }
             }
         }
+        if skipped > 0 {
+            eprintln!(
+                "rustred replay: sample store {}: {skipped} lines of the request's other lift \
+                 (composed outputs / raw terminals) skipped, not imported",
+                path.display()
+            );
+        }
         Ok(Self {
             path,
             binding,
@@ -941,6 +979,7 @@ impl PointStore {
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(50),
             disk_flag: std::env::var_os("RUSTRED_DISK_LOW_FLAG").map(std::path::PathBuf::from),
+            failed: false,
         })
     }
 
@@ -973,9 +1012,17 @@ impl PointStore {
         batch: &ReplayBatch,
         columns: &[usize],
     ) -> Result<(), ReductionError> {
+        if self.failed {
+            return Err(super::error(format!(
+                "sample store {}: not appended after an earlier failed append; the store and the \
+                 saved state are kept, restart to resume",
+                self.path.display()
+            )));
+        }
         if let Some(dir) = self.path.parent()
             && store_disk_low(dir, self.disk_min_gb, self.disk_flag.as_deref())
         {
+            self.failed = true;
             let message = format!(
                 "sample store {}: stopped on low disk before appending (RUSTRED_RESUME_DISK_MIN_GB / \
                  RUSTRED_DISK_LOW_FLAG); the store and the saved state are kept, restart to resume",
@@ -1009,7 +1056,7 @@ impl PointStore {
         let line = format!("{body}\t{}\n", blake3::hash(body.as_bytes()).to_hex());
         use std::io::Write;
         let created = !self.path.exists();
-        std::fs::OpenOptions::new()
+        let written = std::fs::OpenOptions::new()
             .create(true)
             .append(true)
             .open(&self.path)
@@ -1021,16 +1068,18 @@ impl PointStore {
                     std::fs::File::open(dir)?.sync_all()?;
                 }
                 Ok(())
-            })
-            .map_err(|e| {
-                let message = format!(
-                    "sample store {}: write failed: {e}; the store and the saved state are kept \
-                     (a torn final line is dropped at restart), restart to resume",
-                    self.path.display()
-                );
-                super::super::resume::storage_stop(&message);
-                super::error(message)
-            })
+            });
+        if let Err(e) = written {
+            self.failed = true;
+            let message = format!(
+                "sample store {}: write failed: {e}; the store and the saved state are kept \
+                 (a torn final line is dropped at restart), restart to resume",
+                self.path.display()
+            );
+            super::super::resume::storage_stop(&message);
+            return Err(super::error(message));
+        }
+        Ok(())
     }
 }
 
@@ -1041,6 +1090,26 @@ thread_local! {
     /// would read).
     pub(crate) static STOP_AFTER_TEST: std::cell::Cell<Option<usize>> =
         const { std::cell::Cell::new(None) };
+    /// Tests: `RUSTRED_SAMPLED_FIRST` of the reconstructions run on this
+    /// thread (the variable is read once per process).
+    pub(crate) static FIRST_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The binding of a request's sample store: BLAKE3 of the request's final
+/// saved state's own digest (`own`) and the seed, and for a composed lift a
+/// marker (review W7: the composed lift and its raw fallback write the same
+/// file, and a line holds the values of the lift's own output columns, which
+/// differ). The raw binding is unchanged since batch 5.
+pub(super) fn store_binding(own: &[u8], seed: u64, composed: bool) -> [u8; 32] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"rustred.sampled-points.v1");
+    hasher.update(own);
+    hasher.update(&seed.to_le_bytes());
+    if composed {
+        hasher.update(b"composed-outputs");
+    }
+    *hasher.finalize().as_bytes()
 }
 
 /// The test hook `RUSTRED_SAMPLED_STOP_AFTER=<n>` (see [`PointStore`]).
@@ -1308,7 +1377,14 @@ impl<'a> SampledSource<'a> {
                                 stopped.store(true, Ordering::SeqCst);
                                 return Ok(());
                             }
-                            store.append(&job.field, &job.points, batch, columns)?;
+                            // A store error stops the round (review G2 / W8):
+                            // no further batch is computed or appended.
+                            if let Err(error) =
+                                store.append(&job.field, &job.points, batch, columns)
+                            {
+                                stopped.store(true, Ordering::SeqCst);
+                                return Err(error);
+                            }
                             store.appended += 1;
                             if reached(&store) {
                                 stopped.store(true, Ordering::SeqCst);
@@ -2083,7 +2159,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let _ = super::super::super::resume::take_storage_stop();
         let dir = store_dir("enospc");
-        let mut store = PointStore::open(&dir, [7; 32]).unwrap();
+        let mut store = PointStore::open(&dir, [7; 32], None).unwrap();
         // Writes to /dev/full fail with ENOSPC (opened only for the append:
         // reading it never ends).
         std::os::unix::fs::symlink("/dev/full", dir.join("samples.jsonl")).unwrap();
@@ -2117,7 +2193,7 @@ mod tests {
         let _ = super::super::super::resume::take_storage_stop();
         let dir = store_dir("unreadable");
         std::fs::create_dir(dir.join("samples.jsonl")).unwrap();
-        let error = PointStore::open(&dir, [7; 32])
+        let error = PointStore::open(&dir, [7; 32], None)
             .err()
             .expect("an unreadable store must be refused")
             .to_string();
@@ -2137,7 +2213,7 @@ mod tests {
         let dir = store_dir("torn");
         let field = Zp64::new(4611686018427387847);
         let (points, batch) = one_batch(&field);
-        let mut store = PointStore::open(&dir, [7; 32]).unwrap();
+        let mut store = PointStore::open(&dir, [7; 32], None).unwrap();
         (store.disk_min_gb, store.disk_flag) = (0, None);
         store.append(&field, &points, &batch, &[0, 1]).unwrap();
         let path = dir.join("samples.jsonl");
@@ -2146,7 +2222,7 @@ mod tests {
         let mut torn = whole.clone();
         torn.extend_from_slice(&whole[..whole.len() / 2]);
         std::fs::write(&path, &torn).unwrap();
-        let mut store = PointStore::open(&dir, [7; 32]).unwrap();
+        let mut store = PointStore::open(&dir, [7; 32], None).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), whole, "torn tail cut");
         assert!(
             store.lookup(&field, &points, &[0, 1]).is_some(),
@@ -2155,9 +2231,99 @@ mod tests {
         let other: Vec<Fe> = (8..12).map(|x| field.to_element(x)).collect();
         (store.disk_min_gb, store.disk_flag) = (0, None);
         store.append(&field, &other, &batch, &[0, 1]).unwrap();
-        let mut store = PointStore::open(&dir, [7; 32]).unwrap();
+        let mut store = PointStore::open(&dir, [7; 32], None).unwrap();
         assert!(store.lookup(&field, &other, &[0, 1]).is_some());
         assert!(store.lookup(&field, &points, &[0, 1]).is_some());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review W7: the composed lift and its raw fallback write the same file
+    /// under two bindings; each skips the other's lines (not imported, not
+    /// refused), and a line of any other binding is still refused. The raw
+    /// binding is batch 5's.
+    #[test]
+    fn a_store_line_of_the_other_lift_is_skipped_not_imported() {
+        let own = [5u8; 32];
+        let (composed, raw) = (
+            store_binding(&own, 11, true),
+            store_binding(&own, 11, false),
+        );
+        let mut batch5 = blake3::Hasher::new();
+        batch5.update(b"rustred.sampled-points.v1");
+        batch5.update(&own);
+        batch5.update(&11u64.to_le_bytes());
+        assert_eq!(raw, *batch5.finalize().as_bytes(), "raw binding unchanged");
+        assert_ne!(composed, raw);
+        let dir = store_dir("other-lift");
+        let field = Zp64::new(4611686018427387847);
+        let (points, batch) = one_batch(&field);
+        let mut store = PointStore::open(&dir, composed, Some(raw)).unwrap();
+        (store.disk_min_gb, store.disk_flag) = (0, None);
+        store.append(&field, &points, &batch, &[0, 1]).unwrap();
+        let mut store = PointStore::open(&dir, raw, Some(composed)).unwrap();
+        assert!(
+            store.lookup(&field, &points, &[0, 1]).is_none(),
+            "the composed lift's line is not imported by the raw lift"
+        );
+        let other: Vec<Fe> = (8..12).map(|x| field.to_element(x)).collect();
+        (store.disk_min_gb, store.disk_flag) = (0, None);
+        store.append(&field, &other, &batch, &[0, 1]).unwrap();
+        let mut store = PointStore::open(&dir, composed, Some(raw)).unwrap();
+        assert!(store.lookup(&field, &points, &[0, 1]).is_some());
+        assert!(
+            store.lookup(&field, &other, &[0, 1]).is_none(),
+            "the raw lift's line is not imported by the composed lift"
+        );
+        let error = PointStore::open(&dir, [9; 32], Some(raw))
+            .err()
+            .expect("a line of another record must be refused")
+            .to_string();
+        assert!(error.contains("binding mismatch"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Review G2: after a failed append (here ENOSPC: the store is briefly
+    /// `/dev/full`, then a short write is left in the file as a quota or I/O
+    /// error would leave it), the next append, as another worker of the same
+    /// round would make it, is refused: the torn line stays the store's final
+    /// line, which the next open drops, instead of a middle line, which it
+    /// refuses.
+    #[test]
+    fn after_a_failed_append_the_store_refuses_further_appends() {
+        let _serial = super::super::super::resume::STORAGE_STOP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = super::super::super::resume::take_storage_stop();
+        let dir = store_dir("sticky-failure");
+        let field = Zp64::new(4611686018427387847);
+        let (points, batch) = one_batch(&field);
+        let mut store = PointStore::open(&dir, [7; 32], None).unwrap();
+        (store.disk_min_gb, store.disk_flag) = (0, None);
+        store.append(&field, &points, &batch, &[0, 1]).unwrap();
+        let path = dir.join("samples.jsonl");
+        let whole = std::fs::read(&path).unwrap();
+        std::fs::rename(&path, dir.join("kept")).unwrap();
+        std::os::unix::fs::symlink("/dev/full", &path).unwrap();
+        let other: Vec<Fe> = (8..12).map(|x| field.to_element(x)).collect();
+        store
+            .append(&field, &other, &batch, &[0, 1])
+            .expect_err("ENOSPC must be an error");
+        std::fs::remove_file(&path).unwrap();
+        let mut torn = whole.clone();
+        torn.extend_from_slice(&whole[..whole.len() / 2]);
+        std::fs::write(&path, &torn).unwrap();
+        let more: Vec<Fe> = (13..17).map(|x| field.to_element(x)).collect();
+        let error = store
+            .append(&field, &more, &batch, &[0, 1])
+            .expect_err("an append after a failed one must be refused")
+            .to_string();
+        assert!(error.contains("earlier failed append"), "{error}");
+        assert_eq!(std::fs::read(&path).unwrap(), torn, "nothing appended");
+        let mut store =
+            PointStore::open(&dir, [7; 32], None).expect("the torn final line is dropped");
+        assert_eq!(std::fs::read(&path).unwrap(), whole, "torn tail cut");
+        assert!(store.lookup(&field, &points, &[0, 1]).is_some());
+        let _ = super::super::super::resume::take_storage_stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2173,7 +2339,7 @@ mod tests {
         std::fs::write(&flag, "").unwrap();
         let field = Zp64::new(4611686018427387847);
         let (points, batch) = one_batch(&field);
-        let mut store = PointStore::open(&dir, [7; 32]).unwrap();
+        let mut store = PointStore::open(&dir, [7; 32], None).unwrap();
         store.disk_flag = Some(flag);
         let error = store
             .append(&field, &points, &batch, &[0, 1])

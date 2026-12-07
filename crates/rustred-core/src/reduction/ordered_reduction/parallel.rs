@@ -5123,7 +5123,12 @@ mod tests {
     /// checked per batch, as a host stop or a memory bound inside a round)
     /// leaves exactly that one batch in the store, where before the whole
     /// round that stored it was kept; the restart re-imports it, replays the
-    /// rest and gives the uninterrupted run's terminals.
+    /// rest and gives the uninterrupted run's terminals. The first round is
+    /// 16 points (`RUSTRED_SAMPLED_FIRST=16`), four batches of 4, so the stop
+    /// falls inside it (review G3: with one batch per round the old behaviour
+    /// passed too); the restart's store ends with as many lines as an
+    /// uninterrupted run's, so the stored batch was re-imported, not replayed
+    /// and stored again.
     #[test]
     fn a_replay_stopped_inside_a_round_keeps_the_batches_finished_before_the_stop() {
         use super::super::{modular, resume};
@@ -5154,6 +5159,13 @@ mod tests {
                 .map(|text| text.lines().count())
                 .sum()
         };
+        let clean = |root: &std::path::Path| {
+            resume::TEST_DIR.with(|dir| *dir.borrow_mut() = None);
+            resume::set_caller_commit(false);
+            let _ = resume::commit();
+            let _ = std::fs::remove_dir_all(root);
+        };
+        modular::SAMPLED_FIRST_TEST.with(|n| n.set(Some(16)));
         let (mut stopped_runs, mut longer) = (0, 0);
         for seed in 0..3 {
             let lattice = Lattice::new(60, seed);
@@ -5163,6 +5175,14 @@ mod tests {
                 let journal = (true, 0, 0);
                 let (reference, _, _) =
                     run_journal(&lattice, &initial, arithmetic, p_tuned(4, 5), journal, None);
+                // The store an uninterrupted resumable run leaves.
+                resume::set_caller_commit(true);
+                resume::TEST_DIR.with(|dir| *dir.borrow_mut() = Some(root.clone()));
+                let (whole, _, _) =
+                    run_journal(&lattice, &initial, arithmetic, p_tuned(4, 5), journal, None);
+                assert_eq!(terminals(&whole), terminals(&reference), "{context}");
+                let total = lines(&root);
+                clean(&root);
                 resume::set_caller_commit(true);
                 resume::TEST_DIR.with(|dir| *dir.borrow_mut() = Some(root.clone()));
                 modular::SAMPLED_STOP_AFTER_TEST.with(|n| n.set(Some(1)));
@@ -5182,7 +5202,12 @@ mod tests {
                     let (resumed, _, _) =
                         run_journal(&lattice, &initial, arithmetic, p_tuned(4, 5), journal, None);
                     assert_eq!(terminals(&resumed), terminals(&reference), "{context}");
-                    if lines(&root) > 1 {
+                    assert_eq!(
+                        lines(&root),
+                        total,
+                        "{context}: the stored batch re-imported, not stored again"
+                    );
+                    if total > 1 {
                         longer += 1;
                     }
                     stopped_runs += 1;
@@ -5190,12 +5215,10 @@ mod tests {
                     // No sampled replay with a store in this arithmetic.
                     assert_eq!(terminals(&stopped), terminals(&reference), "{context}");
                 }
-                resume::TEST_DIR.with(|dir| *dir.borrow_mut() = None);
-                resume::set_caller_commit(false);
-                let _ = resume::commit();
-                let _ = std::fs::remove_dir_all(&root);
+                clean(&root);
             }
         }
+        modular::SAMPLED_FIRST_TEST.with(|n| n.set(None));
         assert!(stopped_runs > 0, "a sampled replay must have been stopped");
         assert!(
             longer > 0,
