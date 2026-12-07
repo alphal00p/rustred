@@ -812,7 +812,9 @@ fn round_log() -> bool {
 const VERIFICATION_POINTS_SALT: u64 = 0x7665_7269_6670;
 
 /// Resumable sampled replay: every completed replay batch of a request with a
-/// resume directory is appended to `<dir>/samples.jsonl` (prime, points,
+/// resume directory is appended to `<dir>/samples.jsonl` as soon as it is done
+/// (batch 6; before, the batches of a round were appended when the whole round
+/// had returned, so a stop inside a round lost them all) (prime, points,
 /// finite mask, cancellation checks, the value of every output column), each
 /// line bound to the request's final saved state (`binding`: BLAKE3 of the
 /// state's own digest and the seed) and carrying its own BLAKE3. A restarted
@@ -842,6 +844,11 @@ pub(super) struct PointStore {
     pub(super) imported: usize,
     /// Batches appended by this process (test hook).
     appended: usize,
+    /// The test hook `RUSTRED_SAMPLED_STOP_AFTER=<n>`, read at open: the
+    /// replay stops as soon as this process has stored `n` batches, inside a
+    /// round as a host stop or a memory bound would (batch 6; before, at the
+    /// end of the round that stored the n-th batch).
+    stop_after: Option<usize>,
     /// Low-disk rule, read at open: minimum free GB and the flag file.
     disk_min_gb: u64,
     disk_flag: Option<std::path::PathBuf>,
@@ -928,6 +935,7 @@ impl PointStore {
             points,
             imported: 0,
             appended: 0,
+            stop_after: stop_after_setting(),
             disk_min_gb: std::env::var("RUSTRED_RESUME_DISK_MIN_GB")
                 .ok()
                 .and_then(|v| v.parse().ok())
@@ -1024,6 +1032,26 @@ impl PointStore {
                 super::error(message)
             })
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the stop-after hook of the stores opened on this thread
+    /// (replaces `RUSTRED_SAMPLED_STOP_AFTER`, which every test of the process
+    /// would read).
+    pub(crate) static STOP_AFTER_TEST: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The test hook `RUSTRED_SAMPLED_STOP_AFTER=<n>` (see [`PointStore`]).
+fn stop_after_setting() -> Option<usize> {
+    #[cfg(test)]
+    if let Some(n) = STOP_AFTER_TEST.with(std::cell::Cell::get) {
+        return Some(n);
+    }
+    std::env::var("RUSTRED_SAMPLED_STOP_AFTER")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
 }
 
 /// The store's filesystem has less than `RUSTRED_RESUME_DISK_MIN_GB` (default
@@ -1215,6 +1243,7 @@ impl<'a> SampledSource<'a> {
         jobs: Vec<Job<'a>>,
         executor: &Executor,
         statistics: &mut ModularStatistics,
+        store: Option<&std::sync::Mutex<PointStore>>,
     ) -> Result<Vec<(usize, Vec<Fe>, Option<ReplayBatch>)>, ReductionError> {
         let started = Instant::now();
         let trace = self.trace;
@@ -1236,8 +1265,14 @@ impl<'a> SampledSource<'a> {
         }
         let in_flight = std::sync::atomic::AtomicUsize::new(0);
         let most = std::sync::atomic::AtomicUsize::new(0);
+        let columns = self.columns();
+        let stopped = std::sync::atomic::AtomicBool::new(false);
         let results = executor.map_bounded(jobs, running, |job| {
             use std::sync::atomic::Ordering;
+            // The stop-after hook fired: the round's other jobs are not run.
+            if stopped.load(Ordering::SeqCst) {
+                return (job.owner, job.points, None, 0.0, 0.0, None);
+            }
             let width = job.points.len();
             let now = in_flight.fetch_add(width, Ordering::SeqCst) + width;
             most.fetch_max(now, Ordering::SeqCst);
@@ -1257,13 +1292,53 @@ impl<'a> SampledSource<'a> {
                 batch.values = composed;
             }
             let composed = super::CpuClock::Thread.seconds() - begun - replayed;
-            (job.owner, job.points, result, replayed, composed)
+            // Batch 6: a resumable replay stores every batch as soon as it is
+            // done, not when its round has returned: a stop inside a round
+            // keeps the batches finished before it.
+            let stored = match (store, &result) {
+                (Some(store), Ok(batch)) => Some(
+                    store
+                        .lock()
+                        .map_err(|_| error("sample store poisoned"))
+                        .and_then(|mut store| {
+                            let reached = |store: &PointStore| {
+                                store.stop_after.is_some_and(|n| store.appended >= n)
+                            };
+                            if reached(&store) {
+                                stopped.store(true, Ordering::SeqCst);
+                                return Ok(());
+                            }
+                            store.append(&job.field, &job.points, batch, columns)?;
+                            store.appended += 1;
+                            if reached(&store) {
+                                stopped.store(true, Ordering::SeqCst);
+                            }
+                            Ok(())
+                        }),
+                ),
+                _ => None,
+            };
+            (
+                job.owner,
+                job.points,
+                Some(result),
+                replayed,
+                composed,
+                stored,
+            )
         })?;
         statistics.replay_seconds += started.elapsed().as_secs_f64();
         statistics.replay_points_in_flight =
             statistics.replay_points_in_flight.max(most.into_inner());
         let mut output = Vec::with_capacity(results.len());
-        for (owner, points, result, cpu, composed) in results {
+        for (owner, points, result, cpu, composed, stored) in results {
+            if let Some(Err(stored)) = stored {
+                return Err(stored);
+            }
+            // Not run: the stop-after hook had fired.
+            let Some(result) = result else {
+                continue;
+            };
             statistics.replay_cpu_seconds += cpu;
             statistics.composition_cpu_seconds += composed;
             statistics.batches += 1;
@@ -1279,6 +1354,14 @@ impl<'a> SampledSource<'a> {
                 }
                 Err(ReplayError::Stopped(stopped)) => return Err(stopped.into()),
             }
+        }
+        if stopped.into_inner() {
+            let appended = store
+                .and_then(|store| store.lock().ok().map(|store| store.appended))
+                .unwrap_or(0);
+            return Err(error(format!(
+                "stopped after {appended} stored replay batches (RUSTRED_SAMPLED_STOP_AFTER)"
+            )));
         }
         Ok(output)
     }
@@ -1334,30 +1417,9 @@ impl<'a> SampledSource<'a> {
                 None => true,
             });
         }
-        let mut replayed = self.replay(jobs, executor, statistics)?;
-        if let Some(store) = &self.store {
-            let mut store = store
-                .lock()
-                .map_err(|_| super::error("sample store poisoned"))?;
-            for (owner, points, batch) in &replayed {
-                if let Some(batch) = batch {
-                    store.append(&samples[*owner].field, points, batch, self.columns())?;
-                    store.appended += 1;
-                }
-            }
-            // Test hook: a stop after `n` newly stored batches (as a memory
-            // bound or a host stop would), the store kept for the restart.
-            if let Some(n) = std::env::var("RUSTRED_SAMPLED_STOP_AFTER")
-                .ok()
-                .and_then(|v| v.parse::<usize>().ok())
-                && store.appended >= n
-            {
-                return Err(super::error(format!(
-                    "stopped after {} stored replay batches (RUSTRED_SAMPLED_STOP_AFTER)",
-                    store.appended
-                )));
-            }
-        }
+        // The replay stores each batch when it is done (and stops at the
+        // stop-after hook), the store kept for the restart.
+        let mut replayed = self.replay(jobs, executor, statistics, self.store.as_ref())?;
         if !imported.is_empty() {
             eprintln!(
                 "rustred replay: {} stored batches ({} points) re-imported, {} replayed",
@@ -1768,7 +1830,7 @@ impl<'a> ImageSource for SampledSource<'a> {
             .iter()
             .map(|&unusable| unusable.then_some(Verification::Unusable))
             .collect();
-        for (owner, points, batch) in self.replay(jobs, executor, statistics)? {
+        for (owner, points, batch) in self.replay(jobs, executor, statistics, None)? {
             let Some(batch) = batch else {
                 outcomes[owner] = Some(Verification::Unusable);
                 continue;

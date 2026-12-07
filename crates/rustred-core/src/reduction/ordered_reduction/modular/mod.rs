@@ -40,6 +40,9 @@ mod polynomial;
 mod reorder;
 mod replay;
 mod sampled;
+/// Tests: the sampled replay's stop-after hook per thread (batch 6).
+#[cfg(test)]
+pub(crate) use sampled::STOP_AFTER_TEST as SAMPLED_STOP_AFTER_TEST;
 mod shared_spill;
 mod simd;
 mod spill;

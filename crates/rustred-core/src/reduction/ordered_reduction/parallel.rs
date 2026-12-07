@@ -5115,6 +5115,88 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// Batch 6: the sampled replay stores each batch as soon as it is done. A
+    /// replay stopped after its first stored batch (the stop-after hook, now
+    /// checked per batch, as a host stop or a memory bound inside a round)
+    /// leaves exactly that one batch in the store, where before the whole
+    /// round that stored it was kept; the restart re-imports it, replays the
+    /// rest and gives the uninterrupted run's terminals.
+    #[test]
+    fn a_replay_stopped_inside_a_round_keeps_the_batches_finished_before_the_stop() {
+        use super::super::{modular, resume};
+        let root = std::env::temp_dir().join(format!(
+            "rustred-replay-stop-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        fn terminals(record: &Record) -> String {
+            let output = &record.output.as_ref().expect("an output").0;
+            format!(
+                "{:?}",
+                (&output.terms, &output.composed, &output.nonzero_conditions)
+            )
+        }
+        let lines = |root: &std::path::Path| -> usize {
+            std::fs::read_dir(root)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|entry| {
+                    std::fs::read_to_string(entry.path().join("samples.jsonl")).ok()
+                })
+                .map(|text| text.lines().count())
+                .sum()
+        };
+        let (mut stopped_runs, mut longer) = (0, 0);
+        for seed in 0..3 {
+            let lattice = Lattice::new(60, seed);
+            let initial = lattice.initial();
+            for arithmetic in recorded() {
+                let context = format!("seed {seed} {arithmetic:?}");
+                let journal = (true, 0, 0);
+                let (reference, _, _) =
+                    run_journal(&lattice, &initial, arithmetic, p_tuned(4, 5), journal, None);
+                resume::set_caller_commit(true);
+                resume::TEST_DIR.with(|dir| *dir.borrow_mut() = Some(root.clone()));
+                modular::SAMPLED_STOP_AFTER_TEST.with(|n| n.set(Some(1)));
+                let (stopped, _, _) =
+                    run_journal(&lattice, &initial, arithmetic, p_tuned(4, 5), journal, None);
+                modular::SAMPLED_STOP_AFTER_TEST.with(|n| n.set(None));
+                if let Err(error) = &stopped.output {
+                    assert!(
+                        error.contains("stopped after 1 stored replay batches"),
+                        "{context}: {error}"
+                    );
+                    assert_eq!(
+                        lines(&root),
+                        1,
+                        "{context}: one batch stored before the stop"
+                    );
+                    let (resumed, _, _) =
+                        run_journal(&lattice, &initial, arithmetic, p_tuned(4, 5), journal, None);
+                    assert_eq!(terminals(&resumed), terminals(&reference), "{context}");
+                    if lines(&root) > 1 {
+                        longer += 1;
+                    }
+                    stopped_runs += 1;
+                } else {
+                    // No sampled replay with a store in this arithmetic.
+                    assert_eq!(terminals(&stopped), terminals(&reference), "{context}");
+                }
+                resume::TEST_DIR.with(|dir| *dir.borrow_mut() = None);
+                resume::set_caller_commit(false);
+                let _ = resume::commit();
+                let _ = std::fs::remove_dir_all(&root);
+            }
+        }
+        assert!(stopped_runs > 0, "a sampled replay must have been stopped");
+        assert!(
+            longer > 0,
+            "a replay with more than one batch must have been stopped"
+        );
+    }
+
     /// memlow2: with the workers' shared table writing every value to its
     /// file (digests for equality, values read back by the recorder's
     /// finish), the journaled pass still records the sequential trace byte
