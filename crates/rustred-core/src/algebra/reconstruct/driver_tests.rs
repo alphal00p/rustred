@@ -262,3 +262,99 @@ fn repeated_caller_primes_are_used_once() {
         assert!(!used.contains(&verification.prime));
     }
 }
+
+/// A probe log in memory that keeps the size of every append.
+#[derive(Default)]
+struct Appends {
+    probes: std::collections::HashMap<u64, Vec<(u64, Option<Vec<u64>>)>>,
+    sizes: Vec<(u64, usize)>,
+}
+
+impl ProbeLog for Appends {
+    fn load(&mut self, prime: u64) -> io::Result<Vec<(u64, Option<Vec<u64>>)>> {
+        Ok(self.probes.get(&prime).cloned().unwrap_or_default())
+    }
+    fn record(&mut self, prime: u64, probes: &[(u64, Option<Vec<u64>>)]) -> io::Result<()> {
+        self.sizes.push((prime, probes.len()));
+        self.probes
+            .entry(prime)
+            .or_default()
+            .extend_from_slice(probes);
+        Ok(())
+    }
+}
+
+/// Batch 6: a known-shape prime (here every prime after the first: all
+/// shapes are known after it) is probed and logged in rounds of `bunch *
+/// parallel_bunches` points, as an interpolating prime is, never in one
+/// call for all the points it needs (the (170, 170) function alone needs
+/// 342); the result is the same as without a log.
+#[test]
+fn a_known_shape_prime_is_probed_and_logged_in_rounds() {
+    let black_box = Random::new(0x726f_756e_6473, DEGREES);
+    let options = options();
+    let round = options.bunch * options.parallel_bunches;
+    let mut log = Appends::default();
+    let logged =
+        reconstruct_univariate(&&black_box, &&black_box, &options, Some(&mut log)).unwrap();
+    check(&black_box, &logged);
+    assert!(
+        log.sizes.iter().all(|&(_, size)| size <= round),
+        "an append above one round of {round}: {:?}",
+        log.sizes
+    );
+    let second = logged.report.primes[1].prime;
+    let rounds = log
+        .sizes
+        .iter()
+        .filter(|(prime, _)| *prime == second)
+        .count();
+    assert!(
+        logged.report.primes[1].points > round && rounds > 1,
+        "the second prime took {} points in {rounds} appends",
+        logged.report.primes[1].points
+    );
+    let plain = reconstruct_univariate(&&black_box, &&black_box, &options, None).unwrap();
+    assert_eq!(logged.functions, plain.functions);
+    assert_eq!(logged.report.primes, plain.report.primes);
+}
+
+/// Batch 6: a run stopped inside a known-shape prime keeps the rounds it
+/// finished there (before, that prime logged nothing until all its points
+/// had returned), and the resumed run replays them and gives the identical
+/// result.
+#[test]
+fn a_run_stopped_inside_a_known_shape_prime_resumes_from_its_finished_rounds() {
+    let black_box = Random::new(0x6b6e_6f77_6e73, DEGREES);
+    let options = options();
+    let round = options.bunch * options.parallel_bunches;
+    let dir = std::env::temp_dir().join(format!("rr-reconstruct-rounds-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let key = [0x6b; 32];
+    let outputs = black_box.functions.len();
+    let reference = reconstruct_univariate(&&black_box, &&black_box, &options, None).unwrap();
+    let first = reference.report.primes[0].points;
+    assert!(reference.report.primes[1].points > 3 * round);
+    // The first prime's points and two and a half rounds of the second.
+    let mut interrupted = Interrupting {
+        inner: FileProbeLog::new(&dir, key, outputs).unwrap(),
+        budget: first + 2 * round + round / 2,
+    };
+    let stopped =
+        reconstruct_univariate(&&black_box, &&black_box, &options, Some(&mut interrupted));
+    assert!(stopped.is_err(), "the interrupted run must stop");
+    let written = interrupted.inner.written;
+    drop(interrupted);
+    assert_eq!(
+        written,
+        first + 2 * round,
+        "two rounds of the second prime logged"
+    );
+    let mut log = FileProbeLog::new(&dir, key, outputs).unwrap();
+    let resumed =
+        reconstruct_univariate(&&black_box, &&black_box, &options, Some(&mut log)).unwrap();
+    assert_eq!(resumed.functions, reference.functions);
+    assert_eq!(resumed.report.primes[0].replayed, first);
+    assert_eq!(resumed.report.primes[1].replayed, 2 * round);
+    let _ = std::fs::remove_dir_all(&dir);
+}

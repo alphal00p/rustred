@@ -102,7 +102,9 @@ pub struct UnivariateOptions {
     pub confirmations: u32,
     /// Points per black-box call.
     pub bunch: usize,
-    /// Bunches evaluated in parallel per round.
+    /// Bunches evaluated in parallel per round. A round (`bunch *
+    /// parallel_bunches` points) is probed and logged before the next one is
+    /// drawn, at an interpolating and at a known-shape prime alike.
     pub parallel_bunches: usize,
     /// Probe points evaluated per prime at most (incl. failed ones).
     pub max_points_per_prime: usize,
@@ -922,10 +924,17 @@ fn run_prime<P: PrimeBlackBox>(
         if sampler.report.points >= budget {
             break;
         }
+        // A known-shape prime also goes in rounds of `round` points (batch 6):
+        // one call for all the points still needed put every chunk of
+        // `bunch` points in flight at once (several times the memory of an
+        // interpolating prime) and logged nothing before the last of them
+        // returned. The points are drawn in the same order either way (one
+        // draw per point), so the values and the result are unchanged; a
+        // probe log now holds every finished round.
         let want = if interpolating {
             round
         } else {
-            need_known - sampler.xs.len()
+            (need_known - sampler.xs.len()).min(round)
         };
         let want = want.min(budget - sampler.report.points);
         let mut probe_seconds = 0.0;
