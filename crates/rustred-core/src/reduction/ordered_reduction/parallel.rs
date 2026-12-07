@@ -4998,6 +4998,9 @@ mod tests {
     #[test]
     fn journaled_walk_with_a_resume_directory_saves_its_final_state_for_the_replay() {
         use super::super::{journal, resume};
+        let _serial = resume::CALLER_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = std::env::temp_dir().join(format!(
             "rustred-journal-resume-test-{}-{:?}",
             std::process::id(),
@@ -5124,6 +5127,9 @@ mod tests {
     #[test]
     fn a_replay_stopped_inside_a_round_keeps_the_batches_finished_before_the_stop() {
         use super::super::{modular, resume};
+        let _serial = resume::CALLER_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let root = std::env::temp_dir().join(format!(
             "rustred-replay-stop-test-{}-{:?}",
             std::process::id(),

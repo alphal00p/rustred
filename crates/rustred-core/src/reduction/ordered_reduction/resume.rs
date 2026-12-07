@@ -499,6 +499,11 @@ pub(crate) fn storage_stop(message: &str) {
 #[cfg(test)]
 pub(crate) static STORAGE_STOP_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+/// Tests: the caller-commit mode and the pending list are process-wide, so the
+/// tests that switch it on and commit run one at a time (batch 6).
+#[cfg(test)]
+pub(crate) static CALLER_COMMIT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// R-B2: the storage stop recorded since the last call, cleared.
 pub(crate) fn take_storage_stop() -> Option<String> {
     STORAGE_STOP
