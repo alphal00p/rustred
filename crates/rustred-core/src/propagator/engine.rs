@@ -4877,14 +4877,19 @@ impl OrderedKernel for PKernel<'_, '_> {
         if let Some(budget) = self.stepper.library.program_budget() {
             budget.release_unheld();
         }
-        // memint1 (batch 5): opt-in (`RUSTRED_P_PHASE_STATS=1`): a line on
-        // every request blocks the request once nobody reads a piped stderr.
-        if self.stepper.canonical && stage_stats::enabled() {
+        // memint1 (batch 5): the line is opt-in (`RUSTRED_P_PHASE_STATS=1`): a
+        // line on every request blocks the request once nobody reads a piped
+        // stderr. Batch 6: the report itself runs whenever canonicalisation is
+        // on, because it is the only flush of `RUSTRED_P_CANON_DUMP` (batch 5
+        // gated it too, and the dump lost its buffered tail).
+        if self.stepper.canonical {
             let (apply, apply_moved, route, route_moved) = canon_counts::report();
-            eprintln!(
-                "rustred orbit canonicalisation (process totals): apply {apply} computed / {apply_moved} moved, \
-                 route {route} computed / {route_moved} moved"
-            );
+            if stage_stats::enabled() {
+                eprintln!(
+                    "rustred orbit canonicalisation (process totals): apply {apply} computed / {apply_moved} moved, \
+                     route {route} computed / {route_moved} moved"
+                );
+            }
         }
         // stale memory: no step follows the forward pass of this request; its
         // step caches go before the replay (T241: ~5 GiB at record end).
