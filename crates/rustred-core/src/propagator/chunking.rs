@@ -1628,6 +1628,8 @@ mod tests {
         // CH-5: 0.0 is off; the five tuning variables refused alike; their
         // words in any case; a value that is not UTF-8 (read with U+FFFD).
         assert_eq!(parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "0.0")]), Ok(None));
+        // A negative zero is zero (an IEEE == test in the `Ok(0.0)` guard): off (batch 6, F8).
+        assert_eq!(parse(&[("RUSTRED_P_CHUNK_MEMORY_GB", "-0")]), Ok(None));
         // Fit-first: no key cap by default, from the constructor and the environment.
         assert_eq!(PChunking::with_bound_gib(48.0).max_keys, usize::MAX);
         assert_eq!(

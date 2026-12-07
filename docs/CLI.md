@@ -656,7 +656,7 @@ listed here and of `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE`,
 `RUSTRED_P_RELEASE_KERNEL_MEMOS`, `RUSTRED_SHARED_VALUES_SPILL`,
 `RUSTRED_P_COMPACT_TERMS` (`0`/`off`/`false`/`1`/`on`/`true`),
 `RUSTRED_P_SORTED_MERGE` (those or `map`), `RUSTRED_ORDERED_JOURNAL_WINDOW` (a
-number of keys), `RUSTRED_REPLAY_SIMD` (`off`/`0`/`scalar`/`mont`/`avx2`/`avx512`)
+number of keys), `RUSTRED_REPLAY_SIMD` (`off`/`0`/`scalar`/`mont`/`avx2`/`avx512`),
 `RUSTRED_SAMPLED_KNOWN_DENOMINATOR` (empty/`0`/`1`/`mutate`) and
 `RUSTRED_P_CACHE_BUDGET_GB` (a number of decimal GB >= 0, `off`/`none`/`auto`)
 is refused: an
@@ -727,7 +727,14 @@ for it compares rows, not statistics.
   the replay's progress lines (`RUSTRED_REPLAY_PROGRESS=0` silences them) and,
   when a cache budget is set, its report line at each forward-pass end (so by
   default in `tangent-sweep-data masters` and `p5l_library reduce-file` /
-  `reduce-files`, which set the job-memory budget; not in a library host).
+  `reduce-files`, which set the job-memory budget; not in a library host). In
+  those command lines also: the one-time notice `rustred cache budget: X GB by
+  default ...` at the first read of the budget (at the start of the walk), and
+  in `tangent-sweep-data masters`, where the kernel-memo release is on by
+  default (one terminal or one group), `rustred kernel memos released at the
+  end of the forward pass: ...`. A tool that marks the end of a walk on stderr
+  keys on the report line `rustred cache budget: budget ...`, never on the
+  notice.
 - `RUSTRED_P_RELEASE_MEMOS_BY_PHASE=0|off|false`: turns off the release, at the
   end of each Apply phase, of the step memos' Insertion entries and of every
   kernel-memo entry nothing else holds (on by default where the forward end

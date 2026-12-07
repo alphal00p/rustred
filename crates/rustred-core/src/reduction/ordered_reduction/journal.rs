@@ -430,27 +430,57 @@ pub(super) fn eligible<K: ConcurrentOrderedKernel>(
         && kernel.detached_stepper().is_some()
 }
 
-/// memint1 (batch 5, ML3-2): the stderr line of a journaled walk with a
-/// resume directory when save settings of the other schedulers are set
-/// (`is_set` tells which): the journaled walk saves no state while it runs,
-/// only its final state when it has ended. `None` when none is set.
-fn ignored_resume_settings(is_set: impl Fn(&str) -> bool) -> Option<String> {
-    let set: Vec<&str> = [
-        "RUSTRED_RESUME_SECONDS",
-        "RUSTRED_RESUME_STOP_AFTER_PHASE",
+/// memint1 (batch 5, ML3-2; batch 6, findings F1 / F2 of the batch-5 gate):
+/// the stderr line of a journaled walk with a resume directory when save
+/// settings that would act in another scheduler are set (`acting` tells which,
+/// with the schedulers' own parsers, see [`resume_setting_acts`]). The
+/// journaled walk saves no state while it runs, only its final state when it
+/// has ended. Phase-end saves are made by the pipelined walk
+/// (`RUSTRED_ORDERED_JOURNAL=off`); saves inside a phase, and the in-phase
+/// stop, only by the sequential walk at one thread. `None` when none acts.
+/// Printed once per process (a forked chunk child is a process of its own).
+fn ignored_resume_settings(acting: impl Fn(&str) -> bool) -> Option<String> {
+    let names = |names: &[&'static str]| -> Vec<&'static str> {
+        names.iter().copied().filter(|name| acting(name)).collect()
+    };
+    let phase_end = names(&["RUSTRED_RESUME_SECONDS", "RUSTRED_RESUME_STOP_AFTER_PHASE"]);
+    let in_phase = names(&[
+        "RUSTRED_RESUME_INPHASE_SECONDS",
+        "RUSTRED_RESUME_INPHASE_KEYS",
         "RUSTRED_RESUME_STOP_INPHASE",
-    ]
-    .into_iter()
-    .filter(|name| is_set(name))
-    .collect();
-    (!set.is_empty()).then(|| {
-        format!(
-            "rustred resume: {} not applied: the journaled walk saves no state while it runs, only its final \
-             state when it has ended (the replay resumes, the walk restarts from zero; RUSTRED_ORDERED_JOURNAL=off \
-             runs the pipelined walk, which saves by these settings)",
-            set.join(", ")
-        )
-    })
+    ]);
+    let mut parts = Vec::new();
+    if !phase_end.is_empty() {
+        parts.push(format!(
+            "{} not applied: the journaled walk saves no state while it runs, only its final state when it has \
+             ended (the replay resumes, the walk restarts from zero; RUSTRED_ORDERED_JOURNAL=off runs the pipelined \
+             walk, which saves at phase ends by these settings)",
+            phase_end.join(", ")
+        ));
+    }
+    if !in_phase.is_empty() {
+        parts.push(format!(
+            "{} not applied: saves inside a phase are made only by the sequential walk (one thread)",
+            in_phase.join(", ")
+        ));
+    }
+    (!parts.is_empty()).then(|| format!("rustred resume: {}", parts.join("; ")))
+}
+
+/// Whether the save setting `name` would act in the scheduler that applies it,
+/// read with that scheduler's parser: a malformed `RUSTRED_RESUME_SECONDS`
+/// falls back to its default, and only `RUSTRED_RESUME_STOP_INPHASE=1` stops.
+fn resume_setting_acts(name: &str) -> bool {
+    let parses = |kind: fn(&str) -> bool| std::env::var(name).ok().is_some_and(|v| kind(&v));
+    match name {
+        "RUSTRED_RESUME_SECONDS" | "RUSTRED_RESUME_INPHASE_SECONDS" => {
+            parses(|v| v.parse::<f64>().is_ok())
+        }
+        "RUSTRED_RESUME_INPHASE_KEYS" => parses(|v| v.parse::<usize>().is_ok()),
+        "RUSTRED_RESUME_STOP_AFTER_PHASE" => super::resume::stop_after_phase().is_some(),
+        "RUSTRED_RESUME_STOP_INPHASE" => super::resume::stop_inphase(),
+        _ => false,
+    }
 }
 
 /// The trace slot of a pending weight: assigned, or still to be assigned by
@@ -779,7 +809,7 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
     // here; say so once per process instead of ignoring them silently.
     if resume_dir.is_some() {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if let Some(note) = ignored_resume_settings(|name| std::env::var_os(name).is_some())
+        if let Some(note) = ignored_resume_settings(resume_setting_acts)
             && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
         {
             eprintln!("{note}");
@@ -2397,12 +2427,24 @@ mod ignored_resume_settings_tests {
             note.starts_with("rustred resume: RUSTRED_RESUME_SECONDS not applied"),
             "{note}"
         );
-        let note = ignored_resume_settings(|name| name != "RUSTRED_RESUME_SECONDS").unwrap();
+        assert!(!note.contains("inside a phase"), "{note}");
+        let note = ignored_resume_settings(|name| {
+            name == "RUSTRED_RESUME_STOP_AFTER_PHASE" || name == "RUSTRED_RESUME_STOP_INPHASE"
+        })
+        .unwrap();
+        assert!(
+            note.contains("RUSTRED_RESUME_STOP_AFTER_PHASE not applied: the journaled walk"),
+            "{note}"
+        );
         assert!(
             note.contains(
-                "RUSTRED_RESUME_STOP_AFTER_PHASE, RUSTRED_RESUME_STOP_INPHASE not applied"
+                "RUSTRED_RESUME_STOP_INPHASE not applied: saves inside a phase are made only by the sequential walk"
             ),
             "{note}"
         );
+        // Batch 6 (F1): the in-phase settings are not sent to the pipelined
+        // walk, which saves only at phase ends at two or more threads.
+        let note = ignored_resume_settings(|name| name == "RUSTRED_RESUME_INPHASE_KEYS").unwrap();
+        assert!(!note.contains("RUSTRED_ORDERED_JOURNAL=off"), "{note}");
     }
 }

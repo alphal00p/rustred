@@ -387,10 +387,11 @@ impl ModularCommon {
     }
 
     /// Whether `RUSTRED_REPLAY_POINTS` / `RUSTRED_REPLAY_MEMORY_GB` and the
-    /// twelve engine switches of [`super::switches`] (window bytes, closure
+    /// engine switches of `switches::CHECKED_NAMES` (window bytes, closure
     /// order, prefetch, staged Route, release of programs / memos by phase,
     /// shared-values spill, compact terms, sorted merge, journal window,
-    /// replay SIMD, S1) are unset or valid (also: UTF-8); a program can call
+    /// replay SIMD, S1, and since batch 5 the release of memos by owner and of
+    /// kernel memos and the cache budget) are unset or valid (also: UTF-8); a program can call
     /// it at its start to refuse a bad value before any work (every request
     /// refuses it anyway).
     pub fn check_replay_environment() -> Result<(), String> {

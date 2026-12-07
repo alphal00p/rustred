@@ -306,8 +306,8 @@ fn parse_budget(text: Option<&str>, default: Option<u64>) -> Result<u64, String>
         Some(t) => match t.parse::<f64>() {
             Ok(gb) if gb.is_finite() && gb >= 0.0 => Ok(((gb * 1e9) as u64).min(UNSET - 1)),
             _ => Err(format!(
-                "rustred cache budget: RUSTRED_P_CACHE_BUDGET_GB={t:?} is not a number of GB >= 0, off or auto: \
-                 no budget"
+                "rustred cache budget: RUSTRED_P_CACHE_BUDGET_GB={t:?} is not a number of decimal GB >= 0, off, none \
+                 or auto (refused at the first request)"
             )),
         },
     }
