@@ -2187,9 +2187,13 @@ mod tests {
         probe.tick.fetch_add(MONITOR_TICKS, Ordering::Relaxed);
         assert_eq!(probe.read(), Ok(9), "an interval of ticks: a new reading");
         // A process forked while the chunk runs (its child handler ran): no
-        // ticker there, so the clock path, not the cached reading.
+        // ticker there, so the clock path, not the cached reading. Read once
+        // the clock path's own 50 ms cache has run out (its clock starts at
+        // its first call, and this probe has never used it).
         source.store(11, Ordering::Relaxed);
         forked_child();
+        let _ = clock_ns();
+        std::thread::sleep(Duration::from_nanos(MONITOR_INTERVAL_NS + 10_000_000));
         assert_eq!(probe.read(), Ok(11), "a forked child: the clock path");
     }
 }
