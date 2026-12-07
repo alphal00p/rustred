@@ -37,6 +37,12 @@ pub(crate) const WALK_CHECK_KEYS: usize = 1024;
 /// The memory monitor re-reads `/proc/self/status` at most this often.
 const MONITOR_INTERVAL_NS: u64 = 50_000_000;
 
+/// Batch 6 (item 2): the period of an armed chunk's monitor clock ([`Ticker`])
+/// and the ticks between two readings of `/proc/self/status` (the same ~50 ms
+/// as [`MONITOR_INTERVAL_NS`]).
+const TICK_MS: u64 = 10;
+const MONITOR_TICKS: u64 = 5;
+
 /// The replay's points may use this share of the headroom left under the
 /// bound when its replay starts.
 const REPLAY_HEADROOM_SHARE: f64 = 0.8;
@@ -790,6 +796,19 @@ pub(crate) struct ChunkProbe {
     cached: AtomicU64,
     /// Tests: a fixed reading instead of `RssAnon`.
     simulated: Option<u64>,
+    /// Batch 6 (item 2): the monitor clock advanced by the chunk's [`Ticker`]
+    /// (one atomic load per reading instead of a clock read), the tick of the
+    /// last reading, and the tickers running on this probe (0: the clock path).
+    tick: AtomicU64,
+    read_tick: AtomicU64,
+    ticking: AtomicUsize,
+    /// The process generation ([`FORK_GENERATION`]) its ticker started in: a
+    /// process forked while the chunk runs inherits `ticking` but not the
+    /// thread, and takes the clock path.
+    generation: AtomicU64,
+    /// Tests: a reading that the test changes (taken through the same cache).
+    #[cfg(test)]
+    source: Option<Arc<AtomicU64>>,
 }
 
 impl ChunkProbe {
@@ -801,14 +820,59 @@ impl ChunkProbe {
             last: AtomicU64::new(0),
             cached: AtomicU64::new(0),
             simulated,
+            tick: AtomicU64::new(0),
+            read_tick: AtomicU64::new(0),
+            ticking: AtomicUsize::new(0),
+            generation: AtomicU64::new(0),
+            #[cfg(test)]
+            source: None,
         })
     }
 
+    /// Tests: a probe whose reading is `source` (changed by the test), taken
+    /// through the monitor's cache as `RssAnon` is.
+    #[cfg(test)]
+    pub(crate) fn with_source(bound: u64, source: Arc<AtomicU64>) -> Arc<Self> {
+        let mut probe = Self::new(bound, None);
+        Arc::get_mut(&mut probe).expect("a new probe").source = Some(source);
+        probe
+    }
+
+    /// The anonymous memory now (`RssAnon`; a test's source).
+    fn measure(&self) -> Result<u64, String> {
+        #[cfg(test)]
+        if let Some(source) = &self.source {
+            return Ok(source.load(Ordering::Relaxed));
+        }
+        anon_bytes()
+    }
+
     /// The current anonymous memory (re-read at most every 50 ms); marks the
-    /// probe tripped when it exceeds the bound.
+    /// probe tripped when it exceeds the bound. Symbolica calls this on every
+    /// check of the chunk's budget (on its allocations): batch 6 (item 2) takes
+    /// the time from the chunk's [`Ticker`] (an atomic) instead of a clock read
+    /// per call, which was ~8 % of a bounded call's CPU. Every caller keeps the
+    /// same ~50 ms: no call is skipped by count.
     pub(crate) fn read(&self) -> Result<u64, String> {
         let value = match self.simulated {
             Some(value) => value,
+            None if self.ticking.load(Ordering::Relaxed) > 0
+                && self.generation.load(Ordering::Relaxed)
+                    == FORK_GENERATION.load(Ordering::Relaxed) =>
+            {
+                let tick = self.tick.load(Ordering::Relaxed);
+                let cached = self.cached.load(Ordering::Relaxed);
+                if cached != 0
+                    && tick.wrapping_sub(self.read_tick.load(Ordering::Relaxed)) < MONITOR_TICKS
+                {
+                    // The peak and the trip were updated when it was read.
+                    return Ok(cached);
+                }
+                let value = self.measure()?;
+                self.cached.store(value, Ordering::Relaxed);
+                self.read_tick.store(tick, Ordering::Relaxed);
+                value
+            }
             None => {
                 let now = clock_ns();
                 let last = self.last.load(Ordering::Relaxed);
@@ -816,7 +880,7 @@ impl ChunkProbe {
                 if cached != 0 && now.saturating_sub(last) < MONITOR_INTERVAL_NS {
                     cached
                 } else {
-                    let value = anon_bytes()?;
+                    let value = self.measure()?;
                     self.cached.store(value, Ordering::Relaxed);
                     self.last.store(now, Ordering::Relaxed);
                     value
@@ -872,7 +936,88 @@ pub(crate) fn run_armed<R>(probe: &Arc<ChunkProbe>, operation: impl FnOnce() -> 
     ARMED_CALLS.fetch_add(1, Ordering::Relaxed);
     let previous = ARMED.with(|armed| armed.replace(Some(Arc::as_ptr(probe))));
     let _disarm = Disarm(previous);
+    let _ticker = Ticker::start(probe);
     probe.budget().run(operation)
+}
+
+/// Batch 6 (item 2): the monitor clock of an armed chunk: a thread that
+/// advances the probe's `tick` every [`TICK_MS`] while the chunk runs. Only an
+/// armed (bounded) chunk starts one: an unbounded call never reaches
+/// [`run_armed`], starts no thread and pays nothing. A forked chunk's child
+/// starts its own after the fork (threads are never inherited); a process
+/// forked while a chunk runs has none and reads with the clock
+/// ([`FORK_GENERATION`]). It is stopped
+/// and joined when [`run_armed`] ends, on every path (a result, an error, a
+/// panic's unwinding); a child ended by the watchdog takes it with its
+/// process. If the thread cannot start, `read` keeps its clock path and one
+/// stderr line per process says so.
+/// Batch 6 (item 2): advanced in every child forked by this process (a
+/// `pthread_atfork` child handler, registered by the first [`Ticker`]): a
+/// process forked inside a running chunk (a native guard's child, ...) has
+/// no ticker thread, so its inherited probes take the clock path.
+static FORK_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn forked_child() {
+    FORK_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
+struct Ticker {
+    stop: Arc<AtomicBool>,
+    probe: Arc<ChunkProbe>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Ticker {
+    fn start(probe: &Arc<ChunkProbe>) -> Self {
+        static AT_FORK: std::sync::Once = std::sync::Once::new();
+        // SAFETY: the child handler only increments an atomic.
+        AT_FORK.call_once(|| unsafe {
+            libc::pthread_atfork(None, None, Some(forked_child));
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (stop, probe) = (Arc::clone(&stop), Arc::clone(probe));
+            std::thread::Builder::new()
+                .name("rustred-p-chunk-tick".to_owned())
+                .spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        std::thread::sleep(std::time::Duration::from_millis(TICK_MS));
+                        probe.tick.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+                .map_err(|error| {
+                    static SAID: std::sync::Once = std::sync::Once::new();
+                    SAID.call_once(|| {
+                        eprintln!(
+                            "rustred p-chunk: the memory monitor's clock thread could not start ({error}); \
+                             the chunk bound is read with a clock call on every check (slower, same bound)"
+                        );
+                    });
+                })
+                .ok()
+        };
+        if thread.is_some() {
+            probe
+                .generation
+                .store(FORK_GENERATION.load(Ordering::Relaxed), Ordering::Relaxed);
+            probe.ticking.fetch_add(1, Ordering::Relaxed);
+        }
+        Self {
+            stop,
+            probe: Arc::clone(probe),
+            thread,
+        }
+    }
+}
+
+impl Drop for Ticker {
+    fn drop(&mut self) {
+        if let Some(thread) = self.thread.take() {
+            self.probe.ticking.fetch_sub(1, Ordering::Relaxed);
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = thread.join();
+        }
+    }
 }
 
 /// Whether a chunk bound is armed on this thread (one thread-local read).
@@ -1970,5 +2115,81 @@ mod tests {
         assert!(probe.tripped());
         assert!(!armed_here());
         assert_eq!(probe.peak(), 150);
+    }
+
+    /// Batch 6 (item 2): with the chunk's monitor clock (no clock read per
+    /// call), a reading that grows fast is still seen within about one
+    /// monitor interval of crossing the bound, while the chunk makes many
+    /// checks (as Symbolica's per-allocation checks do); and between two
+    /// ticks the cached reading is returned without a new reading.
+    #[test]
+    fn a_fast_growing_reading_is_stopped_within_one_monitor_interval() {
+        use std::time::Duration;
+        let start: u64 = 1 << 30;
+        let bound = start + (256 << 20);
+        let source = Arc::new(AtomicU64::new(start));
+        let probe = ChunkProbe::with_source(bound, Arc::clone(&source));
+        // 4 MiB per ms: the bound is crossed after ~64 ms.
+        let per_ms: u64 = 4 << 20;
+        let (crossed, stopped) = run_armed(&probe, || {
+            assert!(probe.ticking.load(Ordering::Relaxed) > 0, "the ticker runs");
+            let began = Instant::now();
+            let mut crossed = None;
+            loop {
+                let ms = u64::try_from(began.elapsed().as_millis()).unwrap();
+                let value = start + ms * per_ms;
+                source.store(value, Ordering::Relaxed);
+                if value > bound && crossed.is_none() {
+                    crossed = Some(Instant::now());
+                }
+                for _ in 0..1000 {
+                    if symbolica::utils::resources::checkpoint().is_err() {
+                        return (crossed, Instant::now());
+                    }
+                }
+                assert!(began.elapsed() < Duration::from_secs(10), "never stopped");
+            }
+        });
+        let crossed = crossed.expect("stopped only after the crossing");
+        let late = stopped.saturating_duration_since(crossed);
+        println!("monitor: stopped {late:?} after the crossing");
+        assert!(
+            late < Duration::from_millis(250),
+            "seen {late:?} after the crossing (monitor interval ~50 ms)"
+        );
+        assert!(probe.tripped());
+        assert_eq!(
+            probe.ticking.load(Ordering::Relaxed),
+            0,
+            "the ticker stopped"
+        );
+        // A chunk that panics: the ticker is still stopped and joined.
+        let probe = ChunkProbe::with_source(u64::MAX, Arc::new(AtomicU64::new(1)));
+        let unwound = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            run_armed(&probe, || {
+                assert!(probe.ticking.load(Ordering::Relaxed) > 0);
+                panic!("a chunk's panic (test)")
+            })
+        }));
+        assert!(unwound.is_err());
+        assert_eq!(
+            probe.ticking.load(Ordering::Relaxed),
+            0,
+            "joined on unwinding"
+        );
+        // Between ticks: the cached reading, not a new one.
+        let source = Arc::new(AtomicU64::new(7));
+        let probe = ChunkProbe::with_source(u64::MAX, Arc::clone(&source));
+        probe.ticking.fetch_add(1, Ordering::Relaxed);
+        assert_eq!(probe.read(), Ok(7));
+        source.store(9, Ordering::Relaxed);
+        assert_eq!(probe.read(), Ok(7), "no tick: the cached reading");
+        probe.tick.fetch_add(MONITOR_TICKS, Ordering::Relaxed);
+        assert_eq!(probe.read(), Ok(9), "an interval of ticks: a new reading");
+        // A process forked while the chunk runs (its child handler ran): no
+        // ticker there, so the clock path, not the cached reading.
+        source.store(11, Ordering::Relaxed);
+        forked_child();
+        assert_eq!(probe.read(), Ok(11), "a forked child: the clock path");
     }
 }
