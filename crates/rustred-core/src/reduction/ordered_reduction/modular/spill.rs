@@ -206,9 +206,20 @@ impl Spill {
                 have / std::mem::size_of::<Op>() as u64
             )));
         }
+        // A sampled shard (`RUSTRED_SAMPLED_SHARD`) only reads the trace, which
+        // several shards may share (a link to one read-only file): it opens it
+        // read-only and never cuts it, so it needs exactly the saved ops.
+        let shard = matches!(super::sampled::shard_setting(), Ok(Some(_)));
+        if shard && have != needed {
+            return Err(error(format!(
+                "sampled shard refused: the trace file {} holds {have} bytes, the saved state {needed} bytes \
+                 ({ops} ops); a shard reads a trace exactly as saved and never cuts it",
+                path.display()
+            )));
+        }
         let mut file = std::fs::OpenOptions::new()
             .read(true)
-            .write(true)
+            .write(!shard)
             .open(&path)
             .map_err(|e| error(format!("resume ops file: {e}")))?;
         // the digest of the prefix the state covers: one streaming pass
@@ -241,8 +252,10 @@ impl Spill {
                 path.display()
             ),
         }
-        file.set_len(needed)
-            .map_err(|e| error(format!("resume ops cut: {e}")))?;
+        if !shard {
+            file.set_len(needed)
+                .map_err(|e| error(format!("resume ops cut: {e}")))?;
+        }
         file.seek(std::io::SeekFrom::End(0))
             .map_err(|e| error(format!("resume ops seek: {e}")))?;
         Ok(Self {

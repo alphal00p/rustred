@@ -1141,6 +1141,114 @@ fn store_disk_low(dir: &std::path::Path, min_gb: u64, flag: Option<&std::path::P
     (stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64) < min_gb.saturating_mul(1 << 30)
 }
 
+/// A sampled shard (`RUSTRED_SAMPLED_SHARD=k/N`, off by default): a resumed
+/// request whose first reconstruction prime is closed in its sample store
+/// replays and stores only its share of the later primes and never lifts.
+///
+/// The lift consumes the primes of its reconstruction stream strictly in
+/// stream order, and a prime's points come from a generator seeded by the
+/// prime, so the points a full run replays at a prime do not depend on which
+/// process replays them. Shard `k` of `N` takes the stream primes of index
+/// `i > d` with `i mod N = k`, `d` being the prime that discovered the degrees
+/// (index 0 unless the first ones were unusable). It sizes every prime's draw
+/// from the degrees of prime `d`, read back from the store, as a full run
+/// does, and stores every replayed batch at once (bound like the main job's:
+/// the saved state's own digest and the seed). It stops after
+/// `RUSTRED_SAMPLED_SHARD_PRIMES=<m>` primes (default: the shard's primes
+/// among the first `max_primes` of the stream) or, between rounds, when the
+/// file `RUSTRED_SAMPLED_SHARD_STOP=<path>` exists, and then fails the
+/// request with a message saying what it stored (no row). A replay-only
+/// resume of the main directory with the shards' `samples.jsonl` appended to
+/// its own imports their points, reconstructs, verifies and writes the row;
+/// it replays any point it still lacks itself.
+///
+/// Refused, each with its reason: a malformed value or `k >= N`; a request
+/// without a resume directory holding its saved state; a lift that is not the
+/// sampled replay; a store in which any point of the first prime's rounds is
+/// missing (the first prime is still open: nothing is replayed).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Shard {
+    pub(crate) index: usize,
+    pub(crate) count: usize,
+    /// At most this many primes (`RUSTRED_SAMPLED_SHARD_PRIMES`).
+    pub(crate) primes: Option<usize>,
+    /// Stop between rounds once this file exists (`RUSTRED_SAMPLED_SHARD_STOP`).
+    pub(crate) stop: Option<std::path::PathBuf>,
+}
+
+impl Shard {
+    /// `k/N` with `0 <= k < N`.
+    pub(crate) fn parse(value: &str) -> Result<(usize, usize), String> {
+        let refused = |why: &str| format!("RUSTRED_SAMPLED_SHARD={value:?}: {why}");
+        let (k, n) = value
+            .split_once('/')
+            .ok_or_else(|| refused("expected k/N (shard k of N, 0 <= k < N)"))?;
+        let k: usize = k
+            .trim()
+            .parse()
+            .map_err(|_| refused("k is not a non-negative integer"))?;
+        let n: usize = n
+            .trim()
+            .parse()
+            .map_err(|_| refused("N is not a positive integer"))?;
+        if n == 0 {
+            return Err(refused("N must be at least 1"));
+        }
+        if k >= n {
+            return Err(refused("k must be below N (shards 0 .. N-1)"));
+        }
+        Ok((k, n))
+    }
+
+    fn from_values(
+        shard: Option<&str>,
+        primes: Option<&str>,
+        stop: Option<std::ffi::OsString>,
+    ) -> Result<Option<Self>, String> {
+        // Unset or empty: no shard (the default).
+        let Some(shard) = shard.filter(|shard| !shard.is_empty()) else {
+            return Ok(None);
+        };
+        let (index, count) = Self::parse(shard)?;
+        let primes = match primes {
+            None | Some("") => None,
+            Some(text) => Some(text.trim().parse::<usize>().map_err(|_| {
+                format!("RUSTRED_SAMPLED_SHARD_PRIMES={text:?}: expected a number of primes")
+            })?),
+        };
+        Ok(Some(Self {
+            index,
+            count,
+            primes,
+            stop: stop.filter(|s| !s.is_empty()).map(std::path::PathBuf::from),
+        }))
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the shard setting of the requests run on this thread (replaces
+    /// `RUSTRED_SAMPLED_SHARD*`, read by every test of the process).
+    pub(crate) static SHARD_TEST: std::cell::RefCell<Option<Shard>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The shard setting (see [`Shard`]); `Ok(None)` without
+/// `RUSTRED_SAMPLED_SHARD` (the default: nothing changes).
+pub(crate) fn shard_setting() -> Result<Option<Shard>, String> {
+    #[cfg(test)]
+    if let Some(shard) = SHARD_TEST.with(|shard| shard.borrow().clone()) {
+        return Ok(Some(shard));
+    }
+    Shard::from_values(
+        std::env::var("RUSTRED_SAMPLED_SHARD").ok().as_deref(),
+        std::env::var("RUSTRED_SAMPLED_SHARD_PRIMES")
+            .ok()
+            .as_deref(),
+        std::env::var_os("RUSTRED_SAMPLED_SHARD_STOP"),
+    )
+}
+
 pub(super) struct SampledSource<'a> {
     /// Resumable replay (requests with a resume directory).
     store: Option<std::sync::Mutex<PointStore>>,
@@ -1166,6 +1274,9 @@ pub(super) struct SampledSource<'a> {
     known_mode: Result<KnownMode, String>,
     known: Vec<Option<KnownDenominator>>,
     first_nodes: Vec<usize>,
+    /// A shard reading back its first prime: every point must come from the
+    /// store; a point that would be replayed refuses the shard instead.
+    stored_only: bool,
 }
 
 impl<'a> SampledSource<'a> {
@@ -1192,6 +1303,7 @@ impl<'a> SampledSource<'a> {
             known_mode: KnownMode::from_env(),
             known: vec![],
             first_nodes: vec![],
+            stored_only: false,
         }
     }
 
@@ -1492,6 +1604,19 @@ impl<'a> SampledSource<'a> {
                 }
                 None => true,
             });
+            // A shard's first prime: read back, never replayed.
+            if self.stored_only && !jobs.is_empty() {
+                return Err(error(format!(
+                    "sampled shard refused: the first prime is still open: {} of the points its rounds \
+                     draw are not in the sample store {} (nothing was replayed); run the main job until its \
+                     first prime closes, then start the shards from a copy of its resume directory",
+                    jobs.iter().map(|job| job.points.len()).sum::<usize>(),
+                    store.path.display()
+                )));
+            }
+        }
+        if self.stored_only && self.store.is_none() {
+            return Err(error("sampled shard refused: no sample store"));
         }
         // The replay stores each batch when it is done (and stops at the
         // stop-after hook), the store kept for the restart.
@@ -1808,6 +1933,115 @@ impl<'a> SampledSource<'a> {
             statistics.points_per_prime = statistics.points_per_prime.max(nodes + self.checks());
         }
         Ok(self.images_of(&samples, states, &usable))
+    }
+
+    /// Run as `shard` (see [`Shard`]) over the first `max_primes` primes of
+    /// the lift's reconstruction stream. Always an error: its summary when
+    /// the shard ended as asked (it never lifts), else the failure.
+    pub(super) fn shard(
+        &mut self,
+        shard: &Shard,
+        max_primes: usize,
+        executor: &Executor,
+        statistics: &mut ModularStatistics,
+    ) -> ReductionError {
+        let outcome = self.run_shard(shard, max_primes, executor, statistics);
+        self.stored_only = false;
+        match outcome {
+            Ok(summary) => {
+                eprintln!("rustred replay: {summary}");
+                error(summary)
+            }
+            Err(failure) => failure,
+        }
+    }
+
+    fn run_shard(
+        &mut self,
+        shard: &Shard,
+        max_primes: usize,
+        executor: &Executor,
+        statistics: &mut ModularStatistics,
+    ) -> Result<String, ReductionError> {
+        if let Err(refusal) = &self.known_mode {
+            return Err(error(refusal.clone()));
+        }
+        let path = match &self.store {
+            Some(store) => store
+                .lock()
+                .map_err(|_| error("sample store poisoned"))?
+                .path
+                .clone(),
+            None => {
+                return Err(error(
+                    "sampled shard refused: the request has no resume directory holding its saved \
+                     state (RUSTRED_RESUME_DIR); a shard starts from a copy of the main job's",
+                ));
+            }
+        };
+        let stream = super::lift::reconstruction_primes(self.seed, max_primes)?;
+        // The degrees: the prime that discovers them, read back from the
+        // store (an unusable prime is skipped, as the lift does).
+        self.stored_only = true;
+        let mut first = None;
+        for (index, &prime) in stream.iter().enumerate() {
+            self.discover(prime, executor, statistics)?;
+            if self.needed.is_some() {
+                first = Some(index);
+                break;
+            }
+        }
+        self.stored_only = false;
+        let first = first.ok_or_else(|| {
+            error(format!(
+                "sampled shard refused: no usable prime among the first {max_primes} of the stream"
+            ))
+        })?;
+        let mine: Vec<u64> = stream
+            .iter()
+            .enumerate()
+            .filter(|&(index, _)| index > first && index % shard.count == shard.index)
+            .map(|(_, &prime)| prime)
+            .take(shard.primes.unwrap_or(usize::MAX))
+            .collect();
+        let (mut usable, mut unusable) = (0usize, 0usize);
+        let mut rest = &mine[..];
+        let mut stopped = false;
+        while !rest.is_empty() {
+            symbolica::utils::resources::checkpoint().map_err(ReductionError::from)?;
+            if shard.stop.as_deref().is_some_and(std::path::Path::exists) {
+                stopped = true;
+                break;
+            }
+            let take = self.round_capacity(executor.threads()).clamp(1, rest.len());
+            let (round, tail) = rest.split_at(take);
+            let images = self.sample_known(round, executor, statistics)?;
+            usable += images.iter().filter(|image| image.is_some()).count();
+            unusable += images.iter().filter(|image| image.is_none()).count();
+            rest = tail;
+        }
+        Ok(format!(
+            "sampled shard {}/{}: first prime (stream index {first}) read back from {}; {} of the \
+             shard's {} primes replayed and stored ({usable} usable, {unusable} unusable){}; no row: a \
+             shard never lifts (append its samples.jsonl to the main resume directory's and resume \
+             there)",
+            shard.index,
+            shard.count,
+            path.display(),
+            usable + unusable,
+            mine.len(),
+            if stopped {
+                format!(
+                    ", stopped at the stop file {}",
+                    shard
+                        .stop
+                        .as_deref()
+                        .map_or_else(String::new, |p| p.display().to_string())
+                )
+            } else {
+                String::new()
+            }
+        ))
     }
 }
 
@@ -2494,6 +2728,51 @@ mod tests {
         assert_eq!(
             min_width_floor(),
             MIN_BATCH_POINTS.max(super::super::simd::packet_points())
+        );
+    }
+
+    /// `RUSTRED_SAMPLED_SHARD=k/N`: shard k of N with 0 <= k < N; unset or
+    /// empty is no shard; everything else is refused with its reason, as is a
+    /// malformed `RUSTRED_SAMPLED_SHARD_PRIMES`.
+    #[test]
+    fn a_shard_setting_is_k_of_n_or_refused() {
+        assert_eq!(Shard::parse("0/1"), Ok((0, 1)));
+        assert_eq!(Shard::parse("2/3"), Ok((2, 3)));
+        assert_eq!(Shard::parse(" 1 / 4 "), Ok((1, 4)));
+        for (bad, why) in [
+            ("3/3", "k must be below N"),
+            ("7/3", "k must be below N"),
+            ("0/0", "N must be at least 1"),
+            ("1", "expected k/N"),
+            ("a/3", "k is not"),
+            ("-1/3", "k is not"),
+            ("1/b", "N is not"),
+            ("/3", "k is not"),
+            ("1/", "N is not"),
+            ("1/2/3", "N is not"),
+        ] {
+            let refused = Shard::parse(bad).expect_err(bad);
+            assert!(
+                refused.contains(why) && refused.contains(bad),
+                "{bad}: {refused}"
+            );
+        }
+        assert_eq!(Shard::from_values(None, Some("3"), None), Ok(None));
+        assert_eq!(Shard::from_values(Some(""), None, None), Ok(None));
+        assert!(Shard::from_values(Some("3/3"), None, None).is_err());
+        assert!(
+            Shard::from_values(Some("1/2"), Some("x"), None)
+                .expect_err("primes")
+                .contains("RUSTRED_SAMPLED_SHARD_PRIMES")
+        );
+        assert_eq!(
+            Shard::from_values(Some("1/2"), Some("3"), Some("/stop".into())),
+            Ok(Some(Shard {
+                index: 1,
+                count: 2,
+                primes: Some(3),
+                stop: Some("/stop".into()),
+            }))
         );
     }
 }

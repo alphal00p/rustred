@@ -46,6 +46,9 @@ pub(crate) use sampled::FIRST_TEST as SAMPLED_FIRST_TEST;
 /// Tests: the sampled replay's stop-after hook per thread (batch 6).
 #[cfg(test)]
 pub(crate) use sampled::STOP_AFTER_TEST as SAMPLED_STOP_AFTER_TEST;
+/// Tests: the sampled shard setting per thread.
+#[cfg(test)]
+pub(crate) use sampled::{SHARD_TEST as SAMPLED_SHARD_TEST, Shard as SampledShard};
 mod shared_spill;
 mod simd;
 mod spill;
@@ -2412,6 +2415,9 @@ impl ModularRecorder {
                 None
             }
         };
+        // A sampled shard (`RUSTRED_SAMPLED_SHARD=k/N`, off by default) replays
+        // and stores its share of the primes and never lifts (`sampled::Shard`).
+        let shard = sampled::shard_setting().map_err(error)?;
         let executor = Executor::new(self.common.threads)?;
         let lift_with =
             |program: Option<&compose::Program>, statistics: &mut ModularStatistics| match lifter {
@@ -2443,6 +2449,14 @@ impl ModularRecorder {
                         store,
                         replay_bound,
                     );
+                    if let Some(shard) = &shard {
+                        return Err(source.shard(
+                            shard,
+                            self.common.max_primes,
+                            &executor,
+                            statistics,
+                        ));
+                    }
                     let lifted = lift::lift(
                         &mut source,
                         &self.context,
@@ -2460,6 +2474,12 @@ impl ModularRecorder {
                     lifted
                 }
                 Lifter::Polynomial(options) => {
+                    if shard.is_some() {
+                        return Err(error(
+                            "sampled shard refused: RUSTRED_SAMPLED_SHARD applies to the sampled \
+                             replay only, and this request's lift is the polynomial one",
+                        ));
+                    }
                     let options = match super::modular_lanes_environment() {
                         Some(lanes) => PolynomialOptions { lanes, ..options },
                         None => options,
@@ -2501,8 +2521,11 @@ impl ModularRecorder {
         // instead: the outputs can be more complex than the terminals, and the
         // caller then substitutes the terminals exactly (the historical path).
         // Other errors (limits, cancellation, ...) are returned as they are.
+        // A shard's end (or refusal) is returned as it is: no raw lift after it.
         let failed = match (&lifted, &before) {
-            (Err(ReductionError::ModularWeights { detail }), Some(_)) => Some(detail.clone()),
+            (Err(ReductionError::ModularWeights { detail }), Some(_)) if shard.is_none() => {
+                Some(detail.clone())
+            }
             _ => None,
         };
         if let (Some(detail), Some(before)) = (failed, before) {

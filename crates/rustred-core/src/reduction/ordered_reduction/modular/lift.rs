@@ -359,6 +359,13 @@ impl PrimeStream {
     }
 }
 
+/// The first `count` primes of the reconstruction stream of a lift with
+/// `seed`, in the order [`lift`] consumes them (a sampled shard replays its
+/// share of them).
+pub(super) fn reconstruction_primes(seed: u64, count: usize) -> Result<Vec<u64>, ReductionError> {
+    PrimeStream::new(seed, LIFT_SALT, 1 << 62, 3).take(count)
+}
+
 /// The first `count` primes of the reconstruction (or verification) stream of
 /// a lift with `seed` (test hook).
 #[cfg(test)]

@@ -5226,6 +5226,226 @@ mod tests {
         );
     }
 
+    /// `RUSTRED_SAMPLED_SHARD=k/N` (gate test). The row of a single resumable
+    /// run equals, byte for byte, the row made in pieces: the first prime
+    /// closed by one job (its store cut to the first prime's lines, as a job
+    /// stopped there leaves it), three shards (`k/3`) started from copies of
+    /// that resume directory with the trace a link to ONE read-only file,
+    /// their stores appended whole to the main one (the first prime's lines
+    /// four times: duplicates collapse), and one replay-only resume of the main
+    /// directory, which imports every reconstruction point (its store does not
+    /// grow). Refused, each tested: a shard whose first prime is still open
+    /// (the store one line short: nothing replayed or stored); a shard
+    /// without a resume directory; a store line bound to another saved state
+    /// (the resume refuses the store, naming file and line).
+    #[test]
+    fn sampled_shards_and_one_replay_only_resume_give_the_single_run_row() {
+        use super::super::{modular, resume};
+        use std::path::{Path, PathBuf};
+        let _serial = resume::CALLER_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let base = std::env::temp_dir().join(format!(
+            "rustred-shard-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        fn terminals(record: &Record) -> String {
+            let output = &record.output.as_ref().expect("an output").0;
+            format!(
+                "{:?}",
+                (&output.terms, &output.composed, &output.nonzero_conditions)
+            )
+        }
+        fn error(record: &Record) -> String {
+            match &record.output {
+                Ok(_) => "an output".to_owned(),
+                Err(error) => error.clone(),
+            }
+        }
+        // The request directory (the only one) under a resume root.
+        fn request(root: &Path) -> Option<PathBuf> {
+            std::fs::read_dir(root)
+                .ok()?
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| path.join("state.bin").exists())
+        }
+        fn copy_tree(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap().flatten() {
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_tree(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+        fn store(dir: &Path) -> Vec<String> {
+            std::fs::read_to_string(dir.join("samples.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+        fn write_store(dir: &Path, lines: &[String]) {
+            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(dir.join("samples.jsonl"), text).unwrap();
+        }
+        fn prime(line: &str) -> u64 {
+            let body = line.rsplit_once('\t').expect("a line digest").0;
+            let record: serde_json::Value = serde_json::from_str(body).unwrap();
+            record["prime"].as_u64().expect("a prime")
+        }
+        let journal = (true, 0, 0);
+        let run = |lattice: &Lattice,
+                   initial: &BTreeMap<IntegralKey, Coefficient>,
+                   arithmetic: OrderedWeightArithmetic,
+                   root: Option<&Path>,
+                   shard: Option<modular::SampledShard>| {
+            resume::set_caller_commit(true);
+            resume::TEST_DIR.with(|dir| *dir.borrow_mut() = root.map(Path::to_path_buf));
+            modular::SAMPLED_SHARD_TEST.with(|s| *s.borrow_mut() = shard);
+            let (record, _, _) =
+                run_journal(lattice, initial, arithmetic, p_tuned(4, 5), journal, None);
+            modular::SAMPLED_SHARD_TEST.with(|s| *s.borrow_mut() = None);
+            resume::TEST_DIR.with(|dir| *dir.borrow_mut() = None);
+            record
+        };
+        let shard = |index: usize| modular::SampledShard {
+            index,
+            count: 3,
+            primes: Some(8),
+            stop: None,
+        };
+        let (mut assembled, mut refusals) = (0, 0);
+        for seed in 0..3 {
+            let lattice = Lattice::new(60, seed);
+            let initial = lattice.initial();
+            for arithmetic in recorded() {
+                let context = format!("seed {seed} {arithmetic:?}");
+                let (reference, _, _) =
+                    run_journal(&lattice, &initial, arithmetic, p_tuned(4, 5), journal, None);
+                let main = base.join("main");
+                let whole = run(&lattice, &initial, arithmetic, Some(&main), None);
+                assert_eq!(terminals(&whole), terminals(&reference), "{context}");
+                let lines = request(&main).map(|dir| store(&dir)).unwrap_or_default();
+                let first = lines.first().map(|line| prime(line));
+                let first_lines = lines
+                    .iter()
+                    .take_while(|line| Some(prime(line)) == first)
+                    .count();
+                if lines.is_empty() || first_lines == lines.len() {
+                    // No sampled store, or no prime after the first one.
+                    resume::set_caller_commit(false);
+                    let _ = resume::commit();
+                    let _ = std::fs::remove_dir_all(&base);
+                    continue;
+                }
+                let dir = request(&main).expect("the main request directory");
+                let name = dir.file_name().expect("a request name").to_owned();
+                // The first prime closed by one job, nothing more.
+                write_store(&dir, &lines[..first_lines]);
+                // One shared trace, read-only, linked into every shard.
+                let shared = base.join("shared-ops.bin");
+                std::fs::copy(dir.join("ops.bin"), &shared).unwrap();
+                let mut readonly = std::fs::metadata(&shared).unwrap().permissions();
+                readonly.set_readonly(true);
+                std::fs::set_permissions(&shared, readonly).unwrap();
+                let open = base.join("open");
+                copy_tree(&main, &open);
+                let mut merged = store(&dir);
+                for k in 0..3 {
+                    let root = base.join(format!("shard{k}"));
+                    copy_tree(&main, &root);
+                    let ops = root.join(&name).join("ops.bin");
+                    std::fs::remove_file(&ops).unwrap();
+                    std::os::unix::fs::symlink(&shared, &ops).unwrap();
+                    let ended = run(&lattice, &initial, arithmetic, Some(&root), Some(shard(k)));
+                    let message = error(&ended);
+                    assert!(
+                        message.contains(&format!("sampled shard {k}/3: first prime")),
+                        "{context} shard {k}: {message}"
+                    );
+                    let own = store(&root.join(&name));
+                    assert!(
+                        own.len() > first_lines,
+                        "{context} shard {k}: stored nothing ({message})"
+                    );
+                    assert!(
+                        own[first_lines..]
+                            .iter()
+                            .all(|line| Some(prime(line)) != first),
+                        "{context} shard {k}: the first prime was replayed"
+                    );
+                    merged.extend(own);
+                }
+                write_store(&dir, &merged);
+                // The replay-only resume of the main directory.
+                let resumed = run(&lattice, &initial, arithmetic, Some(&main), None);
+                assert_eq!(
+                    terminals(&resumed),
+                    terminals(&reference),
+                    "{context}: the row from the shards"
+                );
+                assert_eq!(
+                    store(&dir).len(),
+                    merged.len(),
+                    "{context}: every reconstruction point imported, none replayed"
+                );
+                assembled += 1;
+                // Refused: the first prime still open (one line short).
+                let open_dir = open.join(&name);
+                write_store(&open_dir, &lines[..first_lines - 1]);
+                let refused = run(&lattice, &initial, arithmetic, Some(&open), Some(shard(1)));
+                let message = error(&refused);
+                assert!(
+                    message.contains("the first prime is still open"),
+                    "{context}: {message}"
+                );
+                assert_eq!(
+                    store(&open_dir).len(),
+                    first_lines - 1,
+                    "{context}: nothing stored by a refused shard"
+                );
+                // Refused: a shard without a resume directory.
+                let message = error(&run(&lattice, &initial, arithmetic, None, Some(shard(0))));
+                assert!(
+                    message.contains("no resume directory"),
+                    "{context}: {message}"
+                );
+                // Refused: a line bound to another saved state.
+                let mut lines = lines[..first_lines].to_vec();
+                let (body, _) = lines[0].rsplit_once('\t').unwrap();
+                let mut record: serde_json::Value = serde_json::from_str(body).unwrap();
+                record["binding"] = serde_json::Value::String(
+                    blake3::hash(b"another saved state").to_hex().to_string(),
+                );
+                let body = record.to_string();
+                lines.push(format!(
+                    "{body}\t{}",
+                    blake3::hash(body.as_bytes()).to_hex()
+                ));
+                write_store(&open_dir, &lines);
+                let message = error(&run(&lattice, &initial, arithmetic, Some(&open), None));
+                assert!(
+                    message.contains("binding mismatch") && message.contains("samples.jsonl"),
+                    "{context}: {message}"
+                );
+                refusals += 1;
+                resume::set_caller_commit(false);
+                let _ = resume::commit();
+                let _ = std::fs::remove_dir_all(&base);
+            }
+        }
+        resume::set_caller_commit(false);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(assembled > 0, "a row must have been made from shards");
+        assert!(refusals > 0, "the refusals must have been tested");
+    }
+
     /// memlow2: with the workers' shared table writing every value to its
     /// file (digests for equality, values read back by the recorder's
     /// finish), the journaled pass still records the sequential trace byte
