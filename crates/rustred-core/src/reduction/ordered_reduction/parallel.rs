@@ -5234,10 +5234,19 @@ mod tests {
     /// their stores appended whole to the main one (the first prime's lines
     /// four times: duplicates collapse), and one replay-only resume of the main
     /// directory, which imports every reconstruction point (its store does not
-    /// grow). Refused, each tested: a shard whose first prime is still open
-    /// (the store one line short: nothing replayed or stored); a shard
-    /// without a resume directory; a store line bound to another saved state
-    /// (the resume refuses the store, naming file and line).
+    /// grow). Each shard's summary counts its primes as replayed; shard 0
+    /// resubmitted as it is reads all of them back (nothing replayed or
+    /// stored). The shares: shard k stores exactly the primes of the stream
+    /// indices i > d with i mod 3 = k, the first `PRIMES` of them, so the
+    /// three cover the indices d+1 .. d+24 each exactly once (d: the first
+    /// prime's index). The shared trace keeps its bytes' length and its
+    /// modification time through every shard and refusal. Refused, each
+    /// tested: a shard whose first prime is still open (the store one line
+    /// short: nothing replayed or stored); a malformed setting, before the
+    /// trace is opened (nothing stored); a shard whose resume directory holds
+    /// no saved state, before any walk (nothing written); a shard without a
+    /// resume directory; a store line bound to another saved state (the
+    /// resume refuses the store, naming file and line).
     #[test]
     fn sampled_shards_and_one_replay_only_resume_give_the_single_run_row() {
         use super::super::{modular, resume};
@@ -5304,7 +5313,7 @@ mod tests {
                    initial: &BTreeMap<IntegralKey, Coefficient>,
                    arithmetic: OrderedWeightArithmetic,
                    root: Option<&Path>,
-                   shard: Option<modular::SampledShard>| {
+                   shard: Option<Result<modular::SampledShard, String>>| {
             resume::set_caller_commit(true);
             resume::TEST_DIR.with(|dir| *dir.borrow_mut() = root.map(Path::to_path_buf));
             modular::SAMPLED_SHARD_TEST.with(|s| *s.borrow_mut() = shard);
@@ -5314,11 +5323,19 @@ mod tests {
             resume::TEST_DIR.with(|dir| *dir.borrow_mut() = None);
             record
         };
-        let shard = |index: usize| modular::SampledShard {
-            index,
-            count: 3,
-            primes: Some(8),
-            stop: None,
+        const PRIMES: usize = 8;
+        let shard = |index: usize| {
+            Some(Ok(modular::SampledShard {
+                index,
+                count: 3,
+                primes: PRIMES,
+                stop: None,
+            }))
+        };
+        // The trace's length and modification time (a link: its target's).
+        let stamp = |path: &Path| {
+            let meta = std::fs::metadata(path).unwrap();
+            (meta.len(), meta.modified().unwrap())
         };
         let (mut assembled, mut refusals) = (0, 0);
         for seed in 0..3 {
@@ -5344,6 +5361,15 @@ mod tests {
                     let _ = std::fs::remove_dir_all(&base);
                     continue;
                 }
+                let OrderedWeightArithmetic::ModularSampled(common, _) = arithmetic else {
+                    panic!("{context}: a sample store without the sampled replay");
+                };
+                // The lift's reconstruction stream and the first prime's index.
+                let stream = modular::test_hooks::lift_primes(common.seed, 64);
+                let d = stream
+                    .iter()
+                    .position(|&p| Some(p) == first)
+                    .expect("the first prime is a stream prime");
                 let dir = request(&main).expect("the main request directory");
                 let name = dir.file_name().expect("a request name").to_owned();
                 // The first prime closed by one job, nothing more.
@@ -5354,21 +5380,46 @@ mod tests {
                 let mut readonly = std::fs::metadata(&shared).unwrap().permissions();
                 readonly.set_readonly(true);
                 std::fs::set_permissions(&shared, readonly).unwrap();
+                let shared_stamp = stamp(&shared);
                 let open = base.join("open");
                 copy_tree(&main, &open);
                 let mut merged = store(&dir);
+                let mut covered = Vec::new();
                 for k in 0..3 {
                     let root = base.join(format!("shard{k}"));
                     copy_tree(&main, &root);
                     let ops = root.join(&name).join("ops.bin");
                     std::fs::remove_file(&ops).unwrap();
                     std::os::unix::fs::symlink(&shared, &ops).unwrap();
-                    let ended = run(&lattice, &initial, arithmetic, Some(&root), Some(shard(k)));
+                    let ended = run(&lattice, &initial, arithmetic, Some(&root), shard(k));
                     let message = error(&ended);
                     assert!(
-                        message.contains(&format!("sampled shard {k}/3: first prime")),
+                        message.contains(&format!("sampled shard {k}/3: first prime"))
+                            && message.contains(&format!(
+                                "{PRIMES} of the shard's {PRIMES} primes done: {PRIMES} replayed and \
+                                 stored, 0 read back"
+                            )),
                         "{context} shard {k}: {message}"
                     );
+                    if k == 0 {
+                        // Resubmitted as it is: every prime read back from its
+                        // store, nothing replayed or stored.
+                        let before = store(&root.join(&name));
+                        let again =
+                            error(&run(&lattice, &initial, arithmetic, Some(&root), shard(k)));
+                        assert!(
+                            again.contains(&format!(
+                                "{PRIMES} of the shard's {PRIMES} primes done: 0 replayed and stored, \
+                                 {PRIMES} read back"
+                            )),
+                            "{context} shard {k} again: {again}"
+                        );
+                        assert_eq!(
+                            store(&root.join(&name)),
+                            before,
+                            "{context} shard {k} again: nothing stored"
+                        );
+                    }
                     let own = store(&root.join(&name));
                     assert!(
                         own.len() > first_lines,
@@ -5380,8 +5431,31 @@ mod tests {
                             .all(|line| Some(prime(line)) != first),
                         "{context} shard {k}: the first prime was replayed"
                     );
+                    // Its share: the first PRIMES stream indices i > d with
+                    // i mod 3 = k, each prime stored.
+                    let mut indices: Vec<usize> = own[first_lines..]
+                        .iter()
+                        .map(|line| {
+                            let p = prime(line);
+                            stream
+                                .iter()
+                                .position(|&q| q == p)
+                                .expect("a stored prime of the stream")
+                        })
+                        .collect();
+                    indices.sort_unstable();
+                    indices.dedup();
+                    let share: Vec<usize> = (d + 1..).filter(|i| i % 3 == k).take(PRIMES).collect();
+                    assert_eq!(indices, share, "{context} shard {k}: its share");
+                    covered.extend(indices);
                     merged.extend(own);
                 }
+                covered.sort_unstable();
+                assert_eq!(
+                    covered,
+                    (d + 1..=d + 3 * PRIMES).collect::<Vec<_>>(),
+                    "{context}: the shares cover every index exactly once"
+                );
                 write_store(&dir, &merged);
                 // The replay-only resume of the main directory.
                 let resumed = run(&lattice, &initial, arithmetic, Some(&main), None);
@@ -5399,7 +5473,7 @@ mod tests {
                 // Refused: the first prime still open (one line short).
                 let open_dir = open.join(&name);
                 write_store(&open_dir, &lines[..first_lines - 1]);
-                let refused = run(&lattice, &initial, arithmetic, Some(&open), Some(shard(1)));
+                let refused = run(&lattice, &initial, arithmetic, Some(&open), shard(1));
                 let message = error(&refused);
                 assert!(
                     message.contains("the first prime is still open"),
@@ -5410,8 +5484,58 @@ mod tests {
                     first_lines - 1,
                     "{context}: nothing stored by a refused shard"
                 );
+                // Refused: a malformed setting (k >= N), before the trace (a
+                // link to the shared read-only one) is opened.
+                let malformed = base.join("malformed");
+                copy_tree(&main, &malformed);
+                let ops = malformed.join(&name).join("ops.bin");
+                std::fs::remove_file(&ops).unwrap();
+                std::os::unix::fs::symlink(&shared, &ops).unwrap();
+                let before = store(&malformed.join(&name));
+                let setting = modular::SampledShard::parse("3/3").expect_err("k >= N");
+                let message = error(&run(
+                    &lattice,
+                    &initial,
+                    arithmetic,
+                    Some(&malformed),
+                    Some(Err(setting)),
+                ));
+                // (the record holds the error's Debug form: quotes escaped)
+                assert!(
+                    message.contains("RUSTRED_SAMPLED_SHARD=")
+                        && message.contains("3/3")
+                        && message.contains("k must be below N"),
+                    "{context}: {message}"
+                );
+                assert_eq!(
+                    store(&malformed.join(&name)),
+                    before,
+                    "{context}: nothing stored by a malformed shard"
+                );
+                // Refused: no saved state in the resume directory (a copy
+                // under another request's name), before any walk.
+                let elsewhere = base.join("elsewhere");
+                copy_tree(&main, &elsewhere.join("another-request"));
+                let message = error(&run(
+                    &lattice,
+                    &initial,
+                    arithmetic,
+                    Some(&elsewhere),
+                    shard(2),
+                ));
+                assert!(
+                    message.contains("refused before any walk")
+                        && message.contains("no saved state"),
+                    "{context}: {message}"
+                );
+                assert!(
+                    !elsewhere.join(&name).exists(),
+                    "{context}: nothing walked or written by a shard without a saved state"
+                );
+                // The shared trace: untouched by every shard and refusal.
+                assert_eq!(stamp(&shared), shared_stamp, "{context}: the shared trace");
                 // Refused: a shard without a resume directory.
-                let message = error(&run(&lattice, &initial, arithmetic, None, Some(shard(0))));
+                let message = error(&run(&lattice, &initial, arithmetic, None, shard(0)));
                 assert!(
                     message.contains("no resume directory"),
                     "{context}: {message}"

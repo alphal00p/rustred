@@ -208,8 +208,10 @@ impl Spill {
         }
         // A sampled shard (`RUSTRED_SAMPLED_SHARD`) only reads the trace, which
         // several shards may share (a link to one read-only file): it opens it
-        // read-only and never cuts it, so it needs exactly the saved ops.
-        let shard = matches!(super::sampled::shard_setting(), Ok(Some(_)));
+        // read-only and never cuts it, so it needs exactly the saved ops. A
+        // malformed setting is refused before the trace is opened (the
+        // request's start refuses it first: `sampled::shard_start`).
+        let shard = super::sampled::shard_setting().map_err(error)?.is_some();
         if shard && have != needed {
             return Err(error(format!(
                 "sampled shard refused: the trace file {} holds {have} bytes, the saved state {needed} bytes \

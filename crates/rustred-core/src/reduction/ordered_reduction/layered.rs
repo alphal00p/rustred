@@ -353,6 +353,9 @@ where
     let workers = Workers::new(threads)?;
     let (common, lifter) = Lifter::of(arithmetic).expect("modular arithmetic");
     super::refuse_unaccepted_tadic(&*kernel, &arithmetic)?;
+    // A sampled shard (`RUSTRED_SAMPLED_SHARD`) continues a saved state; the
+    // layered mode never does: refused here, before any walk.
+    super::modular::sampled_shard_start(false, || None)?;
     let mut recorder = ModularRecorder::try_new(kernel.context(), kernel.limits(), common, lifter)?;
     recorder.set_modular_round(tail.modular_round);
     recorder.set_par_replay(tail.par_replay);

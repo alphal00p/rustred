@@ -49,6 +49,8 @@ pub(crate) use sampled::STOP_AFTER_TEST as SAMPLED_STOP_AFTER_TEST;
 /// Tests: the sampled shard setting per thread.
 #[cfg(test)]
 pub(crate) use sampled::{SHARD_TEST as SAMPLED_SHARD_TEST, Shard as SampledShard};
+/// A request's start under `RUSTRED_SAMPLED_SHARD` (refusals before any walk).
+pub(crate) use sampled::shard_start as sampled_shard_start;
 mod shared_spill;
 mod simd;
 mod spill;

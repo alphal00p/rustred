@@ -1450,6 +1450,13 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
 ) -> Result<OrderedOutput, K::Error> {
     let (common, lifter) = Lifter::of(arithmetic).expect("modular arithmetic");
     refuse_unaccepted_tadic(&*kernel, &arithmetic)?;
+    // A sampled shard (`RUSTRED_SAMPLED_SHARD`, off by default) continues
+    // only a saved state: refused here otherwise, before any walk.
+    modular::sampled_shard_start(true, || {
+        (!tail.enabled)
+            .then(|| resume_request_dir(&*kernel, &initial, &nonzero_conditions))
+            .flatten()
+    })?;
     let mut recorder = ModularRecorder::try_new(kernel.context(), kernel.limits(), common, lifter)?;
     recorder.set_modular_round(tail.modular_round);
     recorder.set_par_replay(tail.par_replay);
