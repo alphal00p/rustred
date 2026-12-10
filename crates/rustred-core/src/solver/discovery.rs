@@ -284,16 +284,28 @@ impl<const N: usize> Discovery<N> {
             self.order.compare(&pair[0].integral, &pair[1].integral) == Ordering::Less
         }));
         self.rows_seen += 1;
-        self.register_columns(terms);
+        // One search per term when the row's columns are registered (by an
+        // earlier row or `reserve_columns`); new ones are inserted first.
+        let mut found = self.find_columns(terms);
+        if found.iter().any(Result::is_err) {
+            // Positions are relative to the old registry, as required by native
+            // add_cols. Several new columns may have the same insertion position.
+            let (additions, positions) = terms
+                .iter()
+                .zip(&found)
+                .filter_map(|(term, found)| {
+                    found.err().map(|position| (term.integral, position as u32))
+                })
+                .unzip();
+            self.insert_columns(additions, positions);
+            found = self.find_columns(terms);
+        }
 
         let mut values = Vec::with_capacity(terms.len());
         let mut column_ids = Vec::with_capacity(terms.len());
-        for term in terms {
+        for (term, found) in terms.iter().zip(found) {
             if !self.reducer.u().field().is_zero(&term.coefficient) {
-                let column = self
-                    .columns
-                    .binary_search_by(|column| self.order.compare(column, &term.integral))
-                    .expect("every row integral was registered");
+                let column = found.expect("every row integral was registered");
                 values.push(term.coefficient);
                 column_ids.push(column as u32);
             }
@@ -415,23 +427,48 @@ impl<const N: usize> Discovery<N> {
             .collect())
     }
 
-    fn register_columns(&mut self, terms: &[Term<N, NumericalCoefficient>]) {
-        // Positions are relative to the old registry, as required by native
-        // add_cols. Several new columns may have the same insertion position.
-        let mut positions = Vec::new();
-        let mut additions = Vec::new();
-        for term in terms {
-            if let Err(position) = self
-                .columns
-                .binary_search_by(|column| self.order.compare(column, &term.integral))
-            {
-                positions.push(position as u32);
-                additions.push(term.integral);
-            }
-        }
+    /// Register the integral columns of rows about to be added, in one native
+    /// column insertion. Native `add_cols` rewrites every stored column index,
+    /// so registering a seed's rows together instead of row by row removes
+    /// most of that work. A registered column without entries is only a
+    /// relabelling of the reducer: the pivots, traces and dependencies of the
+    /// rows added later are exactly those of adding them alone. Only the
+    /// `columns` statistic also counts integrals of rows that end up unused.
+    pub fn reserve_columns(&mut self, integrals: impl IntoIterator<Item = Integral<N>>) {
+        // Absent integrals with their positions in the current registry;
+        // sorted in column order, the positions are nondecreasing.
+        let mut additions = integrals
+            .into_iter()
+            .filter_map(|integral| {
+                self.columns
+                    .binary_search_by(|column| self.order.compare(column, &integral))
+                    .err()
+                    .map(|position| (integral, position as u32))
+            })
+            .collect::<Vec<_>>();
         if additions.is_empty() {
             return;
         }
+        additions.sort_unstable_by(|a, b| self.order.compare(&a.0, &b.0));
+        additions.dedup_by(|a, b| self.order.compare(&a.0, &b.0) == Ordering::Equal);
+        let (additions, positions) = additions.into_iter().unzip();
+        self.insert_columns(additions, positions);
+    }
+
+    /// Each term's column, or the position at which it would be inserted.
+    fn find_columns(&self, terms: &[Term<N, NumericalCoefficient>]) -> Vec<Result<usize, usize>> {
+        terms
+            .iter()
+            .map(|term| {
+                self.columns
+                    .binary_search_by(|column| self.order.compare(column, &term.integral))
+            })
+            .collect()
+    }
+
+    /// Insert distinct absent integrals, in column order, at their positions
+    /// in the current registry (nondecreasing; equal for adjacent additions).
+    fn insert_columns(&mut self, additions: Vec<Integral<N>>, positions: Vec<u32>) {
         let next_len = self
             .columns
             .len()

@@ -505,3 +505,76 @@ fn sampled_strict_refuses_actual_dense_box_without_exact_fallback() {
             .any(|event| matches!(event, MaterializationEvent::TargetBlockStarted { .. }))
     );
 }
+
+#[test]
+fn reserved_columns_leave_pivots_bases_and_traces_unchanged() {
+    use rand::{Rng, SeedableRng, rngs::StdRng};
+    let field = Zp64::new(101);
+    for seed in 0..40u64 {
+        let mut random = StdRng::seed_from_u64(seed);
+        let rows = (0..60)
+            .map(|_| {
+                let mut shifts = (0..random.random_range(1..7))
+                    .map(|_| random.random_range(0..40i16))
+                    .collect::<Vec<_>>();
+                shifts.sort_unstable_by(|a, b| order().compare(&integral(*a), &integral(*b)));
+                shifts.dedup();
+                // Zero coefficients register a column without a native entry.
+                shifts
+                    .into_iter()
+                    .map(|shift| (shift, random.random_range(0..4u64)))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<Vec<_>>();
+        let mut alone = Discovery::new(order(), field.clone());
+        let mut reserved = Discovery::new(order(), field.clone());
+        for (index, row) in rows.iter().enumerate() {
+            // Reserve a batch ahead as a seed's rows are, plus integrals no
+            // row of the batch ever uses.
+            if index % 5 == 0 {
+                let batch = rows[index..rows.len().min(index + 5)].iter().flatten();
+                reserved.reserve_columns(
+                    batch
+                        .map(|&(shift, _)| integral(shift))
+                        .chain([integral(40 + (seed % 20) as i16), integral(61)]),
+                );
+            }
+            let terms = numerical(&field, row);
+            assert_eq!(
+                alone.add_row(&terms),
+                reserved.add_row(&terms),
+                "seed {seed} row {index}"
+            );
+        }
+        assert_eq!(alone.basis_len(), reserved.basis_len());
+        let roots = (0..alone.basis_len()).collect::<Vec<_>>();
+        assert_eq!(alone.trace_many(&roots), reserved.trace_many(&roots));
+        for root in roots {
+            assert_eq!(
+                alone.trace(root),
+                reserved.trace(root),
+                "seed {seed} root {root}"
+            );
+        }
+        let (a, r) = (alone.stats(), reserved.stats());
+        assert_eq!(
+            (
+                a.rows_seen,
+                a.independent_rows,
+                a.reducer_nonzeros,
+                a.dependency_edges
+            ),
+            (
+                r.rows_seen,
+                r.independent_rows,
+                r.reducer_nonzeros,
+                r.dependency_edges
+            )
+        );
+        assert_eq!(
+            (a.retained_l_rows, a.retained_l_entries),
+            (r.retained_l_rows, r.retained_l_entries)
+        );
+        assert!(r.columns >= a.columns);
+    }
+}

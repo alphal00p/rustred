@@ -175,23 +175,34 @@ impl<'a, const N: usize> SectorSolver<'a, N> {
             }
             stats.seeds += 1;
 
+            let basis_row = |position: usize| match source_order {
+                Some(order) => order[position],
+                None => self
+                    .source_visit_order()
+                    .map_or(position, |plan| plan.ordinals()[position]),
+            };
+            // The seed's rows are pure functions of the seed. Instantiated before
+            // they are taken, in the same order and with the same checks, they
+            // let discovery insert all of their new columns at once.
+            let mut instantiated = (0..self.basis.len())
+                .map(|position| {
+                    Some(instantiate(
+                        &self.basis[basis_row(position)],
+                        &seed,
+                        &self.system.indices,
+                        self.system.fixed(),
+                        &self.order,
+                        &self.config.zero_sectors,
+                        None,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let mut reserved = false;
             for position in 0..self.basis.len() {
-                let basis_row = match source_order {
-                    Some(order) => order[position],
-                    None => self
-                        .source_visit_order()
-                        .map_or(position, |plan| plan.ordinals()[position]),
-                };
-                let source = &self.basis[basis_row];
-                let row = instantiate(
-                    source,
-                    &seed,
-                    &self.system.indices,
-                    self.system.fixed(),
-                    &self.order,
-                    &self.config.zero_sectors,
-                    None,
-                )?;
+                let basis_row = basis_row(position);
+                let row = instantiated[position]
+                    .take()
+                    .expect("each row is taken once")?;
                 stats.rows += 1;
                 let Some(leading) = row.first() else { continue };
                 if self.order.compare(&easiest, &leading.integral) == Ordering::Less {
@@ -238,6 +249,24 @@ impl<'a, const N: usize> SectorSolver<'a, N> {
                 let probe = probe.get_or_insert_with(|| {
                     Probe::new(self.order.clone(), self.system.variable_count, options)
                 });
+                if !reserved {
+                    reserved = true;
+                    // This row and the later rows of the seed that pass the
+                    // same cutoff; a row missed here registers its own columns.
+                    let later = instantiated[position + 1..]
+                        .iter()
+                        .filter_map(|row| row.as_ref().and_then(|row| row.as_ref().ok()))
+                        .filter(|row| {
+                            row.first().is_some_and(|leading| {
+                                self.order.compare(&easiest, &leading.integral) != Ordering::Less
+                            })
+                        });
+                    probe.discovery.reserve_columns(
+                        std::iter::once(&row)
+                            .chain(later)
+                            .flat_map(|row| row.iter().map(|term| term.integral)),
+                    );
+                }
                 let modular_row = probe.evaluate(&row)?;
                 if let Some(pivot) = probe.discovery.add_row(&modular_row) {
                     original_rows.push(row);
