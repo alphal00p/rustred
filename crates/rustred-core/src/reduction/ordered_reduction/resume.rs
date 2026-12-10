@@ -89,6 +89,18 @@ fn remove_request(dir: &Path) {
     let _ = std::fs::remove_file(dir.join("ops.bin"));
     // the resumable sampled replay's point store of this request
     let _ = std::fs::remove_file(dir.join("samples.jsonl"));
+    // walk-resume-a (gate point P): a trace set aside by an earlier launch
+    // that never saved a state (`ops.bin.orphan-<utc>`): nothing continues
+    // from it, and the request's result now exists.
+    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("ops.bin.orphan-"))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
     let _ = std::fs::remove_dir(dir);
 }
 
@@ -214,8 +226,13 @@ pub(crate) fn stop_after_phase() -> Option<usize> {
 /// low-disk flag. Save points: the sequential walk every 4,096 keys inside a
 /// phase and at every phase end; the journaled walk at its next window
 /// boundary; the pipelined walk at its next phase end. Inside a phase where
-/// no state can be written (phase 0, or a phase the kernel refuses) the walk
-/// stops at once and keeps its last state.
+/// no state can be written (phase 0, or a phase the kernel refuses) the flag
+/// waits for the end of that phase (said once on stderr), where the walk
+/// saves its state and stops; in the last phase the walk ends with its final
+/// state. A save that is refused is said on stderr and the stop says that no
+/// state was written (the last state, if any, stays). Where the flag cannot
+/// act (a walk without a resume directory, a channel request, the replay
+/// after the walk) one stderr line says so ([`stop_flag_inert`]).
 pub(crate) fn stop_flag() -> Option<PathBuf> {
     #[cfg(test)]
     if let Some(flag) = TEST_STOP_FLAG.with(|flag| flag.borrow().clone()) {
@@ -235,6 +252,25 @@ thread_local! {
 /// walk-resume-a: the stop flag of [`stop_flag`] exists (one `stat`).
 pub(crate) fn stop_flag_raised() -> Option<PathBuf> {
     stop_flag().filter(|flag| flag.exists())
+}
+
+/// walk-resume-a (gate point 10): with a stop flag set, one stderr line
+/// (once per process and `what`) that it cannot stop `what`, which runs to
+/// its end.
+pub(crate) fn stop_flag_inert(what: &str) {
+    let Some(flag) = stop_flag() else {
+        return;
+    };
+    static SAID: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    let mut said = SAID.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if said.iter().any(|said| said == what) {
+        return;
+    }
+    said.push(what.to_owned());
+    eprintln!(
+        "rustred resume: the stop flag {} cannot stop {what}: it is not read there, and the run goes on to its end",
+        flag.display()
+    );
 }
 
 /// walk-resume-a: the last completed phase recorded in the state file at
@@ -664,6 +700,37 @@ mod tests {
     use super::*;
     use crate::algebra::CoefficientContext;
     use crate::reduction::ordered_reduction::step_cache::codec::{Reader, Writer};
+
+    /// walk-resume-a (gate point P): removing a request whose result exists
+    /// removes a set-aside trace (`ops.bin.orphan-<utc>`) and then the
+    /// directory; another file keeps the directory.
+    #[test]
+    fn a_finished_request_drops_its_set_aside_traces() {
+        let root = std::env::temp_dir().join(format!(
+            "rustred-walk-resume-a-orphans-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        for name in [
+            "state.bin",
+            "ops.bin",
+            "samples.jsonl",
+            "ops.bin.orphan-20261210T000000Z",
+            "ops.bin.orphan-20261210T000001Z",
+        ] {
+            std::fs::write(root.join(name), b"x").unwrap();
+        }
+        remove_request(&root);
+        assert!(!root.exists(), "the directory is removed with its set-aside traces");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("ops.bin.orphan-20261210T000000Z"), b"x").unwrap();
+        std::fs::write(root.join("notes.txt"), b"x").unwrap();
+        remove_request(&root);
+        assert!(root.join("notes.txt").exists() && !root.join("ops.bin.orphan-20261210T000000Z").exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// A coefficient of the resume state comes back equal.
     #[test]

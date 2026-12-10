@@ -356,6 +356,8 @@ where
     // A sampled shard (`RUSTRED_SAMPLED_SHARD`) continues a saved state; the
     // layered mode never does: refused here, before any walk.
     super::modular::sampled_shard_start(false, 0, || None)?;
+    // walk-resume-a (gate point 10): nor does it read the stop flag.
+    super::resume::stop_flag_inert("the layered walk (it saves and restores no state)");
     let mut recorder = ModularRecorder::try_new(kernel.context(), kernel.limits(), common, lifter)?;
     recorder.set_modular_round(tail.modular_round);
     recorder.set_par_replay(tail.par_replay);

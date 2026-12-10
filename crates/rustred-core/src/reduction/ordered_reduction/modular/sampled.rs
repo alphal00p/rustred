@@ -1312,15 +1312,23 @@ pub(crate) fn shard_start(
     // replay's start; a state saved inside or after an earlier phase would
     // be walked on. A header that cannot be read is left to the restore,
     // which refuses it with its reason.
+    // The refusal is a storage stop (gate point 2): the request stays
+    // retryable (exit 3 in reduce-files, no row written) instead of
+    // recording the error as its output.
     if let Some(saved) = super::super::resume::saved_phase(&dir.join("state.bin"))
         && saved + 1 < phases
     {
-        return Err(refused(format!(
-            "the state in {} was saved during the walk (after phase {saved} of phases 0..{}), not at its \
-             end; a shard replays only a walk that has ended: let the main job finish its walk first",
+        let message = format!(
+            "sampled shard {}/{} refused before any walk: the state in {} was saved during the walk \
+             (after phase {saved} of phases 0..{}), not at its end; a shard replays only a walk that \
+             has ended: let the main job finish its walk first",
+            shard.index,
+            shard.count,
             dir.display(),
             phases.saturating_sub(1)
-        )));
+        );
+        super::super::resume::storage_stop(&message);
+        return Err(error(message));
     }
     eprintln!(
         "rustred replay: sampled shard {k}/{n} of {}: continues its saved state, replays and stores \

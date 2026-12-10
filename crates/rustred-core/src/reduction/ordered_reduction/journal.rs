@@ -442,8 +442,9 @@ pub(super) fn eligible<K: ConcurrentOrderedKernel>(
 }
 
 /// walk-resume-a: the stderr line of a journaled walk that saves its state
-/// while it runs (`cadence`), printed once per process.
-fn cadence_note(cadence: &super::resume::JournalCadence) -> String {
+/// while it runs (`cadence`), printed once per process; `restored_default`:
+/// the cadence of a restored walk without save settings (gate point 1).
+fn cadence_note(cadence: &super::resume::JournalCadence, restored_default: bool) -> String {
     let every = |seconds: Option<f64>| {
         seconds.map_or_else(|| "never".to_owned(), |seconds| format!("every {seconds} s"))
     };
@@ -454,12 +455,21 @@ fn cadence_note(cadence: &super::resume::JournalCadence) -> String {
     if let Some(keys) = cadence.inphase_keys {
         parts.push(format!("after every {keys} keys"));
     }
+    if let Some(phase) = cadence.stop_after_phase {
+        parts.push(format!("after phase {phase}, then stops"));
+    }
     if let Some(flag) = &cadence.stop_flag {
         parts.push(format!("and once, then stops, when {} exists", flag.display()));
     }
     format!(
-        "rustred resume: the journaled walk saves its state at window boundaries: {} (the final state as before)",
-        parts.join(", ")
+        "rustred resume: the journaled walk saves its state at window boundaries: {} (the final state as before){}",
+        parts.join(", "),
+        if restored_default {
+            "; a walk restored from a state saved during the walk, without save settings, saves at phase ends \
+             every RUSTRED_RESUME_SECONDS (default 1800 s), as the pipelined walk did"
+        } else {
+            ""
+        }
     )
 }
 
@@ -481,15 +491,23 @@ struct Saves {
     last_keys: usize,
     /// The last phase whose in-phase saves the kernel refused (said once).
     refused_phase: Option<usize>,
+    /// The last phase in which a raised stop flag waits for the phase end
+    /// (said once).
+    flag_deferred: Option<usize>,
     #[cfg(test)]
     windows: usize,
 }
 
 /// What a window boundary does.
 enum SaveAction {
-    /// Save after this window; `Some(why)`: then stop (a storage stop).
-    Save(Option<String>),
-    /// Stop now without a state (none can be written in this phase).
+    /// Save after this window; `stop: Some(why)`: then stop (a storage
+    /// stop), even when no state was written unless `only_if_written`.
+    Save {
+        stop: Option<String>,
+        only_if_written: bool,
+    },
+    /// Stop now without a state (none can be written in this phase; test
+    /// stops only: the stop flag waits for the phase end).
     Stop(String),
 }
 
@@ -502,18 +520,24 @@ impl Saves {
         phase: usize,
         processed: usize,
     ) -> Option<SaveAction> {
-        let flag = self.cadence.stop_flag.as_ref().filter(|flag| flag.exists());
-        #[allow(unused_mut)]
-        let mut stop =
-            flag.map(|flag| format!("stopped by the stop flag {}", flag.display()));
         #[cfg(test)]
         {
             self.windows += 1;
-            if TEST_STOP_WINDOW.with(std::cell::Cell::get) == Some(self.windows) {
-                stop = Some("stopped at a window boundary (test)".to_owned());
+            if let Some(flag) = &self.cadence.stop_flag
+                && TEST_RAISE_FLAG_AT_WINDOW.with(std::cell::Cell::get) == Some(self.windows)
+            {
+                std::fs::write(flag, b"").expect("the test raises the stop flag");
             }
         }
-        let due = stop.is_some()
+        let flag = self.cadence.stop_flag.as_ref().filter(|flag| flag.exists());
+        #[allow(unused_mut)]
+        let mut test_stop: Option<String> = None;
+        #[cfg(test)]
+        if TEST_STOP_WINDOW.with(std::cell::Cell::get) == Some(self.windows) {
+            test_stop = Some("stopped at a window boundary (test)".to_owned());
+        }
+        let due = flag.is_some()
+            || test_stop.is_some()
             || self
                 .cadence
                 .inphase_seconds
@@ -530,23 +554,50 @@ impl Saves {
             kernel.inphase_save_refusal(phase)
         };
         match refusal {
-            None => Some(SaveAction::Save(stop.or_else(|| {
-                self.cadence.stop_inphase.then(|| {
-                    "stopped after a save inside a phase (RUSTRED_RESUME_STOP_INPHASE)".to_owned()
-                })
-            }))),
+            None => Some(
+                match test_stop.or_else(|| flag.map(|flag| format!("stopped by the stop flag {}", flag.display()))) {
+                    Some(stop) => SaveAction::Save {
+                        stop: Some(stop),
+                        only_if_written: false,
+                    },
+                    None => SaveAction::Save {
+                        stop: self.cadence.stop_inphase.then(|| {
+                            "stopped after a save inside a phase (RUSTRED_RESUME_STOP_INPHASE)".to_owned()
+                        }),
+                        only_if_written: true,
+                    },
+                },
+            ),
             Some(reason) => {
                 if self.refused_phase != Some(phase) {
                     eprintln!("rustred resume: no state inside phase {phase} ({reason})");
                     self.refused_phase = Some(phase);
                 }
-                stop.map(|stop| {
-                    SaveAction::Stop(format!(
+                if let Some(stop) = test_stop {
+                    return Some(SaveAction::Stop(format!(
                         "{stop} under {} (no state inside phase {phase}: {reason}; the last state, if any, stays; \
                          restart to continue)",
                         self.dir.display()
-                    ))
-                })
+                    )));
+                }
+                // Gate point 4: the stop flag waits for the end of this
+                // phase, where the walk saves its state and stops.
+                if let Some(flag) = flag
+                    && self.flag_deferred != Some(phase)
+                {
+                    self.flag_deferred = Some(phase);
+                    let end = if phase + 1 < kernel.phase_count() {
+                        format!("stops at the end of phase {phase}, after saving its state there")
+                    } else {
+                        "ends with this last phase and saves its final state".to_owned()
+                    };
+                    eprintln!(
+                        "rustred resume: the stop flag {} is raised inside phase {phase}, where no state can be \
+                         written ({reason}): the walk {end}",
+                        flag.display()
+                    );
+                }
+                None
             }
         }
     }
@@ -555,15 +606,10 @@ impl Saves {
     /// the walk), and `Some(why)` to stop then.
     fn at_phase_end(&self, phase: usize) -> Option<Option<String>> {
         if self.cadence.stop_after_phase == Some(phase) {
-            return Some(Some(
-                "stopped after a saved phase (RUSTRED_RESUME_STOP_AFTER_PHASE)".to_owned(),
-            ));
+            return Some(Some("RUSTRED_RESUME_STOP_AFTER_PHASE".to_owned()));
         }
         if let Some(flag) = self.cadence.stop_flag.as_ref().filter(|flag| flag.exists()) {
-            return Some(Some(format!(
-                "stopped by the stop flag {} after phase {phase} (restart to continue)",
-                flag.display()
-            )));
+            return Some(Some(format!("stopped by the stop flag {}", flag.display())));
         }
         self.cadence
             .phase_end_seconds
@@ -572,14 +618,16 @@ impl Saves {
     }
 
     /// Write the state: after `completed` (`inside`: a save inside phase
-    /// `completed + 1`), the pending entries those of `shards`.
+    /// `completed + 1`), the pending entries those of `shards`. `Ok(true)`:
+    /// the state was written; `Ok(false)`: none could be (said on stderr; the
+    /// last state, if any, stays, and the next save waits a full interval).
     fn save<K: ConcurrentOrderedKernel>(
         &mut self,
         journal: &mut Journal<'_, K>,
         shards: &[Packed<K::Key, K::Priority, JWeight>],
         completed: usize,
         inside: bool,
-    ) -> Result<(), K::Error> {
+    ) -> Result<bool, K::Error> {
         let started = Instant::now();
         // The clean instant: no pending weight still waits for its slot.
         let waiting = shards
@@ -601,35 +649,47 @@ impl Saves {
             ..
         } = journal;
         let kernel = &**kernel;
-        let saved = super::resume_save_with(
-            kernel,
-            &mut **weights,
-            nonzero_conditions,
-            |weights, w| {
-                let table = table.ok_or_else(|| {
-                    "the shards hold more than u32::MAX slots (no state handles)".to_owned()
-                })?;
-                super::write_pending(
-                    &table,
-                    *frontier_keys,
-                    K::tail_encode_stored,
-                    |encoded| kernel.tail_key(encoded).is_some(),
-                    |weight: &JWeight, w| {
-                        let SlotRef::Slot(slot) = weight.slot() else {
-                            unreachable!("every slot was checked above")
-                        };
-                        weights.resume_put_weight(&ModularWeight::layered(slot, weight.probe), w)
-                    },
-                    super::save_batch_keys(),
-                    w,
-                )
-            },
-            output,
-            completed,
-            &self.dir.join("state.bin"),
-        )
-        .map_err(|failure| super::save_failed(&self.dir, completed + usize::from(inside), failure))?;
+        // Tests: a refused save writes nothing ([`TEST_SAVE_FAILS`]).
+        let saved = if save_refused_by_test() {
+            Err("a refused save (test)".to_owned())
+        } else {
+            super::resume_save_with(
+                kernel,
+                &mut **weights,
+                nonzero_conditions,
+                |weights, w| {
+                    let table = table.ok_or_else(|| {
+                        "the shards hold more than u32::MAX slots (no state handles)".to_owned()
+                    })?;
+                    super::write_pending(
+                        &table,
+                        *frontier_keys,
+                        K::tail_encode_stored,
+                        |encoded| kernel.tail_key(encoded).is_some(),
+                        |weight: &JWeight, w| {
+                            let SlotRef::Slot(slot) = weight.slot() else {
+                                unreachable!("every slot was checked above")
+                            };
+                            weights.resume_put_weight(&ModularWeight::layered(slot, weight.probe), w)
+                        },
+                        super::save_batch_keys(),
+                        w,
+                    )
+                },
+                output,
+                completed,
+                &self.dir.join("state.bin"),
+            )
+            .map_err(|failure| super::save_failed(&self.dir, completed + usize::from(inside), failure))?
+        };
         let seconds = started.elapsed().as_secs_f64();
+        // Gate point 3: a refused save backs off a full interval, as a
+        // written one (it is not retried at every window).
+        self.last = Instant::now();
+        self.last_keys = progress.processed_keys;
+        let wrote = saved.is_ok();
+        #[cfg(test)]
+        TEST_SAVES.with(|saves| saves.borrow_mut().push((completed, inside, wrote)));
         match saved {
             Ok(size) => {
                 let place = if inside {
@@ -642,17 +702,24 @@ impl Saves {
                      pending keys, {seconds:.1} s)",
                     progress.processed_keys, frontier_keys
                 );
-                self.last = Instant::now();
-                self.last_keys = progress.processed_keys;
             }
             Err(reason) => eprintln!(
-                "rustred resume: no state {} phase {} ({reason})",
+                "rustred resume: NO state written {} phase {} ({reason}; the last state, if any, stays)",
                 if inside { "inside" } else { "after" },
                 completed + usize::from(inside)
             ),
         }
-        Ok(())
+        Ok(wrote)
     }
+}
+
+/// walk-resume-a tests: every save on this thread is refused
+/// ([`TEST_SAVE_FAILS`]); always `false` outside the tests.
+fn save_refused_by_test() -> bool {
+    #[cfg(test)]
+    return TEST_SAVE_FAILS.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    false
 }
 
 #[cfg(test)]
@@ -666,6 +733,22 @@ thread_local! {
     /// walk on this thread, in order.
     pub(super) static TEST_WINDOW_PHASES: std::cell::RefCell<Vec<usize>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// walk-resume-a tests (gate point 5): create the cadence's stop flag
+    /// file at the start of the n-th window (counted as
+    /// [`TEST_STOP_WINDOW`]), so the walk finds it raised by `exists`.
+    pub(super) static TEST_RAISE_FLAG_AT_WINDOW: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    /// walk-resume-a tests (gate point 3): every save on this thread is
+    /// refused (no state written).
+    pub(super) static TEST_SAVE_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// walk-resume-a tests: every save of the journaled walks on this
+    /// thread: (completed phase, inside the next phase, written).
+    pub(super) static TEST_SAVES: std::cell::RefCell<Vec<(usize, bool, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    /// walk-resume-a tests (gate point 1): the cadence of the last journaled
+    /// walk with a resume directory on this thread (`None`: no saves).
+    pub(super) static TEST_CADENCE_USED: std::cell::RefCell<Option<super::resume::JournalCadence>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The trace slot of a pending weight: assigned, or still to be assigned by
@@ -1067,21 +1150,52 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
             .then_some(dir),
         None => None,
     };
+    if resume_dir.is_none() {
+        super::resume::stop_flag_inert(if channels.is_some() {
+            "a channel request (not resumable: its walk saves no state)"
+        } else {
+            "a walk without a resume directory (no RUSTRED_RESUME_DIR, a tail, or a channel request)"
+        });
+    }
+    // Gate point 1: a walk restored from a state saved during the walk,
+    // without save settings, saves at phase ends every
+    // RUSTRED_RESUME_SECONDS (default 1800 s), as the pipelined walk that
+    // continued such a state before; an uninterrupted walk without settings
+    // saves nothing while it runs, as before.
     let saves = resume_dir.as_ref().and_then(|dir| {
-        let cadence = super::resume::JournalCadence::environment()?;
-        static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!("{}", cadence_note(&cadence));
+        let (cadence, restored_default) = match super::resume::JournalCadence::environment() {
+            Some(cadence) => (cadence, false),
+            None if restored.is_some() => (
+                super::resume::JournalCadence {
+                    phase_end_seconds: Some(super::resume::interval()),
+                    ..Default::default()
+                },
+                true,
+            ),
+            None => return None,
+        };
+        static SAID: [std::sync::atomic::AtomicBool; 2] =
+            [const { std::sync::atomic::AtomicBool::new(false) }; 2];
+        if !SAID[usize::from(restored_default)].swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("{}", cadence_note(&cadence, restored_default));
         }
         Some(Saves {
             dir: dir.clone(),
             cadence,
             last: Instant::now(),
-            last_keys: 0,
+            // The restored state is the last save (`inphase_keys`).
+            last_keys: restored
+                .as_ref()
+                .map_or(0, |(parts, _)| parts.progress.processed_keys),
             refused_phase: None,
+            flag_deferred: None,
             #[cfg(test)]
             windows: 0,
         })
+    });
+    #[cfg(test)]
+    TEST_CADENCE_USED.with(|used| {
+        *used.borrow_mut() = saves.as_ref().map(|saves| saves.cadence.clone());
     });
     // A final state is never sent here (`eligible`); if one were, the walk
     // has nothing left and its state is not written again.
@@ -2252,7 +2366,10 @@ fn forward<K: ConcurrentOrderedKernel>(
                 };
                 let save = match action {
                     None => None,
-                    Some(SaveAction::Save(stop)) => Some(stop),
+                    Some(SaveAction::Save {
+                        stop,
+                        only_if_written,
+                    }) => Some((stop, only_if_written)),
                     Some(SaveAction::Stop(message)) => {
                         eprintln!("rustred resume: {message}");
                         super::resume::storage_stop(&message);
@@ -2287,7 +2404,7 @@ fn forward<K: ConcurrentOrderedKernel>(
                 };
                 clocks.shards_b += clocks.lap(&mut lap);
                 let next_window = window.wrapping_add(1);
-                if let (Some(stop), Some(saves)) = (save, saves.as_mut()) {
+                if let (Some((stop, only_if_written)), Some(saves)) = (save, saves.as_mut()) {
                     // walk-resume-a: the window boundary of a save. Pass C
                     // alone, step 5, the speculated next closure joined and
                     // dropped: the shards hold the sequential frontier after
@@ -2310,12 +2427,23 @@ fn forward<K: ConcurrentOrderedKernel>(
                         workers.install(move || drop(closed));
                     }
                     workers.install(move || drop((prepared, results)));
-                    saves.save(&mut journal, &shards, phase - 1, true)?;
-                    if let Some(stop) = stop {
-                        let message = format!(
-                            "{stop} under {} (state saved inside phase {phase}; restart to continue)",
-                            saves.dir.display()
-                        );
+                    let wrote = saves.save(&mut journal, &shards, phase - 1, true)?;
+                    if let Some(stop) = stop
+                        && (wrote || !only_if_written)
+                    {
+                        // Gate point 3: a stop after a refused save says so.
+                        let message = if wrote {
+                            format!(
+                                "{stop} under {} (state saved inside phase {phase}; restart to continue)",
+                                saves.dir.display()
+                            )
+                        } else {
+                            format!(
+                                "{stop} under {} (NO state written inside phase {phase}: the save was refused, see \
+                                 above; the last state, if any, stays; restart to continue)",
+                                saves.dir.display()
+                            )
+                        };
                         eprintln!("rustred resume: {message}");
                         super::resume::storage_stop(&message);
                         return Err(modular::error(message).into());
@@ -2426,8 +2554,30 @@ fn forward<K: ConcurrentOrderedKernel>(
             && let Some(saves) = saves.as_mut()
             && let Some(stop) = saves.at_phase_end(phase)
         {
-            saves.save(&mut journal, &shards, phase, false)?;
-            if let Some(message) = stop {
+            let wrote = saves.save(&mut journal, &shards, phase, false)?;
+            if let Some(why) = stop {
+                // Gate point 3: a stop after a refused save says so (the
+                // phrase "stopped after a saved phase" only after a write).
+                let dir = saves.dir.display();
+                let message = match (why == "RUSTRED_RESUME_STOP_AFTER_PHASE", wrote) {
+                    (true, true) => format!(
+                        "stopped after a saved phase (RUSTRED_RESUME_STOP_AFTER_PHASE) under {dir} (state saved \
+                         after phase {phase})"
+                    ),
+                    (true, false) => format!(
+                        "stopped after phase {phase} (RUSTRED_RESUME_STOP_AFTER_PHASE) under {dir} (NO state \
+                         written after phase {phase}: the save was refused, see above; the last state, if any, \
+                         stays)"
+                    ),
+                    (false, true) => format!(
+                        "{why} after phase {phase} under {dir} (state saved after phase {phase}; restart to \
+                         continue)"
+                    ),
+                    (false, false) => format!(
+                        "{why} after phase {phase} under {dir} (NO state written after phase {phase}: the save \
+                         was refused, see above; the last state, if any, stays; restart to continue)"
+                    ),
+                };
                 eprintln!("rustred resume: {message}");
                 super::resume::storage_stop(&message);
                 return Err(modular::error(message).into());

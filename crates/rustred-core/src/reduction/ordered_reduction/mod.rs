@@ -1976,6 +1976,9 @@ fn modular_output(
 ) -> Result<OrderedOutput, ReductionError> {
     crate::prof!(FinOutput);
     let resume_dir = weights.resume_dir();
+    if resume_dir.is_some() {
+        resume::stop_flag_inert("the replay after the walk (a stop there restarts as a replay of the final state)");
+    }
     let (finished, statistics) =
         weights.finish(output.terms, composer, tadic_targets.as_deref())?;
     // 12d2: the result exists. Its state and trace go now, or (caller commit
@@ -2476,12 +2479,20 @@ fn run_inner<K: OrderedKernel, A: OrderedWeights, S: StepSource<K>>(
             .then_some(dir),
         None => None,
     };
+    if resume_dir.is_none() {
+        resume::stop_flag_inert(
+            "a walk without a resume directory (no RUSTRED_RESUME_DIR, a tail, or a channel request)",
+        );
+    }
     let mut last_save = std::time::Instant::now();
     // 12d2: the phase of the last saved state (a final state is saved after
     // the last phase unless that phase was just saved).
     let mut saved_phase: Option<usize> = start_phase.checked_sub(1);
     // eng-stage: the last phase whose in-phase saves the kernel refused.
     let mut refused_phase: Option<usize> = None;
+    // walk-resume-a: the last phase in which a raised stop flag waits for the
+    // phase end (said once).
+    let mut flag_deferred: Option<usize> = None;
     let mut state = match restored {
         Some(state) => state,
         None => crate::prof_wrap!(
@@ -2912,18 +2923,18 @@ fn run_inner<K: OrderedKernel, A: OrderedWeights, S: StepSource<K>>(
                     .map(|flag| format!("stopped by the stop flag {}", flag.display()))
             };
             if phase == 0
-                && let (Some(dir), Some(flag)) = (&resume_dir, &flag)
+                && let Some(flag) = &flag
+                && flag_deferred != Some(0)
             {
-                // No state inside phase 0 (a state records the last completed
-                // phase): stop at once, the last state (if any) stays.
-                let message = format!(
-                    "stopped by the stop flag {} under {} (no state inside phase 0; the last state, if any, \
-                     stays; restart to continue)",
-                    flag.display(),
-                    dir.display()
+                // Gate point 4: no state inside phase 0 (a state records the
+                // last completed phase): the flag waits for the end of phase
+                // 0, where the walk saves its state and stops.
+                flag_deferred = Some(0);
+                eprintln!(
+                    "rustred resume: the stop flag {} is raised inside phase 0, where no state can be written: the \
+                     walk stops at the end of phase 0, after saving its state there",
+                    flag.display()
                 );
-                resume::storage_stop(&message);
-                return Err(modular::error(message).into());
             }
             if phase > 0
                 && let Some(dir) = &resume_dir
@@ -2932,20 +2943,36 @@ fn run_inner<K: OrderedKernel, A: OrderedWeights, S: StepSource<K>>(
             {
                 // eng-stage: a phase whose frontier the state cannot hold
                 // (once per phase on stderr): nothing is written; low disk
-                // (or the stop flag) stops without a new state (the last one
-                // stays).
+                // stops without a new state (the last one stays); the stop
+                // flag waits for the end of the phase (gate point 4), where
+                // the walk saves its state and stops.
                 if let Some(reason) = kernel.inphase_save_refusal(phase) {
                     if refused_phase != Some(phase) {
                         eprintln!("rustred resume: no state inside phase {phase} ({reason})");
                         refused_phase = Some(phase);
                     }
-                    if let Some(pause) = &pause {
+                    if low_disk {
                         let message = format!(
-                            "{pause} under {} (no state inside phase {phase}: {reason})",
+                            "paused: low disk under {} (no state inside phase {phase}: {reason})",
                             dir.display()
                         );
                         resume::storage_stop(&message);
                         return Err(modular::error(message).into());
+                    }
+                    if let Some(flag) = &flag
+                        && flag_deferred != Some(phase)
+                    {
+                        flag_deferred = Some(phase);
+                        let end = if phase + 1 < kernel.phase_count() {
+                            format!("stops at the end of phase {phase}, after saving its state there")
+                        } else {
+                            "ends with this last phase and saves its final state".to_owned()
+                        };
+                        eprintln!(
+                            "rustred resume: the stop flag {} is raised inside phase {phase}, where no state can \
+                             be written ({reason}): the walk {end}",
+                            flag.display()
+                        );
                     }
                 } else {
                     match resume_save_parts(
@@ -2982,7 +3009,19 @@ fn run_inner<K: OrderedKernel, A: OrderedWeights, S: StepSource<K>>(
                             }
                         }
                         Err(reason) => {
-                            eprintln!("rustred resume: no state inside phase {phase} ({reason})")
+                            eprintln!("rustred resume: no state inside phase {phase} ({reason})");
+                            // Gate point 3: the stop flag stops here too, and
+                            // says that no state was written.
+                            if let Some(flag) = &flag {
+                                let message = format!(
+                                    "stopped by the stop flag {} under {} (NO state written inside phase {phase}: \
+                                     {reason}; the last state, if any, stays; restart to continue)",
+                                    flag.display(),
+                                    dir.display()
+                                );
+                                resume::storage_stop(&message);
+                                return Err(modular::error(message).into());
+                            }
                         }
                     }
                 }
@@ -3028,8 +3067,9 @@ fn run_inner<K: OrderedKernel, A: OrderedWeights, S: StepSource<K>>(
             // walk's only save point; the sequential walk's in phase 0).
             let flag = resume::stop_flag_raised();
             if stop || flag.is_some() || last_save.elapsed().as_secs_f64() >= resume::interval() {
-                match resume_save(kernel, weights, &state, phase, &dir.join("state.bin"))
-                    .map_err(|failure| save_failed(dir, phase, failure))?
+                let dir = dir.clone();
+                let wrote = match resume_save(kernel, weights, &state, phase, &dir.join("state.bin"))
+                    .map_err(|failure| save_failed(&dir, phase, failure))?
                 {
                     Ok(size) => {
                         eprintln!(
@@ -3040,22 +3080,48 @@ fn run_inner<K: OrderedKernel, A: OrderedWeights, S: StepSource<K>>(
                         );
                         last_save = std::time::Instant::now();
                         saved_phase = Some(phase);
+                        true
                     }
                     Err(reason) => {
                         eprintln!("rustred resume: no state after phase {phase} ({reason})");
                         resume_dir = None;
+                        false
                     }
-                }
+                };
+                // Gate point 3: a stop after a refused save says so.
+                let unsaved = format!(
+                    "NO state written after phase {phase}: the save was refused, see above; the last state, if \
+                     any, stays"
+                );
                 if stop {
-                    let message = "stopped after a saved phase (RUSTRED_RESUME_STOP_AFTER_PHASE)";
-                    resume::storage_stop(message);
-                    return Err(invariant(message).into());
+                    if wrote {
+                        let message = "stopped after a saved phase (RUSTRED_RESUME_STOP_AFTER_PHASE)";
+                        resume::storage_stop(message);
+                        return Err(invariant(message).into());
+                    }
+                    let message = format!(
+                        "stopped after phase {phase} (RUSTRED_RESUME_STOP_AFTER_PHASE) under {} ({unsaved})",
+                        dir.display()
+                    );
+                    resume::storage_stop(&message);
+                    return Err(modular::error(message).into());
                 }
                 if let Some(flag) = flag {
-                    let message = format!(
-                        "stopped by the stop flag {} after phase {phase} (restart to continue)",
-                        flag.display()
-                    );
+                    let message = if wrote {
+                        format!(
+                            "stopped by the stop flag {} after phase {phase} under {} (state saved after phase \
+                             {phase}; restart to continue)",
+                            flag.display(),
+                            dir.display()
+                        )
+                    } else {
+                        format!(
+                            "stopped by the stop flag {} after phase {phase} under {} ({unsaved}; restart to \
+                             continue)",
+                            flag.display(),
+                            dir.display()
+                        )
+                    };
                     resume::storage_stop(&message);
                     return Err(modular::error(message).into());
                 }
@@ -3465,7 +3531,7 @@ fn save_pending<K: OrderedKernel, A: OrderedWeights>(
 /// key's compact form (`false`: none), `decodable` tells whether a restore
 /// can rebuild a key from it, `put_weight` writes a weight; `expected`
 /// pending keys (the frontier's count), `budget` keys per batch.
-pub(super) fn write_pending<'f, Q: FrontierKey, P: Clone + Ord + std::hash::Hash, W>(
+fn write_pending<'f, Q: FrontierKey, P: Clone + Ord + std::hash::Hash, W>(
     table: &frontier::PendingTable<'f, Q, P, W>,
     expected: usize,
     encode: impl Fn(StoredKey<'f, Q>, &mut Vec<u8>) -> bool,
@@ -3695,7 +3761,7 @@ fn resume_restore_with<K: OrderedKernel, A: OrderedWeights>(
         let expected = resume_identity_digest(&*kernel, &*weights);
         if saved != *expected.as_bytes() {
             return Err(format!(
-                "the saved state was made by another program, library or target selection \
+                "the saved state was made by another program, library, target selection or probe seed \
                  (identity {} saved, {} now)",
                 blake3::Hash::from_bytes(saved).to_hex(),
                 expected.to_hex()

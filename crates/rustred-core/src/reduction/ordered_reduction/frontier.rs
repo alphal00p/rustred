@@ -1486,7 +1486,7 @@ pub(crate) enum StoredKey<'f, K: FrontierKey> {
 /// [`Frontier::iter`] yields (the caller checks their number against
 /// [`Frontier::len`]), without unpacking or cloning a key or a priority. A handle is a slot id of a packed frontier, a position
 /// in a list of references for the classic one.
-pub(crate) enum PendingTable<'f, K: FrontierKey, P, W> {
+pub(super) enum PendingTable<'f, K: FrontierKey, P, W> {
     Classic(Vec<(&'f K, &'f W)>),
     Packed(&'f Packed<K, P, W>),
     /// walk-resume-a: the shards of a journaled walk

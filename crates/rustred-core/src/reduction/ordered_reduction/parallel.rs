@@ -3678,6 +3678,13 @@ mod tests {
 
     const PHASES: i64 = 5;
 
+    thread_local! {
+        /// walk-resume-a tests: the phases whose in-phase saves the lattice
+        /// kernel refuses on this thread.
+        static REFUSED_PHASES: std::cell::RefCell<Vec<usize>> =
+            const { std::cell::RefCell::new(Vec::new()) };
+    }
+
     fn mix(mut value: u64) -> u64 {
         value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
         value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -3936,6 +3943,13 @@ mod tests {
             let (stage, integral) =
                 crate::reduction::ordered_reduction::step_cache::codec::decode_node(encoded).ok()?;
             lattice_key(stage, integral).ok()
+        }
+        // walk-resume-a (gate point 5): the phases of [`REFUSED_PHASES`]
+        // refuse in-phase saves, as a staged Route phase does.
+        fn inphase_save_refusal(&self, phase: usize) -> Option<String> {
+            REFUSED_PHASES
+                .with(|phases| phases.borrow().contains(&phase))
+                .then(|| "a refused phase (test)".to_owned())
         }
         fn inspect_phase(&mut self, event: OrderedPhaseEvent<'_>) -> Result<(), ReductionError> {
             let frontier: Vec<String> = event
@@ -5133,6 +5147,11 @@ mod tests {
         stop: Option<String>,
         /// The journaled pass ran the leg.
         journaled: bool,
+        /// The saves of its journaled walk: (completed phase, inside the
+        /// next phase, written).
+        saves: Vec<(usize, bool, bool)>,
+        /// The cadence its journaled walk used (`None`: no saves).
+        cadence_used: Option<super::super::resume::JournalCadence>,
     }
 
     /// walk-resume-a: the save settings of a [`resumable_leg`].
@@ -5149,6 +5168,16 @@ mod tests {
         sequential_stop_every: Option<usize>,
         /// The journaled walk's closure byte bound (`Some(None)`: none).
         bound: Option<Option<u64>>,
+        /// Create the cadence's stop flag at the start of this window of the
+        /// journaled walk.
+        raise_flag_at: Option<usize>,
+        /// The phases whose in-phase saves the kernel refuses.
+        refused_phases: Vec<usize>,
+        /// Every save of the journaled walk is refused (no state written).
+        save_fails: bool,
+        /// The stop flag of the sequential and pipelined walks
+        /// (`RUSTRED_RESUME_STOP_FLAG`).
+        flag: Option<PathBuf>,
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5168,6 +5197,12 @@ mod tests {
         resume::TEST_INPHASE_KEYS.with(|keys| keys.set(options.sequential_stop_every));
         resume::TEST_STOP_INPHASE.with(|stop| stop.set(options.sequential_stop_every.is_some()));
         j::TEST_BOUND.with(|bound| bound.set(options.bound));
+        j::TEST_RAISE_FLAG_AT_WINDOW.with(|window| window.set(options.raise_flag_at));
+        j::TEST_SAVE_FAILS.with(|fails| fails.set(options.save_fails));
+        REFUSED_PHASES.with(|phases| phases.borrow_mut().clone_from(&options.refused_phases));
+        resume::TEST_STOP_FLAG.with(|flag| flag.borrow_mut().clone_from(&options.flag));
+        j::TEST_SAVES.with(|saves| saves.borrow_mut().clear());
+        j::TEST_CADENCE_USED.with(|used| *used.borrow_mut() = None);
         let _ = resume::take_storage_stop();
         let before = j::RUNS.with(std::cell::Cell::get);
         let (record, _, _) = run_journal(lattice, initial, arithmetic, scheduler, journal, None);
@@ -5179,10 +5214,16 @@ mod tests {
         resume::TEST_INPHASE_KEYS.with(|keys| keys.set(None));
         resume::TEST_STOP_INPHASE.with(|stop| stop.set(false));
         j::TEST_BOUND.with(|bound| bound.set(None));
+        j::TEST_RAISE_FLAG_AT_WINDOW.with(|window| window.set(None));
+        j::TEST_SAVE_FAILS.with(|fails| fails.set(false));
+        REFUSED_PHASES.with(|phases| phases.borrow_mut().clear());
+        resume::TEST_STOP_FLAG.with(|flag| *flag.borrow_mut() = None);
         Leg {
             record,
             stop,
             journaled,
+            saves: j::TEST_SAVES.with(|saves| std::mem::take(&mut *saves.borrow_mut())),
+            cadence_used: j::TEST_CADENCE_USED.with(|used| used.borrow_mut().take()),
         }
     }
 
@@ -5542,12 +5583,21 @@ mod tests {
                     first.stop
                 );
             };
-            let refused = |what: &str, leg: &Leg, cause: &str| {
+            // Gate point 6: the directory is kept byte for byte (state.bin
+            // and ops.bin as before the refused leg, compared by content).
+            let refused = |what: &str, restored: OrderedWeightArithmetic, cause: &str| {
+                let (_, state_before, ops_before) = request_files(&root);
+                assert!(state_before.is_some() && ops_before.is_some(), "{what}: a saved state");
+                let leg = leg(restored, &LegOptions::default());
                 assert!(leg.record.output.is_err(), "{what}: refused");
                 let stop = leg.stop.as_deref().unwrap_or_else(|| panic!("{what}: a storage stop"));
                 assert!(stop.contains(cause), "{what}: the cause ({cause}) named: {stop}");
                 let (_, state, ops) = request_files(&root);
-                assert!(state.is_some() && ops.is_some(), "{what}: the directory is kept");
+                assert!(
+                    state == state_before && ops == ops_before,
+                    "{what}: the directory is kept unchanged"
+                );
+                leg
             };
             let context = format!("{arithmetic:?}");
             // Another seed, both ways; the same seed is accepted.
@@ -5560,8 +5610,8 @@ mod tests {
                 (other, other, true),
             ] {
                 stopped(saved);
-                let second = leg(restored, &LegOptions::default());
                 if accepted {
+                    let second = leg(restored, &LegOptions::default());
                     assert!(second.stop.is_none(), "{context}: {:?}", second.stop);
                     let (_, state, ops) = request_files(&root);
                     fresh_root(&root);
@@ -5572,8 +5622,8 @@ mod tests {
                 } else {
                     refused(
                         &format!("{context} another seed"),
-                        &second,
-                        "made by another program, library or target selection",
+                        restored,
+                        "made by another program, library, target selection or probe seed",
                     );
                 }
             }
@@ -5582,11 +5632,7 @@ mod tests {
             let (dir, _, ops) = request_files(&root);
             let ops = ops.expect("a trace");
             std::fs::write(dir.join("ops.bin"), &ops[..ops.len() - 8]).unwrap();
-            refused(
-                &format!("{context} cut trace"),
-                &leg(arithmetic, &LegOptions::default()),
-                "the saved state needs",
-            );
+            refused(&format!("{context} cut trace"), arithmetic, "the saved state needs");
             // One flipped byte in the trace prefix.
             stopped(arithmetic);
             let (dir, _, ops) = request_files(&root);
@@ -5596,7 +5642,7 @@ mod tests {
             std::fs::write(dir.join("ops.bin"), &ops).unwrap();
             refused(
                 &format!("{context} flipped trace byte"),
-                &leg(arithmetic, &LegOptions::default()),
+                arithmetic,
                 "do not match the saved state",
             );
             // One flipped byte in the state.
@@ -5608,7 +5654,7 @@ mod tests {
             std::fs::write(dir.join("state.bin"), &state).unwrap();
             refused(
                 &format!("{context} flipped state byte"),
-                &leg(arithmetic, &LegOptions::default()),
+                arithmetic,
                 "does not match its own digest",
             );
             // A v1 state (the v1 magic) without RUSTRED_RESUME_ACCEPT_V1.
@@ -5617,11 +5663,7 @@ mod tests {
             let mut state = state.expect("a state");
             state[..resume::RESUME_VERSION.len()].copy_from_slice(resume::RESUME_VERSION.as_bytes());
             std::fs::write(dir.join("state.bin"), &state).unwrap();
-            refused(
-                &format!("{context} v1 state"),
-                &leg(arithmetic, &LegOptions::default()),
-                "format v1 state",
-            );
+            refused(&format!("{context} v1 state"), arithmetic, "format v1 state");
             // A sampled shard on a state saved during the walk.
             if !matches!(arithmetic, OrderedWeightArithmetic::ModularSampled(..)) {
                 continue;
@@ -5635,16 +5677,24 @@ mod tests {
                     stop: None,
                 }))
             });
-            let shard = leg(arithmetic, &LegOptions::default());
+            // Gate point 2: the refusal is a storage stop (reduce-files: exit
+            // 3, no row), the directory kept unchanged.
+            let shard = refused(
+                &format!("{context} sampled shard on a mid-walk state"),
+                arithmetic,
+                "saved during the walk",
+            );
             super::super::modular::SAMPLED_SHARD_TEST.with(|shard| *shard.borrow_mut() = None);
-            assert!(shard.record.output.is_err(), "{context}: a shard on a mid-walk state");
             let message = format!("{:?}", shard.record.output);
             assert!(
                 message.contains("refused before any walk") && message.contains("saved during the walk"),
                 "{context}: {message}"
             );
-            let (_, state, ops) = request_files(&root);
-            assert!(state.is_some() && ops.is_some(), "{context}: the directory is kept");
+            assert!(
+                shard.stop.as_deref().is_some_and(|stop| stop.contains("refused before any walk")),
+                "{context}: {:?}",
+                shard.stop
+            );
         }
         // A channel request with a resume directory and save settings: no
         // state is written (it is not resumable).
@@ -5672,6 +5722,333 @@ mod tests {
             .filter(|entry| entry.path().join("state.bin").exists())
             .collect();
         assert!(states.is_empty(), "a channel request saved a state: {states:?}");
+        resume::set_caller_commit(false);
+        fresh_root(&root);
+    }
+
+    /// walk-resume-a, gate points 1, 3, 4, 5, 6 and P: the save settings and
+    /// the stop flag on the journaled walk (2 threads with windows of 1 key
+    /// and 1 shard, 4 threads with windows of 5 keys and 16 shards), against
+    /// the sequential walk's final state.bin, ops.bin and terminals:
+    /// - phase-end saves only, and in-phase saves every n keys: the saves
+    ///   where they are due, byte-identical results;
+    /// - a chain of stops after every in-phase save (every n keys): a NEW
+    ///   state after each stop, byte-identical at the end;
+    /// - a stop after each phase but the last (`stop_after_phase`): the
+    ///   state of that phase, then restored with no settings: the default
+    ///   cadence (phase ends every RUSTRED_RESUME_SECONDS), byte-identical;
+    /// - the stop flag raised inside phase >= 1: a state saved inside it,
+    ///   restored byte-identically; raised in phase 0 or a refused phase: it
+    ///   waits for the phase end and saves there; in a refused last phase
+    ///   the walk ends with its final result;
+    /// - refused saves: the flag stops and says that no state was written
+    ///   (none on disk); a stop after a save inside a phase does not stop;
+    ///   a restart sets the trace aside and its commit removes the request
+    ///   directory with it;
+    /// - the sequential and the pipelined walks with the stop flag
+    ///   (`RUSTRED_RESUME_STOP_FLAG`) raised from the start: they stop at
+    ///   the end of phase 0 with its state and continue byte-identically.
+    #[test]
+    fn journaled_save_settings_and_the_stop_flag() {
+        use super::super::resume::{self, JournalCadence};
+        let _serial = resume::CALLER_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _stops = resume::STORAGE_STOP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "rustred-walk-resume-a-settings-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let flag = root.with_extension("flag");
+        let lower = |flag: &Path| {
+            let _ = std::fs::remove_file(flag);
+        };
+        lower(&flag);
+        resume::set_caller_commit(true);
+        let phases_total = PHASES as usize;
+        let saved_phase = |root: &Path| {
+            let (dir, _, _) = request_files(root);
+            resume::saved_phase(&dir.join("state.bin"))
+        };
+        let (mut flag_stops, mut deferred, mut chain_stops, mut orphans) = (0, 0, 0, 0);
+        for seed in [3, 5] {
+            let lattice = Lattice::new(60, seed);
+            let initial = lattice.initial();
+            for arithmetic in recorded() {
+                fresh_root(&root);
+                let reference = resumable_leg(
+                    &lattice,
+                    &initial,
+                    arithmetic,
+                    p_tuned(1, 4096),
+                    (false, 0, 0),
+                    &root,
+                    &LegOptions::default(),
+                );
+                assert!(reference.stop.is_none() && !reference.journaled);
+                let (_, ref_state, ref_ops) = request_files(&root);
+                let (ref_state, ref_ops) = (
+                    ref_state.expect("the final state"),
+                    ref_ops.expect("the trace"),
+                );
+                let ref_terms = resumed_terminals(&reference.record);
+                let check = |what: &str, leg: &Leg| {
+                    assert!(leg.stop.is_none(), "{what}: stopped: {:?}", leg.stop);
+                    assert_eq!(resumed_terminals(&leg.record), ref_terms, "{what}: terms");
+                    let (_, state, ops) = request_files(&root);
+                    assert!(state.as_deref() == Some(&ref_state[..]), "{what}: final state.bin differs");
+                    assert!(ops.as_deref() == Some(&ref_ops[..]), "{what}: ops.bin differs");
+                };
+                // The sequential (1 thread) and pipelined (2 threads) walks
+                // with the stop flag raised from the start.
+                for threads in [1, 2] {
+                    let what = format!("seed {seed} {arithmetic:?} t{threads} unjournaled flag");
+                    let walk = |options: &LegOptions| {
+                        resumable_leg(
+                            &lattice,
+                            &initial,
+                            arithmetic,
+                            p_tuned(threads, 4096),
+                            (false, 0, 0),
+                            &root,
+                            options,
+                        )
+                    };
+                    fresh_root(&root);
+                    std::fs::write(&flag, b"").unwrap();
+                    let first = walk(&LegOptions {
+                        flag: Some(flag.clone()),
+                        ..Default::default()
+                    });
+                    lower(&flag);
+                    assert!(!first.journaled, "{what}");
+                    let stop = first.stop.as_deref().unwrap_or_else(|| panic!("{what}: a stop"));
+                    assert!(
+                        stop.contains("stopped by the stop flag") && stop.contains("state saved after phase 0"),
+                        "{what}: {stop}"
+                    );
+                    assert_eq!(saved_phase(&root), Some(0), "{what}");
+                    check(&what, &walk(&LegOptions::default()));
+                    flag_stops += 1;
+                }
+                for (threads, window_keys, shards) in [(2, 1, 1), (4, 5, 16)] {
+                    let context = format!("seed {seed} {arithmetic:?} t{threads} w{window_keys} s{shards}");
+                    let scheduler = p_tuned(threads, window_keys);
+                    let config = (true, 0, shards);
+                    let leg = |options: &LegOptions| {
+                        resumable_leg(&lattice, &initial, arithmetic, scheduler, config, &root, options)
+                    };
+                    fresh_root(&root);
+                    let plain = leg(&LegOptions::default());
+                    assert!(plain.journaled, "{context}");
+                    check(&format!("{context} uninterrupted"), &plain);
+                    // Gate point 1: no settings, no restore: no saves.
+                    assert_eq!(plain.cadence_used, None, "{context}");
+                    assert!(plain.saves.is_empty(), "{context}");
+                    let phases: Vec<usize> =
+                        super::super::journal::TEST_WINDOW_PHASES.with(|phases| phases.borrow().clone());
+                    let first_window = |phase: usize| phases.iter().position(|&p| p == phase).map(|at| at + 1);
+                    let processed = plain.record.output.as_ref().expect("an output").0.progress.processed_keys;
+                    let every = (processed / 4).max(1);
+                    // Phase-end saves only.
+                    fresh_root(&root);
+                    let ends = leg(&LegOptions {
+                        cadence: Some(JournalCadence {
+                            phase_end_seconds: Some(0.0),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    });
+                    check(&format!("{context} phase-end saves"), &ends);
+                    let expected: Vec<_> = (0..phases_total - 1).map(|phase| (phase, false, true)).collect();
+                    assert_eq!(ends.saves, expected, "{context} phase-end saves");
+                    // In-phase saves every `every` keys.
+                    fresh_root(&root);
+                    let keyed = leg(&LegOptions {
+                        cadence: Some(JournalCadence {
+                            inphase_keys: Some(every),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    });
+                    check(&format!("{context} saves every {every} keys"), &keyed);
+                    assert!(
+                        !keyed.saves.is_empty() && keyed.saves.iter().all(|&(_, inside, wrote)| inside && wrote),
+                        "{context}: {:?}",
+                        keyed.saves
+                    );
+                    // A chain of stops after every in-phase save: a new state
+                    // after each.
+                    fresh_root(&root);
+                    let chained = LegOptions {
+                        cadence: Some(JournalCadence {
+                            inphase_keys: Some(every),
+                            stop_inphase: true,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    };
+                    let mut last_state: Option<Vec<u8>> = None;
+                    let mut links = 0;
+                    loop {
+                        let next = leg(&chained);
+                        let Some(stop) = next.stop.as_deref() else {
+                            check(&format!("{context} chain of {links} in-phase stops"), &next);
+                            break;
+                        };
+                        assert!(
+                            stop.contains("stopped after a save inside a phase") && stop.contains("state saved inside phase"),
+                            "{context}: {stop}"
+                        );
+                        let (_, state, _) = request_files(&root);
+                        let state = state.expect("a state after each stop");
+                        assert!(last_state.as_ref() != Some(&state), "{context}: a NEW state after stop {links}");
+                        last_state = Some(state);
+                        links += 1;
+                        assert!(links <= 64, "{context}: the chain ends");
+                    }
+                    assert!(links > 0, "{context}: the chain stopped");
+                    chain_stops += links;
+                    // A stop after each phase but the last, then a restore
+                    // without settings (gate point 1: phase ends every
+                    // RUSTRED_RESUME_SECONDS).
+                    for phase in 0..phases_total - 1 {
+                        let what = format!("{context} stop after phase {phase}");
+                        fresh_root(&root);
+                        let first = leg(&LegOptions {
+                            cadence: Some(JournalCadence {
+                                stop_after_phase: Some(phase),
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        });
+                        let stop = first.stop.as_deref().unwrap_or_else(|| panic!("{what}: a stop"));
+                        assert!(stop.contains("stopped after a saved phase"), "{what}: {stop}");
+                        assert_eq!(saved_phase(&root), Some(phase), "{what}");
+                        let second = leg(&LegOptions::default());
+                        assert!(second.journaled, "{what}");
+                        assert_eq!(
+                            second.cadence_used,
+                            Some(JournalCadence {
+                                phase_end_seconds: Some(resume::interval()),
+                                ..Default::default()
+                            }),
+                            "{what}: the default cadence after a restore"
+                        );
+                        check(&what, &second);
+                    }
+                    // The stop flag raised inside phase >= 1 (its second
+                    // window when it has one): a state saved inside it.
+                    let flagged = |raise_at: usize, refused: Vec<usize>, save_fails: bool| {
+                        lower(&flag);
+                        fresh_root(&root);
+                        let first = leg(&LegOptions {
+                            cadence: Some(JournalCadence {
+                                stop_flag: Some(flag.clone()),
+                                ..Default::default()
+                            }),
+                            raise_flag_at: Some(raise_at),
+                            refused_phases: refused,
+                            save_fails,
+                            ..Default::default()
+                        });
+                        assert!(flag.exists(), "{context}: the flag was raised");
+                        lower(&flag);
+                        first
+                    };
+                    let inside = (1..phases_total).find_map(|phase| {
+                        let at = first_window(phase)?;
+                        Some(if phases.get(at) == Some(&phase) { at + 1 } else { at })
+                    });
+                    if let Some(at) = inside {
+                        let phase = phases[at - 1];
+                        let what = format!("{context} flag at window {at} (phase {phase})");
+                        let first = flagged(at, Vec::new(), false);
+                        let stop = first.stop.as_deref().unwrap_or_else(|| panic!("{what}: a stop"));
+                        assert!(
+                            stop.contains("stopped by the stop flag")
+                                && stop.contains(&format!("state saved inside phase {phase}")),
+                            "{what}: {stop}"
+                        );
+                        assert_eq!(saved_phase(&root), Some(phase - 1), "{what}");
+                        assert_eq!(first.saves, vec![(phase - 1, true, true)], "{what}");
+                        check(&what, &leg(&LegOptions::default()));
+                        flag_stops += 1;
+                        // Gate point 3: the same with a refused save: the
+                        // stop says so, no state is on disk; the restart
+                        // sets the trace aside, and the commit removes it.
+                        let what = format!("{what}, save refused");
+                        let first = flagged(at, Vec::new(), true);
+                        let stop = first.stop.as_deref().unwrap_or_else(|| panic!("{what}: a stop"));
+                        assert!(
+                            stop.contains(&format!("NO state written inside phase {phase}")),
+                            "{what}: {stop}"
+                        );
+                        assert_eq!(first.saves, vec![(phase - 1, true, false)], "{what}");
+                        let (_, state, ops) = request_files(&root);
+                        assert!(state.is_none(), "{what}: no state");
+                        let traced = ops.is_some_and(|ops| !ops.is_empty());
+                        let second = leg(&LegOptions::default());
+                        check(&what, &second);
+                        let (dir, _, _) = request_files(&root);
+                        let orphan = std::fs::read_dir(&dir).unwrap().flatten().any(|entry| {
+                            entry.file_name().to_string_lossy().starts_with("ops.bin.orphan-")
+                        });
+                        assert_eq!(orphan, traced, "{what}: a written trace is set aside");
+                        orphans += usize::from(orphan);
+                        assert!(resume::commit() >= 1, "{what}");
+                        assert!(!dir.exists(), "{what}: the commit removed the directory with the set-aside trace");
+                    }
+                    // A stop after each in-phase save that is refused: no stop.
+                    fresh_root(&root);
+                    let refused_saves = leg(&LegOptions {
+                        save_fails: true,
+                        ..chained.clone()
+                    });
+                    check(&format!("{context} refused in-phase saves"), &refused_saves);
+                    assert!(
+                        !refused_saves.saves.is_empty()
+                            && refused_saves.saves.iter().all(|&(_, inside, wrote)| inside && !wrote),
+                        "{context}: {:?}",
+                        refused_saves.saves
+                    );
+                    // Gate point 4: the flag raised in phase 0 or in a
+                    // refused phase waits for the phase end.
+                    for phase in 0..phases_total {
+                        let Some(at) = first_window(phase) else {
+                            continue;
+                        };
+                        let what = format!("{context} flag at window {at} (phase {phase}, refused)");
+                        let refused = if phase == 0 { Vec::new() } else { vec![phase] };
+                        let first = flagged(at, refused, false);
+                        if phase + 1 == phases_total {
+                            assert!(first.saves.is_empty(), "{what}: {:?}", first.saves);
+                            check(&format!("{what}: the last phase ends the walk"), &first);
+                            continue;
+                        }
+                        let stop = first.stop.as_deref().unwrap_or_else(|| panic!("{what}: a stop"));
+                        assert!(
+                            stop.contains("stopped by the stop flag")
+                                && stop.contains(&format!("state saved after phase {phase}")),
+                            "{what}: {stop}"
+                        );
+                        assert_eq!(first.saves, vec![(phase, false, true)], "{what}");
+                        assert_eq!(saved_phase(&root), Some(phase), "{what}");
+                        check(&what, &leg(&LegOptions::default()));
+                        deferred += 1;
+                    }
+                }
+            }
+        }
+        eprintln!(
+            "walk-resume-a settings: {flag_stops} flag stops inside phases or after phase 0, {deferred} deferred \
+             flags, {chain_stops} chained in-phase stops, {orphans} set-aside traces removed at the commit"
+        );
+        assert!(flag_stops > 0 && deferred > 0 && chain_stops > 0);
+        lower(&flag);
         resume::set_caller_commit(false);
         fresh_root(&root);
     }
