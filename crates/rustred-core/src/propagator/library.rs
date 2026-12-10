@@ -1420,6 +1420,23 @@ impl PLibrary {
         }))
     }
 
+    /// readpath-12: `self.residual_terminal(id)?.and_then(|t| t.retained)`
+    /// without naming the terminal. A residual terminal of the library itself
+    /// is never retained (its `retained` is always `None`), so its owner's
+    /// payload is not read; an unknown owner is refused as by
+    /// [`Self::residual_terminal`], and a retained key gives its refusal.
+    pub(super) fn retained_refusal(&self, id: PTerminalId) -> Result<Option<PError>, PError> {
+        if let Some(PTerminal::Residual { owner, .. }) = self.terminals.get(id.0 as usize) {
+            if !self.owners.contains_key(owner) {
+                return Err(malformed(format!("residual {} of an unknown owner", id.0)));
+            }
+            return Ok(None);
+        }
+        Ok(self
+            .retained_terminal(id)?
+            .and_then(|terminal| terminal.retained))
+    }
+
     /// vk5l WP1: the id of a retained key (one id per (owner, key)).
     pub(crate) fn retain(
         &self,

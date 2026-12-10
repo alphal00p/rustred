@@ -854,6 +854,42 @@ mod boxed_kite_tests {
         assert_eq!(corner.terms.len(), 1);
     }
 
+    /// readpath-12: `retained_refusal` gives, for every id, the refusal that
+    /// `residual_terminal` names: none for the unit, for the library's own
+    /// terminal and for an id beyond the retained ones; the refusal of a
+    /// retained key.
+    #[test]
+    fn the_retained_refusal_is_the_one_residual_terminal_names() {
+        refuse_outside_kite();
+        let library = boxed_kite_library().unwrap();
+        let kept = request_on(
+            &library,
+            PresentationId(1),
+            [3, 1, 1, 1, 1],
+            PUncoveredPolicy::Retain,
+        )
+        .unwrap();
+        let PBasis::Residual(retained) = kept.terms[0].basis else {
+            panic!("a residual, got {:?}", kept.terms[0].basis);
+        };
+        let mut ids: Vec<PTerminalId> = (0..library.terminals().len() as u32 + 2)
+            .map(PTerminalId)
+            .collect();
+        ids.push(retained);
+        for id in ids {
+            let named = library
+                .residual_terminal(id)
+                .unwrap()
+                .and_then(|terminal| terminal.retained);
+            assert_eq!(library.retained_refusal(id).unwrap(), named, "id {}", id.0);
+        }
+        assert!(matches!(
+            library.retained_refusal(retained),
+            Ok(Some(PError::OutsideBox { .. }))
+        ));
+        assert_eq!(library.retained_refusal(PTerminalId(1)).unwrap(), None);
+    }
+
     /// vk5l WP1 (d): Retain keeps a refused key as a residual terminal named
     /// by its node, with the refusal; the default (Reject) is unchanged.
     #[test]

@@ -1107,14 +1107,14 @@ impl PLibrary {
     }
 
     /// The refusal of a retained terminal that is not one of a node that is not
-    /// closed.
+    /// closed (readpath-12: only the refusal is asked for, so a terminal of
+    /// the library, never retained, reads no payload).
     fn sweep_unresolved(&self, basis: &PBasis) -> Result<Option<PError>, PError> {
         let PBasis::Residual(id) = basis else {
             return Ok(None);
         };
         Ok(self
-            .residual_terminal(*id)?
-            .and_then(|terminal| terminal.retained)
+            .retained_refusal(*id)?
             .filter(|refusal| !matches!(refusal, PError::NodeNotClosed { .. })))
     }
 
