@@ -420,3 +420,21 @@ fn affine_intersection_preserves_the_typed_ambient_resource_failure() {
         )
     ));
 }
+
+#[test]
+fn native_payload_bytes_count_equations_matrices_and_chart() {
+    let context = CoefficientContext::new(["n0", "n1", "n2"]);
+    let one = affine::<3>(&context, &["n0-2*n1-1"]);
+    let two = affine::<3>(&context, &["n0-2*n1-1", "n1-n2+3"]);
+    let bytes = |case: &AffineCase<3>| case.native_payload_bytes().unwrap();
+    assert!(bytes(&one) > size_of::<AffineCase<3>>());
+    // A second coupled equality adds an equation, a matrix row and chart rows.
+    assert!(bytes(&two) > bytes(&one));
+    // The census counts allocated capacity: a clone, whose vectors are
+    // allocated to length, never counts more, and both cover every
+    // equation's terms.
+    let clone = two.clone();
+    assert!(bytes(&clone) <= bytes(&two));
+    let equation_terms: usize = two.equations().iter().map(|e| e.nterms()).sum();
+    assert!(bytes(&clone) >= size_of::<AffineCase<3>>() + equation_terms);
+}

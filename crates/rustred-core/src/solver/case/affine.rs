@@ -227,7 +227,11 @@ impl<const N: usize> AffineCase<N> {
     /// Shared variable maps, allocator overhead and hidden Matrix spare capacity
     /// are excluded. Matrix occupied elements and all exposed limb/polynomial
     /// capacities are counted. This is not a transient allocation/RSS bound.
-    pub(crate) fn native_payload_bytes(&self) -> Option<usize> {
+    /// `None` when the count overflows `usize`.
+    ///
+    /// Public so that a caller retaining rules over affine cases (a memo with
+    /// a byte budget) can charge the case's private allocations.
+    pub fn native_payload_bytes(&self) -> Option<usize> {
         use crate::algebra::{
             integer_clone_owned_heap_byte_bound as integer_bytes,
             polynomial_clone_owned_heap_byte_bound as polynomial_bytes,
