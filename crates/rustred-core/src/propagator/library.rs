@@ -141,7 +141,11 @@ impl POwner {
     /// changes an owner's `spec` afterwards), a payload file must give the
     /// digest of its first read on every read (`PPayloadFile::read`), and the
     /// node is a pure function of those bytes. A failed read is not kept: the
-    /// next call reads again and fails or succeeds as before.
+    /// next call reads again and fails or succeeds as before. After the first
+    /// call that succeeds, a payload file changed or removed later is not
+    /// noticed here (naming reads nothing any more); values stay safe, because
+    /// every read that builds a value (the owner's program) still checks the
+    /// digest of the first read.
     fn payload_boxed_node(&self) -> Result<Option<String>, PError> {
         if let Some(node) = self.payload_boxed.get() {
             return Ok(node.clone());
@@ -926,7 +930,10 @@ impl PLibrary {
     /// cache and the calling thread's caches and pools. Values never depend on
     /// this state (each piece is a pure function of the library), only time.
     /// Not dropped: the library itself, the engine's scheduling tables, a
-    /// caller's step cache, Retain-request keys. Returns what was dropped.
+    /// caller's step cache, Retain-request keys, and each owner's kept box
+    /// node (`POwner::payload_boxed`, one short string or `None` per owner,
+    /// which [`Self::retained_state`] does not count either). Returns what was
+    /// dropped.
     pub fn release_retained(&mut self) -> serde_json::Value {
         let mut programs = 0usize;
         for owner in self.owners.values_mut() {

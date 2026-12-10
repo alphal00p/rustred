@@ -857,9 +857,32 @@ mod boxed_kite_tests {
     /// readpath-12: `retained_refusal` gives, for every id, the refusal that
     /// `residual_terminal` names: none for the unit, for the library's own
     /// terminal and for an id beyond the retained ones; the refusal of a
-    /// retained key.
+    /// retained key. It reads no payload: the residual of an owner with no
+    /// built program is answered with 0 reads, also when that payload cannot
+    /// be read (naming the same residual reads it once).
     #[test]
     fn the_retained_refusal_is_the_one_residual_terminal_names() {
+        use std::sync::atomic::Ordering;
+        let (kites, corners, reads) = three_kites_library();
+        let count = |owner: usize| reads[owner].load(Ordering::Relaxed);
+        let before: Vec<u64> = (0..3).map(count).collect();
+        for (owner, &corner) in corners.iter().enumerate() {
+            assert_eq!(
+                kites.retained_refusal(corner).unwrap(),
+                None,
+                "owner {owner}"
+            );
+            assert_eq!(
+                count(owner) - before[owner],
+                0,
+                "owner {owner}: no payload read"
+            );
+        }
+        assert_eq!(
+            kites.residual_terminal(corners[0]).unwrap().unwrap().node,
+            "KITEA"
+        );
+        assert_eq!(count(0) - before[0], 1, "naming reads the payload once");
         refuse_outside_kite();
         let library = boxed_kite_library().unwrap();
         let kept = request_on(
@@ -965,6 +988,19 @@ mod boxed_kite_tests {
         Vec<PTerminalId>,
         Vec<Arc<std::sync::atomic::AtomicU64>>,
     ) {
+        three_kites_library_with(["KITEA", "KITEB", "KITEC"])
+    }
+
+    /// The library of [`three_kites_library`] whose owner `i` keeps its class
+    /// key (`KITEA`, `KITEB`, `KITEC`: the same class ids in every such
+    /// library) but whose payload names the box node `payload_nodes[i]`.
+    fn three_kites_library_with(
+        payload_nodes: [&str; 3],
+    ) -> (
+        PLibrary,
+        Vec<PTerminalId>,
+        Vec<Arc<std::sync::atomic::AtomicU64>>,
+    ) {
         use super::super::custom::inspect_custom_payload;
         use super::super::programs::CustomPayloadRef;
         use super::super::table_import::{TableImportOptions, canonical_node_graph, import_table};
@@ -974,7 +1010,11 @@ mod boxed_kite_tests {
         let mut census = PCensus::default();
         let mut builder = PLibrary::builder(context, 2..=2);
         let (mut corners, mut reads) = (Vec::new(), Vec::new());
-        for (index, node) in ["KITEA", "KITEB", "KITEC"].into_iter().enumerate() {
+        for (index, (class_name, node)) in ["KITEA", "KITEB", "KITEC"]
+            .into_iter()
+            .zip(payload_nodes)
+            .enumerate()
+        {
             let presentation = PresentationId(index as u32);
             let table = boxed_kite_table_d2("KITE", &[]).replace("KITE", node);
             let imported = import_table(
@@ -1000,7 +1040,7 @@ mod boxed_kite_tests {
                         loops: 2,
                         lines: 5,
                         eps_lines: 0,
-                        canonical: Arc::from(node.as_bytes()),
+                        canonical: Arc::from(class_name.as_bytes()),
                     },
                     owner: (presentation, full),
                     node: None,
@@ -1035,7 +1075,7 @@ mod boxed_kite_tests {
             let count = Arc::new(AtomicU64::new(0));
             let counter = Arc::clone(&count);
             let payload: Arc<[u8]> = Arc::from(imported.payload);
-            let fails = node == "KITEC";
+            let fails = index == 2;
             builder
                 .add_owner(POwnerSpec {
                     class,
@@ -1090,5 +1130,96 @@ mod boxed_kite_tests {
         assert_eq!(count(0) - before[0], 1, "KITEA's payload is read once");
         assert_eq!(count(1) - before[1], 1, "KITEB's payload is read once");
         assert_eq!(count(2) - before[2], 3, "a failed read is not kept");
+    }
+
+    /// Two libraries whose owners have the same class ids (a class id hashes
+    /// the class key, so two versions of a library share it) but whose first
+    /// owner's payloads name different box nodes. Namings interleaved across
+    /// the two libraries each give their own library's node, so a node kept
+    /// across libraries (by class id, or process-wide) fails here; each
+    /// payload is read once.
+    #[test]
+    fn two_libraries_with_equal_class_ids_name_their_own_payloads_node() {
+        use std::sync::atomic::Ordering;
+        let (first, first_corners, first_reads) = three_kites_library();
+        let (second, second_corners, second_reads) =
+            three_kites_library_with(["KITEX", "KITEB", "KITEC"]);
+        let class_of =
+            |library: &PLibrary, id: PTerminalId| match &library.terminals()[id.0 as usize] {
+                PTerminal::Residual { owner, .. } => *owner,
+                other => panic!("terminal {} is not a residual: {other:?}", id.0),
+            };
+        for owner in 0..3 {
+            assert_eq!(
+                class_of(&first, first_corners[owner]),
+                class_of(&second, second_corners[owner]),
+                "owner {owner}: the same class id in both libraries"
+            );
+        }
+        let count = |counter: &Arc<std::sync::atomic::AtomicU64>| counter.load(Ordering::Relaxed);
+        let before = (count(&first_reads[0]), count(&second_reads[0]));
+        let a = (&first, first_corners[0], "KITEA");
+        let x = (&second, second_corners[0], "KITEX");
+        let b1 = (&first, first_corners[1], "KITEB");
+        let b2 = (&second, second_corners[1], "KITEB");
+        for round in 0..3 {
+            let namings = if round % 2 == 0 {
+                [a, x, b2, b1]
+            } else {
+                [x, a, b1, b2]
+            };
+            for (naming, (library, corner, node)) in namings.into_iter().enumerate() {
+                let named = library.residual_terminal(corner).unwrap().unwrap();
+                assert_eq!(named.node, node, "round {round}, naming {naming}");
+                assert!(named.boxed);
+            }
+        }
+        assert_eq!(
+            count(&first_reads[0]) - before.0,
+            1,
+            "the first library's payload is read once"
+        );
+        assert_eq!(
+            count(&second_reads[0]) - before.1,
+            1,
+            "the second library's payload is read once"
+        );
+    }
+
+    /// `sweep_unresolved` asks only for the refusal (`retained_refusal`), so
+    /// it no longer reads a library owner's payload and does not raise a
+    /// broken one. The payload still stops every value: naming the owner's
+    /// residual (which a consumer does before any value) and reducing a key
+    /// of the owner both fail with the read error, while a readable owner of
+    /// the same library reduces.
+    #[test]
+    fn a_broken_payload_still_stops_the_value() {
+        let (library, corners, _) = three_kites_library();
+        assert_eq!(library.retained_refusal(corners[2]).unwrap(), None);
+        match library.residual_terminal(corners[2]) {
+            Err(PError::MalformedLibrary(detail)) => assert_eq!(detail, "unreadable payload"),
+            other => panic!("expected the read error at naming, got {other:?}"),
+        }
+        match request_on(
+            &library,
+            PresentationId(2),
+            [1; 5],
+            PUncoveredPolicy::Reject,
+        ) {
+            Err(error) => assert!(
+                format!("{error:?}").contains("unreadable payload"),
+                "{error:?}"
+            ),
+            Ok(reduction) => panic!("a broken payload gave a value: {:?}", reduction.terms),
+        }
+        let corner = request_on(
+            &library,
+            PresentationId(0),
+            [1; 5],
+            PUncoveredPolicy::Reject,
+        )
+        .unwrap();
+        assert_eq!(corner.terms.len(), 1, "{:?}", corner.terms);
+        assert_eq!(corner.terms[0].basis, PBasis::Residual(corners[0]));
     }
 }
