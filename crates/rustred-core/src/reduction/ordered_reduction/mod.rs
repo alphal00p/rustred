@@ -3644,8 +3644,9 @@ pub(super) struct RestoredParts<W> {
 /// state's order, positions computed and pending frames retained as there)
 /// after their count ([`PendingEntry`]): the sequential frontier or the
 /// journaled walk's shards (walk-resume-a). Every check of the state and the
-/// trace is made before anything is used, as before.
-pub(super) fn resume_restore_with<K: OrderedKernel, A: OrderedWeights>(
+/// trace is made before anything is used, as before. Private: the journaled
+/// pass (a child module) calls it with the private [`PendingEntry`].
+fn resume_restore_with<K: OrderedKernel, A: OrderedWeights>(
     kernel: &mut K,
     weights: &mut A,
     request: &mut ReductionRequest,
