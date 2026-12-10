@@ -108,6 +108,10 @@ pub struct POwnerSpec {
 pub struct POwner {
     pub spec: POwnerSpec,
     program: super::memo::Memo<OwnerProgram>,
+    /// readpath-12: the box node that the provenance prefix of this owner's
+    /// Custom payload names (`None`: not boxed), kept from the first read
+    /// that succeeds ([`Self::payload_boxed_node`]).
+    payload_boxed: OnceLock<Option<String>>,
 }
 
 impl POwner {
@@ -115,6 +119,7 @@ impl POwner {
         Self {
             spec,
             program: super::memo::Memo::new(),
+            payload_boxed: OnceLock::new(),
         }
     }
 
@@ -123,7 +128,30 @@ impl POwner {
         Self {
             spec,
             program: super::memo::Memo::from(Ok(program)),
+            payload_boxed: OnceLock::new(),
         }
+    }
+
+    /// readpath-12: the box node of this owner's own payload
+    /// ([`super::custom::custom_payload_boxed_node`]; `None` without a
+    /// payload or for a payload that is not boxed). The payload is read and
+    /// decoded on the first call that succeeds; the node is then kept with
+    /// this owner, so later calls read nothing. It cannot go stale: the
+    /// payload of an owner is fixed when the library is built (no method
+    /// changes an owner's `spec` afterwards), a payload file must give the
+    /// digest of its first read on every read (`PPayloadFile::read`), and the
+    /// node is a pure function of those bytes. A failed read is not kept: the
+    /// next call reads again and fails or succeeds as before.
+    fn payload_boxed_node(&self) -> Result<Option<String>, PError> {
+        if let Some(node) = self.payload_boxed.get() {
+            return Ok(node.clone());
+        }
+        let Some(payload) = &self.spec.payload else {
+            return Ok(None);
+        };
+        let node =
+            super::custom::custom_payload_boxed_node(&payload.bytes()?)?.map(|record| record.node);
+        Ok(self.payload_boxed.get_or_init(|| node).clone())
     }
 
     /// The program if it is already built (never builds it).
@@ -1324,7 +1352,8 @@ impl PLibrary {
     /// of a BOXED owner, else the family name of the owner's presentation),
     /// the key in that presentation's slots, and whether the owner is boxed
     /// (its terminal is an "unknown integral", not a master). Reads only the
-    /// provenance prefix of a Custom owner's payload.
+    /// provenance prefix of a Custom owner's payload, once per owner
+    /// (readpath-12: the node is kept with the owner).
     pub fn residual_terminal(&self, id: PTerminalId) -> Result<Option<PResidualTerminal>, PError> {
         let Some(PTerminal::Residual { owner, key }) = self.terminals.get(id.0 as usize) else {
             return self.retained_terminal(id);
@@ -1334,16 +1363,14 @@ impl PLibrary {
             .get(owner)
             .ok_or_else(|| malformed(format!("residual {} of an unknown owner", id.0)))?;
         let spec = &owner_record.spec;
-        // A built program knows its box; else read the payload's prefix (a
-        // lazy payload is read once more: name terminals after a reduction).
+        // A built program knows its box; else the payload's prefix (a lazy
+        // payload is read once more, on the owner's first naming only:
+        // readpath-12 keeps the node with the owner).
         let boxed = match (owner_record.program.get(), &spec.payload) {
             (Some(Ok(OwnerProgram::Lane(step))), _) => {
                 step.boxed_record().map(|record| record.node.clone())
             }
-            (_, Some(payload)) if spec.lane == OwnerLane::Custom => {
-                super::custom::custom_payload_boxed_node(&payload.bytes()?)?
-                    .map(|record| record.node)
-            }
+            (_, Some(_)) if spec.lane == OwnerLane::Custom => owner_record.payload_boxed_node()?,
             _ => None,
         };
         Ok(Some(PResidualTerminal {

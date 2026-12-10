@@ -918,4 +918,141 @@ mod boxed_kite_tests {
             Some(PError::OutsideCertifiedSet { .. })
         ));
     }
+
+    /// readpath-12: a library of three boxed kite owners, of the nodes
+    /// `KITEA`, `KITEB` and `KITEC` on the presentations 0, 1 and 2, each with
+    /// a lazy payload that counts its reads; the read of `KITEC`'s payload
+    /// fails. Returns the library, each owner's corner terminal and the read
+    /// counters.
+    fn three_kites_library() -> (
+        PLibrary,
+        Vec<PTerminalId>,
+        Vec<Arc<std::sync::atomic::AtomicU64>>,
+    ) {
+        use super::super::custom::inspect_custom_payload;
+        use super::super::programs::CustomPayloadRef;
+        use super::super::table_import::{TableImportOptions, canonical_node_graph, import_table};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        let context = CoefficientContext::try_new(["d"]).unwrap();
+        let (_, graph) = canonical_node_graph(BOXED_KITE_GRAPH, 2, 3).unwrap();
+        let mut census = PCensus::default();
+        let mut builder = PLibrary::builder(context, 2..=2);
+        let (mut corners, mut reads) = (Vec::new(), Vec::new());
+        for (index, node) in ["KITEA", "KITEB", "KITEC"].into_iter().enumerate() {
+            let presentation = PresentationId(index as u32);
+            let table = boxed_kite_table_d2("KITE", &[]).replace("KITE", node);
+            let imported = import_table(
+                &table,
+                &graph,
+                &TableImportOptions {
+                    id: presentation,
+                    node: None,
+                    lp_count: 1,
+                    census_family: None,
+                    order_map: None,
+                    partial_box: false,
+                    mixed_box: false,
+                    certified_keys: None,
+                    recipes: None,
+                },
+            )
+            .unwrap();
+            let full = (1_u64 << imported.presentation.slots.len()) - 1;
+            let class = census
+                .insert_class(PClassRecord {
+                    key: OwnerClassKey {
+                        loops: 2,
+                        lines: 5,
+                        eps_lines: 0,
+                        canonical: Arc::from(node.as_bytes()),
+                    },
+                    owner: (presentation, full),
+                    node: None,
+                    nodes: Vec::new(),
+                    t: 5,
+                    eps_lines: 0,
+                })
+                .unwrap();
+            census.sectors.insert(
+                (presentation, full),
+                PSectorFate::Owner {
+                    class,
+                    map: super::super::route_choice::identity_map(2),
+                },
+            );
+            let residuals = inspect_custom_payload(&imported.payload)
+                .unwrap()
+                .residual_keys();
+            builder.add_presentation(imported.presentation).unwrap();
+            let mut terminals = Vec::new();
+            for key in residuals {
+                terminals.push(
+                    builder
+                        .add_terminal(PTerminal::Residual {
+                            owner: class,
+                            key: IntegralKey::try_new(key).unwrap(),
+                        })
+                        .unwrap(),
+                );
+            }
+            corners.push(terminals[0]);
+            let count = Arc::new(AtomicU64::new(0));
+            let counter = Arc::clone(&count);
+            let payload: Arc<[u8]> = Arc::from(imported.payload);
+            let fails = node == "KITEC";
+            builder
+                .add_owner(POwnerSpec {
+                    class,
+                    lane: OwnerLane::Custom,
+                    presentation,
+                    node: None,
+                    roles: LaneRoles::None,
+                    edge_maps: Vec::new(),
+                    payload: Some(CustomPayloadRef::Lazy(Arc::new(move || {
+                        counter.fetch_add(1, Ordering::Relaxed);
+                        if fails {
+                            Err(PError::MalformedLibrary("unreadable payload".to_owned()))
+                        } else {
+                            Ok(Arc::clone(&payload))
+                        }
+                    }))),
+                    custom: Some(imported.meta),
+                    terminals,
+                })
+                .unwrap();
+            reads.push(count);
+        }
+        builder.set_census(census).unwrap();
+        (builder.build().unwrap(), corners, reads)
+    }
+
+    /// readpath-12: the box node of an owner's payload is read once and kept
+    /// with THAT owner. Namings of two owners, interleaved, each give the
+    /// owner's own node (a node kept for another owner, or for the library,
+    /// fails here); each payload is read once in all; a failed read is not
+    /// kept (the same error on every call, one read per call).
+    #[test]
+    fn an_owner_box_node_is_read_once_and_never_another_owners() {
+        use std::sync::atomic::Ordering;
+        let (library, corners, reads) = three_kites_library();
+        let count = |owner: usize| reads[owner].load(Ordering::Relaxed);
+        let before: Vec<u64> = (0..3).map(count).collect();
+        for round in 0..3 {
+            for (naming, node) in ["KITEA", "KITEB", "KITEB", "KITEA"].into_iter().enumerate() {
+                let corner = corners[if node == "KITEA" { 0 } else { 1 }];
+                let named = library.residual_terminal(corner).unwrap().unwrap();
+                assert_eq!(named.node, node, "round {round}, naming {naming}");
+                assert!(named.boxed);
+                assert_eq!(named.key.powers(), [1; 5]);
+                assert!(named.retained.is_none());
+            }
+            match library.residual_terminal(corners[2]) {
+                Err(PError::MalformedLibrary(detail)) => assert_eq!(detail, "unreadable payload"),
+                other => panic!("round {round}: expected the read error, got {other:?}"),
+            }
+        }
+        assert_eq!(count(0) - before[0], 1, "KITEA's payload is read once");
+        assert_eq!(count(1) - before[1], 1, "KITEB's payload is read once");
+        assert_eq!(count(2) - before[2], 3, "a failed read is not kept");
+    }
 }
