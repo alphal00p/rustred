@@ -3770,13 +3770,13 @@ pub(super) fn resume_restore_with<K: OrderedKernel, A: OrderedWeights>(
     // As admit: the census of the resident coefficient size of the frontier
     // (summed as the keys are read; the same sum as over the frontier).
     let mut monomials = 0usize;
-    let n = r.item(|r| r.len(usize::MAX))?;
+    let pending_keys = r.item(|r| r.len(usize::MAX))?;
     // (every entry takes at least two bytes: a count read from an unchecked
     // v1 state reserves no more than its body can hold)
     sink(PendingEntry::Count(
-        n.min(usize::try_from(body / 2).unwrap_or(usize::MAX)),
+        pending_keys.min(usize::try_from(body / 2).unwrap_or(usize::MAX)),
     ));
-    for _ in 0..n {
+    for _ in 0..pending_keys {
         let (key, weight) = {
             let (kernel, weights) = (&*kernel, &*weights);
             r.item(|r| {
@@ -3829,9 +3829,9 @@ pub(super) fn resume_restore_with<K: OrderedKernel, A: OrderedWeights>(
         peak_terminal_coefficient_monomials: terminal_monomials,
         total_phases: kernel.phase_count(),
         completed_phases: phase + 1,
-        frontier_keys: n,
+        frontier_keys: pending_keys,
         frontier_coefficient_monomials: monomials,
-        peak_frontier_keys: n,
+        peak_frontier_keys: pending_keys,
         peak_frontier_coefficient_monomials: monomials,
         ..Default::default()
     };
