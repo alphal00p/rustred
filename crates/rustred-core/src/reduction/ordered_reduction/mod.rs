@@ -706,6 +706,12 @@ pub(crate) trait OrderedWeights {
     fn resume_wide_slots(&self) -> bool {
         false
     }
+    /// walk-resume-a: what of this arithmetic's settings the saved values
+    /// depend on beyond the kernel's [`OrderedKernel::resume_identity`] (the
+    /// probe seed of a recorder: its probe values are read in its probe
+    /// field). Appended to the identity whose BLAKE3 a state stores; empty
+    /// (the default) leaves the identity, and so every state, as before.
+    fn resume_identity(&self, _out: &mut Vec<u8>) {}
     /// `digest`: the state is of format v3 (a 32-byte trace digest follows
     /// the op count). eng-mem: the section is read item by item
     /// ([`resume::StateReader::item`]).
@@ -1347,9 +1353,18 @@ pub(crate) fn run_with_options<K: ConcurrentOrderedKernel>(
     // memlow3 (batch 3): a request whose resume directory holds a saved
     // state is continued by the scheduler that restores it (`run_inner`);
     // without one the journaled pass may walk it (and save its final state).
+    // walk-resume-a: a state saved during the walk (before its last phase,
+    // by any scheduler) is continued by the journaled pass too; a final
+    // state (the replay's start) or one whose header cannot be read stays
+    // with `run_inner`, as before.
     let resume_saved = !tail.enabled
         && resume_request_dir(&*kernel, &initial, &nonzero_conditions)
-            .is_some_and(|dir| dir.join("state.bin").exists());
+            .map(|dir| dir.join("state.bin"))
+            .filter(|state| state.exists())
+            .is_some_and(|state| {
+                resume::saved_phase(&state)
+                    .is_none_or(|saved| saved + 1 >= kernel.phase_count())
+            });
     let result = match arithmetic {
         OrderedWeightArithmetic::Exact => {
             let mut weights = ExactWeights::new(kernel.context(), kernel.limits());
@@ -1452,7 +1467,7 @@ fn run_modular<K: OrderedKernel, S: StepSource<K>>(
     refuse_unaccepted_tadic(&*kernel, &arithmetic)?;
     // A sampled shard (`RUSTRED_SAMPLED_SHARD`, off by default) continues
     // only a saved state: refused here otherwise, before any walk.
-    modular::sampled_shard_start(true, || {
+    modular::sampled_shard_start(true, kernel.phase_count(), || {
         (!tail.enabled)
             .then(|| resume_request_dir(&*kernel, &initial, &nonzero_conditions))
             .flatten()
@@ -2879,22 +2894,54 @@ fn run_inner<K: OrderedKernel, A: OrderedWeights, S: StepSource<K>>(
             let low_disk = resume_dir
                 .as_ref()
                 .is_some_and(|dir| progress.processed_keys % 4096 == 0 && resume::disk_low(dir));
+            // walk-resume-a: the stop flag (`RUSTRED_RESUME_STOP_FLAG`), at
+            // the low disk's cadence and with its pause: save here and stop.
+            let flag = if resume_dir.is_some()
+                && steps.threads() <= 1
+                && progress.processed_keys % 4096 == 0
+            {
+                resume::stop_flag_raised()
+            } else {
+                None
+            };
+            // Why the walk pauses after this key ("low disk" / the flag).
+            let pause = if low_disk {
+                Some("paused: low disk".to_owned())
+            } else {
+                flag.as_ref()
+                    .map(|flag| format!("stopped by the stop flag {}", flag.display()))
+            };
+            if phase == 0
+                && let (Some(dir), Some(flag)) = (&resume_dir, &flag)
+            {
+                // No state inside phase 0 (a state records the last completed
+                // phase): stop at once, the last state (if any) stays.
+                let message = format!(
+                    "stopped by the stop flag {} under {} (no state inside phase 0; the last state, if any, \
+                     stays; restart to continue)",
+                    flag.display(),
+                    dir.display()
+                );
+                resume::storage_stop(&message);
+                return Err(modular::error(message).into());
+            }
             if phase > 0
                 && let Some(dir) = &resume_dir
                 && steps.threads() <= 1
-                && (low_disk || resume::inphase_due(progress.processed_keys, &last_save))
+                && (pause.is_some() || resume::inphase_due(progress.processed_keys, &last_save))
             {
                 // eng-stage: a phase whose frontier the state cannot hold
                 // (once per phase on stderr): nothing is written; low disk
-                // stops without a new state (the last one stays).
+                // (or the stop flag) stops without a new state (the last one
+                // stays).
                 if let Some(reason) = kernel.inphase_save_refusal(phase) {
                     if refused_phase != Some(phase) {
                         eprintln!("rustred resume: no state inside phase {phase} ({reason})");
                         refused_phase = Some(phase);
                     }
-                    if low_disk {
+                    if let Some(pause) = &pause {
                         let message = format!(
-                            "paused: low disk under {} (no state inside phase {phase}: {reason})",
+                            "{pause} under {} (no state inside phase {phase}: {reason})",
                             dir.display()
                         );
                         resume::storage_stop(&message);
@@ -2914,13 +2961,15 @@ fn run_inner<K: OrderedKernel, A: OrderedWeights, S: StepSource<K>>(
                     {
                         Ok(size) => {
                             eprintln!(
-                                "rustred resume: state saved INSIDE phase {phase} ({size} bytes, {} keys processed): continues this phase",
-                                progress.processed_keys
+                                "rustred resume: state saved INSIDE phase {phase} ({size} bytes, {} keys processed, {} \
+                                 pending keys): continues this phase",
+                                progress.processed_keys,
+                                frontier.len()
                             );
                             last_save = std::time::Instant::now();
-                            if low_disk {
+                            if let Some(pause) = &pause {
                                 let message = format!(
-                                    "paused: low disk under {} (state saved inside phase {phase}; restart to continue)",
+                                    "{pause} under {} (state saved inside phase {phase}; restart to continue)",
                                     dir.display()
                                 );
                                 resume::storage_stop(&message);
@@ -2975,12 +3024,20 @@ fn run_inner<K: OrderedKernel, A: OrderedWeights, S: StepSource<K>>(
         }
         if let Some(dir) = &resume_dir {
             let stop = resume::stop_after_phase() == Some(phase);
-            if stop || last_save.elapsed().as_secs_f64() >= resume::interval() {
+            // walk-resume-a: the stop flag at every phase end (the pipelined
+            // walk's only save point; the sequential walk's in phase 0).
+            let flag = resume::stop_flag_raised();
+            if stop || flag.is_some() || last_save.elapsed().as_secs_f64() >= resume::interval() {
                 match resume_save(kernel, weights, &state, phase, &dir.join("state.bin"))
                     .map_err(|failure| save_failed(dir, phase, failure))?
                 {
                     Ok(size) => {
-                        eprintln!("rustred resume: state saved after phase {phase} ({size} bytes)");
+                        eprintln!(
+                            "rustred resume: state saved after phase {phase} ({size} bytes, {} keys processed, {} \
+                             pending keys)",
+                            state.progress.processed_keys,
+                            state.frontier.len()
+                        );
                         last_save = std::time::Instant::now();
                         saved_phase = Some(phase);
                     }
@@ -2993,6 +3050,14 @@ fn run_inner<K: OrderedKernel, A: OrderedWeights, S: StepSource<K>>(
                     let message = "stopped after a saved phase (RUSTRED_RESUME_STOP_AFTER_PHASE)";
                     resume::storage_stop(message);
                     return Err(invariant(message).into());
+                }
+                if let Some(flag) = flag {
+                    let message = format!(
+                        "stopped by the stop flag {} after phase {phase} (restart to continue)",
+                        flag.display()
+                    );
+                    resume::storage_stop(&message);
+                    return Err(modular::error(message).into());
                 }
             }
         }
@@ -3140,8 +3205,7 @@ fn phase_refresh() -> bool {
 fn checkpoint_failed(dir: &std::path::Path, phase: usize, detail: &str) -> ReductionError {
     let message = format!(
         "resume checkpoint in phase {phase} failed under {}: {detail} (a previous state and its trace prefix, if \
-         any, are kept; restart to continue from them; a journaled walk saves only its final state and restarts \
-         from zero)",
+         any, are kept; restart to continue from them; a walk without a state restarts from zero)",
         dir.display()
     );
     eprintln!("rustred resume: {message}");
@@ -3227,6 +3291,38 @@ fn resume_save_parts<K: OrderedKernel, A: OrderedWeights>(
     phase: usize,
     path: &std::path::Path,
 ) -> Result<Result<u64, String>, resume::StateFailure<ReductionError>> {
+    resume_save_with(
+        kernel,
+        weights,
+        nonzero_conditions,
+        // An ended walk: an empty pending section, as `write_pending`
+        // writes it for an empty frontier (its count, 0).
+        |weights, w| match frontier {
+            Some(frontier) => save_pending(kernel, weights, frontier, w),
+            None => {
+                w.len(0);
+                Ok(())
+            }
+        },
+        output,
+        phase,
+        path,
+    )
+}
+
+/// walk-resume-a: [`resume_save_parts`] with the pending section written by
+/// `pending` (the journaled walk writes its sharded frontier with
+/// [`write_pending`]; `Err(reason)`: no state). The same bytes for the same
+/// pending entries, whoever holds them.
+pub(super) fn resume_save_with<K: OrderedKernel, A: OrderedWeights>(
+    kernel: &K,
+    weights: &mut A,
+    nonzero_conditions: &[Coefficient],
+    pending: impl FnOnce(&A, &mut resume::StateWriter) -> Result<(), String>,
+    output: &BTreeMap<IntegralKey, A::Weight>,
+    phase: usize,
+    path: &std::path::Path,
+) -> Result<Result<u64, String>, resume::StateFailure<ReductionError>> {
     let format = if weights.resume_wide_slots() {
         resume::STATE_FORMAT_WIDE
     } else {
@@ -3241,15 +3337,7 @@ fn resume_save_parts<K: OrderedKernel, A: OrderedWeights>(
             resume::put_coefficient(w, condition);
             w.drain();
         }
-        // An ended walk: an empty pending section, as `write_pending`
-        // writes it for an empty frontier (its count, 0).
-        let pending = match frontier {
-            Some(frontier) => save_pending(kernel, &*weights, frontier, w),
-            None => {
-                w.len(0);
-                Ok(())
-            }
-        };
+        let pending = pending(&*weights, w);
         if let Err(reason) = pending {
             return Ok(Err(reason));
         }
@@ -3265,7 +3353,7 @@ fn resume_save_parts<K: OrderedKernel, A: OrderedWeights>(
         // 12d2: the program binding (trailer, so that the header read by
         // ops/resume_check.py stays magic, phase, op count); the state's own
         // digest over every preceding byte follows (`resume::write_state`).
-        w.raw(resume_identity_digest(kernel).as_bytes());
+        w.raw(resume_identity_digest(kernel, &*weights).as_bytes());
         Ok(Ok(()))
     })
 }
@@ -3334,7 +3422,7 @@ impl SaveRecord {
 /// eng-mem: keys per sort batch of the streaming save (cells of one batch
 /// are collected by one scan of the frontier; a larger cell is a batch of
 /// its own). `RUSTRED_RESUME_SAVE_BATCH=<keys>` (tests) overrides.
-fn save_batch_keys() -> usize {
+pub(super) fn save_batch_keys() -> usize {
     static KEYS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *KEYS.get_or_init(|| {
         std::env::var("RUSTRED_RESUME_SAVE_BATCH")
@@ -3377,7 +3465,7 @@ fn save_pending<K: OrderedKernel, A: OrderedWeights>(
 /// key's compact form (`false`: none), `decodable` tells whether a restore
 /// can rebuild a key from it, `put_weight` writes a weight; `expected`
 /// pending keys (the frontier's count), `budget` keys per batch.
-fn write_pending<'f, Q: FrontierKey, P: Clone + Ord + std::hash::Hash, W>(
+pub(super) fn write_pending<'f, Q: FrontierKey, P: Clone + Ord + std::hash::Hash, W>(
     table: &frontier::PendingTable<'f, Q, P, W>,
     expected: usize,
     encode: impl Fn(StoredKey<'f, Q>, &mut Vec<u8>) -> bool,
@@ -3466,9 +3554,15 @@ fn write_pending<'f, Q: FrontierKey, P: Clone + Ord + std::hash::Hash, W>(
 }
 
 /// 12d2: BLAKE3 of the kernel's resume identity (the state trailer).
-fn resume_identity_digest<K: OrderedKernel>(kernel: &K) -> blake3::Hash {
+/// walk-resume-a: followed by the arithmetic's ([`OrderedWeights::resume_identity`]:
+/// a recorder's probe seed when it is not the default one).
+fn resume_identity_digest<K: OrderedKernel, A: OrderedWeights>(
+    kernel: &K,
+    weights: &A,
+) -> blake3::Hash {
     let mut identity = Vec::new();
     kernel.resume_identity(&mut identity);
+    weights.resume_identity(&mut identity);
     blake3::hash(&identity)
 }
 
@@ -3501,6 +3595,63 @@ fn resume_restore<K: OrderedKernel, A: OrderedWeights>(
     dir: &std::path::Path,
     layout: FrontierLayout,
 ) -> Result<(Admitted<K, A>, usize), String> {
+    let mut frontier = Frontier::new(layout);
+    let restored = resume_restore_with(kernel, weights, request, dir, |entry| match entry {
+        PendingEntry::Count(n) => frontier.reserve(n),
+        PendingEntry::Entry(key, pending) => frontier.insert(key, pending),
+    })?;
+    let RestoredParts {
+        guards,
+        nonzero_conditions,
+        output,
+        mut progress,
+        next_phase,
+    } = restored;
+    progress.frontier_keys = frontier.len();
+    progress.peak_frontier_keys = frontier.len();
+    Ok((
+        Admitted {
+            guards,
+            nonzero_conditions,
+            frontier,
+            output,
+            progress,
+        },
+        next_phase,
+    ))
+}
+
+/// walk-resume-a: what [`resume_restore_with`] hands its sink: first the
+/// count of pending entries (at most: a reservation), then every entry.
+enum PendingEntry<K, P, W> {
+    Count(usize),
+    Entry(K, Pending<P, W>),
+}
+
+/// walk-resume-a: a restored state without its frontier, which the caller's
+/// sink received entry by entry ([`resume_restore_with`]).
+pub(super) struct RestoredParts<W> {
+    pub(super) guards: GuardIndex,
+    pub(super) nonzero_conditions: Vec<Coefficient>,
+    pub(super) output: BTreeMap<IntegralKey, W>,
+    /// As after admission: the frontier census of the restored entries.
+    pub(super) progress: CandidateOrderedReductionProgress,
+    /// The phase to continue with (the saved phase + 1).
+    pub(super) next_phase: usize,
+}
+
+/// [`resume_restore`] with the pending entries handed to `sink` (in the
+/// state's order, positions computed and pending frames retained as there)
+/// after their count ([`PendingEntry`]): the sequential frontier or the
+/// journaled walk's shards (walk-resume-a). Every check of the state and the
+/// trace is made before anything is used, as before.
+pub(super) fn resume_restore_with<K: OrderedKernel, A: OrderedWeights>(
+    kernel: &mut K,
+    weights: &mut A,
+    request: &mut ReductionRequest,
+    dir: &std::path::Path,
+    mut sink: impl FnMut(PendingEntry<K::Key, K::Priority, A::Weight>),
+) -> Result<RestoredParts<A::Weight>, String> {
     use std::os::unix::fs::FileExt;
     let path = dir.join("state.bin");
     let io = |e: std::io::Error| format!("{}: {e}", path.display());
@@ -3540,7 +3691,7 @@ fn resume_restore<K: OrderedKernel, A: OrderedWeights>(
         let body = content - 32;
         let mut saved = [0u8; 32];
         file.read_exact_at(&mut saved, body).map_err(io)?;
-        let expected = resume_identity_digest(kernel);
+        let expected = resume_identity_digest(&*kernel, &*weights);
         if saved != *expected.as_bytes() {
             return Err(format!(
                 "the saved state was made by another program, library or target selection \
@@ -3616,14 +3767,15 @@ fn resume_restore<K: OrderedKernel, A: OrderedWeights>(
             })
             .map_err(|e| e.to_string())?;
     }
-    let mut frontier = Frontier::new(layout);
     // As admit: the census of the resident coefficient size of the frontier
     // (summed as the keys are read; the same sum as over the frontier).
     let mut monomials = 0usize;
     let n = r.item(|r| r.len(usize::MAX))?;
     // (every entry takes at least two bytes: a count read from an unchecked
     // v1 state reserves no more than its body can hold)
-    frontier.reserve(n.min(usize::try_from(body / 2).unwrap_or(usize::MAX)));
+    sink(PendingEntry::Count(
+        n.min(usize::try_from(body / 2).unwrap_or(usize::MAX)),
+    ));
     for _ in 0..n {
         let (key, weight) = {
             let (kernel, weights) = (&*kernel, &*weights);
@@ -3650,7 +3802,7 @@ fn resume_restore<K: OrderedKernel, A: OrderedWeights>(
             .map_err(|e| e.to_string())?;
         monomials =
             monomials.saturating_add(weights.monomials(&weight).map_err(|e| e.to_string())?);
-        frontier.insert(key, Pending { position, weight });
+        sink(PendingEntry::Entry(key, Pending { position, weight }));
     }
     let mut output = BTreeMap::new();
     let mut terminal_monomials = 0usize;
@@ -3677,22 +3829,19 @@ fn resume_restore<K: OrderedKernel, A: OrderedWeights>(
         peak_terminal_coefficient_monomials: terminal_monomials,
         total_phases: kernel.phase_count(),
         completed_phases: phase + 1,
-        frontier_keys: frontier.len(),
+        frontier_keys: n,
         frontier_coefficient_monomials: monomials,
-        peak_frontier_keys: frontier.len(),
+        peak_frontier_keys: n,
         peak_frontier_coefficient_monomials: monomials,
         ..Default::default()
     };
-    Ok((
-        Admitted {
-            guards,
-            nonzero_conditions,
-            frontier,
-            output,
-            progress,
-        },
-        phase + 1,
-    ))
+    Ok(RestoredParts {
+        guards,
+        nonzero_conditions,
+        output,
+        progress,
+        next_phase: phase + 1,
+    })
 }
 
 #[cfg(test)]

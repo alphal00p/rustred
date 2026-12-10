@@ -1270,10 +1270,14 @@ pub(crate) fn shard_setting() -> Result<Option<Shard>, String> {
 /// the setting is malformed, when the scheduler does not continue a saved
 /// state (`resumes` false), or when the request has no resume directory
 /// (`dir`) or no saved state in it (a copy under another request's name
-/// would otherwise walk the key from zero). Otherwise one line on stderr
-/// says that the request runs as a shard.
+/// would otherwise walk the key from zero), or (walk-resume-a) when that
+/// state was saved before the walk's end (a mid-walk state of a walk of
+/// `phases` phases: a shard would walk on from it over a trace it may not
+/// extend). Otherwise one line on stderr says that the request runs as a
+/// shard.
 pub(crate) fn shard_start(
     resumes: bool,
+    phases: usize,
     dir: impl FnOnce() -> Option<std::path::PathBuf>,
 ) -> Result<(), ReductionError> {
     let Some(shard) = shard_setting().map_err(error)? else {
@@ -1302,6 +1306,20 @@ pub(crate) fn shard_start(
             "no saved state in {} (nothing was walked or written); a shard starts from a copy of the \
              main job's resume directory, under the same request directory name",
             dir.display()
+        )));
+    }
+    // walk-resume-a: only the final state (saved after the last phase) is a
+    // replay's start; a state saved inside or after an earlier phase would
+    // be walked on. A header that cannot be read is left to the restore,
+    // which refuses it with its reason.
+    if let Some(saved) = super::super::resume::saved_phase(&dir.join("state.bin"))
+        && saved + 1 < phases
+    {
+        return Err(refused(format!(
+            "the state in {} was saved during the walk (after phase {saved} of phases 0..{}), not at its \
+             end; a shard replays only a walk that has ended: let the main job finish its walk first",
+            dir.display(),
+            phases.saturating_sub(1)
         )));
     }
     eprintln!(

@@ -3930,6 +3930,13 @@ mod tests {
         fn key_view(key: &IntegralKey) -> Option<(OrderedKeyStage<'_>, &IntegralKey)> {
             Some((OrderedKeyStage::Integral, key))
         }
+        // walk-resume-a: a restore of a state saved inside a phase rebuilds
+        // its pending keys from their compact form.
+        fn tail_key(&self, encoded: &[u8]) -> Option<IntegralKey> {
+            let (stage, integral) =
+                crate::reduction::ordered_reduction::step_cache::codec::decode_node(encoded).ok()?;
+            lattice_key(stage, integral).ok()
+        }
         fn inspect_phase(&mut self, event: OrderedPhaseEvent<'_>) -> Result<(), ReductionError> {
             let frontier: Vec<String> = event
                 .frontier()
@@ -5116,6 +5123,557 @@ mod tests {
             "a sampled replay must have stored batches to cut"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// walk-resume-a: one leg of a resumable request under the resume root
+    /// `root` (the caller commits: state and trace stay after a result).
+    struct Leg {
+        record: Record,
+        /// The storage stop the leg raised (a stop or a refusal).
+        stop: Option<String>,
+        /// The journaled pass ran the leg.
+        journaled: bool,
+    }
+
+    /// walk-resume-a: the save settings of a [`resumable_leg`].
+    #[derive(Clone, Default)]
+    struct LegOptions {
+        /// The journaled walk's cadence (`None`: it saves nothing while it
+        /// runs, as without save settings).
+        cadence: Option<super::super::resume::JournalCadence>,
+        /// Stop after this window of the leg's journaled walk (saving first
+        /// when a state can be written); needs a cadence.
+        stop_window: Option<usize>,
+        /// The sequential walk saves inside its phases every n keys and
+        /// stops after its first such save.
+        sequential_stop_every: Option<usize>,
+        /// The journaled walk's closure byte bound (`Some(None)`: none).
+        bound: Option<Option<u64>>,
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resumable_leg(
+        lattice: &Lattice,
+        initial: &BTreeMap<IntegralKey, Coefficient>,
+        arithmetic: OrderedWeightArithmetic,
+        scheduler: OrderedSchedulerOptions,
+        journal: (bool, usize, usize),
+        root: &Path,
+        options: &LegOptions,
+    ) -> Leg {
+        use super::super::{journal as j, resume};
+        resume::TEST_DIR.with(|dir| *dir.borrow_mut() = Some(root.to_path_buf()));
+        resume::TEST_CADENCE.with(|cadence| *cadence.borrow_mut() = Some(options.cadence.clone()));
+        j::TEST_STOP_WINDOW.with(|window| window.set(options.stop_window));
+        resume::TEST_INPHASE_KEYS.with(|keys| keys.set(options.sequential_stop_every));
+        resume::TEST_STOP_INPHASE.with(|stop| stop.set(options.sequential_stop_every.is_some()));
+        j::TEST_BOUND.with(|bound| bound.set(options.bound));
+        let _ = resume::take_storage_stop();
+        let before = j::RUNS.with(std::cell::Cell::get);
+        let (record, _, _) = run_journal(lattice, initial, arithmetic, scheduler, journal, None);
+        let journaled = j::RUNS.with(std::cell::Cell::get) > before;
+        let stop = resume::take_storage_stop();
+        resume::TEST_DIR.with(|dir| *dir.borrow_mut() = None);
+        resume::TEST_CADENCE.with(|cadence| *cadence.borrow_mut() = None);
+        j::TEST_STOP_WINDOW.with(|window| window.set(None));
+        resume::TEST_INPHASE_KEYS.with(|keys| keys.set(None));
+        resume::TEST_STOP_INPHASE.with(|stop| stop.set(false));
+        j::TEST_BOUND.with(|bound| bound.set(None));
+        Leg {
+            record,
+            stop,
+            journaled,
+        }
+    }
+
+    /// walk-resume-a: the one request directory under `root`, with its
+    /// state.bin and ops.bin when they exist.
+    fn request_files(root: &Path) -> (PathBuf, Option<Vec<u8>>, Option<Vec<u8>>) {
+        let dirs: Vec<PathBuf> = std::fs::read_dir(root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| path.is_dir())
+            .collect();
+        assert_eq!(dirs.len(), 1, "one request directory: {dirs:?}");
+        let dir = dirs[0].clone();
+        let state = std::fs::read(dir.join("state.bin")).ok();
+        let ops = std::fs::read(dir.join("ops.bin")).ok();
+        (dir, state, ops)
+    }
+
+    /// walk-resume-a: a fresh resume root (pending commits dropped).
+    fn fresh_root(root: &Path) {
+        let _ = super::super::resume::commit();
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    fn resumed_terminals(record: &Record) -> String {
+        let output = &record.output.as_ref().expect("an output").0;
+        format!(
+            "{:?}",
+            (&output.terms, &output.composed, &output.nonzero_conditions)
+        )
+    }
+
+    /// walk-resume-a, test plan item 1 (design A). The journaled walk with a
+    /// resume directory, against the sequential walk's final state.bin and
+    /// ops.bin and its terminals, composed terms and conditions (the
+    /// reference), over seeds 0..8, the sampled and polynomial recorders,
+    /// 2 and 4 threads, windows of 1, 5 and 4,096 keys and 1 or 16 shards:
+    /// - uninterrupted without saves, and with saves at every window and
+    ///   every phase end: byte-identical;
+    /// - stopped at one window boundary (the first and the last window of
+    ///   every phase and two drawn at random; a stop in phase 0 keeps no
+    ///   state), then restored (on the journaled pass when a state was
+    ///   saved): byte-identical;
+    /// - chains of 2 to 5 stops at random window boundaries: byte-identical;
+    /// - cross restores of a state saved inside a phase: continued at one
+    ///   thread (sequential) and at 8 threads with another window, shard
+    ///   count and a closure byte bound of one byte; and a state the
+    ///   sequential walk saved inside a phase continued on the journaled
+    ///   pass: byte-identical.
+    #[test]
+    fn journaled_walk_resumes_at_window_boundaries_byte_identically() {
+        use super::super::journal;
+        use super::super::resume::{self, JournalCadence};
+        let _serial = resume::CALLER_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _stops = resume::STORAGE_STOP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "rustred-walk-resume-a-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        resume::set_caller_commit(true);
+        let every_window = JournalCadence {
+            inphase_seconds: Some(0.0),
+            phase_end_seconds: Some(0.0),
+            ..Default::default()
+        };
+        let stops_only = JournalCadence::default();
+        let mut state = 0x7761_6c6b_2d72_6573u64;
+        let mut draw = move |n: usize| -> usize {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 33) as usize) % n.max(1)
+        };
+        let (mut inside, mut in_phase0, mut chains, mut crosses, mut sequential_states) =
+            (0, 0, 0, 0, 0);
+        for seed in 0..8 {
+            let lattice = Lattice::new(60, seed);
+            let initial = lattice.initial();
+            for arithmetic in recorded() {
+                fresh_root(&root);
+                let reference = resumable_leg(
+                    &lattice,
+                    &initial,
+                    arithmetic,
+                    p_tuned(1, 4096),
+                    (false, 0, 0),
+                    &root,
+                    &LegOptions::default(),
+                );
+                assert!(reference.stop.is_none() && !reference.journaled);
+                let (_, ref_state, ref_ops) = request_files(&root);
+                let (ref_state, ref_ops) = (
+                    ref_state.expect("the final state"),
+                    ref_ops.expect("the trace"),
+                );
+                let ref_terms = resumed_terminals(&reference.record);
+                let check = |what: &str, leg: &Leg| {
+                    assert!(leg.stop.is_none(), "{what}: stopped: {:?}", leg.stop);
+                    assert_eq!(resumed_terminals(&leg.record), ref_terms, "{what}: terms");
+                    let (_, state, ops) = request_files(&root);
+                    assert!(
+                        state.as_deref() == Some(&ref_state[..]),
+                        "{what}: final state.bin differs ({:?} against {} bytes)",
+                        state.as_ref().map(Vec::len),
+                        ref_state.len()
+                    );
+                    assert!(
+                        ops.as_deref() == Some(&ref_ops[..]),
+                        "{what}: ops.bin differs ({:?} against {} bytes)",
+                        ops.as_ref().map(Vec::len),
+                        ref_ops.len()
+                    );
+                };
+                for threads in [2, 4] {
+                    for window_keys in [1, 5, 4096] {
+                        for shards in [1, 16] {
+                            let context = format!(
+                                "seed {seed} {arithmetic:?} t{threads} w{window_keys} s{shards}"
+                            );
+                            let scheduler = p_tuned(threads, window_keys);
+                            let config = (true, 0, shards);
+                            let leg = |options: &LegOptions| {
+                                resumable_leg(
+                                    &lattice, &initial, arithmetic, scheduler, config, &root,
+                                    options,
+                                )
+                            };
+                            fresh_root(&root);
+                            let plain = leg(&LegOptions::default());
+                            assert!(plain.journaled, "{context}");
+                            check(&format!("{context} uninterrupted"), &plain);
+                            let phases: Vec<usize> =
+                                journal::TEST_WINDOW_PHASES.with(|phases| phases.borrow().clone());
+                            let windows = phases.len();
+                            assert!(windows > 0, "{context}");
+                            fresh_root(&root);
+                            let saved = leg(&LegOptions {
+                                cadence: Some(every_window.clone()),
+                                ..Default::default()
+                            });
+                            check(&format!("{context} saves at every window"), &saved);
+                            // One stop: the first and last window of every
+                            // phase, and two at random.
+                            let mut points = BTreeSet::new();
+                            for (at, phase) in phases.iter().enumerate() {
+                                if at == 0 || phases[at - 1] != *phase {
+                                    points.insert(at + 1);
+                                }
+                                if at + 1 == windows || phases[at + 1] != *phase {
+                                    points.insert(at + 1);
+                                }
+                            }
+                            points.insert(1 + draw(windows));
+                            points.insert(1 + draw(windows));
+                            let mut inside_point = None;
+                            for &stop in &points {
+                                let phase = phases[stop - 1];
+                                let what = format!("{context} stop at window {stop} of {windows} (phase {phase})");
+                                fresh_root(&root);
+                                let first = leg(&LegOptions {
+                                    cadence: Some(stops_only.clone()),
+                                    stop_window: Some(stop),
+                                    ..Default::default()
+                                });
+                                let stopped = first.stop.as_deref().expect("a stop");
+                                assert!(first.record.output.is_err(), "{what}");
+                                if phase == 0 {
+                                    assert!(stopped.contains("no state inside phase 0"), "{what}: {stopped}");
+                                    in_phase0 += 1;
+                                } else {
+                                    assert!(
+                                        stopped.contains(&format!("state saved inside phase {phase}")),
+                                        "{what}: {stopped}"
+                                    );
+                                    inside += 1;
+                                    inside_point.get_or_insert(stop);
+                                }
+                                let second = leg(&LegOptions::default());
+                                assert!(second.journaled, "{what}: the journaled pass continued");
+                                check(&what, &second);
+                            }
+                            // Chains of 2 to 5 stops.
+                            fresh_root(&root);
+                            let legs = 2 + draw(4);
+                            let mut done = false;
+                            for k in 0..legs {
+                                let stop = 1 + draw(windows / legs + 1);
+                                let next = leg(&LegOptions {
+                                    cadence: Some(stops_only.clone()),
+                                    stop_window: Some(stop),
+                                    ..Default::default()
+                                });
+                                if next.stop.is_none() {
+                                    check(&format!("{context} chain leg {k} ended"), &next);
+                                    done = true;
+                                    break;
+                                }
+                            }
+                            if !done {
+                                let last = leg(&LegOptions::default());
+                                check(&format!("{context} chain of {legs} stops"), &last);
+                            }
+                            chains += 1;
+                            // Cross restores of a state saved inside a phase.
+                            if let Some(stop) = inside_point {
+                                for (other, other_config, bound) in [
+                                    (p_tuned(1, 4096), (false, 0, 0), None),
+                                    (p_tuned(8, 3), (true, 0, 64), Some(Some(1))),
+                                ] {
+                                    fresh_root(&root);
+                                    let first = leg(&LegOptions {
+                                        cadence: Some(stops_only.clone()),
+                                        stop_window: Some(stop),
+                                        ..Default::default()
+                                    });
+                                    assert!(first.stop.is_some(), "{context}");
+                                    let second = resumable_leg(
+                                        &lattice,
+                                        &initial,
+                                        arithmetic,
+                                        other,
+                                        other_config,
+                                        &root,
+                                        &LegOptions {
+                                            bound,
+                                            ..Default::default()
+                                        },
+                                    );
+                                    assert_eq!(second.journaled, other.threads > 1, "{context}");
+                                    check(
+                                        &format!("{context} window {stop} state continued at {} threads", other.threads),
+                                        &second,
+                                    );
+                                    crosses += 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                // A state the sequential walk saved inside a phase, continued
+                // on the journaled pass.
+                for every in [7, 23, 61] {
+                    fresh_root(&root);
+                    let first = resumable_leg(
+                        &lattice,
+                        &initial,
+                        arithmetic,
+                        p_tuned(1, 4096),
+                        (false, 0, 0),
+                        &root,
+                        &LegOptions {
+                            sequential_stop_every: Some(every),
+                            ..Default::default()
+                        },
+                    );
+                    let Some(stopped) = first.stop else {
+                        continue;
+                    };
+                    assert!(stopped.contains("inside a phase"), "{stopped}");
+                    let second = resumable_leg(
+                        &lattice,
+                        &initial,
+                        arithmetic,
+                        p_tuned(4, 5),
+                        (true, 0, 16),
+                        &root,
+                        &LegOptions::default(),
+                    );
+                    assert!(second.journaled, "seed {seed}: the journaled pass continued");
+                    check(&format!("seed {seed} {arithmetic:?} sequential state every {every}"), &second);
+                    sequential_states += 1;
+                }
+            }
+        }
+        resume::set_caller_commit(false);
+        fresh_root(&root);
+        assert!(
+            inside > 0 && in_phase0 > 0 && chains > 0 && crosses > 0 && sequential_states > 0,
+            "coverage: {inside} stops inside phases, {in_phase0} in phase 0, {chains} chains, {crosses} cross \
+             restores, {sequential_states} sequential states"
+        );
+        eprintln!(
+            "walk-resume-a coverage: {inside} stops inside phases, {in_phase0} in phase 0, {chains} chains, {crosses} \
+             cross restores, {sequential_states} sequential states"
+        );
+    }
+
+    /// walk-resume-a, test plan item 3: refusals of a restore on the
+    /// journaled pass are loud (an error, a storage stop naming the cause,
+    /// the directory kept): a state saved with another probe seed (both
+    /// ways), a trace cut below the saved count, one flipped byte in the
+    /// trace prefix, one flipped byte in the state, a v1 state without
+    /// RUSTRED_RESUME_ACCEPT_V1, a sampled shard on a state saved during the
+    /// walk. A state saved with a seed is accepted by the same seed (byte
+    /// identical to that seed's uninterrupted run), and a channel request
+    /// with a resume directory and save settings writes no state.
+    #[test]
+    fn journaled_resume_refusals_are_loud_and_keep_the_directory() {
+        use super::super::journal;
+        use super::super::resume::{self, JournalCadence};
+        let _serial = resume::CALLER_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _stops = resume::STORAGE_STOP_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!(
+            "rustred-walk-resume-a-refusals-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        resume::set_caller_commit(true);
+        let lattice = Lattice::new(60, 3);
+        let initial = lattice.initial();
+        let scheduler = p_tuned(4, 5);
+        let config = (true, 0, 16);
+        let with_seed = |arithmetic: OrderedWeightArithmetic, seed: u64| match arithmetic {
+            OrderedWeightArithmetic::ModularSampled(common, options) => {
+                OrderedWeightArithmetic::ModularSampled(ModularCommon { seed, ..common }, options)
+            }
+            OrderedWeightArithmetic::ModularPolynomial(common, options) => {
+                OrderedWeightArithmetic::ModularPolynomial(ModularCommon { seed, ..common }, options)
+            }
+            other => other,
+        };
+        let default_seed = ModularCommon::default().seed;
+        for arithmetic in recorded() {
+            let leg = |arithmetic: OrderedWeightArithmetic, options: &LegOptions| {
+                resumable_leg(&lattice, &initial, arithmetic, scheduler, config, &root, options)
+            };
+            // A window of the walk inside phase 1 or later.
+            fresh_root(&root);
+            let plain = leg(arithmetic, &LegOptions::default());
+            assert!(plain.stop.is_none());
+            let phases: Vec<usize> = journal::TEST_WINDOW_PHASES.with(|phases| phases.borrow().clone());
+            let stop = 1 + phases.iter().position(|&phase| phase >= 1).expect("a window in phase 1");
+            let stopped = |arithmetic: OrderedWeightArithmetic| {
+                fresh_root(&root);
+                let first = leg(
+                    arithmetic,
+                    &LegOptions {
+                        cadence: Some(JournalCadence::default()),
+                        stop_window: Some(stop),
+                        ..Default::default()
+                    },
+                );
+                assert!(
+                    first.stop.as_deref().is_some_and(|stop| stop.contains("state saved inside phase")),
+                    "{:?}",
+                    first.stop
+                );
+            };
+            let refused = |what: &str, leg: &Leg, cause: &str| {
+                assert!(leg.record.output.is_err(), "{what}: refused");
+                let stop = leg.stop.as_deref().unwrap_or_else(|| panic!("{what}: a storage stop"));
+                assert!(stop.contains(cause), "{what}: the cause ({cause}) named: {stop}");
+                let (_, state, ops) = request_files(&root);
+                assert!(state.is_some() && ops.is_some(), "{what}: the directory is kept");
+            };
+            let context = format!("{arithmetic:?}");
+            // Another seed, both ways; the same seed is accepted.
+            let other = with_seed(arithmetic, 0x5eed);
+            assert_ne!(0x5eed, default_seed);
+            for (saved, restored, accepted) in [
+                (arithmetic, other, false),
+                (other, arithmetic, false),
+                (other, with_seed(arithmetic, 0x5eee), false),
+                (other, other, true),
+            ] {
+                stopped(saved);
+                let second = leg(restored, &LegOptions::default());
+                if accepted {
+                    assert!(second.stop.is_none(), "{context}: {:?}", second.stop);
+                    let (_, state, ops) = request_files(&root);
+                    fresh_root(&root);
+                    let reference = leg(other, &LegOptions::default());
+                    assert_eq!(resumed_terminals(&second.record), resumed_terminals(&reference.record));
+                    let (_, ref_state, ref_ops) = request_files(&root);
+                    assert!(state == ref_state && ops == ref_ops, "{context}: same seed, same bytes");
+                } else {
+                    refused(
+                        &format!("{context} another seed"),
+                        &second,
+                        "made by another program, library or target selection",
+                    );
+                }
+            }
+            // The trace cut below the saved count.
+            stopped(arithmetic);
+            let (dir, _, ops) = request_files(&root);
+            let ops = ops.expect("a trace");
+            std::fs::write(dir.join("ops.bin"), &ops[..ops.len() - 8]).unwrap();
+            refused(
+                &format!("{context} cut trace"),
+                &leg(arithmetic, &LegOptions::default()),
+                "the saved state needs",
+            );
+            // One flipped byte in the trace prefix.
+            stopped(arithmetic);
+            let (dir, _, ops) = request_files(&root);
+            let mut ops = ops.expect("a trace");
+            let middle = ops.len() / 2;
+            ops[middle] ^= 0x10;
+            std::fs::write(dir.join("ops.bin"), &ops).unwrap();
+            refused(
+                &format!("{context} flipped trace byte"),
+                &leg(arithmetic, &LegOptions::default()),
+                "do not match the saved state",
+            );
+            // One flipped byte in the state.
+            stopped(arithmetic);
+            let (dir, state, _) = request_files(&root);
+            let mut state = state.expect("a state");
+            let at = state.len() / 2;
+            state[at] ^= 0x01;
+            std::fs::write(dir.join("state.bin"), &state).unwrap();
+            refused(
+                &format!("{context} flipped state byte"),
+                &leg(arithmetic, &LegOptions::default()),
+                "does not match its own digest",
+            );
+            // A v1 state (the v1 magic) without RUSTRED_RESUME_ACCEPT_V1.
+            stopped(arithmetic);
+            let (dir, state, _) = request_files(&root);
+            let mut state = state.expect("a state");
+            state[..resume::RESUME_VERSION.len()].copy_from_slice(resume::RESUME_VERSION.as_bytes());
+            std::fs::write(dir.join("state.bin"), &state).unwrap();
+            refused(
+                &format!("{context} v1 state"),
+                &leg(arithmetic, &LegOptions::default()),
+                "format v1 state",
+            );
+            // A sampled shard on a state saved during the walk.
+            if !matches!(arithmetic, OrderedWeightArithmetic::ModularSampled(..)) {
+                continue;
+            }
+            stopped(arithmetic);
+            super::super::modular::SAMPLED_SHARD_TEST.with(|shard| {
+                *shard.borrow_mut() = Some(Ok(super::super::modular::SampledShard {
+                    index: 0,
+                    count: 2,
+                    primes: 2,
+                    stop: None,
+                }))
+            });
+            let shard = leg(arithmetic, &LegOptions::default());
+            super::super::modular::SAMPLED_SHARD_TEST.with(|shard| *shard.borrow_mut() = None);
+            assert!(shard.record.output.is_err(), "{context}: a shard on a mid-walk state");
+            let message = format!("{:?}", shard.record.output);
+            assert!(
+                message.contains("refused before any walk") && message.contains("saved during the walk"),
+                "{context}: {message}"
+            );
+            let (_, state, ops) = request_files(&root);
+            assert!(state.is_some() && ops.is_some(), "{context}: the directory is kept");
+        }
+        // A channel request with a resume directory and save settings: no
+        // state is written (it is not resumable).
+        fresh_root(&root);
+        let mut channels = vec![BTreeMap::new(); 2];
+        for (index, (key, value)) in initial.iter().enumerate() {
+            channels[index % 2].insert(key.clone(), value.clone());
+        }
+        resume::TEST_DIR.with(|dir| *dir.borrow_mut() = Some(root.clone()));
+        resume::TEST_CADENCE.with(|cadence| {
+            *cadence.borrow_mut() = Some(Some(JournalCadence {
+                inphase_seconds: Some(0.0),
+                phase_end_seconds: Some(0.0),
+                ..Default::default()
+            }))
+        });
+        let (_, _, took) = run_channels(&lattice, &channels, recorded()[0], scheduler, config);
+        resume::TEST_DIR.with(|dir| *dir.borrow_mut() = None);
+        resume::TEST_CADENCE.with(|cadence| *cadence.borrow_mut() = None);
+        assert!(took, "the journaled pass took the channel request");
+        let states: Vec<_> = std::fs::read_dir(&root)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|entry| entry.path().join("state.bin").exists())
+            .collect();
+        assert!(states.is_empty(), "a channel request saved a state: {states:?}");
+        resume::set_caller_commit(false);
+        fresh_root(&root);
     }
 
     /// Batch 6: the sampled replay stores each batch as soon as it is done. A

@@ -29,8 +29,10 @@
 //!     (both: the sampled replay's bound on the points in flight, as `rustred tangent-sweep-data masters`; without them the
 //!     process default RUSTRED_REPLAY_MEMORY_GB=<G> / RUSTRED_REPLAY_POINTS=<P> applies; schedule only, same results)
 //!     (both: <threads> is the modular replay's; P5L_WALK_THREADS=<N> (default 1) runs the forward walk on N threads:
-//!     the journaled pass, also with RUSTRED_RESUME_DIR (no saves inside the walk, its final state at its end), unless the
-//!     resume directory already holds a state (then the pipelined restore); schedule only, same results; a malformed
+//!     the journaled pass, also with RUSTRED_RESUME_DIR (its final state at its end; with RUSTRED_RESUME_INPHASE_SECONDS,
+//!     RUSTRED_RESUME_SECONDS or RUSTRED_RESUME_STOP_FLAG=<file> also states at window boundaries and phase ends, and
+//!     once, then exit 3, when the flag file exists; a state saved during the walk is continued by the journaled pass),
+//!     unless the resume directory holds the final state (then the pipelined restore); schedule only, same results; a malformed
 //!     value is refused, exit 2. With P_STEP_CACHE the saved records are the one-thread run's for every N: workers step
 //!     ahead, also for keys that later cancel, but a step is recorded only at its key's sequential turn (module docs of
 //!     rustred-core ordered_reduction/step_cache/kernel.rs). LIMIT: under P_STEP_CACHE_MAX_GB a worker can load a shard

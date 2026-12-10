@@ -11,14 +11,19 @@
 //! count resumes at any other.
 //!
 //! memlow3 (batch 3): the journaled pass (several threads, see `journal`)
-//! walks with a resume directory too, but saves nothing inside the walk: it
-//! writes the trace into the request directory and saves the final state
-//! once the walk has ended (the same file as the final state of the other
-//! schedulers, its pending section empty), so a replay that stops restarts as
-//! a replay only. A request whose directory already holds a state (any phase)
-//! is continued by the scheduler that restores it (pipelined or sequential),
-//! never by the journaled pass; a walk stopped before its final state starts
-//! afresh (its trace is set aside, see `Spill::at`).
+//! walks with a resume directory too: it writes the trace into the request
+//! directory and saves the final state once the walk has ended (the same
+//! file as the final state of the other schedulers, its pending section
+//! empty). A request whose directory holds a final state is continued (as a
+//! replay) by the pipelined or sequential scheduler. walk-resume-a (design
+//! A): with a save setting ([`JournalCadence`]) the journaled pass also
+//! saves inside its phases (at window boundaries) and at phase ends, the
+//! same file the other schedulers write, and continues a state saved during
+//! the walk by any scheduler; `RUSTRED_RESUME_STOP_FLAG=<file>` makes every
+//! scheduler save once and stop when that file exists. The probe seed, when
+//! it is not the default, enters the program identity: a state is refused by
+//! a run with another seed. A walk stopped without a state starts afresh
+//! (its trace is set aside, see `Spill::at`).
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -122,6 +127,10 @@ pub(crate) fn commit() -> usize {
 /// `RUSTRED_RESUME_INPHASE=0` disables saves inside phases.
 pub(crate) fn inphase_due(keys: usize, last_save: &std::time::Instant) -> bool {
     use std::sync::OnceLock;
+    #[cfg(test)]
+    if let Some(every) = TEST_INPHASE_KEYS.with(std::cell::Cell::get) {
+        return every > 0 && keys.is_multiple_of(every);
+    }
     static ON: OnceLock<bool> = OnceLock::new();
     static KEYS: OnceLock<Option<usize>> = OnceLock::new();
     static SECONDS: OnceLock<f64> = OnceLock::new();
@@ -174,13 +183,151 @@ pub(crate) fn disk_low(dir: &Path) -> bool {
 
 /// Test hook: stop right after the first save inside a phase.
 pub(crate) fn stop_inphase() -> bool {
+    #[cfg(test)]
+    if TEST_INPHASE_KEYS.with(std::cell::Cell::get).is_some() {
+        return TEST_STOP_INPHASE.with(std::cell::Cell::get);
+    }
     std::env::var("RUSTRED_RESUME_STOP_INPHASE").as_deref() == Ok("1")
+}
+
+#[cfg(test)]
+thread_local! {
+    /// walk-resume-a tests: the sequential walk on this thread saves inside
+    /// its phases every n keys (`RUSTRED_RESUME_INPHASE_KEYS`) and, with
+    /// [`TEST_STOP_INPHASE`], stops after its first such save
+    /// (`RUSTRED_RESUME_STOP_INPHASE=1`); `None`: the environment.
+    pub(crate) static TEST_INPHASE_KEYS: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static TEST_STOP_INPHASE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 pub(crate) fn stop_after_phase() -> Option<usize> {
     std::env::var("RUSTRED_RESUME_STOP_AFTER_PHASE")
         .ok()
         .and_then(|v| v.parse().ok())
+}
+
+/// walk-resume-a: `RUSTRED_RESUME_STOP_FLAG=<file>`: once the file exists,
+/// the walk saves its state at its next save point and stops (a storage
+/// stop: restart to continue), as a low disk does, without reusing the
+/// low-disk flag. Save points: the sequential walk every 4,096 keys inside a
+/// phase and at every phase end; the journaled walk at its next window
+/// boundary; the pipelined walk at its next phase end. Inside a phase where
+/// no state can be written (phase 0, or a phase the kernel refuses) the walk
+/// stops at once and keeps its last state.
+pub(crate) fn stop_flag() -> Option<PathBuf> {
+    #[cfg(test)]
+    if let Some(flag) = TEST_STOP_FLAG.with(|flag| flag.borrow().clone()) {
+        return Some(flag);
+    }
+    std::env::var_os("RUSTRED_RESUME_STOP_FLAG").map(PathBuf::from)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the stop flag of the requests run on this thread (replaces
+    /// `RUSTRED_RESUME_STOP_FLAG`).
+    pub(crate) static TEST_STOP_FLAG: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// walk-resume-a: the stop flag of [`stop_flag`] exists (one `stat`).
+pub(crate) fn stop_flag_raised() -> Option<PathBuf> {
+    stop_flag().filter(|flag| flag.exists())
+}
+
+/// walk-resume-a: the last completed phase recorded in the state file at
+/// `path` (its magic, then that phase), read from its first bytes only;
+/// `None` when the file is missing, short or of another format (the
+/// scheduler that restores it then reports why).
+pub(crate) fn saved_phase(path: &Path) -> Option<usize> {
+    use std::io::Read;
+    let mut head = [0u8; 48];
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut filled = 0;
+    while filled < head.len() {
+        match file.read(&mut head[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(_) => return None,
+        }
+    }
+    let magic = STATE_FORMAT.len();
+    let known = [STATE_FORMAT, STATE_FORMAT_WIDE, RESUME_VERSION];
+    if filled <= magic || !known.iter().any(|m| head.starts_with(m.as_bytes())) {
+        return None;
+    }
+    let mut r = super::step_cache::codec::Reader::new(&head[magic..filled]);
+    usize::try_from(r.varint().ok()?).ok()
+}
+
+/// walk-resume-a: when the journaled walk saves its state while it runs.
+/// Without any of these settings it saves none (only its final state, as
+/// before): nothing changes unless one is set.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct JournalCadence {
+    /// Seconds between saves inside a phase (at a window boundary):
+    /// `RUSTRED_RESUME_INPHASE_SECONDS`, else `RUSTRED_RESUME_SECONDS`;
+    /// `None` with `RUSTRED_RESUME_INPHASE=0` or neither set.
+    pub(crate) inphase_seconds: Option<f64>,
+    /// `RUSTRED_RESUME_INPHASE_KEYS=<n>` (tests): a save inside a phase at
+    /// the first window boundary after every n-th processed key.
+    pub(crate) inphase_keys: Option<usize>,
+    /// Seconds between saves at phase ends: `RUSTRED_RESUME_SECONDS`, else
+    /// the in-phase interval.
+    pub(crate) phase_end_seconds: Option<f64>,
+    /// `RUSTRED_RESUME_STOP_AFTER_PHASE=<n>` (tests): save after phase n and stop.
+    pub(crate) stop_after_phase: Option<usize>,
+    /// `RUSTRED_RESUME_STOP_INPHASE=1` (tests): stop after the first save
+    /// inside a phase.
+    pub(crate) stop_inphase: bool,
+    /// [`stop_flag`].
+    pub(crate) stop_flag: Option<PathBuf>,
+}
+
+impl JournalCadence {
+    /// From the settings `var` reads (the environment); `None` when none
+    /// asks for a save.
+    pub(crate) fn from_settings(var: impl Fn(&str) -> Option<String>) -> Option<Self> {
+        let seconds = |name: &str| {
+            var(name)
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .filter(|s| s.is_finite() && *s >= 0.0)
+        };
+        let phase_end = seconds("RUSTRED_RESUME_SECONDS");
+        let inphase_on = var("RUSTRED_RESUME_INPHASE").as_deref() != Some("0");
+        let inphase = seconds("RUSTRED_RESUME_INPHASE_SECONDS").or(phase_end);
+        let cadence = Self {
+            inphase_seconds: inphase.filter(|_| inphase_on),
+            inphase_keys: var("RUSTRED_RESUME_INPHASE_KEYS")
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .filter(|&n| n > 0 && inphase_on),
+            phase_end_seconds: phase_end.or(inphase),
+            stop_after_phase: var("RUSTRED_RESUME_STOP_AFTER_PHASE")
+                .and_then(|v| v.trim().parse().ok()),
+            stop_inphase: var("RUSTRED_RESUME_STOP_INPHASE").as_deref() == Some("1"),
+            stop_flag: var("RUSTRED_RESUME_STOP_FLAG").map(PathBuf::from),
+        };
+        (cadence != Self::default()).then_some(cadence)
+    }
+
+    /// From the environment (tests: [`TEST_CADENCE`] on this thread).
+    pub(crate) fn environment() -> Option<Self> {
+        #[cfg(test)]
+        if let Some(test) = TEST_CADENCE.with(|cadence| cadence.borrow().clone()) {
+            return test;
+        }
+        Self::from_settings(|name| std::env::var(name).ok())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the journaled walk's cadence on this thread (`Some(None)`: no
+    /// saves; `None`: the environment).
+    pub(crate) static TEST_CADENCE: std::cell::RefCell<Option<Option<JournalCadence>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// Write a coefficient (numerator, denominator) with the step-cache codec.

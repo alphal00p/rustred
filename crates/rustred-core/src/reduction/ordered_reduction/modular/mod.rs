@@ -3000,6 +3000,19 @@ impl OrderedWeights for ModularRecorder {
         u64::from(self.next_slot) > 1u64 << SLOT_BITS
     }
 
+    fn resume_identity(&self, out: &mut Vec<u8>) {
+        // walk-resume-a: the probe prime and points are drawn from the seed,
+        // and a state's probe values are read in that field: a state saved
+        // with another seed is refused by the identity. The default seed adds
+        // nothing, so the identity (and every state) of a default run is
+        // unchanged; every other seed makes it differ from the default's and
+        // from any other seed's.
+        if self.common.seed != ModularCommon::default().seed {
+            out.extend_from_slice(b"rustred.resume-probe-seed");
+            out.extend_from_slice(&self.common.seed.to_le_bytes());
+        }
+    }
+
     fn resume_save(&mut self, w: &mut super::resume::StateWriter) -> Result<(), ReductionError> {
         let spill = self
             .spill

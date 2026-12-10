@@ -57,10 +57,19 @@
 //! `tadic`) on more than one thread with the pre-staged (p) tuning, without a
 //! cross-checked arithmetic, adjoint tail or frontier statistics;
 //! `RUSTRED_ORDERED_JOURNAL=off` keeps the pipelined path. With
-//! `RUSTRED_RESUME_DIR` (memlow3, batch 3) the walk saves no state: its
-//! trace goes to the request directory and its final state is saved when it
-//! has ended, so the replay is resumable and the walk is not; a request whose
-//! directory already holds a state is restored on the pipelined path. `RUSTRED_ORDERED_JOURNAL_WINDOW=n` sets the window size
+//! `RUSTRED_RESUME_DIR` (memlow3, batch 3) the trace goes to the request
+//! directory and the final state is saved when the walk has ended; a request
+//! whose directory holds that final state is restored on the pipelined path
+//! (the replay only). walk-resume-a: with a save setting
+//! (`RUSTRED_RESUME_INPHASE_SECONDS`, `RUSTRED_RESUME_SECONDS`,
+//! `RUSTRED_RESUME_STOP_FLAG`, see [`super::resume::JournalCadence`]) the
+//! walk also saves the same state file at window boundaries inside a phase
+//! (phase > 0) and at phase ends, and once, then stops, when the stop flag
+//! exists; a state saved during the walk is restored by this pass (its
+//! pending entries into the shards) and the walk continues from it, at any
+//! thread count, window or shard count (the sequential scheduler continues
+//! it too, and this pass continues the sequential scheduler's). Without a
+//! save setting nothing changes. `RUSTRED_ORDERED_JOURNAL_WINDOW=n` sets the window size
 //! (default: the scheduler's `window_keys`, 4,096, at every thread count;
 //! see [`default_window_keys`]) and
 //! `RUSTRED_ORDERED_JOURNAL_SHARDS=n` the shard count (default: the power of
@@ -396,9 +405,11 @@ fn shard_count(threads: usize) -> usize {
 }
 
 /// Whether this request runs the journaled forward pass.
-/// `resume_saved`: the request's resume directory holds a saved state, which
-/// only the sequential and pipelined schedulers restore (memlow3, batch 3: a
-/// resume directory without a state no longer keeps the journaled pass off).
+/// `resume_saved`: the request's resume directory holds a state that only
+/// the sequential and pipelined schedulers restore (memlow3, batch 3: a
+/// resume directory without a state no longer keeps the journaled pass off;
+/// walk-resume-a: a state saved during the walk is restored by this pass, so
+/// only a final state, the replay's start, sets it).
 pub(super) fn eligible<K: ConcurrentOrderedKernel>(
     kernel: &K,
     arithmetic: &OrderedWeightArithmetic,
@@ -430,57 +441,231 @@ pub(super) fn eligible<K: ConcurrentOrderedKernel>(
         && kernel.detached_stepper().is_some()
 }
 
-/// memint1 (batch 5, ML3-2; batch 6, findings F1 / F2 of the batch-5 gate):
-/// the stderr line of a journaled walk with a resume directory when save
-/// settings that would act in another scheduler are set (`acting` tells which,
-/// with the schedulers' own parsers, see [`resume_setting_acts`]). The
-/// journaled walk saves no state while it runs, only its final state when it
-/// has ended. Phase-end saves are made by the pipelined walk
-/// (`RUSTRED_ORDERED_JOURNAL=off`); saves inside a phase, and the in-phase
-/// stop, only by the sequential walk at one thread. `None` when none acts.
-/// Printed once per process (a forked chunk child is a process of its own).
-fn ignored_resume_settings(acting: impl Fn(&str) -> bool) -> Option<String> {
-    let names = |names: &[&'static str]| -> Vec<&'static str> {
-        names.iter().copied().filter(|name| acting(name)).collect()
+/// walk-resume-a: the stderr line of a journaled walk that saves its state
+/// while it runs (`cadence`), printed once per process.
+fn cadence_note(cadence: &super::resume::JournalCadence) -> String {
+    let every = |seconds: Option<f64>| {
+        seconds.map_or_else(|| "never".to_owned(), |seconds| format!("every {seconds} s"))
     };
-    let phase_end = names(&["RUSTRED_RESUME_SECONDS", "RUSTRED_RESUME_STOP_AFTER_PHASE"]);
-    let in_phase = names(&[
-        "RUSTRED_RESUME_INPHASE_SECONDS",
-        "RUSTRED_RESUME_INPHASE_KEYS",
-        "RUSTRED_RESUME_STOP_INPHASE",
-    ]);
-    let mut parts = Vec::new();
-    if !phase_end.is_empty() {
-        parts.push(format!(
-            "{} not applied: the journaled walk saves no state while it runs, only its final state when it has \
-             ended (the replay resumes, the walk restarts from zero; RUSTRED_ORDERED_JOURNAL=off runs the pipelined \
-             walk, which saves at phase ends by these settings)",
-            phase_end.join(", ")
-        ));
+    let mut parts = vec![
+        format!("inside a phase (phase > 0) {}", every(cadence.inphase_seconds)),
+        format!("at phase ends {}", every(cadence.phase_end_seconds)),
+    ];
+    if let Some(keys) = cadence.inphase_keys {
+        parts.push(format!("after every {keys} keys"));
     }
-    if !in_phase.is_empty() {
-        parts.push(format!(
-            "{} not applied: saves inside a phase are made only by the sequential walk (one thread)",
-            in_phase.join(", ")
-        ));
+    if let Some(flag) = &cadence.stop_flag {
+        parts.push(format!("and once, then stops, when {} exists", flag.display()));
     }
-    (!parts.is_empty()).then(|| format!("rustred resume: {}", parts.join("; ")))
+    format!(
+        "rustred resume: the journaled walk saves its state at window boundaries: {} (the final state as before)",
+        parts.join(", ")
+    )
 }
 
-/// Whether the save setting `name` would act in the scheduler that applies it,
-/// read with that scheduler's parser: a malformed `RUSTRED_RESUME_SECONDS`
-/// falls back to its default, and only `RUSTRED_RESUME_STOP_INPHASE=1` stops.
-fn resume_setting_acts(name: &str) -> bool {
-    let parses = |kind: fn(&str) -> bool| std::env::var(name).ok().is_some_and(|v| kind(&v));
-    match name {
-        "RUSTRED_RESUME_SECONDS" | "RUSTRED_RESUME_INPHASE_SECONDS" => {
-            parses(|v| v.parse::<f64>().is_ok())
+/// walk-resume-a: the saves of a journaled walk with a resume directory
+/// (see [`super::resume::JournalCadence`]). A save inside a phase is made at
+/// a window boundary: that window's pass C runs alone (no next window
+/// prepared alongside), its step D stores the slots, the speculated closure
+/// of the next window is joined and dropped; the shards then hold exactly
+/// the sequential frontier after the window's last pop, every slot assigned
+/// (checked), and the state is today's file, written as after phase - 1
+/// through a sharded view of the pending entries. The next window is then
+/// prepared from the shards (the path of a phase's first window): its
+/// partition differs, the trace does not (see [`close_keys`]).
+struct Saves {
+    dir: std::path::PathBuf,
+    cadence: super::resume::JournalCadence,
+    last: Instant,
+    /// Keys processed at the last save (`inphase_keys`).
+    last_keys: usize,
+    /// The last phase whose in-phase saves the kernel refused (said once).
+    refused_phase: Option<usize>,
+    #[cfg(test)]
+    windows: usize,
+}
+
+/// What a window boundary does.
+enum SaveAction {
+    /// Save after this window; `Some(why)`: then stop (a storage stop).
+    Save(Option<String>),
+    /// Stop now without a state (none can be written in this phase).
+    Stop(String),
+}
+
+impl Saves {
+    /// The action at the start of a window of `phase` (`processed`: keys
+    /// processed so far), or `None` (the usual window).
+    fn at_window<K: OrderedKernel>(
+        &mut self,
+        kernel: &K,
+        phase: usize,
+        processed: usize,
+    ) -> Option<SaveAction> {
+        let flag = self.cadence.stop_flag.as_ref().filter(|flag| flag.exists());
+        #[allow(unused_mut)]
+        let mut stop =
+            flag.map(|flag| format!("stopped by the stop flag {}", flag.display()));
+        #[cfg(test)]
+        {
+            self.windows += 1;
+            if TEST_STOP_WINDOW.with(std::cell::Cell::get) == Some(self.windows) {
+                stop = Some("stopped at a window boundary (test)".to_owned());
+            }
         }
-        "RUSTRED_RESUME_INPHASE_KEYS" => parses(|v| v.parse::<usize>().is_ok()),
-        "RUSTRED_RESUME_STOP_AFTER_PHASE" => super::resume::stop_after_phase().is_some(),
-        "RUSTRED_RESUME_STOP_INPHASE" => super::resume::stop_inphase(),
-        _ => false,
+        let due = stop.is_some()
+            || self
+                .cadence
+                .inphase_seconds
+                .is_some_and(|seconds| self.last.elapsed().as_secs_f64() >= seconds)
+            || self.cadence.inphase_keys.is_some_and(|every| {
+                processed / every > self.last_keys / every
+            });
+        if !due {
+            return None;
+        }
+        let refusal = if phase == 0 {
+            Some("a state records the last completed phase".to_owned())
+        } else {
+            kernel.inphase_save_refusal(phase)
+        };
+        match refusal {
+            None => Some(SaveAction::Save(stop.or_else(|| {
+                self.cadence.stop_inphase.then(|| {
+                    "stopped after a save inside a phase (RUSTRED_RESUME_STOP_INPHASE)".to_owned()
+                })
+            }))),
+            Some(reason) => {
+                if self.refused_phase != Some(phase) {
+                    eprintln!("rustred resume: no state inside phase {phase} ({reason})");
+                    self.refused_phase = Some(phase);
+                }
+                stop.map(|stop| {
+                    SaveAction::Stop(format!(
+                        "{stop} under {} (no state inside phase {phase}: {reason}; the last state, if any, stays; \
+                         restart to continue)",
+                        self.dir.display()
+                    ))
+                })
+            }
+        }
     }
+
+    /// Whether to save after `phase` (not the last: the final state follows
+    /// the walk), and `Some(why)` to stop then.
+    fn at_phase_end(&self, phase: usize) -> Option<Option<String>> {
+        if self.cadence.stop_after_phase == Some(phase) {
+            return Some(Some(
+                "stopped after a saved phase (RUSTRED_RESUME_STOP_AFTER_PHASE)".to_owned(),
+            ));
+        }
+        if let Some(flag) = self.cadence.stop_flag.as_ref().filter(|flag| flag.exists()) {
+            return Some(Some(format!(
+                "stopped by the stop flag {} after phase {phase} (restart to continue)",
+                flag.display()
+            )));
+        }
+        self.cadence
+            .phase_end_seconds
+            .is_some_and(|seconds| self.last.elapsed().as_secs_f64() >= seconds)
+            .then_some(None)
+    }
+
+    /// Write the state: after `completed` (`inside`: a save inside phase
+    /// `completed + 1`), the pending entries those of `shards`.
+    fn save<K: ConcurrentOrderedKernel>(
+        &mut self,
+        journal: &mut Journal<'_, K>,
+        shards: &[Packed<K::Key, K::Priority, JWeight>],
+        completed: usize,
+        inside: bool,
+    ) -> Result<(), K::Error> {
+        let started = Instant::now();
+        // The clean instant: no pending weight still waits for its slot.
+        let waiting = shards
+            .iter()
+            .flat_map(Packed::live)
+            .filter(|(_, weight)| !matches!(weight.slot(), SlotRef::Slot(_)))
+            .count();
+        if waiting > 0 {
+            return Err(invariant("a journaled save found a pending weight without its slot").into());
+        }
+        let table = super::frontier::PendingTable::sharded(shards);
+        let Journal {
+            kernel,
+            weights,
+            nonzero_conditions,
+            output,
+            frontier_keys,
+            progress,
+            ..
+        } = journal;
+        let kernel = &**kernel;
+        let saved = super::resume_save_with(
+            kernel,
+            &mut **weights,
+            nonzero_conditions,
+            |weights, w| {
+                let table = table.ok_or_else(|| {
+                    "the shards hold more than u32::MAX slots (no state handles)".to_owned()
+                })?;
+                super::write_pending(
+                    &table,
+                    *frontier_keys,
+                    K::tail_encode_stored,
+                    |encoded| kernel.tail_key(encoded).is_some(),
+                    |weight: &JWeight, w| {
+                        let SlotRef::Slot(slot) = weight.slot() else {
+                            unreachable!("every slot was checked above")
+                        };
+                        weights.resume_put_weight(&ModularWeight::layered(slot, weight.probe), w)
+                    },
+                    super::save_batch_keys(),
+                    w,
+                )
+            },
+            output,
+            completed,
+            &self.dir.join("state.bin"),
+        )
+        .map_err(|failure| super::save_failed(&self.dir, completed + usize::from(inside), failure))?;
+        let seconds = started.elapsed().as_secs_f64();
+        match saved {
+            Ok(size) => {
+                let place = if inside {
+                    format!("INSIDE phase {} at a window boundary", completed + 1)
+                } else {
+                    format!("after phase {completed}")
+                };
+                eprintln!(
+                    "rustred resume: state saved {place} of the journaled walk ({size} bytes, {} keys processed, {} \
+                     pending keys, {seconds:.1} s)",
+                    progress.processed_keys, frontier_keys
+                );
+                self.last = Instant::now();
+                self.last_keys = progress.processed_keys;
+            }
+            Err(reason) => eprintln!(
+                "rustred resume: no state {} phase {} ({reason})",
+                if inside { "inside" } else { "after" },
+                completed + usize::from(inside)
+            ),
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// walk-resume-a tests: stop after the n-th window of the next journaled
+    /// walk with saves on this thread (counted from 1 in that process run,
+    /// saving first when a state can be written).
+    pub(super) static TEST_STOP_WINDOW: std::cell::Cell<Option<usize>> =
+        const { std::cell::Cell::new(None) };
+    /// walk-resume-a tests: the phase of every window of the last journaled
+    /// walk on this thread, in order.
+    pub(super) static TEST_WINDOW_PHASES: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 /// The trace slot of a pending weight: assigned, or still to be assigned by
@@ -763,9 +948,11 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
 ) -> Result<OrderedOutput, K::Error> {
     let (common, lifter) = Lifter::of(arithmetic).expect("modular arithmetic");
     refuse_unaccepted_tadic(&*kernel, &arithmetic)?;
-    // A sampled shard (`RUSTRED_SAMPLED_SHARD`) continues only a saved state,
-    // which this pass never restores: refused here, before any walk.
-    super::modular::sampled_shard_start(true, || {
+    // A sampled shard (`RUSTRED_SAMPLED_SHARD`) continues only a final saved
+    // state, which this pass never restores (walk-resume-a: it restores a
+    // state saved during the walk, which a shard refuses): refused here,
+    // before any walk.
+    super::modular::sampled_shard_start(true, kernel.phase_count(), || {
         super::resume_request_dir(&*kernel, &initial, &nonzero_conditions)
     })?;
     let mut recorder = ModularRecorder::try_new(kernel.context(), kernel.limits(), common, lifter)?;
@@ -794,10 +981,80 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
     RUNS.with(|runs| runs.set(runs.get() + 1));
     // memlow3 (batch 3): with a resume directory the trace (and the
     // dictionary) go to the request directory as on the other schedulers
-    // (bound before admission records anything); the walk saves no state,
-    // its final state is saved when it has ended (below). A channel request
-    // is not resumable (`resume_bind` declines it, as in `run_inner`).
+    // (bound before admission records anything); its final state is saved
+    // when the walk has ended (below). A channel request is not resumable
+    // (`resume_bind` declines it, as in `run_inner`; walk-resume-a: said on
+    // stderr). walk-resume-a: a state saved during the walk (in the
+    // directory) is restored here, its pending entries into the shards, and
+    // the walk continues from it; with save settings the walk saves its
+    // state while it runs ([`Saves`]).
+    let shards = shard_count(workers.threads());
+    let mut restored = None;
     let resume_dir = match super::resume_request_dir(&*kernel, &initial, &nonzero_conditions) {
+        Some(dir) if channels.is_some() => {
+            static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                eprintln!(
+                    "rustred resume: a channel request is not resumable: its walk saves and restores no state ({})",
+                    dir.display()
+                );
+            }
+            None
+        }
+        Some(dir) if dir.join("state.bin").exists() => {
+            let started = Instant::now();
+            let mut sharded: Vec<Packed<K::Key, K::Priority, JWeight>> =
+                (0..shards).map(|_| Packed::shard()).collect();
+            let parts = super::resume_restore_with(
+                kernel,
+                &mut recorder,
+                request,
+                &dir,
+                |entry| {
+                    let super::PendingEntry::Entry(key, pending) = entry else {
+                        return;
+                    };
+                    let packed = key.pack();
+                    let hash = FrontierHash::Fx.hash_one(&packed);
+                    sharded[shard_of(hash, shards)].shard_insert(
+                        hash,
+                        packed,
+                        Pending {
+                            position: pending.position,
+                            weight: JWeight::new(
+                                *pending.weight.probe(),
+                                SlotRef::Slot(pending.weight.slot()),
+                            ),
+                        },
+                    );
+                },
+            );
+            match parts {
+                Ok(parts) => {
+                    eprintln!(
+                        "rustred resume: continuing {} at phase {} on the journaled walk ({} pending keys, restored \
+                         in {:.1} s)",
+                        dir.display(),
+                        parts.next_phase,
+                        parts.progress.frontier_keys,
+                        started.elapsed().as_secs_f64()
+                    );
+                    restored = Some((parts, sharded));
+                    Some(dir)
+                }
+                // As in `run_inner`: a hard error that keeps the directory.
+                Err(error) => {
+                    let message = format!(
+                        "resume refused for {}: {error} (state and trace kept; remove the directory to start this \
+                         request afresh)",
+                        dir.display()
+                    );
+                    eprintln!("rustred resume: {message}");
+                    super::resume::storage_stop(&message);
+                    return Err(modular::error(message).into());
+                }
+            }
+        }
         Some(dir) => recorder
             .resume_bind(&dir, None)
             .map_err(|error| {
@@ -810,16 +1067,27 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
             .then_some(dir),
         None => None,
     };
-    // memint1 (batch 5, ML3-2): the walk's own save settings do not apply
-    // here; say so once per process instead of ignoring them silently.
-    if resume_dir.is_some() {
+    let saves = resume_dir.as_ref().and_then(|dir| {
+        let cadence = super::resume::JournalCadence::environment()?;
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-        if let Some(note) = ignored_resume_settings(resume_setting_acts)
-            && !SAID.swap(true, std::sync::atomic::Ordering::Relaxed)
-        {
-            eprintln!("{note}");
+        if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            eprintln!("{}", cadence_note(&cadence));
         }
-    }
+        Some(Saves {
+            dir: dir.clone(),
+            cadence,
+            last: Instant::now(),
+            last_keys: 0,
+            refused_phase: None,
+            #[cfg(test)]
+            windows: 0,
+        })
+    });
+    // A final state is never sent here (`eligible`); if one were, the walk
+    // has nothing left and its state is not written again.
+    let restored_final = restored
+        .as_ref()
+        .is_some_and(|(parts, _)| parts.next_phase >= kernel.phase_count());
     let table = recorder
         .shared_intern()
         .ok_or_else(|| invariant("journaled forward pass without its coefficient table"))?;
@@ -843,7 +1111,9 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
             work,
             workers,
             window_keys(window, workers.threads()),
-            shard_count(workers.threads()),
+            shards,
+            restored,
+            saves,
         );
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
         output
@@ -872,6 +1142,7 @@ pub(super) fn run<K: ConcurrentOrderedKernel>(
     // pipelined path (`eligible`), which skips the walk; `modular_output`
     // keeps the replay's point store beside it and removes both at the end.
     if let Some(dir) = &resume_dir
+        && !restored_final
         && let Some(last) = output.progress.total_phases.checked_sub(1)
     {
         match super::resume_save_final(
@@ -1774,6 +2045,11 @@ fn forward<K: ConcurrentOrderedKernel>(
     workers: &Workers,
     window_keys: usize,
     shard_count: usize,
+    restored: Option<(
+        super::RestoredParts<ModularWeight>,
+        Vec<Packed<K::Key, K::Priority, JWeight>>,
+    )>,
+    mut saves: Option<Saves>,
 ) -> Result<RawOutput<ModularWeight>, K::Error> {
     let limits = kernel.limits();
     let total_phases = kernel.phase_count();
@@ -1787,74 +2063,101 @@ fn forward<K: ConcurrentOrderedKernel>(
     let started = clocks.on.then(Instant::now);
     let mut lap = started;
     let field = weights.probe_field();
-    // Admission, exactly as `admit`: guards, then the nonzero inputs in key
-    // order (position, pending frame, the recorder's `admit`).
-    let mut guards = GuardIndex::new();
-    let initial_conditions = std::mem::take(&mut nonzero_conditions);
-    for condition in &initial_conditions {
-        guards.intern(&mut nonzero_conditions, condition, |_| Ok(()))?;
-    }
-    let mut progress = CandidateOrderedReductionProgress {
-        total_phases,
-        input_keys: initial.len(),
-        ..Default::default()
-    };
-    let mut shards: Vec<Packed<K::Key, K::Priority, JWeight>> =
-        (0..shard_count).map(|_| Packed::shard()).collect();
-    let mut frontier_keys = 0usize;
-    {
-        let mut admitted: Vec<
-            Vec<(
-                u64,
-                <K::Key as FrontierKey>::Packed,
-                Pending<K::Priority, JWeight>,
-            )>,
-        > = (0..shard_count).map(|_| Vec::new()).collect();
-        for (key, coefficient) in initial {
-            if coefficient.is_zero() {
-                continue;
+    // walk-resume-a: a restored walk starts from its state (guards,
+    // conditions, terminals, the pending entries in the shards) at its saved
+    // phase + 1; a new one admits its inputs.
+    let (guards, nonzero_conditions, mut shards, frontier_keys, progress, output, start_phase) =
+        match restored {
+            Some((parts, shards)) => {
+                drop(initial);
+                if shards.len() != shard_count {
+                    return Err(invariant("a restored journaled walk with another shard count").into());
+                }
+                let super::RestoredParts {
+                    guards,
+                    nonzero_conditions,
+                    output,
+                    progress,
+                    next_phase,
+                } = parts;
+                let keys = shards.iter().map(Packed::live_len).sum::<usize>();
+                if keys != progress.frontier_keys {
+                    return Err(invariant("a restored journaled walk lost pending keys").into());
+                }
+                (guards, nonzero_conditions, shards, keys, progress, output, next_phase)
             }
-            let position = kernel.position(&key)?;
-            if position.phase >= total_phases {
-                return Err(
-                    invariant("ordered entry phase is outside the frozen phase plan").into(),
-                );
-            }
-            request.retain_pending_frame(limits.diagnostic_limit(limits.max_pending_frames))?;
-            let weight = weights.admit(coefficient)?;
-            replace_monomials(
-                &mut progress.frontier_coefficient_monomials,
-                0,
-                weights.monomials(&weight)?,
-            )?;
-            let packed = key.pack();
-            let hash = FrontierHash::Fx.hash_one(&packed);
-            admitted[shard_of(hash, shard_count)].push((
-                hash,
-                packed,
-                Pending {
-                    position,
-                    weight: JWeight::new(*weight.probe(), SlotRef::Slot(weight.slot())),
-                },
-            ));
-            frontier_keys += 1;
-        }
-        workers.install(|| {
-            shards
-                .par_iter_mut()
-                .zip(admitted.into_par_iter())
-                .for_each(|(shard, entries)| {
-                    for (hash, packed, pending) in entries {
-                        shard.shard_insert(hash, packed, pending);
+            None => {
+                // Admission, exactly as `admit`: guards, then the nonzero inputs in key
+                // order (position, pending frame, the recorder's `admit`).
+                let mut guards = GuardIndex::new();
+                let initial_conditions = std::mem::take(&mut nonzero_conditions);
+                for condition in &initial_conditions {
+                    guards.intern(&mut nonzero_conditions, condition, |_| Ok(()))?;
+                }
+                let mut progress = CandidateOrderedReductionProgress {
+                    total_phases,
+                    input_keys: initial.len(),
+                    ..Default::default()
+                };
+                let mut shards: Vec<Packed<K::Key, K::Priority, JWeight>> =
+                    (0..shard_count).map(|_| Packed::shard()).collect();
+                let mut frontier_keys = 0usize;
+                {
+                    let mut admitted: Vec<
+                        Vec<(
+                            u64,
+                            <K::Key as FrontierKey>::Packed,
+                            Pending<K::Priority, JWeight>,
+                        )>,
+                    > = (0..shard_count).map(|_| Vec::new()).collect();
+                    for (key, coefficient) in initial {
+                        if coefficient.is_zero() {
+                            continue;
+                        }
+                        let position = kernel.position(&key)?;
+                        if position.phase >= total_phases {
+                            return Err(
+                                invariant("ordered entry phase is outside the frozen phase plan").into(),
+                            );
+                        }
+                        request.retain_pending_frame(limits.diagnostic_limit(limits.max_pending_frames))?;
+                        let weight = weights.admit(coefficient)?;
+                        replace_monomials(
+                            &mut progress.frontier_coefficient_monomials,
+                            0,
+                            weights.monomials(&weight)?,
+                        )?;
+                        let packed = key.pack();
+                        let hash = FrontierHash::Fx.hash_one(&packed);
+                        admitted[shard_of(hash, shard_count)].push((
+                            hash,
+                            packed,
+                            Pending {
+                                position,
+                                weight: JWeight::new(*weight.probe(), SlotRef::Slot(weight.slot())),
+                            },
+                        ));
+                        frontier_keys += 1;
                     }
-                })
-        });
-    }
-    progress.frontier_keys = frontier_keys;
-    progress.peak_frontier_keys = frontier_keys;
-    progress.peak_frontier_coefficient_monomials = progress.frontier_coefficient_monomials;
-    kernel.observe(&progress, None)?;
-    clocks.admit = clocks.lap(&mut lap);
+                    workers.install(|| {
+                        shards
+                            .par_iter_mut()
+                            .zip(admitted.into_par_iter())
+                            .for_each(|(shard, entries)| {
+                                for (hash, packed, pending) in entries {
+                                    shard.shard_insert(hash, packed, pending);
+                                }
+                            })
+                    });
+                }
+                progress.frontier_keys = frontier_keys;
+                progress.peak_frontier_keys = frontier_keys;
+                progress.peak_frontier_coefficient_monomials = progress.frontier_coefficient_monomials;
+                kernel.observe(&progress, None)?;
+                clocks.admit = clocks.lap(&mut lap);
+                (guards, nonzero_conditions, shards, frontier_keys, progress, BTreeMap::new(), 0)
+            }
+        };
     let mut journal = Journal {
         placeholder: kernel.context().zero(),
         kernel,
@@ -1864,18 +2167,20 @@ fn forward<K: ConcurrentOrderedKernel>(
         progress,
         guards,
         nonzero_conditions,
-        output: BTreeMap::new(),
+        output,
         frontier_keys,
         limits,
         split: clocks.on.then_some(([0.0; 4], 0)),
     };
+    #[cfg(test)]
+    TEST_WINDOW_PHASES.with(|phases| phases.borrow_mut().clear());
     let per_shard = window_keys.div_ceil(shard_count).max(1);
     let mut phase_lines: Vec<(usize, u64, f64)> = Vec::new();
     let mut window = 0u32;
     // The slots of the previous window's `New` events (keys a prepared
     // window took from the shards before they were stored there).
     let mut previous: (u32, Vec<u32>) = (u32::MAX, Vec::new());
-    for phase in 0..total_phases {
+    for phase in start_phase..total_phases {
         let phase_started = clocks.on.then(Instant::now);
         let pops_before = clocks.pops;
         journal.weights.phase_started(phase);
@@ -1934,6 +2239,26 @@ fn forward<K: ConcurrentOrderedKernel>(
             clocks.lap(&mut lap);
             while let Some(mut prepared) = current {
                 clocks.add_prepared(&prepared);
+                #[cfg(test)]
+                TEST_WINDOW_PHASES.with(|phases| phases.borrow_mut().push(phase));
+                // walk-resume-a: a save (or a stop) due after this window.
+                let action = match saves.as_mut() {
+                    Some(saves) => saves.at_window(
+                        &*journal.kernel,
+                        phase,
+                        journal.progress.processed_keys,
+                    ),
+                    None => None,
+                };
+                let save = match action {
+                    None => None,
+                    Some(SaveAction::Save(stop)) => Some(stop),
+                    Some(SaveAction::Stop(message)) => {
+                        eprintln!("rustred resume: {message}");
+                        super::resume::storage_stop(&message);
+                        return Err(modular::error(message).into());
+                    }
+                };
                 // 3. Shard merges B (each shard in sequential order), reading
                 //    the prepared steps and priorities of the popped keys.
                 let mut results: Vec<(Vec<ShardResult>, Vec<(u32, u32)>)> = {
@@ -1961,6 +2286,55 @@ fn forward<K: ConcurrentOrderedKernel>(
                     })
                 };
                 clocks.shards_b += clocks.lap(&mut lap);
+                let next_window = window.wrapping_add(1);
+                if let (Some(stop), Some(saves)) = (save, saves.as_mut()) {
+                    // walk-resume-a: the window boundary of a save. Pass C
+                    // alone, step 5, the speculated next closure joined and
+                    // dropped: the shards hold the sequential frontier after
+                    // this window's last pop, every slot assigned.
+                    let new_slots = journal.window(
+                        &mut prepared,
+                        &mut results,
+                        (previous.0, previous.1.as_slice()),
+                    )?;
+                    store_slots(workers, &mut shards, &mut results, &new_slots, prepared.window);
+                    clocks.windows += 1;
+                    clocks.window_keys += prepared.keys.len() as u64;
+                    clocks.pops += prepared.pops.len() as u64;
+                    previous = (prepared.window, new_slots);
+                    if let Some(handle) = pending.take() {
+                        let closed = match handle.join() {
+                            Ok(closed) => closed,
+                            Err(panic) => std::panic::resume_unwind(panic),
+                        };
+                        workers.install(move || drop(closed));
+                    }
+                    workers.install(move || drop((prepared, results)));
+                    saves.save(&mut journal, &shards, phase - 1, true)?;
+                    if let Some(stop) = stop {
+                        let message = format!(
+                            "{stop} under {} (state saved inside phase {phase}; restart to continue)",
+                            saves.dir.display()
+                        );
+                        eprintln!("rustred resume: {message}");
+                        super::resume::storage_stop(&message);
+                        return Err(modular::error(message).into());
+                    }
+                    // The next window from the shards, as a phase's first.
+                    window = next_window;
+                    (current, pending) = match workers.captured(|| preparer.head(&mut shards, None)) {
+                        None => (None, None),
+                        Some((head, speculation)) => {
+                            let pending = speculation.map(speculate);
+                            (
+                                Some(workers.captured(|| preparer.tail(window, head))),
+                                pending,
+                            )
+                        }
+                    };
+                    clocks.patch_d += clocks.lap(&mut lap);
+                    continue;
+                }
                 // 4. Pass C of this window on this thread, while a helper
                 //    thread prepares the next window of the phase (its roots
                 //    from the shards, its speculated or computed closure,
@@ -1968,7 +2342,6 @@ fn forward<K: ConcurrentOrderedKernel>(
                 //    the shards, which pass C does not touch. Keys it takes
                 //    before step 5 stored their slots carry this window's
                 //    `New` events (`previous`).
-                let next_window = window.wrapping_add(1);
                 let speculate = &speculate;
                 let (journaled, next, c_seconds) = std::thread::scope(|scope| {
                     let shards = &mut shards;
@@ -2007,25 +2380,8 @@ fn forward<K: ConcurrentOrderedKernel>(
                 clocks.serial_c += c_seconds;
                 clocks.overlap += clocks.lap(&mut lap);
                 // 5. The shards store the slots of the keys they admitted.
-                let new_slots_ref = &new_slots;
                 let this_window = prepared.window;
-                workers.install(|| {
-                    shards.par_iter_mut().zip(results.par_iter_mut()).for_each(
-                        |(shard, (_, admitted))| {
-                            for &(id, event) in admitted.iter() {
-                                if let Some(weight) = shard.weight_at_mut(id)
-                                    && weight.slot()
-                                        == (SlotRef::Event {
-                                            window: this_window,
-                                            index: event,
-                                        })
-                                {
-                                    weight.set_slot(SlotRef::Slot(new_slots_ref[event as usize]));
-                                }
-                            }
-                        },
-                    )
-                });
+                store_slots(workers, &mut shards, &mut results, &new_slots, this_window);
                 clocks.windows += 1;
                 clocks.window_keys += prepared.keys.len() as u64;
                 clocks.pops += prepared.pops.len() as u64;
@@ -2063,6 +2419,20 @@ fn forward<K: ConcurrentOrderedKernel>(
         if crate::propagator::cache_budget::phase_end(false) {
             journal.weights.release_handles();
         }
+        // walk-resume-a: a save at this phase end (every slot is assigned:
+        // the phase's last window stored its slots); the last phase's is the
+        // final state, written after the walk (`run`).
+        if phase + 1 < total_phases
+            && let Some(saves) = saves.as_mut()
+            && let Some(stop) = saves.at_phase_end(phase)
+        {
+            saves.save(&mut journal, &shards, phase, false)?;
+            if let Some(message) = stop {
+                eprintln!("rustred resume: {message}");
+                super::resume::storage_stop(&message);
+                return Err(modular::error(message).into());
+            }
+        }
     }
     if let Some((seconds, _)) = journal.split {
         clocks.c_split = seconds;
@@ -2093,6 +2463,32 @@ fn forward<K: ConcurrentOrderedKernel>(
         work: *work,
         progress,
     })
+}
+
+/// Step 5 of the module docs: the shards store the slots that window
+/// `window`'s `New` events received (`new_slots`, by event index) for the
+/// keys they admitted (`results`).
+fn store_slots<K: FrontierKey, P: Clone + Ord + std::hash::Hash + Send>(
+    workers: &Workers,
+    shards: &mut [Packed<K, P, JWeight>],
+    results: &mut [(Vec<ShardResult>, Vec<(u32, u32)>)],
+    new_slots: &[u32],
+    window: u32,
+) {
+    workers.install(|| {
+        shards
+            .par_iter_mut()
+            .zip(results.par_iter_mut())
+            .for_each(|(shard, (_, admitted))| {
+                for &(id, event) in admitted.iter() {
+                    if let Some(weight) = shard.weight_at_mut(id)
+                        && weight.slot() == (SlotRef::Event { window, index: event })
+                    {
+                        weight.set_slot(SlotRef::Slot(new_slots[event as usize]));
+                    }
+                }
+            })
+    });
 }
 
 /// memlow2: [`at_or_above`] of a child held packed (`threshold_packed` is
@@ -2417,39 +2813,5 @@ mod packed_slot_ref_tests {
             window: (1 << 31) - 1,
             index: 0,
         });
-    }
-}
-
-#[cfg(test)]
-mod ignored_resume_settings_tests {
-    use super::ignored_resume_settings;
-
-    #[test]
-    fn the_journaled_walk_names_the_save_settings_it_does_not_apply() {
-        assert_eq!(ignored_resume_settings(|_| false), None);
-        let note = ignored_resume_settings(|name| name == "RUSTRED_RESUME_SECONDS").unwrap();
-        assert!(
-            note.starts_with("rustred resume: RUSTRED_RESUME_SECONDS not applied"),
-            "{note}"
-        );
-        assert!(!note.contains("inside a phase"), "{note}");
-        let note = ignored_resume_settings(|name| {
-            name == "RUSTRED_RESUME_STOP_AFTER_PHASE" || name == "RUSTRED_RESUME_STOP_INPHASE"
-        })
-        .unwrap();
-        assert!(
-            note.contains("RUSTRED_RESUME_STOP_AFTER_PHASE not applied: the journaled walk"),
-            "{note}"
-        );
-        assert!(
-            note.contains(
-                "RUSTRED_RESUME_STOP_INPHASE not applied: saves inside a phase are made only by the sequential walk"
-            ),
-            "{note}"
-        );
-        // Batch 6 (F1): the in-phase settings are not sent to the pipelined
-        // walk, which saves only at phase ends at two or more threads.
-        let note = ignored_resume_settings(|name| name == "RUSTRED_RESUME_INPHASE_KEYS").unwrap();
-        assert!(!note.contains("RUSTRED_ORDERED_JOURNAL=off"), "{note}");
     }
 }

@@ -1489,6 +1489,10 @@ pub(crate) enum StoredKey<'f, K: FrontierKey> {
 pub(crate) enum PendingTable<'f, K: FrontierKey, P, W> {
     Classic(Vec<(&'f K, &'f W)>),
     Packed(&'f Packed<K, P, W>),
+    /// walk-resume-a: the shards of a journaled walk
+    /// ([`PendingTable::sharded`]); a handle is a slot id of its shard plus
+    /// the shard's offset (the slot counts of the shards before it).
+    Sharded(&'f [Packed<K, P, W>], Vec<u32>),
 }
 
 impl<'f, K: FrontierKey, P: Clone + Ord + Hash, W> PendingTable<'f, K, P, W> {
@@ -1519,6 +1523,19 @@ impl<'f, K: FrontierKey, P: Clone + Ord + Hash, W> PendingTable<'f, K, P, W> {
                     }
                 }
             }
+            // Shard by shard, each as a packed frontier (the same entries).
+            Self::Sharded(shards, ref offsets) => {
+                for (shard, &offset) in shards.iter().zip(offsets) {
+                    for (id, slot) in shard.slots.iter().enumerate() {
+                        if let Some(slot) = slot
+                            && let Some(weight) = slot.weight.as_ref()
+                        {
+                            // below the total slot count, checked by `sharded`
+                            f(offset + id as u32, StoredKey::Packed(&slot.key), weight);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1536,7 +1553,29 @@ impl<'f, K: FrontierKey, P: Clone + Ord + Hash, W> PendingTable<'f, K, P, W> {
                     slot.weight.as_ref().expect("a handle names a pending entry"),
                 )
             }
+            Self::Sharded(shards, ref offsets) => {
+                let shard = offsets.partition_point(|&offset| offset <= handle) - 1;
+                let slot = shards[shard].slot(handle - offsets[shard]);
+                (
+                    StoredKey::Packed(&slot.key),
+                    slot.weight.as_ref().expect("a handle names a pending entry"),
+                )
+            }
         }
+    }
+
+    /// walk-resume-a: the pending entries of the shards of a journaled walk
+    /// (every live slot of every shard); `None` when their slots together
+    /// number more than `u32::MAX` (no `u32` handles).
+    pub(crate) fn sharded(shards: &'f [Packed<K, P, W>]) -> Option<Self> {
+        let mut offsets = Vec::with_capacity(shards.len());
+        let mut total = 0u64;
+        for shard in shards {
+            offsets.push(u32::try_from(total).ok()?);
+            total += shard.slots.len() as u64;
+        }
+        u32::try_from(total).ok()?;
+        Some(Self::Sharded(shards, offsets))
     }
 }
 

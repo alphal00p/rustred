@@ -355,7 +355,7 @@ where
     super::refuse_unaccepted_tadic(&*kernel, &arithmetic)?;
     // A sampled shard (`RUSTRED_SAMPLED_SHARD`) continues a saved state; the
     // layered mode never does: refused here, before any walk.
-    super::modular::sampled_shard_start(false, || None)?;
+    super::modular::sampled_shard_start(false, 0, || None)?;
     let mut recorder = ModularRecorder::try_new(kernel.context(), kernel.limits(), common, lifter)?;
     recorder.set_modular_round(tail.modular_round);
     recorder.set_par_replay(tail.par_replay);
