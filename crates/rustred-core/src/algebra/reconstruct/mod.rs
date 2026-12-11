@@ -29,7 +29,9 @@
 //! - [`rational`]: [`RationalFunction`] over Q, Wang and MQRR;
 //! - [`lift`]: [`Lift`] (CRT + race + acceptance);
 //! - [`driver`]: [`reconstruct_univariate`] over a [`BlackBox`];
-//! - [`checkpoint`]: the resumable probe log, [`FileProbeLog`].
+//! - [`checkpoint`]: the resumable probe log, [`FileProbeLog`];
+//! - [`series`]: truncated power series and their Pade approximants
+//!   ([`pade`]), for the series of a tangent-field series sweep.
 //!
 //! The LiteRed lane's `solver/litered/reconstruct.rs` (Thiele with early
 //! termination, `CrtAccumulator` with MQRR, the same normalisation) is the
@@ -44,6 +46,7 @@ pub mod known;
 pub mod lift;
 pub mod poly;
 pub mod rational;
+pub mod series;
 
 /// A `Zp64` element.
 pub type Zp = symbolica::domains::finite_field::FiniteFieldElement<u64>;
@@ -58,6 +61,7 @@ pub use interpolate::{Interpolator, Newton, Thiele};
 pub use known::{Shape, fit_known_shape};
 pub use lift::{Lift, LiftMethod, LiftStatus};
 pub use rational::{RationalFunction, mqrr_reconstruction, rational_image, wang_reconstruction};
+pub use series::{Pade, pade, series_quotient, taylor_shift};
 
 #[cfg(test)]
 mod audit_driver_tests;
