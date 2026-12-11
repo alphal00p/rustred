@@ -183,6 +183,15 @@ pub(super) fn materialize_many_factorized<const N: usize>(
         // A large block: every row first, then rows reduced ahead on the
         // caller's threads. Symbolica's reducer below if a native operation
         // panicked, the rows ran out, or a rebuilt row fails its check.
+        //
+        // Importing every row first imports no row the elimination leaves
+        // unused: a numerical trace (`trace_many`) holds only the rows its
+        // modular hits depend on, so its last row is a hit, and the exact
+        // elimination decides every row up to it unless it falls back.
+        // Measured in the 16-worker D186 and D187 fits: all 654 and 317
+        // large lifts decided every row they imported (184,980 and 90,224
+        // rows), the imports took 3.3 and 1.6 s in all, and no lift imported
+        // more than 2.6 MB of coefficients.
         while imported.failed.len() < rows.len() && import_next(&mut imported) {}
         let ahead = eliminate_ahead(
             &field,
