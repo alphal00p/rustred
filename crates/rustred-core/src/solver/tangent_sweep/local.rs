@@ -23,6 +23,7 @@
 
 mod late;
 mod push;
+mod series;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;
@@ -140,6 +141,7 @@ pub struct SectorReduction {
 }
 
 /// Result of one demand, with the pinched integrals as flat arrays.
+#[derive(Default)]
 pub(super) struct FlatReduction {
     pub(super) masters: Vec<WeightedIntegral>,
     pub(super) children: Children,
@@ -2419,6 +2421,13 @@ impl LearnedSector {
         plan: &PushPlan,
         multipliers: bool,
     ) -> Result<FlatReduction, SolverError> {
+        let weights = self.demand_weights(layout, demand)?;
+        self.reduce_weights(weights, plan, multipliers)
+    }
+
+    /// The weights of the box's columns of a flat demand: every nonzero piece of
+    /// the demand on the columns of its state and degree.
+    fn demand_weights(&self, layout: &Layout, demand: &[Fe]) -> Result<Vec<Fe>, SolverError> {
         let arith = &self.arith;
         let mut weights = vec![arith.zero(); self.columns.count];
         for degree in 0..layout.degrees(demand.len()) {
@@ -2448,7 +2457,7 @@ impl LearnedSector {
                 weights[start..start + piece.len()].copy_from_slice(piece);
             }
         }
-        self.reduce_weights(weights, plan, multipliers)
+        Ok(weights)
     }
 
     /// Reduce the weights of the columns of the box.

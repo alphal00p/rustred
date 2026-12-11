@@ -60,8 +60,8 @@ pub use structure::{
     SectionTag, SectorStructure, StructureRules,
 };
 pub use sweep::{
-    Demand, Elimination, NullRows, SWEEP_VERSION, SectorReport, SweepFault, SweepOptions,
-    SweepResult, Terminals, sweep, sweep_points,
+    Demand, Elimination, NullRows, SWEEP_VERSION, SectorReport, SeriesOptions, SeriesReport,
+    SweepFault, SweepOptions, SweepResult, Terminals, sweep, sweep_points,
 };
 pub use value::{
     DemandAt, RelationOptions, SweepFunction, SweepFunctionAtPrime, SweepValue, ValueHook,

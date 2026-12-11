@@ -101,6 +101,63 @@ pub struct SweepOptions {
     /// Test hook: a fault that the telescoped check must see.
     #[doc(hidden)]
     pub fault: Option<SweepFault>,
+    /// A series sweep ([`SeriesOptions`]); `None` (the default) is the sweep of
+    /// values.
+    pub series: Option<SeriesOptions>,
+}
+
+/// A sweep of truncated series in `t = d - d0` (T6): the point of the sweep is
+/// `d0`, and right-hand side `m * orders + k` is the coefficient of `t^k` of
+/// demand `m`. Every sector is solved ONCE at `d0` (learned or replayed as in a
+/// sweep of values); each order costs one correction `u_k = w_k - A1^T
+/// lambda_{k-1}` (`A1` the dimension parts of the rows, which are of degree one
+/// in `d`), one application of the elimination and one push. Terminal `k` of
+/// demand `m` is the coefficient of `t^k` of that demand's terminal, exactly:
+/// nothing is reconstructed in the sweep, and the coefficients as rational
+/// functions of `d` follow from the series by a Pade approximant
+/// ([`crate::algebra::reconstruct::series::pade`]).
+///
+/// A series sweep has no certificate and no null rows (the certificate is of a
+/// point, not of a series). Its boxes are chosen as in a sweep of values at
+/// `d0` (on order zero of the demand, the demand at `d0`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeriesOptions {
+    /// Orders per demand (`N >= 1`).
+    pub orders: usize,
+    /// Orders pushed together, in one pass over the used relations with
+    /// `B`-wide multiply-adds (`B >= 1`, at most the orders of a chunk). It
+    /// changes no value.
+    pub push_block_width: usize,
+    /// Orders per chunk of the lattice (`K >= 1`): the whole lattice is swept for
+    /// `K` orders at a time, so the pending demand holds `K` orders and the
+    /// memory does not grow with `N`. Between chunks each sector keeps its box,
+    /// its structure and the multipliers of the last order of the chunk (which
+    /// make the correction and the `P1` push of the next order); the fields, the
+    /// rows and the push tables are those of the sweep's cache (with
+    /// [`super::SweepCacheOptions::keep_fields`] in memory), and every chunk
+    /// replays the sector at `d0` again. The terminals are the same as in one
+    /// chunk. `None`, or `K >= N`: one chunk.
+    pub chunk_orders: Option<usize>,
+}
+
+impl SeriesOptions {
+    /// The default of [`Self::push_block_width`].
+    pub const DEFAULT_PUSH_BLOCK_WIDTH: usize = 64;
+
+    /// `orders` orders, pushed [`Self::DEFAULT_PUSH_BLOCK_WIDTH`] at a time, in one
+    /// chunk.
+    pub fn new(orders: usize) -> Self {
+        Self {
+            orders,
+            push_block_width: Self::DEFAULT_PUSH_BLOCK_WIDTH,
+            chunk_orders: None,
+        }
+    }
+
+    /// Orders per chunk, `None` for one chunk.
+    fn chunk(&self) -> Option<usize> {
+        self.chunk_orders.filter(|&chunk| chunk < self.orders)
+    }
 }
 
 /// Further right-hand sides that are zero: at every sector they get random
@@ -192,6 +249,7 @@ impl Default for SweepOptions {
             seed: 7,
             nulls: NullRows::default(),
             fault: None,
+            series: None,
         }
     }
 }
@@ -241,6 +299,38 @@ pub struct SectorReport {
     pub adjoint_seconds: f64,
     pub push_seconds: f64,
     pub certificate_seconds: f64,
+    /// The series reduction of a series sweep ([`SweepOptions::series`]); `None`
+    /// in a sweep of values.
+    #[serde(default)]
+    pub series: Option<SeriesReport>,
+}
+
+/// What the series reduction of one sector did (all demands, the orders of one
+/// chunk). A sweep in chunks of orders has one report per sector and chunk.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SeriesReport {
+    /// The first order of the chunk and the orders in it.
+    pub first_order: usize,
+    pub orders: usize,
+    /// Orders pushed together.
+    pub push_block_width: usize,
+    /// Relations of the elimination (slots of the multipliers).
+    pub slots: usize,
+    /// Seconds of the corrections `A1^T lambda`, of the applications of the
+    /// elimination, and of the pushes.
+    pub correction_seconds: f64,
+    pub adjoint_seconds: f64,
+    pub push_seconds: f64,
+    /// Multiply-adds of the corrections.
+    pub correction_terms: u64,
+    /// Events of the elimination applied.
+    pub adjoint_events: u64,
+    /// In-sector terms subtracted by the applications.
+    pub adjoint_terms: u64,
+    /// Nonzero multipliers.
+    pub used: u64,
+    /// Pinching terms visited by the pushes.
+    pub push_terms: u64,
 }
 
 /// Terminals of one right-hand side: `(integral, coefficient)`.
@@ -286,6 +376,20 @@ impl SweepResult {
         self.processor_seconds += other.processor_seconds;
         self.dropped += other.dropped;
         self.telescoped &= other.telescoped;
+    }
+
+    /// Add the sweep of a chunk of a series sweep, of the `count` orders from
+    /// `first` on of series of `orders` orders: its terminals to those of the
+    /// orders, its sectors and costs to these.
+    fn join_chunk(&mut self, part: SweepResult, first: usize, count: usize, orders: usize) {
+        for (index, terminals) in part.terminals.into_iter().enumerate() {
+            let (series, order) = (index / count, index % count);
+            self.terminals[series * orders + first + order] = terminals;
+        }
+        self.sectors.extend(part.sectors);
+        self.seconds += part.seconds;
+        self.processor_seconds += part.processor_seconds;
+        self.dropped += part.dropped;
     }
 
     /// Eliminate the dependent terminals of the first `count` right-hand sides
@@ -524,11 +628,135 @@ pub fn sweep_points(
     if points.len() > 1 && options.checkpoints.is_some() {
         return Err(input("a checkpoint is of a single point"));
     }
-    let shared = Shared::new(family, options)?;
+    if let Some(series) = &options.series
+        && let Some((_, demands)) = demands
+            .iter()
+            .enumerate()
+            .find(|(_, demands)| demands.len() % series.orders.max(1) != 0)
+    {
+        return Err(SolverError::InvalidInput(format!(
+            "a series sweep of {} orders has {} right-hand sides at a point: not a whole number of series",
+            series.orders,
+            demands.len()
+        )));
+    }
+    if let Some(series) = &options.series
+        && let Some(chunk) = series.chunk()
+    {
+        // (The options are checked by the sweep of the first chunk; an order chunk
+        // of zero orders is refused here, where it would loop.)
+        Shared::check_series(options)?;
+        return sweep_in_chunks(family, points, demands, options, series, chunk);
+    }
+    let points: Vec<&SweepPoint> = points.iter().collect();
+    let demands: Vec<&[Demand]> = demands.iter().map(Vec::as_slice).collect();
+    let ids: Vec<usize> = (0..points.len()).collect();
+    sweep_runs(family, &points, &demands, &ids, options, None)
+}
+
+/// A series sweep in chunks of `chunk` orders ([`SeriesOptions::chunk_orders`]):
+/// the sweep of every chunk, with what the sectors keep between chunks, and the
+/// terminals of all chunks put together.
+fn sweep_in_chunks(
+    family: &IntegralFamily,
+    points: &[SweepPoint],
+    demands: &[Vec<Demand>],
+    options: &SweepOptions,
+    series: &SeriesOptions,
+    chunk: usize,
+) -> Result<Vec<Result<SweepResult, SolverError>>, SolverError> {
+    let orders = series.orders;
+    let mut options = options.clone();
+    // One cache for all chunks: the fields, rows, push tables and structures of
+    // the first are those of the others.
+    if options.cache.is_none() {
+        options.cache = Some(Arc::new(SweepCache::new(
+            family,
+            SweepCacheOptions {
+                keep_fields: true,
+                ..SweepCacheOptions::default()
+            },
+        )?));
+    }
+    let mut results: Vec<Option<Result<SweepResult, SolverError>>> =
+        (0..points.len()).map(|_| None).collect();
+    let mut carry: HashMap<(usize, u64), Carry> = HashMap::new();
+    let mut first = 0;
+    while first < orders {
+        let count = chunk.min(orders - first);
+        // The points that have not failed, with the orders of this chunk.
+        let ids: Vec<usize> = (0..points.len())
+            .filter(|&id| !matches!(results[id], Some(Err(_))))
+            .collect();
+        if ids.is_empty() {
+            break;
+        }
+        let own: Vec<Vec<Demand>> = ids
+            .iter()
+            .map(|&id| {
+                demands[id]
+                    .chunks(orders)
+                    .flat_map(|series| series[first..first + count].iter().cloned())
+                    .collect()
+            })
+            .collect();
+        let own_points: Vec<&SweepPoint> = ids.iter().map(|&id| &points[id]).collect();
+        let own_demands: Vec<&[Demand]> = own.iter().map(Vec::as_slice).collect();
+        options.series = Some(SeriesOptions {
+            orders: count,
+            push_block_width: series.push_block_width,
+            chunk_orders: None,
+        });
+        let chunks = Chunks {
+            first,
+            more: first + count < orders,
+            carry: Mutex::new(std::mem::take(&mut carry)),
+        };
+        let parts = sweep_runs(family, &own_points, &own_demands, &ids, &options, Some(&chunks))?;
+        carry = chunks.carry.into_inner().expect("carry");
+        for (&id, part) in ids.iter().zip(parts) {
+            let entry = &mut results[id];
+            match (part, entry.as_mut()) {
+                (Err(error), _) => *entry = Some(Err(error)),
+                (Ok(part), Some(Ok(total))) => total.join_chunk(part, first, count, orders),
+                (Ok(part), _) => {
+                    let mut total = SweepResult {
+                        terminals: vec![Terminals::new(); demands[id].len()],
+                        sectors: Vec::new(),
+                        seconds: 0.0,
+                        processor_seconds: 0.0,
+                        dropped: 0,
+                        telescoped: false,
+                    };
+                    total.join_chunk(part, first, count, orders);
+                    *entry = Some(Ok(total));
+                }
+            }
+        }
+        first += count;
+    }
+    Ok(results
+        .into_iter()
+        .map(|result| result.unwrap_or_else(|| Err(internal("a point without a result"))))
+        .collect())
+}
+
+/// The sweep of points with their demands; `ids` number the points for what a
+/// series sweep in chunks keeps between its chunks (`chunks`).
+fn sweep_runs(
+    family: &IntegralFamily,
+    points: &[&SweepPoint],
+    demands: &[&[Demand]],
+    ids: &[usize],
+    options: &SweepOptions,
+    chunks: Option<&Chunks>,
+) -> Result<Vec<Result<SweepResult, SolverError>>, SolverError> {
+    let shared = Shared::new(family, options, chunks)?;
     let mut runs: Vec<Run<'_>> = points
         .iter()
         .zip(demands)
-        .map(|(point, demands)| Run::start(&shared, point, demands))
+        .zip(ids)
+        .map(|((point, demands), &id)| Run::start(&shared, point, demands, id))
         .collect::<Result<_, _>>()?;
     with_threads(options.workers, || {
         let top = runs.iter().map(|run| run.start).max().unwrap_or(0);
@@ -590,6 +818,57 @@ pub fn sweep_points(
     Ok(runs.into_iter().map(|run| run.finish(&shared)).collect())
 }
 
+/// What a sector of a series sweep in chunks of orders keeps from one chunk to
+/// the next: its box, its structure and the multipliers of the last order.
+struct Carry {
+    /// The demanded degree and the largest powers of the sector's first chunk:
+    /// the box of every later one.
+    degree: usize,
+    maxima: Vec<i16>,
+    structure: Arc<SectorStructure>,
+    box_rank: usize,
+    /// The number of the slots of the multipliers.
+    fingerprint: u64,
+    /// Per demand: the multipliers of the last order of the chunk; empty when
+    /// they are all zero.
+    last: Vec<Vec<Fe>>,
+}
+
+/// The chunk of orders that a series sweep in chunks is at, and what its
+/// sectors keep, by point and sector.
+struct Chunks {
+    /// First order of the chunk.
+    first: usize,
+    /// Whether further chunks follow.
+    more: bool,
+    carry: Mutex<HashMap<(usize, u64), Carry>>,
+}
+
+impl Chunks {
+    /// The box of a sector of a point: demanded degree, largest powers and
+    /// structure of its first chunk.
+    fn pinned(&self, id: usize, mask: u64) -> Option<(usize, Vec<i16>, Arc<SectorStructure>)> {
+        let carry = self.carry.lock().expect("carry");
+        carry
+            .get(&(id, mask))
+            .map(|carry| (carry.degree, carry.maxima.clone(), carry.structure.clone()))
+    }
+
+    /// The sectors of a point with this many lines whose multipliers continue.
+    fn continued(&self, id: usize, lines: usize) -> Vec<u64> {
+        let carry = self.carry.lock().expect("carry");
+        carry
+            .iter()
+            .filter(|((own, mask), carry)| {
+                *own == id
+                    && mask.count_ones() as usize == lines
+                    && carry.last.iter().any(|last| !last.is_empty())
+            })
+            .map(|((_, mask), _)| *mask)
+            .collect()
+    }
+}
+
 /// What all points of a sweep share.
 struct Shared<'a> {
     family: &'a IntegralFamily,
@@ -600,10 +879,16 @@ struct Shared<'a> {
     cut: u64,
     /// With null rows everywhere: every sector.
     lattice: Vec<u64>,
+    /// A series sweep in chunks of orders: the chunk.
+    chunks: Option<&'a Chunks>,
 }
 
 impl<'a> Shared<'a> {
-    fn new(family: &'a IntegralFamily, options: &'a SweepOptions) -> Result<Self, SolverError> {
+    fn new(
+        family: &'a IntegralFamily,
+        options: &'a SweepOptions,
+        chunks: Option<&'a Chunks>,
+    ) -> Result<Self, SolverError> {
         let input = |message: String| SolverError::InvalidInput(message);
         let slots = family.denominator_count();
         if !options.cut.is_empty() && options.certificate.is_some() {
@@ -612,6 +897,7 @@ impl<'a> Shared<'a> {
                     .into(),
             ));
         }
+        Self::check_series(options)?;
         if let Some(dir) = &options.checkpoints {
             std::fs::create_dir_all(dir)
                 .map_err(|e| input(format!("checkpoint directory: {e}")))?;
@@ -647,7 +933,33 @@ impl<'a> Shared<'a> {
             top,
             cut,
             lattice,
+            chunks,
         })
+    }
+
+    /// The options of a series sweep that it refuses.
+    fn check_series(options: &SweepOptions) -> Result<(), SolverError> {
+        if let Some(series) = &options.series {
+            let refusal = if series.orders == 0 {
+                Some("needs at least one order")
+            } else if series.push_block_width == 0 {
+                Some("needs a push block width of at least one")
+            } else if series.chunk_orders == Some(0) {
+                Some("needs chunks of at least one order")
+            } else if options.certificate.is_some() {
+                Some("has no certificate (it is of a point, not of a series)")
+            } else if options.nulls.count > 0 {
+                Some("has no null rows")
+            } else if series.chunk().is_some() && options.checkpoints.is_some() {
+                Some("in chunks of orders has no checkpoints")
+            } else {
+                None
+            };
+            if let Some(refusal) = refusal {
+                return Err(SolverError::InvalidInput(format!("a series sweep {refusal}")));
+            }
+        }
+        Ok(())
     }
 
     /// The name of the structures of a sector and its dotted lines, without the degree.
@@ -799,6 +1111,8 @@ struct Level {
 /// The sweep at one point.
 struct Run<'a> {
     point: &'a SweepPoint,
+    /// The number of the point (for what a series sweep in chunks keeps).
+    id: usize,
     slots: usize,
     demands: &'a [Demand],
     /// Right-hand sides, the nulls included.
@@ -828,6 +1142,7 @@ impl<'a> Run<'a> {
         shared: &Shared<'_>,
         point: &'a SweepPoint,
         demands: &'a [Demand],
+        id: usize,
     ) -> Result<Self, SolverError> {
         let started = Instant::now();
         let options = shared.options;
@@ -906,6 +1221,7 @@ impl<'a> Run<'a> {
         };
         let mut run = Self {
             point,
+            id,
             slots,
             demands,
             rhs,
@@ -1045,10 +1361,16 @@ impl<'a> Run<'a> {
         if lines > self.start || self.has_failed() {
             return Vec::new();
         }
+        // A series sweep in chunks: also the sectors whose multipliers continue
+        // into this chunk, with or without a demand in it.
+        let continued = shared
+            .chunks
+            .map_or_else(Vec::new, |chunks| chunks.continued(self.id, lines));
         let masks: BTreeSet<u64> = self
             .pending
             .keys()
             .chain(&shared.lattice)
+            .chain(&continued)
             .copied()
             .filter(|mask| mask.count_ones() as usize == lines)
             .collect();
@@ -1093,6 +1415,24 @@ impl<'a> Run<'a> {
                 }
             }
         }
+        // A later chunk of a series sweep in chunks: the box and the structure of
+        // the sector's first chunk, which must hold this chunk's demand.
+        let pinned = shared.chunks.and_then(|chunks| chunks.pinned(self.id, mask));
+        if let Some((pinned_degree, pinned_maxima, _)) = &pinned {
+            if degree > *pinned_degree
+                || maxima
+                    .iter()
+                    .zip(pinned_maxima)
+                    .any(|(power, pinned)| power > pinned)
+            {
+                return Err(SolverError::InvalidInput(format!(
+                    "the orders from {} on of a series sweep in chunks demand a larger box of sector {mask:#x} than its first chunk: sweep in one chunk",
+                    shared.chunks.map_or(0, |chunks| chunks.first)
+                )));
+            }
+            degree = *pinned_degree;
+            maxima.clone_from(pinned_maxima);
+        }
         let layout = self.shape.layout(mask, &dotted_lines(&maxima))?;
         let demand = bundles
             .iter()
@@ -1106,7 +1446,10 @@ impl<'a> Run<'a> {
             .collect();
         let lowest = known.fields.values().next().cloned();
         let lowest = lowest.ok_or_else(|| internal("a sector without fields"))?;
-        let found = shared.known_structure(mask, &dotted, degree, lowest.degree(), lines.len());
+        let found = match pinned {
+            Some((_, _, structure)) => Ok(Some((shared.structure_name(mask, &dotted), structure))),
+            None => shared.known_structure(mask, &dotted, degree, lowest.degree(), lines.len()),
+        };
         // A structure that cannot be used is learned again, if there is learning.
         let found = match found {
             Err(error) if options.learn && is_refusal(&error) => None,
@@ -1715,7 +2058,14 @@ fn process(
     // how large a box is.)
     let left_masters = |sector: &LearnedSector, fit: &Fit| -> Result<usize, SolverError> {
         let mut left: HashSet<Vec<i16>> = HashSet::new();
-        for array in demand[..base].iter().filter(|array| !array.is_empty()) {
+        // A series sweep (T6): the box is decided on order 0, the demand at the point.
+        let every = options.series.as_ref().map_or(1, |series| series.orders);
+        for array in demand[..base]
+            .iter()
+            .enumerate()
+            .filter(|(index, array)| index % every == 0 && !array.is_empty())
+            .map(|(_, array)| array)
+        {
             let reduction = sector.reduce_flat(layout, array, &fit.tables.plan, false)?;
             left.extend(
                 reduction
@@ -1738,7 +2088,28 @@ fn process(
             && !(options.learn && structure.started_above(fit.wanted))
     };
     let mut larger = false;
-    if let Some((found_as, structure)) = known.as_ref().filter(|(_, s)| usable(s)) {
+    // A series sweep in chunks of orders: what the sector kept from the chunk
+    // before, and the structure that it is solved with (kept for the next chunk).
+    let carry = shared
+        .chunks
+        .and_then(|chunks| chunks.carry.lock().expect("carry").remove(&(run.id, mask)));
+    let mut solved_with: Option<Arc<SectorStructure>> = None;
+    if let (Some(carry), Some((_, structure))) = (&carry, known.as_ref()) {
+        // A later chunk: the box and the elimination of the first, replayed at
+        // the same point, without the choices of a box.
+        box_rank = carry.box_rank;
+        sector = Some(LearnedSector::replay_with(
+            structure,
+            &fit.tables.templates,
+            &fit.fields,
+            point,
+            &boxed(box_rank)?,
+            &learn_options(options),
+            options.replay_relations,
+        )?);
+        replayed = true;
+        solved_with = Some(structure.clone());
+    } else if let Some((found_as, structure)) = known.as_ref().filter(|(_, s)| usable(s)) {
         larger = structure.started_above(fit.wanted);
         box_rank = structure.rank as usize;
         let replay = LearnedSector::replay_with(
@@ -1767,6 +2138,7 @@ fn process(
                 {
                     replayed = true;
                     sector = Some(replay);
+                    solved_with = Some(structure.clone());
                 }
             }
         }
@@ -1824,7 +2196,7 @@ fn process(
                 start: fit.wanted as u32,
             };
             structure.notes = notes(options, &learned, solve_started.elapsed().as_secs_f64());
-            cache.keep_structure(&name, structure)?;
+            solved_with = Some(cache.keep_structure(&name, structure)?);
             sector = Some(learned);
             break;
         }
@@ -1913,8 +2285,80 @@ fn process(
     let reduce_started = Instant::now();
     let mut certificate_seconds = 0.0;
     let mut certified = 0;
-    for array in &own {
-        reductions.push(sector.reduce_flat(layout, array, &tables.plan, context.is_some())?);
+    let mut series_report: Option<SeriesReport> = None;
+    if let Some(series) = &options.series {
+        // One elimination at the point (d0); every order an application of it.
+        let rows1 = tables.templates.dimension_rows(arith);
+        let slots = sector.series_slots();
+        let before = match carry {
+            Some(carry) if carry.fingerprint != slots.fingerprint() => {
+                return Err(SolverError::Certification(format!(
+                    "the elimination of sector {mask:#x} differs between the chunks of a series sweep"
+                )));
+            }
+            Some(carry) => carry.last,
+            None => Vec::new(),
+        };
+        let mut report = SeriesReport {
+            first_order: shared.chunks.map_or(0, |chunks| chunks.first),
+            orders: series.orders,
+            push_block_width: series.push_block_width.min(series.orders),
+            slots: slots.len(),
+            ..SeriesReport::default()
+        };
+        let mut last: Vec<Vec<Fe>> = Vec::with_capacity(own.len() / series.orders);
+        for (index, orders) in own.chunks(series.orders).enumerate() {
+            let start = before.get(index).filter(|lam| !lam.is_empty());
+            let empty = start.is_none()
+                && orders
+                    .iter()
+                    .all(|array| array.iter().all(|&value| arith.is_zero(value)));
+            if empty {
+                reductions.extend(orders.iter().map(|_| FlatReduction::default()));
+                last.push(Vec::new());
+                continue;
+            }
+            let orders: Vec<&[Fe]> = orders.iter().map(|array| &array[..]).collect();
+            let (list, lam, stats) = sector.reduce_series(
+                layout,
+                &orders,
+                &tables.plan,
+                &rows1,
+                &slots,
+                series.push_block_width,
+                start.map(Vec::as_slice),
+            )?;
+            report.correction_seconds += stats.correction_seconds;
+            report.adjoint_seconds += stats.adjoint_seconds;
+            report.push_seconds += stats.push_seconds;
+            report.correction_terms += stats.correction_terms;
+            report.adjoint_events += stats.adjoint_events;
+            report.adjoint_terms += stats.adjoint_terms;
+            report.used += stats.used;
+            report.push_terms += stats.push_terms;
+            reductions.extend(list);
+            let zero = lam.iter().all(|&value| arith.is_zero(value));
+            last.push(if zero { Vec::new() } else { lam });
+        }
+        if let Some(chunks) = shared.chunks.filter(|chunks| chunks.more) {
+            let structure = solved_with.ok_or_else(|| internal("a sector solved without a structure"))?;
+            chunks.carry.lock().expect("carry").insert(
+                (run.id, mask),
+                Carry {
+                    degree: *degree,
+                    maxima: maxima.clone(),
+                    structure,
+                    box_rank,
+                    fingerprint: slots.fingerprint(),
+                    last,
+                },
+            );
+        }
+        series_report = Some(report);
+    } else {
+        for array in &own {
+            reductions.push(sector.reduce_flat(layout, array, &tables.plan, context.is_some())?);
+        }
     }
     let mut divergence = vec![Vec::new(); own.len()];
     if let Some(context) = context {
@@ -1989,6 +2433,7 @@ fn process(
         adjoint_seconds: reductions.iter().map(|r| r.adjoint_seconds).sum(),
         push_seconds: reductions.iter().map(|r| r.push_seconds).sum(),
         certificate_seconds,
+        series: series_report,
     };
     Ok(SectorOutput {
         reductions,

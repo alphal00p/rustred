@@ -18,38 +18,38 @@ use super::super::rows::{IsZero, Pinch};
 use super::{LearnedSector, Used};
 
 /// No child.
-const NONE: u32 = u32::MAX;
+pub(super) const NONE: u32 = u32::MAX;
 
 /// Where an effect leads from one dot state.
 #[derive(Clone, Copy)]
-struct Target {
+pub(super) struct Target {
     /// Position among the children, or [`NONE`].
-    child: u32,
+    pub(super) child: u32,
     /// First step and number of steps.
-    first: u32,
-    steps: u32,
+    pub(super) first: u32,
+    pub(super) steps: u32,
     /// Dot state in the child.
-    state: u32,
+    pub(super) state: u32,
     /// Numerator degree of the child's integral minus that of the seed.
-    degree: i32,
+    pub(super) degree: i32,
 }
 
 /// A summand of the position of a monomial: a table entry at `offset` plus the
 /// degree of the last numerators of the seed, from number `suffix` on.
 #[derive(Clone, Copy)]
-struct Step {
-    offset: i32,
-    suffix: u32,
+pub(super) struct Step {
+    pub(super) offset: i32,
+    pub(super) suffix: u32,
 }
 
 /// The children of a sector and the targets of every effect.
 pub(in super::super) struct PushPlan {
-    children: Vec<Arc<Layout>>,
+    pub(super) children: Vec<Arc<Layout>>,
     /// `[state][effect]`.
-    targets: Vec<Vec<Target>>,
-    steps: Vec<Step>,
+    pub(super) targets: Vec<Vec<Target>>,
+    pub(super) steps: Vec<Step>,
     /// Table of [`Layout`] positions, one row per number of variables.
-    table: Vec<u32>,
+    pub(super) table: Vec<u32>,
 }
 
 /// Arrays of the children: the child, its flat array.

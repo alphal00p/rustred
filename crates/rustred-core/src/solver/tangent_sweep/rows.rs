@@ -461,6 +461,58 @@ impl Templates {
             cut_dotted: self.cut_dotted,
         }
     }
+
+    /// The derivative of the rows in the dimension (`A1` of a series sweep).
+    /// Every coefficient of a relation is `constant + d * dimension` ([`Split`]);
+    /// the terms times a power or a numerator exponent do not depend on `d`. So
+    /// `row(d0 + t) = row(d0) + t * row'` exactly (degree one in `t`), and these
+    /// rows are `row'`: the dimension parts of the in-sector and of the pinching
+    /// terms without a factor, nothing else.
+    pub(crate) fn dimension_rows(&self, arith: &Arith) -> Rows {
+        let fields: Vec<RowField> = self
+            .fields
+            .iter()
+            .map(|template| {
+                let constant: Terms = template
+                    .constant
+                    .terms
+                    .iter()
+                    .filter(|(_, split)| !arith.is_zero(split.dimension))
+                    .map(|&(shift, split)| (shift, split.dimension))
+                    .collect();
+                let fixed = &template.fixed;
+                let empty = FixedRow {
+                    powers: vec![Vec::new(); fixed.powers.len()],
+                    numerators: vec![Vec::new(); fixed.numerators.len()],
+                    leading_powers: vec![Vec::new(); fixed.leading_powers.len()],
+                    leading_numerators: vec![Vec::new(); fixed.leading_numerators.len()],
+                    pinch_powers: vec![Vec::new(); fixed.pinch_powers.len()],
+                    pinch_numerators: vec![Vec::new(); fixed.pinch_numerators.len()],
+                };
+                RowField {
+                    leading_constant: Vec::new(),
+                    lead: 0,
+                    constant,
+                    pinch_constant: template
+                        .pinch_constant
+                        .iter()
+                        .filter(|(_, split)| !arith.is_zero(split.dimension))
+                        .map(|&(pinch, split)| (pinch, split.dimension))
+                        .collect(),
+                    fixed: Arc::new(empty),
+                }
+            })
+            .collect();
+        let by_lead: Vec<u32> = (0..fields.len() as u32).collect();
+        Rows {
+            degree: self.degree,
+            shifts: self.shifts.clone(),
+            pinches: self.pinches.clone(),
+            fields,
+            by_lead,
+            cut_dotted: self.cut_dotted,
+        }
+    }
 }
 
 impl Split {

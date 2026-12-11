@@ -173,6 +173,7 @@ fn relation_sweep(options: &SweepOptions, relations: &RelationOptions) -> SweepO
         seed: options.seed,
         nulls: NullRows::default(),
         fault: None,
+        series: None,
     }
 }
 

@@ -300,17 +300,18 @@ impl SweepCache {
         &self,
         stem: &str,
         mut structure: SectorStructure,
-    ) -> Result<(), SolverError> {
+    ) -> Result<Arc<SectorStructure>, SolverError> {
         structure.family = self.family;
         let rank = structure.rank as usize;
         if let Some(dir) = &self.options.structures {
             let name = structure_file(stem, rank);
             write_atomic(&dir.join(name), &structure.to_bytes()?)?;
         }
+        let structure = Arc::new(structure);
         let mut known = self.structures.lock().expect("structures");
         let sector = known.sectors.entry(stem.to_string()).or_default();
-        sector.ranks.insert(rank, Known::Read(Arc::new(structure)));
-        Ok(())
+        sector.ranks.insert(rank, Known::Read(structure.clone()));
+        Ok(structure)
     }
 
     /// Forget a structure that a replay refused (its file stays until another one of
