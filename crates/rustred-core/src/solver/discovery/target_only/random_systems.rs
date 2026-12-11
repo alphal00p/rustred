@@ -34,6 +34,7 @@ fn random_block_rows_are_the_full_rows_or_a_dependent_prefix() {
     let order = IntegralOrder::new([true], [false]);
     let width = 9i16;
     let (mut direct, mut dependent, mut errors) = (0usize, 0usize, 0usize);
+    let ahead_before = super::AHEAD.with(|counts| counts.get());
     for seed in 0..300u64 {
         let mut random = StdRng::seed_from_u64(0xB10C ^ seed);
         let mut text: Vec<Vec<(i16, String)>> = Vec::new();
@@ -120,8 +121,16 @@ fn random_block_rows_are_the_full_rows_or_a_dependent_prefix() {
             }
         }
     }
+    // Every block here is "large" under test: the lane elimination answers
+    // unless it panicked, ran out of rows or its rows failed the checks.
+    let ahead = super::AHEAD.with(|counts| counts.get());
+    let (answered, left) = (ahead.0 - ahead_before.0, ahead.1 - ahead_before.1);
     eprintln!(
-        "random systems: block lift answered {direct} target sets itself, reported {dependent} dependent prefixes, {errors} equal errors"
+        "random systems: block lift answered {direct} target sets itself, reported {dependent} dependent prefixes, {errors} equal errors; lane elimination answered {answered} lifts, left {left} to the reducer"
     );
     assert!(direct > 300 && dependent > 50);
+    assert!(
+        answered > direct,
+        "{answered} lane answers for {direct} direct answers"
+    );
 }

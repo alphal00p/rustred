@@ -126,18 +126,19 @@ pub(super) fn materialize_many_factorized<const N: usize>(
     let one = import(&input_one(rows)?)?;
     let block_columns =
         u32::try_from(last + 2).map_err(|_| MaterializationError::TooManyColumns)?;
-    let mut reducer = native(true, "constructing the target-block reducer", || {
-        SparseRowReducer::new(block_columns, field.clone(), LuLMode::Full)
-    })?;
     // Each source row is imported once and in full. Its terms before the
     // first one past the block feed the elimination; the whole row feeds the
     // rebuilt target rows. `failed[r]` is row r's first failed import, which
     // stops its import; a failure among the block terms stops the elimination.
-    let mut sources = SparseMatrix::new(0, width, field.clone());
-    let mut failed = Vec::with_capacity(rows.len());
-    let mut hits = Vec::with_capacity(target_columns.len());
-    let mut outcome = Err(MaterializationError::TargetNotPivot);
-    for (ordinal, row) in rows.iter().enumerate() {
+    let mut imported = Imported {
+        sources: SparseMatrix::new(0, width, field.clone()),
+        failed: Vec::with_capacity(rows.len()),
+        blocks: Vec::with_capacity(rows.len()),
+        stopped: None,
+    };
+    // Import the next row; false if a block term failed.
+    let import_next = |imported: &mut Imported<_>| {
+        let row = &rows[imported.failed.len()];
         let mut values = Vec::with_capacity(row.len());
         let mut ids = Vec::with_capacity(row.len());
         let mut block = None;
@@ -163,15 +164,61 @@ pub(super) fn materialize_many_factorized<const N: usize>(
         }
         let block_error = error.clone().filter(|_| block.is_none());
         let block = block.unwrap_or(values.len());
-        sources.add_row(values, ids);
-        failed.push(error);
-        if let Some(error) = block_error {
-            outcome = Err(error);
+        imported.sources.add_row(values, ids);
+        imported.failed.push(error);
+        if block_error.is_some() {
+            imported.stopped = block_error;
+            return false;
+        }
+        imported.blocks.push(block);
+        true
+    };
+    let term = |value: &factorized::NativeCoefficient, column: usize| {
+        Ok(Term {
+            integral: columns[column],
+            coefficient: export(value)?,
+        })
+    };
+    if rows.len() >= ELIMINATION_ROWS {
+        // A large block: every row first, then rows reduced ahead on the
+        // caller's threads. Symbolica's reducer below if a native operation
+        // panicked, the rows ran out, or a rebuilt row fails its check.
+        while imported.failed.len() < rows.len() && import_next(&mut imported) {}
+        let ahead = eliminate_ahead(
+            &field,
+            block_columns,
+            &imported,
+            &wanted,
+            target_columns.len(),
+            &one,
+            &term,
+        );
+        #[cfg(test)]
+        AHEAD.with(|counts| {
+            let (answered, left) = counts.get();
+            counts.set(if ahead.is_some() {
+                (answered + 1, left)
+            } else {
+                (answered, left + 1)
+            });
+        });
+        if let Some(solutions) = ahead {
+            return solutions;
+        }
+    }
+    let mut reducer = native(true, "constructing the target-block reducer", || {
+        SparseRowReducer::new(block_columns, field.clone(), LuLMode::Full)
+    })?;
+    let mut hits = Vec::with_capacity(target_columns.len());
+    let mut outcome = Err(MaterializationError::TargetNotPivot);
+    for ordinal in 0..rows.len() {
+        if ordinal == imported.blocks.len()
+            && (imported.stopped.is_some() || !import_next(&mut imported))
+        {
+            outcome = Err(imported.stopped.clone().expect("a stopped import"));
             break;
         }
-        let start = sources.row_ptrs()[ordinal];
-        let values = &sources.values()[start..start + block];
-        let ids = &sources.col_idcs()[start..start + block];
+        let (values, ids) = imported.block(ordinal);
         let pivot = match native(true, "reducing a target-block source row", || {
             reducer.add_row(values, ids)
         }) {
@@ -209,14 +256,117 @@ pub(super) fn materialize_many_factorized<const N: usize>(
     // Only L is needed from here on.
     let lower = reducer.l().clone();
     drop(reducer);
-    let solutions = finish_hits(&lower, &sources, &failed, &hits, &one, &|value, column| {
-        Ok(Term {
-            integral: columns[column],
-            coefficient: export(value)?,
-        })
-    })?;
+    let solutions = finish_hits(
+        &lower,
+        &imported.sources,
+        &imported.failed,
+        &hits,
+        &one,
+        &term,
+    )?;
     outcome.map(|()| solutions)
 }
+
+/// Source rows imported for a many-target lift.
+struct Imported<F: Field> {
+    /// Every imported row in full (up to a failed import).
+    sources: SparseMatrix<F>,
+    /// Each imported row's failed import, if any.
+    failed: Vec<Option<MaterializationError>>,
+    /// The length of each usable row's block prefix (the terms up to the
+    /// last target column).
+    blocks: Vec<usize>,
+    /// The failed import of a block term that ended the usable rows.
+    stopped: Option<MaterializationError>,
+}
+
+impl<F: Field> Imported<F> {
+    fn block(&self, row: usize) -> (&[F::Element], &[u32]) {
+        let start = self.sources.row_ptrs()[row];
+        let end = start + self.blocks[row];
+        (
+            &self.sources.values()[start..end],
+            &self.sources.col_idcs()[start..end],
+        )
+    }
+}
+
+/// The many-target lift of a large block with its rows reduced ahead
+/// ([`elimination`]). `None` if it cannot answer for Symbolica's reducer
+/// (a native operation panicked, the usable rows ran out, or the rows fail
+/// their checks), which the caller then runs; otherwise the reducer's
+/// answer, as it has the same pivots and `L`.
+fn eliminate_ahead<F, T>(
+    field: &F,
+    block_columns: u32,
+    imported: &Imported<F>,
+    wanted: &[Option<usize>],
+    targets: usize,
+    one: &F::Element,
+    term: &(dyn Fn(&F::Element, usize) -> Result<T, MaterializationError> + Sync),
+) -> Option<Result<Vec<(usize, Vec<T>)>, MaterializationError>>
+where
+    F: Field + Sync,
+    F::Element: Send + Sync,
+    T: Send,
+{
+    let rows = (0..imported.blocks.len())
+        .map(|row| imported.block(row))
+        .collect::<Vec<_>>();
+    let target = wanted.iter().map(Option::is_some).collect::<Vec<_>>();
+    let eliminated = elimination::eliminate(
+        field,
+        block_columns,
+        &rows,
+        &target,
+        targets,
+        ELIMINATION_LANES,
+        true,
+    )?;
+    let mut wanted = wanted.to_vec();
+    let mut hits = Vec::with_capacity(targets);
+    for (row, &pivot) in eliminated.pivots.iter().enumerate() {
+        if let Some(target) = wanted.get_mut(pivot as usize).and_then(Option::take) {
+            hits.push(Hit {
+                target,
+                row,
+                column: pivot as usize,
+            });
+        }
+    }
+    let outcome = match eliminated.end {
+        elimination::End::Complete if hits.len() == targets => Ok(()),
+        elimination::End::Dependent { row } if hits.len() < targets => {
+            Err(MaterializationError::TargetOnlyDependentPrefix { row: row + 1 })
+        }
+        _ => return None,
+    };
+    let solutions = finish_hits(
+        &eliminated.lower,
+        &imported.sources,
+        &imported.failed,
+        &hits,
+        one,
+        term,
+    )
+    .ok()?;
+    Some(outcome.map(|()| solutions))
+}
+
+/// Many-target lifts of at least this many source rows reduce rows ahead.
+const ELIMINATION_ROWS: usize = if cfg!(test) { 0 } else { 192 };
+
+#[cfg(test)]
+thread_local! {
+    /// Large-block lifts on this thread answered by [`eliminate_ahead`], and
+    /// those it left to Symbolica's reducer.
+    pub(super) static AHEAD: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Lanes of the elimination of a large target block (at most this many
+/// threads reduce its rows at once).
+const ELIMINATION_LANES: usize = 16;
 
 /// A target pivot found by the target-block elimination.
 #[derive(Clone, Copy, Debug)]
@@ -733,3 +883,5 @@ mod benchmark;
 
 #[cfg(test)]
 mod random_systems;
+
+mod elimination;
