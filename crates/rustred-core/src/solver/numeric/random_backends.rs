@@ -110,13 +110,27 @@ fn system(random: &mut StdRng, powers: i16) -> Vec<Row> {
     rows
 }
 
-#[test]
-fn random_target_block_lifts_agree_with_the_sparse_and_factorized_lifts() {
+/// What one pass over the random systems saw: agreeing lifts (with several
+/// targets), agreeing errors, systems with dependent rows, and the lifts the
+/// target-block lift's lane elimination took.
+#[derive(Debug, Default)]
+struct Seen {
+    ok: usize,
+    multi: usize,
+    failed: usize,
+    systems_with_dependents: usize,
+    eliminated: usize,
+}
+
+/// The three backends on random systems, with `thresholds(rows, seed)` as the
+/// target-block lift's large-lift thresholds for a system of `rows` rows
+/// (see [`crate::solver::discovery::with_thresholds`]).
+fn agree(thresholds: impl Fn(usize, u64) -> (usize, usize)) -> Seen {
     let context = CoefficientContext::new(["unused", "d", "e"]);
     let order = IntegralOrder::new([true], [false]);
     let powers = 9i16;
     let integral = |power: i16| Integral::numeric([power]).unwrap();
-    let (mut ok, mut failed, mut multi, mut systems_with_dependents) = (0usize, 0usize, 0usize, 0usize);
+    let mut seen = Seen::default();
     for seed in 0..400u64 {
         let mut random = StdRng::seed_from_u64(0xD0_0D ^ seed);
         let text = system(&mut random, powers);
@@ -146,56 +160,105 @@ fn random_target_block_lifts_agree_with_the_sparse_and_factorized_lifts() {
             let all: Vec<_> = pivots.iter().map(|&p| integral(p)).collect();
             lift(&all, NumericalExactBackend::Sparse).map_or(0, |rows| rows.len())
         };
-        systems_with_dependents += usize::from(independent_rows < rows.len());
-        for _ in 0..8 {
-            let mut targets: Vec<i16> = Vec::new();
-            if !pivots.is_empty() {
-                let mut shuffled = pivots.clone();
-                shuffled.shuffle(&mut random);
-                shuffled.truncate(random.random_range(1..=shuffled.len().min(4)));
-                targets = shuffled;
-            }
-            // Sometimes a column that is no pivot, or absent from the trace, or a repeat.
-            match random.random_range(0..12) {
-                0 => targets.push(random.random_range(1..=powers)),
-                1 => targets.push(powers + 3),
-                2 if !targets.is_empty() => targets.push(targets[0]),
-                _ => {}
-            }
-            if targets.is_empty() {
-                continue;
-            }
-            let targets: Vec<_> = targets.into_iter().map(integral).collect();
-            let sparse = lift(&targets, NumericalExactBackend::Sparse);
-            let factorized = lift(&targets, NumericalExactBackend::SparseFactorized);
-            let block = lift(&targets, NumericalExactBackend::SparseTargetOnlyFactorized);
-            match (&sparse, &factorized, &block) {
-                (Ok(sparse), Ok(factorized), Ok(block)) => {
-                    assert_eq!(factorized, sparse, "seed {seed}: {text:?}");
-                    assert_eq!(block, sparse, "seed {seed}: {text:?} targets {targets:?}");
-                    assert_eq!(block.len(), targets.len());
-                    ok += 1;
-                    multi += usize::from(targets.len() > 1);
+        seen.systems_with_dependents += usize::from(independent_rows < rows.len());
+        let (elimination, finish) = thresholds(rows.len(), seed);
+        let before = crate::solver::discovery::ahead_counts();
+        crate::solver::discovery::with_thresholds(elimination, finish, || {
+            for _ in 0..8 {
+                let mut targets: Vec<i16> = Vec::new();
+                if !pivots.is_empty() {
+                    let mut shuffled = pivots.clone();
+                    shuffled.shuffle(&mut random);
+                    shuffled.truncate(random.random_range(1..=shuffled.len().min(4)));
+                    targets = shuffled;
                 }
-                (Err(_), Err(factorized), Err(block)) => {
-                    assert_eq!(
-                        format!("{block:?}"),
-                        format!("{factorized:?}"),
-                        "seed {seed}: {text:?}"
-                    );
-                    failed += 1;
+                // Sometimes a column that is no pivot, or absent from the trace, or a repeat.
+                match random.random_range(0..12) {
+                    0 => targets.push(random.random_range(1..=powers)),
+                    1 => targets.push(powers + 3),
+                    2 if !targets.is_empty() => targets.push(targets[0]),
+                    _ => {}
                 }
-                _ => panic!(
-                    "seed {seed}: backends disagree on {text:?} targets {targets:?}: sparse {:?} factorized {:?} block {:?}",
-                    sparse.as_ref().map(|r| r.len()),
-                    factorized.as_ref().map(|r| r.len()),
-                    block.as_ref().map(|r| r.len()),
-                ),
+                if targets.is_empty() {
+                    continue;
+                }
+                let targets: Vec<_> = targets.into_iter().map(integral).collect();
+                let sparse = lift(&targets, NumericalExactBackend::Sparse);
+                let factorized = lift(&targets, NumericalExactBackend::SparseFactorized);
+                let block = lift(&targets, NumericalExactBackend::SparseTargetOnlyFactorized);
+                match (&sparse, &factorized, &block) {
+                    (Ok(sparse), Ok(factorized), Ok(block)) => {
+                        assert_eq!(factorized, sparse, "seed {seed}: {text:?}");
+                        assert_eq!(block, sparse, "seed {seed}: {text:?} targets {targets:?}");
+                        assert_eq!(block.len(), targets.len());
+                        seen.ok += 1;
+                        seen.multi += usize::from(targets.len() > 1);
+                    }
+                    (Err(_), Err(factorized), Err(block)) => {
+                        assert_eq!(
+                            format!("{block:?}"),
+                            format!("{factorized:?}"),
+                            "seed {seed}: {text:?}"
+                        );
+                        seen.failed += 1;
+                    }
+                    _ => panic!(
+                        "seed {seed}: backends disagree on {text:?} targets {targets:?}: sparse {:?} factorized {:?} block {:?}",
+                        sparse.as_ref().map(|r| r.len()),
+                        factorized.as_ref().map(|r| r.len()),
+                        block.as_ref().map(|r| r.len()),
+                    ),
+                }
             }
+        });
+        let after = crate::solver::discovery::ahead_counts();
+        let eliminated = (after.0 - before.0) + (after.1 - before.1);
+        if rows.len() < elimination {
+            assert_eq!(eliminated, 0, "seed {seed}: below the threshold");
         }
+        seen.eliminated += eliminated;
     }
-    eprintln!(
-        "random systems: {ok} agreeing lifts ({multi} with several targets), {failed} agreeing errors, {systems_with_dependents} systems with dependent rows"
+    seen
+}
+
+fn assert_exercised(seen: &Seen) {
+    assert!(
+        seen.ok > 500 && seen.multi > 200 && seen.failed > 20 && seen.systems_with_dependents > 100,
+        "{seen:?}"
     );
-    assert!(ok > 500 && multi > 200 && failed > 20 && systems_with_dependents > 100);
+}
+
+#[test]
+fn random_target_block_lifts_agree_with_the_sparse_and_factorized_lifts() {
+    // Every target-block lift is large (the default in tests).
+    let seen = agree(|_, _| (0, 0));
+    eprintln!("random systems, every lift large: {seen:?}");
+    assert_exercised(&seen);
+    assert!(seen.eliminated > 500, "{seen:?}");
+}
+
+#[test]
+fn small_random_target_block_lifts_agree_with_the_sparse_and_factorized_lifts() {
+    // Thresholds above every system here: the reducer imports each row as
+    // it reaches it and every finish runs in place.
+    let seen = agree(|_, _| (usize::MAX, usize::MAX));
+    eprintln!("random systems, every lift small: {seen:?}");
+    assert_exercised(&seen);
+    assert_eq!(seen.eliminated, 0);
+}
+
+#[test]
+fn random_target_block_lifts_at_the_thresholds_agree_with_the_sparse_and_factorized_lifts() {
+    // Every other system has exactly its row count as the elimination
+    // threshold (large) and the others one more (small); the finish
+    // threshold runs from one row to one more than the rows.
+    let seen = agree(|rows, seed| {
+        (
+            rows + usize::from(seed % 2 == 1),
+            1 + (seed / 2) as usize % (rows + 1),
+        )
+    });
+    eprintln!("random systems, lifts at the thresholds: {seen:?}");
+    assert_exercised(&seen);
+    assert!(seen.eliminated > 200, "{seen:?}");
 }

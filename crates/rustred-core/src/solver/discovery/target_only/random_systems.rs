@@ -28,13 +28,27 @@ fn integral(shift: i16) -> Integral<1> {
     Integral::symbolic([shift]).unwrap()
 }
 
-#[test]
-fn random_block_rows_are_the_full_rows_or_a_dependent_prefix() {
+/// What one pass over the random systems saw: target sets the block lift
+/// answered itself, dependent prefixes it reported, equal errors, and the
+/// lifts the lane elimination answered and left to the reducer.
+#[derive(Debug, Default)]
+struct Seen {
+    direct: usize,
+    dependent: usize,
+    errors: usize,
+    answered: usize,
+    left: usize,
+}
+
+/// Lift random systems with `thresholds(rows, seed)` as the
+/// [`ELIMINATION_ROWS`] and [`SHARED_FINISH_ROWS`] of a system of `rows`
+/// source rows. A system below its elimination threshold leaves the lane
+/// elimination alone; one at it or above takes it for every lift.
+fn random_block_rows(thresholds: impl Fn(usize, u64) -> (usize, usize)) -> Seen {
     let context = CoefficientContext::new(["d", "e"]);
     let order = IntegralOrder::new([true], [false]);
     let width = 9i16;
-    let (mut direct, mut dependent, mut errors) = (0usize, 0usize, 0usize);
-    let ahead_before = super::AHEAD.with(|counts| counts.get());
+    let mut seen = Seen::default();
     for seed in 0..300u64 {
         let mut random = StdRng::seed_from_u64(0xB10C ^ seed);
         let mut text: Vec<Vec<(i16, String)>> = Vec::new();
@@ -87,50 +101,98 @@ fn random_block_rows_are_the_full_rows_or_a_dependent_prefix() {
         let pivots: Vec<usize> = (0..columns.len())
             .filter(|&column| full(&[column]).is_ok())
             .collect();
-        for _ in 0..6 {
-            let mut targets = pivots.clone();
-            targets.shuffle(&mut random);
-            targets.truncate(random.random_range(0..=targets.len().min(4)));
-            if random.random_range(0..10) == 0 && !columns.is_empty() {
-                let extra = random.random_range(0..columns.len());
-                if !targets.contains(&extra) {
-                    targets.push(extra);
+        let (elimination, finish) = thresholds(rows.len(), seed);
+        let before = AHEAD.get();
+        let mut lifted = false;
+        with_thresholds(elimination, finish, || {
+            for _ in 0..6 {
+                let mut targets = pivots.clone();
+                targets.shuffle(&mut random);
+                targets.truncate(random.random_range(0..=targets.len().min(4)));
+                if random.random_range(0..10) == 0 && !columns.is_empty() {
+                    let extra = random.random_range(0..columns.len());
+                    if !targets.contains(&extra) {
+                        targets.push(extra);
+                    }
                 }
-            }
-            let expected = full(&targets);
-            let block =
-                materialize_many_factorized(&rows, &columns, &order, &targets, &variables);
-            let threaded = with_inner_map(&Threads(3), || {
-                materialize_many_factorized(&rows, &columns, &order, &targets, &variables)
-            });
-            assert_eq!(threaded, block, "seed {seed} targets {targets:?}: {text:?}");
-            let wrapped = super::super::exact_materialize_target_only_factorized_targets(
-                &rows, &columns, &order, &targets,
-            );
-            assert_eq!(wrapped, expected, "seed {seed} targets {targets:?}: {text:?}");
-            match block {
-                Err(MaterializationError::TargetOnlyDependentPrefix { .. }) => dependent += 1,
-                block => {
-                    assert_eq!(block, expected, "seed {seed} targets {targets:?}: {text:?}");
-                    if block.is_ok() {
-                        direct += usize::from(!targets.is_empty());
-                    } else {
-                        errors += 1;
+                lifted |= !targets.is_empty();
+                let expected = full(&targets);
+                let block =
+                    materialize_many_factorized(&rows, &columns, &order, &targets, &variables);
+                let threaded = with_inner_map(&Threads(3), || {
+                    materialize_many_factorized(&rows, &columns, &order, &targets, &variables)
+                });
+                assert_eq!(threaded, block, "seed {seed} targets {targets:?}: {text:?}");
+                let wrapped = super::super::exact_materialize_target_only_factorized_targets(
+                    &rows, &columns, &order, &targets,
+                );
+                assert_eq!(wrapped, expected, "seed {seed} targets {targets:?}: {text:?}");
+                match block {
+                    Err(MaterializationError::TargetOnlyDependentPrefix { .. }) => {
+                        seen.dependent += 1
+                    }
+                    block => {
+                        assert_eq!(block, expected, "seed {seed} targets {targets:?}: {text:?}");
+                        if block.is_ok() {
+                            seen.direct += usize::from(!targets.is_empty());
+                        } else {
+                            seen.errors += 1;
+                        }
                     }
                 }
             }
+        });
+        let after = AHEAD.get();
+        let (answered, left) = (after.0 - before.0, after.1 - before.1);
+        if rows.len() < elimination {
+            assert_eq!((answered, left), (0, 0), "seed {seed}: below the threshold");
+        } else if lifted {
+            assert!(answered + left > 0, "seed {seed}: at the threshold");
         }
+        seen.answered += answered;
+        seen.left += left;
     }
-    // Every block here is "large" under test: the lane elimination answers
-    // unless it panicked, ran out of rows or its rows failed the checks.
-    let ahead = super::AHEAD.with(|counts| counts.get());
-    let (answered, left) = (ahead.0 - ahead_before.0, ahead.1 - ahead_before.1);
-    eprintln!(
-        "random systems: block lift answered {direct} target sets itself, reported {dependent} dependent prefixes, {errors} equal errors; lane elimination answered {answered} lifts, left {left} to the reducer"
-    );
-    assert!(direct > 300 && dependent > 50);
+    seen
+}
+
+#[test]
+fn random_block_rows_are_the_full_rows_or_a_dependent_prefix() {
+    // Every block is "large": the lane elimination answers unless it
+    // panicked, ran out of rows or its rows failed the checks.
+    let seen = random_block_rows(|_, _| (0, 0));
+    eprintln!("random systems, every lift large: {seen:?}");
+    assert!(seen.direct > 300 && seen.dependent > 50);
     assert!(
-        answered > direct,
-        "{answered} lane answers for {direct} direct answers"
+        seen.answered > seen.direct,
+        "{} lane answers for {} direct answers",
+        seen.answered,
+        seen.direct
     );
+}
+
+#[test]
+fn random_block_rows_below_the_large_lift_thresholds_are_answered_alike() {
+    // The production thresholds exceed every system here: the reducer
+    // imports each row as it reaches it and every finish runs in place.
+    assert!(ELIMINATION_ROWS > 8 && SHARED_FINISH_ROWS > 8);
+    let seen = random_block_rows(|_, _| (ELIMINATION_ROWS, SHARED_FINISH_ROWS));
+    eprintln!("random systems, every lift small: {seen:?}");
+    assert!(seen.direct > 300 && seen.dependent > 50);
+    assert_eq!((seen.answered, seen.left), (0, 0));
+}
+
+#[test]
+fn random_block_rows_at_the_large_lift_thresholds_are_answered_alike() {
+    // Every other system has exactly its row count as the elimination
+    // threshold (large) and the others one more (small); the finish
+    // threshold runs from one row to one more than the rows.
+    let seen = random_block_rows(|rows, seed| {
+        (
+            rows + usize::from(seed % 2 == 1),
+            1 + (seed / 2) as usize % (rows + 1),
+        )
+    });
+    eprintln!("random systems, lifts at the thresholds: {seen:?}");
+    assert!(seen.direct > 300 && seen.dependent > 50);
+    assert!(seen.answered > 100, "{seen:?}");
 }

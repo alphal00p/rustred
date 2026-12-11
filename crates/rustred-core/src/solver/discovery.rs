@@ -21,6 +21,8 @@ mod sampled;
 #[cfg(feature = "reconstruction")]
 mod semi_numerical;
 mod target_only;
+#[cfg(test)]
+pub(super) use target_only::{ahead_counts, with_thresholds};
 mod trace_dump;
 mod variables;
 

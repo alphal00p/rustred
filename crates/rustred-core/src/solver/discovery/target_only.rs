@@ -179,7 +179,7 @@ pub(super) fn materialize_many_factorized<const N: usize>(
             coefficient: export(value)?,
         })
     };
-    if rows.len() >= ELIMINATION_ROWS {
+    if rows.len() >= thresholds().0 {
         // A large block: every row first, then rows reduced ahead on the
         // caller's threads. Symbolica's reducer below if a native operation
         // panicked, the rows ran out, or a rebuilt row fails its check.
@@ -354,7 +354,7 @@ where
 }
 
 /// Many-target lifts of at least this many source rows reduce rows ahead.
-const ELIMINATION_ROWS: usize = if cfg!(test) { 0 } else { 192 };
+const ELIMINATION_ROWS: usize = 192;
 
 #[cfg(test)]
 thread_local! {
@@ -362,6 +362,41 @@ thread_local! {
     /// those it left to Symbolica's reducer.
     pub(super) static AHEAD: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
+    /// [`ELIMINATION_ROWS`] and [`SHARED_FINISH_ROWS`] for the lifts on this
+    /// thread: by default zero, so that small systems take the paths of
+    /// large lifts (see [`with_thresholds`]).
+    static THRESHOLDS: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+}
+
+/// Run `f` with the lifts on this thread taking `elimination` source rows
+/// for [`ELIMINATION_ROWS`] and `finish` for [`SHARED_FINISH_ROWS`].
+#[cfg(test)]
+pub(crate) fn with_thresholds<R>(elimination: usize, finish: usize, f: impl FnOnce() -> R) -> R {
+    struct Restore((usize, usize));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            THRESHOLDS.set(self.0);
+        }
+    }
+    let _restore = Restore(THRESHOLDS.replace((elimination, finish)));
+    f()
+}
+
+/// Large-block lifts on this thread so far: those [`eliminate_ahead`]
+/// answered, and those it left to Symbolica's reducer.
+#[cfg(test)]
+pub(crate) fn ahead_counts() -> (usize, usize) {
+    AHEAD.get()
+}
+
+/// [`ELIMINATION_ROWS`] and [`SHARED_FINISH_ROWS`] (in tests, this thread's
+/// values).
+fn thresholds() -> (usize, usize) {
+    #[cfg(test)]
+    return THRESHOLDS.get();
+    #[cfg(not(test))]
+    (ELIMINATION_ROWS, SHARED_FINISH_ROWS)
 }
 
 /// Lanes of the elimination of a large target block (at most this many
@@ -469,7 +504,7 @@ where
         reaches.push(reach);
     }
     let needed: Vec<usize> = (0..count).filter(|&row| needed[row]).collect();
-    let offer = count >= SHARED_FINISH_ROWS;
+    let offer = count >= thresholds().1;
     let inverted = inner::map_inner_if(offer, needed.len(), |item| {
         native(true, "inverting a lower diagonal entry", || {
             field.inv(diagonal[needed[item]])
@@ -563,8 +598,9 @@ where
 /// the caller's [`crate::solver::InnerMap`]. Smaller lifts take milliseconds
 /// and finish here: sharing them would cost more than it saves. (In D187's
 /// `06ce` family, 57 of 2,142 lifts reach this size and hold 72 % of the
-/// finish work.) Tests offer every finish, so that small systems exercise it.
-const SHARED_FINISH_ROWS: usize = if cfg!(test) { 0 } else { 192 };
+/// finish work.) Tests offer every finish by default, so that small systems
+/// exercise it.
+const SHARED_FINISH_ROWS: usize = 192;
 
 const MISSING_DIAGONAL: &str = "L has a missing/zero diagonal or repeated source entry";
 
