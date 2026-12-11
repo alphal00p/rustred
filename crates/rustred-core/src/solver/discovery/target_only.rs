@@ -70,6 +70,106 @@ pub(super) fn materialize_factorized<const N: usize>(
     )
 }
 
+/// Several targets of one trace over Symbolica's factorized field. The block
+/// ends at the last target column, so every target pivot lies in it; each
+/// target's monic U row is rebuilt from the unchanged source prefix up to its
+/// hit by `L^T w = e_j` and one full-row product, which checks the forbidden
+/// columns and the unit target. Results keep pivot encounter order and carry
+/// the caller's target ordinal, as [`factorized::materialize_many`] does. A
+/// source row without a block pivot is a `TargetOnlyDependentPrefix` error.
+pub(super) fn materialize_many_factorized<const N: usize>(
+    rows: &[ExactRow<N>],
+    columns: &[Integral<N>],
+    order: &IntegralOrder<N>,
+    target_columns: &[usize],
+    variables: &FrameVariables,
+) -> Result<Vec<(usize, ExactRow<N>)>, MaterializationError> {
+    use symbolica::domains::factorized_rational_polynomial::FactorizedRationalPolynomialField;
+    let Some(&last) = target_columns.iter().max() else {
+        return Ok(Vec::new());
+    };
+    u32::try_from(columns.len())
+        .ok()
+        .and_then(|width| width.checked_add(1))
+        .ok_or(MaterializationError::TooManyColumns)?;
+    if last >= columns.len() {
+        return Err(MaterializationError::InvalidTargetSelection(
+            "column outside frame",
+        ));
+    }
+    let mut wanted = vec![None; last + 1];
+    for (target, &column) in target_columns.iter().enumerate() {
+        if wanted[column].replace(target).is_some() {
+            return Err(MaterializationError::InvalidTargetSelection(
+                "duplicate target column",
+            ));
+        }
+    }
+    let active = variables.active_variables();
+    let field = FactorizedRationalPolynomialField::<_, u16>::new(Z, active.clone());
+    let import =
+        |value: &Coefficient| factorized::factor(variables.map_coefficient(value)?, &active);
+    let export = |value: &factorized::NativeCoefficient| {
+        variables.restore_coefficient(&factorized::ordinary(value, &active)?)
+    };
+    let one = import(&input_one(rows)?)?;
+    let block_columns =
+        u32::try_from(last + 2).map_err(|_| MaterializationError::TooManyColumns)?;
+    let mut reducer = native(true, "constructing the target-block reducer", || {
+        SparseRowReducer::new(block_columns, field, LuLMode::Full)
+    })?;
+    let mut solutions = Vec::with_capacity(target_columns.len());
+    let mut values = Vec::new();
+    let mut ids = Vec::new();
+    for (ordinal, row) in rows.iter().enumerate() {
+        values.clear();
+        ids.clear();
+        for term in row {
+            if term.coefficient.is_zero() {
+                continue;
+            }
+            let column = column_id(columns, order, &term.integral);
+            if column > last {
+                break;
+            }
+            values.push(import(&term.coefficient)?);
+            ids.push(column as u32);
+        }
+        let pivot = native(true, "reducing a target-block source row", || {
+            reducer.add_row(&values, &ids)
+        })?;
+        let Some(pivot) = pivot else {
+            return Err(MaterializationError::TargetOnlyDependentPrefix { row: ordinal + 1 });
+        };
+        let prefix_len = ordinal + 1;
+        if reducer.l().nrows() as usize != prefix_len || reducer.l().ncols() as usize != prefix_len
+        {
+            return Err(invalid(
+                "L does not represent the complete independent source prefix",
+            ));
+        }
+        let Some(target) = wanted.get_mut(pivot as usize).and_then(Option::take) else {
+            continue;
+        };
+        let weights = solve_transposed_lower(reducer.l(), ordinal, one.clone(), true)?;
+        let solution = reconstruct(
+            &rows[..prefix_len],
+            columns,
+            order,
+            pivot as usize,
+            &import,
+            &export,
+            weights,
+            true,
+        )?;
+        solutions.push((target, solution));
+        if solutions.len() == target_columns.len() {
+            return Ok(solutions);
+        }
+    }
+    Err(MaterializationError::TargetNotPivot)
+}
+
 /// Shared schedule over a native field. The closures only transport coefficients;
 /// every algebraic operation remains in Symbolica's reducer/matrix services.
 fn materialize_in_field<const N: usize, F: Field>(

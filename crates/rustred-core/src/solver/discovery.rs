@@ -550,6 +550,27 @@ pub(super) fn exact_materialize_factorized_targets<const N: usize>(
     factorized::materialize_many(rows, columns, order, target_columns, &variables, |_| {})
 }
 
+/// Target-block replay of a shared finite-corner trace with factorized
+/// coefficients ([`super::NumericalExactBackend::SparseTargetOnlyFactorized`]).
+/// A source row without a pivot in the block leaves no square lower factor;
+/// such a trace is replayed in full by the factorized backend instead.
+pub(super) fn exact_materialize_target_only_factorized_targets<const N: usize>(
+    rows: &[ExactRow<N>],
+    columns: &[Integral<N>],
+    order: &IntegralOrder<N>,
+    target_columns: &[usize],
+) -> Result<Vec<(usize, ExactRow<N>)>, MaterializationError> {
+    let variables =
+        variables::FrameVariables::try_new(rows, CoefficientVariableOrder::Original, &[])?;
+    match target_only::materialize_many_factorized(rows, columns, order, target_columns, &variables)
+    {
+        Err(MaterializationError::TargetOnlyDependentPrefix { .. }) => {
+            factorized::materialize_many(rows, columns, order, target_columns, &variables, |_| {})
+        }
+        result => result,
+    }
+}
+
 impl fmt::Display for MaterializationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

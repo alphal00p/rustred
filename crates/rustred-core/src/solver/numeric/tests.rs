@@ -230,6 +230,37 @@ fn factorized_union_matches_all_requested_pivots_and_restores_variable_maps() {
         .unwrap();
         assert_eq!(factorized, sparse);
         assert_eq!(factorized.len(), targets.len());
+        // Rows 2 and 3 have no pivot (a multiple of row 1 and an empty row):
+        // the target-block backend replays this trace with the full
+        // factorized lift.
+        assert_eq!(
+            exact_materialize_many_using(
+                &rows,
+                &order,
+                &targets,
+                NumericalExactBackend::SparseTargetOnlyFactorized,
+            )
+            .unwrap(),
+            sparse
+        );
+        // Without them every source row has a block pivot.
+        let independent = [&rows[..1], &rows[3..]].concat();
+        assert_eq!(
+            exact_materialize_many_using(
+                &independent,
+                &order,
+                &targets,
+                NumericalExactBackend::SparseTargetOnlyFactorized,
+            )
+            .unwrap(),
+            exact_materialize_many_using(
+                &independent,
+                &order,
+                &targets,
+                NumericalExactBackend::Sparse
+            )
+            .unwrap()
+        );
         for (target, row) in &factorized {
             assert_eq!(
                 *row,
@@ -248,6 +279,7 @@ fn factorized_union_matches_all_requested_pivots_and_restores_variable_maps() {
     for backend in [
         NumericalExactBackend::Sparse,
         NumericalExactBackend::SparseFactorized,
+        NumericalExactBackend::SparseTargetOnlyFactorized,
     ] {
         assert!(
             exact_materialize_many_using(&rows, &order, &[], backend)
@@ -420,15 +452,20 @@ fn actual_vac3_numeric_exception_matches_the_reference_equation() {
         .unwrap()
     };
     let result = solve(NumericalExactBackend::Sparse);
-    let factorized = solve(NumericalExactBackend::SparseFactorized);
-    assert_eq!(factorized.residuals, result.residuals);
-    assert_eq!(factorized.rules.len(), result.rules.len());
-    assert_eq!(factorized.stats.discovery, result.stats.discovery);
-    for (actual, expected) in factorized.rules.iter().zip(&result.rules) {
-        assert_eq!(actual.case, expected.case);
-        assert_eq!(actual.target, expected.target);
-        assert_eq!(actual.sources, expected.sources);
-        assert_eq!(actual.rhs, expected.rhs);
+    for backend in [
+        NumericalExactBackend::SparseFactorized,
+        NumericalExactBackend::SparseTargetOnlyFactorized,
+    ] {
+        let factorized = solve(backend);
+        assert_eq!(factorized.residuals, result.residuals);
+        assert_eq!(factorized.rules.len(), result.rules.len());
+        assert_eq!(factorized.stats.discovery, result.stats.discovery);
+        for (actual, expected) in factorized.rules.iter().zip(&result.rules) {
+            assert_eq!(actual.case, expected.case);
+            assert_eq!(actual.target, expected.target);
+            assert_eq!(actual.sources, expected.sources);
+            assert_eq!(actual.rhs, expected.rhs);
+        }
     }
     assert_eq!(result.residuals, [corner]);
     assert_eq!(result.rules.len(), 1);

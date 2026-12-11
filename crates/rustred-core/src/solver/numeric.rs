@@ -27,6 +27,14 @@ pub enum NumericalExactBackend {
     #[default]
     Sparse,
     SparseFactorized,
+    /// Native GPLU over Symbolica's factorized field on the columns up to the
+    /// last target only, then each target's U row rebuilt from the sources by
+    /// one triangular weight solve and one full-row product. Every target
+    /// pivot lies in that block, so the block has the same pivots and scales
+    /// as the full elimination and each rebuilt row is the same monic U row
+    /// as [`Self::SparseFactorized`] returns. Falls back to that backend when
+    /// a source row is dependent on the block (no block pivot).
+    SparseTargetOnlyFactorized,
 }
 
 /// Aggregate work of one shared numerical-case search, not a sum of per-rule
@@ -444,6 +452,15 @@ fn exact_materialize_many_using<const N: usize>(
             ));
         }
         target_columns.push(column);
+    }
+    if backend == NumericalExactBackend::SparseTargetOnlyFactorized {
+        return super::discovery::exact_materialize_target_only_factorized_targets(
+            rows,
+            &columns,
+            order,
+            &target_columns,
+        )
+        .map_err(SolverError::exact_replay);
     }
     if backend == NumericalExactBackend::SparseFactorized {
         return super::discovery::exact_materialize_factorized_targets(

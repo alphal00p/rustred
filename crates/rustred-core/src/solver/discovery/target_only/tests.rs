@@ -636,3 +636,72 @@ fn factorized_native_panics_are_typed_but_observer_panics_escape() {
         );
     }
 }
+
+/// Several targets of one trace: each row rebuilt from the target block is
+/// the full factorized elimination's U row, in the same pivot encounter
+/// order. A source row without a block pivot is reported, and the public
+/// replay then lifts the whole trace with the full factorized elimination.
+#[test]
+fn many_targets_rebuild_the_full_factorized_rows_or_report_a_dependent_block() {
+    let context = CoefficientContext::new(["d", "unused"]);
+    let order = IntegralOrder::new([true], [false]);
+    let rows = vec![
+        row(&context, &[(5, "1"), (4, "d"), (2, "1/(d-1)"), (0, "d^2")]),
+        row(&context, &[(5, "d+1"), (3, "2"), (1, "d"), (0, "1")]),
+        row(&context, &[(4, "1"), (3, "d-3"), (1, "1/(d+2)")]),
+        row(&context, &[(3, "1"), (2, "d"), (1, "3"), (0, "1/(d-2)")]),
+        row(&context, &[(2, "1"), (1, "d"), (0, "d-1")]),
+    ];
+    let mut columns: Vec<_> = rows.iter().flatten().map(|term| term.integral).collect();
+    columns.sort_unstable_by(|left, right| order.compare(left, right));
+    columns.dedup();
+    let column = |shift| {
+        columns
+            .binary_search_by(|column| order.compare(column, &integral(shift)))
+            .unwrap()
+    };
+    let full = |rows: &[ExactRow<1>], targets: &[usize]| {
+        let variables =
+            FrameVariables::try_new(rows, CoefficientVariableOrder::Original, &[]).unwrap();
+        factorized::materialize_many(rows, &columns, &order, targets, &variables, |_| {})
+    };
+    let variables =
+        FrameVariables::try_new(&rows, CoefficientVariableOrder::Original, &[]).unwrap();
+    for shifts in [vec![4], vec![3, 4], vec![4, 2, 3], vec![2]] {
+        let targets: Vec<_> = shifts.iter().map(|&shift| column(shift)).collect();
+        let block =
+            materialize_many_factorized(&rows, &columns, &order, &targets, &variables).unwrap();
+        assert_eq!(block.len(), targets.len());
+        assert_eq!(block, full(&rows, &targets).unwrap());
+    }
+    assert!(matches!(
+        materialize_many_factorized(&rows, &columns, &order, &[column(4); 2], &variables),
+        Err(MaterializationError::InvalidTargetSelection(_))
+    ));
+    assert!(matches!(
+        materialize_many_factorized(&rows[..1], &columns, &order, &[column(4)], &variables),
+        Err(MaterializationError::TargetNotPivot)
+    ));
+    assert!(
+        materialize_many_factorized(&rows, &columns, &order, &[], &variables)
+            .unwrap()
+            .is_empty()
+    );
+    // A row with no term in the block (columns up to shift 4).
+    let mut dependent = rows.clone();
+    dependent.insert(1, row(&context, &[(1, "1"), (0, "d")]));
+    let variables =
+        FrameVariables::try_new(&dependent, CoefficientVariableOrder::Original, &[]).unwrap();
+    let targets = [column(4), column(3)];
+    assert!(matches!(
+        materialize_many_factorized(&dependent, &columns, &order, &targets, &variables),
+        Err(MaterializationError::TargetOnlyDependentPrefix { row: 2 })
+    ));
+    assert_eq!(
+        super::super::exact_materialize_target_only_factorized_targets(
+            &dependent, &columns, &order, &targets,
+        )
+        .unwrap(),
+        full(&dependent, &targets).unwrap()
+    );
+}
