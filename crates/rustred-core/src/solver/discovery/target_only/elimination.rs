@@ -222,8 +222,13 @@ where
         }
     }
 
+    /// Whether `row` is the critical row: every earlier row is decided and
+    /// the run has not ended. `decide` ends a complete run before it counts
+    /// the last row as decided, so the row after it is never critical (it
+    /// may be a row Symbolica's reducer never reads, such as one with a zero
+    /// leading entry).
     fn critical(&self, row: usize) -> bool {
-        self.decided.load(Ordering::Acquire) == row
+        self.decided.load(Ordering::Acquire) == row && !self.finished.load(Ordering::Acquire)
     }
 
     /// Reduce `row` as far as it can go now: to its pivot if it is the

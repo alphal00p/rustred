@@ -230,3 +230,36 @@ fn unsorted_rows_are_left_to_the_reducer() {
         .collect::<Vec<_>>();
     assert!(eliminate(&field, 3, &borrowed, &[false, false, true], 1, 2, false).is_none());
 }
+
+/// Rows 0..=n are unit rows, row n holds the only wanted pivot, and row n+1
+/// has a zero leading entry on a column without a pivot. Symbolica's reducer
+/// stops at row n and never reads row n+1. `decide` ends the run before it
+/// counts row n as decided, so no lane may then take row n+1 as the critical
+/// row and invert its zero leading entry (which would report a native panic
+/// and leave a completed run to the reducer). Repeated so that a lane reads
+/// the decided count between the two.
+#[test]
+fn no_row_after_the_last_wanted_pivot_is_critical() {
+    let field = Zp::new(101);
+    let (one, zero) = (field.one(), field.zero());
+    let n = 300u32;
+    let mut rows: Vec<Row> = (0..=n).map(|k| (vec![one], vec![k])).collect();
+    rows.push((vec![zero], vec![n + 1]));
+    let columns = n + 3;
+    let mut target = vec![false; columns as usize];
+    target[n as usize] = true;
+    let expected = reference(&field, columns, &rows, &target, 1).expect("the reducer completes");
+    assert_eq!(expected.0, End::Complete);
+    let rounds = 40_000;
+    let mut fallbacks = 0usize;
+    for round in 0..rounds {
+        let got = with_inner_map(&Threads(4), || {
+            answer(&field, columns, &rows, &target, 1, 16, true)
+        });
+        match got {
+            None => fallbacks += 1,
+            Some(got) => assert_eq!(got, expected, "round {round}"),
+        }
+    }
+    assert_eq!(fallbacks, 0, "{fallbacks} of {rounds} completed runs were left to the reducer");
+}
