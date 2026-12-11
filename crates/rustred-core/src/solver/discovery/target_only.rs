@@ -14,6 +14,7 @@ use symbolica::prelude::Z;
 use symbolica::tensors::sparse::{LuLMode, SparseMatrix, SparseRowReducer};
 
 use crate::algebra::Coefficient;
+use crate::solver::inner;
 
 use super::variables::FrameVariables;
 use super::{
@@ -77,6 +78,16 @@ pub(super) fn materialize_factorized<const N: usize>(
 /// columns and the unit target. Results keep pivot encounter order and carry
 /// the caller's target ordinal, as [`factorized::materialize_many`] does. A
 /// source row without a block pivot is a `TargetOnlyDependentPrefix` error.
+///
+/// The elimination runs here, row by row. The targets it hits are finished
+/// after it: each source row is imported once, the diagonal of `L` is
+/// inverted once for the rows some target depends on, and each target's
+/// weights and rebuilt row are independent items of the caller's
+/// [`crate::solver::InnerMap`], combined in hit order. The weights are the
+/// unique solution of the same triangular system and every rebuilt row
+/// passes the same native product check, so the result does not depend on
+/// which thread finished which target. Errors are those of finishing each
+/// hit as it occurs: the first failing hit's error, else the elimination's.
 pub(super) fn materialize_many_factorized<const N: usize>(
     rows: &[ExactRow<N>],
     columns: &[Integral<N>],
@@ -88,9 +99,9 @@ pub(super) fn materialize_many_factorized<const N: usize>(
     let Some(&last) = target_columns.iter().max() else {
         return Ok(Vec::new());
     };
-    u32::try_from(columns.len())
+    let width = u32::try_from(columns.len())
         .ok()
-        .and_then(|width| width.checked_add(1))
+        .filter(|width| width.checked_add(1).is_some())
         .ok_or(MaterializationError::TooManyColumns)?;
     if last >= columns.len() {
         return Err(MaterializationError::InvalidTargetSelection(
@@ -116,59 +127,296 @@ pub(super) fn materialize_many_factorized<const N: usize>(
     let block_columns =
         u32::try_from(last + 2).map_err(|_| MaterializationError::TooManyColumns)?;
     let mut reducer = native(true, "constructing the target-block reducer", || {
-        SparseRowReducer::new(block_columns, field, LuLMode::Full)
+        SparseRowReducer::new(block_columns, field.clone(), LuLMode::Full)
     })?;
-    let mut solutions = Vec::with_capacity(target_columns.len());
-    let mut values = Vec::new();
-    let mut ids = Vec::new();
+    // Each source row is imported once and in full. Its terms before the
+    // first one past the block feed the elimination; the whole row feeds the
+    // rebuilt target rows. `failed[r]` is row r's first failed import, which
+    // stops its import; a failure among the block terms stops the elimination.
+    let mut sources = SparseMatrix::new(0, width, field.clone());
+    let mut failed = Vec::with_capacity(rows.len());
+    let mut hits = Vec::with_capacity(target_columns.len());
+    let mut outcome = Err(MaterializationError::TargetNotPivot);
     for (ordinal, row) in rows.iter().enumerate() {
-        values.clear();
-        ids.clear();
+        let mut values = Vec::with_capacity(row.len());
+        let mut ids = Vec::with_capacity(row.len());
+        let mut block = None;
+        let mut error = None;
         for term in row {
             if term.coefficient.is_zero() {
                 continue;
             }
             let column = column_id(columns, order, &term.integral);
-            if column > last {
+            if column > last && block.is_none() {
+                block = Some(values.len());
+            }
+            match import(&term.coefficient) {
+                Ok(value) => {
+                    values.push(value);
+                    ids.push(column as u32);
+                }
+                Err(failure) => {
+                    error = Some(failure);
+                    break;
+                }
+            }
+        }
+        let block_error = error.clone().filter(|_| block.is_none());
+        let block = block.unwrap_or(values.len());
+        sources.add_row(values, ids);
+        failed.push(error);
+        if let Some(error) = block_error {
+            outcome = Err(error);
+            break;
+        }
+        let start = sources.row_ptrs()[ordinal];
+        let values = &sources.values()[start..start + block];
+        let ids = &sources.col_idcs()[start..start + block];
+        let pivot = match native(true, "reducing a target-block source row", || {
+            reducer.add_row(values, ids)
+        }) {
+            Ok(pivot) => pivot,
+            Err(error) => {
+                outcome = Err(error);
                 break;
             }
-            values.push(import(&term.coefficient)?);
-            ids.push(column as u32);
-        }
-        let pivot = native(true, "reducing a target-block source row", || {
-            reducer.add_row(&values, &ids)
-        })?;
+        };
         let Some(pivot) = pivot else {
-            return Err(MaterializationError::TargetOnlyDependentPrefix { row: ordinal + 1 });
+            outcome = Err(MaterializationError::TargetOnlyDependentPrefix { row: ordinal + 1 });
+            break;
         };
         let prefix_len = ordinal + 1;
         if reducer.l().nrows() as usize != prefix_len || reducer.l().ncols() as usize != prefix_len
         {
-            return Err(invalid(
+            outcome = Err(invalid(
                 "L does not represent the complete independent source prefix",
             ));
+            break;
         }
         let Some(target) = wanted.get_mut(pivot as usize).and_then(Option::take) else {
             continue;
         };
-        let weights = solve_transposed_lower(reducer.l(), ordinal, one.clone(), true)?;
-        let solution = reconstruct(
-            &rows[..prefix_len],
-            columns,
-            order,
-            pivot as usize,
-            &import,
-            &export,
-            weights,
-            true,
-        )?;
-        solutions.push((target, solution));
-        if solutions.len() == target_columns.len() {
-            return Ok(solutions);
+        hits.push(Hit {
+            target,
+            row: ordinal,
+            column: pivot as usize,
+        });
+        if hits.len() == target_columns.len() {
+            outcome = Ok(());
+            break;
         }
     }
-    Err(MaterializationError::TargetNotPivot)
+    // Only L is needed from here on.
+    let lower = reducer.l().clone();
+    drop(reducer);
+    let solutions = finish_hits(&lower, &sources, &failed, &hits, &one, &|value, column| {
+        Ok(Term {
+            integral: columns[column],
+            coefficient: export(value)?,
+        })
+    })?;
+    outcome.map(|()| solutions)
 }
+
+/// A target pivot found by the target-block elimination.
+#[derive(Clone, Copy, Debug)]
+struct Hit {
+    /// The caller's target ordinal.
+    target: usize,
+    /// The source row whose pivot it is.
+    row: usize,
+    /// Its column.
+    column: usize,
+}
+
+/// Rebuild every hit's monic U row from the full `sources` with weights
+/// solving `L^T w = e_row`, as [`solve_transposed_lower`] and [`reconstruct`]
+/// do one at a time, and check each. `lower` is the elimination's `L`, whose
+/// row r was reduced by the U rows of its strictly lower entries, ending with
+/// its own leading coefficient. The first failing hit's error is returned:
+/// a malformed L prefix, a failed import of a source row up to the hit, a
+/// native panic or a failed product check.
+fn finish_hits<F, T>(
+    lower: &SparseMatrix<F>,
+    sources: &SparseMatrix<F>,
+    failed: &[Option<MaterializationError>],
+    hits: &[Hit],
+    one: &F::Element,
+    term: &(dyn Fn(&F::Element, usize) -> Result<T, MaterializationError> + Sync),
+) -> Result<Vec<(usize, Vec<T>)>, MaterializationError>
+where
+    F: Field + Sync,
+    F::Element: Send + Sync,
+    T: Send,
+{
+    let Some(count) = hits.last().map(|hit| hit.row + 1) else {
+        return Ok(Vec::new());
+    };
+    let field = lower.field();
+    // Column i of L below its diagonal, in source row order, and the first
+    // malformed L row.
+    let mut diagonal = Vec::with_capacity(count);
+    let mut below: Vec<Vec<(usize, &F::Element)>> = vec![Vec::new(); count];
+    let mut broken = None;
+    for row in 0..count.min(lower.nrows() as usize) {
+        let entries = lower.row_ptrs()[row]..lower.row_ptrs()[row + 1];
+        let mut own = None;
+        for position in entries {
+            let column = lower.col_idcs()[position] as usize;
+            let value = &lower.values()[position];
+            if column > row {
+                broken = Some((row, invalid("L contains an entry above its diagonal")));
+            } else if column == row {
+                if own.replace(value).is_some() || field.is_zero(value) {
+                    broken = Some((row, invalid(MISSING_DIAGONAL)));
+                }
+            } else if below[column].last().is_some_and(|(source, _)| *source == row) {
+                broken = Some((row, invalid(MISSING_DIAGONAL)));
+            } else {
+                below[column].push((row, value));
+            }
+            if broken.is_some() {
+                break;
+            }
+        }
+        match own {
+            Some(value) if broken.is_none() => diagonal.push(value),
+            _ => {
+                broken.get_or_insert_with(|| (row, invalid(MISSING_DIAGONAL)));
+                break;
+            }
+        }
+    }
+    if broken.is_none() && diagonal.len() < count {
+        broken = Some((diagonal.len(), invalid(MISSING_DIAGONAL)));
+    }
+    // The source rows each hit depends on through L, highest first.
+    let mut reaches = Vec::with_capacity(hits.len());
+    let mut needed = vec![false; count];
+    let mut seen = vec![usize::MAX; count];
+    for (ordinal, hit) in hits.iter().enumerate() {
+        if broken.as_ref().is_some_and(|(row, _)| *row <= hit.row) {
+            reaches.push(Vec::new());
+            continue;
+        }
+        let mut reach = vec![hit.row];
+        seen[hit.row] = ordinal;
+        let mut next = 0;
+        while let Some(&row) = reach.get(next) {
+            next += 1;
+            for position in lower.row_ptrs()[row]..lower.row_ptrs()[row + 1] {
+                let column = lower.col_idcs()[position] as usize;
+                if column < row && seen[column] != ordinal {
+                    seen[column] = ordinal;
+                    reach.push(column);
+                }
+            }
+        }
+        reach.sort_unstable_by(|left, right| right.cmp(left));
+        for &row in &reach {
+            needed[row] = true;
+        }
+        reaches.push(reach);
+    }
+    let needed: Vec<usize> = (0..count).filter(|&row| needed[row]).collect();
+    let offer = count >= SHARED_FINISH_ROWS;
+    let inverted = inner::map_inner_if(offer, needed.len(), |item| {
+        native(true, "inverting a lower diagonal entry", || {
+            field.inv(diagonal[needed[item]])
+        })
+    });
+    let mut inverses = vec![None; count];
+    for (&row, inverse) in needed.iter().zip(&inverted) {
+        inverses[row] = Some(inverse);
+    }
+    let finished = inner::map_inner_if(offer, hits.len(), |ordinal| {
+        let hit = &hits[ordinal];
+        if let Some((row, error)) = &broken
+            && *row <= hit.row
+        {
+            return Err(error.clone());
+        }
+        let reach = &reaches[ordinal];
+        let inverse = |row: usize| inverses[row].expect("every reached row is inverted");
+        if let Some(Err(error)) = reach
+            .iter()
+            .rev()
+            .map(|&row| inverse(row))
+            .find(|inverse| inverse.is_err())
+        {
+            return Err(error.clone());
+        }
+        let inverse = |row: usize| inverse(row).as_ref().expect("checked above");
+        let weights = native(true, "solving target weights", || {
+            let mut weights: Vec<Option<F::Element>> = vec![None; hit.row + 1];
+            for &row in reach {
+                if row == hit.row {
+                    weights[row] = Some(field.mul(one, inverse(row)));
+                    continue;
+                }
+                let mut sum: Option<F::Element> = None;
+                for &(source, value) in &below[row] {
+                    if source > hit.row {
+                        break;
+                    }
+                    if let Some(weight) = &weights[source] {
+                        let product = field.mul(value, weight);
+                        sum = Some(match sum {
+                            Some(sum) => field.add(&sum, &product),
+                            None => product,
+                        });
+                    }
+                }
+                if let Some(sum) = sum.filter(|sum| !field.is_zero(sum)) {
+                    weights[row] = Some(field.neg(&field.mul(&sum, inverse(row))));
+                }
+            }
+            let mut matrix = SparseMatrix::new(0, sources.nrows(), field.clone());
+            let (ids, values): (Vec<u32>, Vec<F::Element>) = weights
+                .into_iter()
+                .enumerate()
+                .filter_map(|(row, weight)| Some((row as u32, weight?)))
+                .unzip();
+            matrix.add_row(values, ids);
+            matrix
+        })?;
+        if let Some(error) = failed[..=hit.row].iter().flatten().next() {
+            return Err(error.clone());
+        }
+        let product = native(
+            true,
+            "multiplying target weights by full sources",
+            || &weights * sources,
+        )?;
+        if product.col_idcs().first().copied() != Some(hit.column as u32)
+            || product
+                .values()
+                .first()
+                .is_none_or(|value| !product.field().is_one(value))
+        {
+            return Err(invalid(
+                "full source product has a forbidden term or nonunit target",
+            ));
+        }
+        product
+            .col_idcs()
+            .iter()
+            .zip(product.values())
+            .map(|(&column, value)| term(value, column as usize))
+            .collect::<Result<Vec<_>, _>>()
+            .map(|row| (hit.target, row))
+    });
+    finished.into_iter().collect()
+}
+
+/// Source rows up to the last hit from which a lift offers its finish to
+/// the caller's [`crate::solver::InnerMap`]. Smaller lifts take milliseconds
+/// and finish here: sharing them would cost more than it saves. (In D187's
+/// `06ce` family, 57 of 2,142 lifts reach this size and hold 72 % of the
+/// finish work.) Tests offer every finish, so that small systems exercise it.
+const SHARED_FINISH_ROWS: usize = if cfg!(test) { 0 } else { 192 };
+
+const MISSING_DIAGONAL: &str = "L has a missing/zero diagonal or repeated source entry";
 
 /// Shared schedule over a native field. The closures only transport coefficients;
 /// every algebraic operation remains in Symbolica's reducer/matrix services.
@@ -482,3 +730,6 @@ mod tests;
 
 #[cfg(test)]
 mod benchmark;
+
+#[cfg(test)]
+mod random_systems;

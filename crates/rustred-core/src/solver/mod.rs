@@ -18,6 +18,7 @@ mod exception;
 mod execution;
 mod geometry;
 mod index;
+mod inner;
 mod instantiate;
 pub mod litered;
 mod numeric;
@@ -120,6 +121,7 @@ pub use execution::{
 };
 pub use geometry::GeometryError;
 pub use index::{Integral, IntegralOrder, Power, PowerError};
+pub use inner::{InnerMap, map_inner, with_inner_map};
 pub use numeric::{NumericResult, NumericStats, NumericalExactBackend};
 pub(crate) use precondition::PreconditionProvenance;
 pub use precondition::{precondition, precondition_with_variable_order};

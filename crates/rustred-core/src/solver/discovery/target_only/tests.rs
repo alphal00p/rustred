@@ -705,3 +705,110 @@ fn many_targets_rebuild_the_full_factorized_rows_or_report_a_dependent_block() {
         full(&dependent, &targets).unwrap()
     );
 }
+
+/// The deferred finish validates the L prefix up to each hit as the
+/// triangular reducer does, and reports the first failing hit's error.
+#[test]
+fn finished_hits_reject_malformed_lower_prefixes_in_hit_order() {
+    let context = CoefficientContext::new(["a"]);
+    let field = ExactField::new(Z);
+    let lower = |rows: &[&[(u32, &str)]]| {
+        let mut lower = SparseMatrix::new(0, rows.len() as u32, field.clone());
+        for row in rows {
+            lower.add_row(
+                row.iter()
+                    .map(|(_, value)| context.coefficient_fixture(value))
+                    .collect(),
+                row.iter().map(|(column, _)| *column).collect(),
+            );
+        }
+        lower
+    };
+    let mut sources = SparseMatrix::new(0, 2, field.clone());
+    sources.add_row(vec![context.one()], vec![0]);
+    sources.add_row(vec![context.one()], vec![1]);
+    let hit = |row| Hit {
+        target: row,
+        row,
+        column: row,
+    };
+    let finish = |lower: &SparseMatrix<_>, failed: &[_], hits: &[Hit]| {
+        finish_hits(lower, &sources, failed, hits, &context.one(), &|value, column| {
+            Ok((column, value.clone()))
+        })
+    };
+    let fine = [None, None];
+    let identity = lower(&[&[(0, "1")], &[(1, "1")]]);
+    let rows = finish(&identity, &fine, &[hit(0), hit(1)]).unwrap();
+    assert_eq!(rows.len(), 2);
+    for (expected, (target, row)) in rows.into_iter().enumerate() {
+        assert_eq!((target, row), (expected, vec![(expected, context.one())]));
+    }
+    for (malformed, reason) in [
+        (lower(&[&[(0, "1"), (1, "1")], &[(1, "1")]]), "L contains an entry above its diagonal"),
+        (lower(&[&[(0, "0")], &[(1, "1")]]), MISSING_DIAGONAL),
+        (lower(&[&[(0, "1")], &[(0, "1")]]), MISSING_DIAGONAL),
+        (lower(&[&[(0, "1")], &[(0, "1"), (0, "2"), (1, "1")]]), MISSING_DIAGONAL),
+        (lower(&[&[(0, "1")], &[(1, "1"), (1, "a")]]), MISSING_DIAGONAL),
+    ] {
+        assert_eq!(
+            finish(&malformed, &fine, &[hit(0), hit(1)]).unwrap_err(),
+            MaterializationError::TargetOnlyInvalidDecomposition(reason)
+        );
+    }
+    // A malformed row after a hit does not concern that hit alone.
+    let late = lower(&[&[(0, "1")], &[(0, "1")]]);
+    assert_eq!(finish(&late, &fine, &[hit(0)]).unwrap().len(), 1);
+    // The first failing hit decides: an import failure of row 0 comes
+    // before row 1's malformed L entry.
+    let failed = [Some(MaterializationError::TargetAbsent), None];
+    assert_eq!(
+        finish(&late, &failed, &[hit(0), hit(1)]).unwrap_err(),
+        MaterializationError::TargetAbsent
+    );
+    assert_eq!(
+        finish(&late, &[None, Some(MaterializationError::TargetAbsent)], &[hit(0), hit(1)])
+            .unwrap_err(),
+        MaterializationError::TargetOnlyInvalidDecomposition(MISSING_DIAGONAL)
+    );
+}
+
+/// Finishing the hits on other threads, in any order, returns the rows of
+/// finishing them here.
+#[test]
+fn many_targets_finish_identically_on_inner_map_threads() {
+    use crate::solver::inner::{tests::Threads, with_inner_map};
+    let context = CoefficientContext::new(["d", "unused"]);
+    let order = IntegralOrder::new([true], [false]);
+    let rows = vec![
+        row(&context, &[(7, "1"), (6, "d"), (3, "1/(d-1)"), (0, "d^2")]),
+        row(&context, &[(7, "d+1"), (5, "2"), (2, "d"), (0, "1")]),
+        row(&context, &[(6, "1"), (5, "d-3"), (1, "1/(d+2)")]),
+        row(&context, &[(5, "1"), (4, "d"), (3, "3"), (0, "1/(d-2)")]),
+        row(&context, &[(6, "2"), (4, "1"), (2, "d"), (1, "d-1")]),
+        row(&context, &[(4, "d"), (3, "1"), (2, "1/(d+5)"), (0, "7")]),
+    ];
+    let mut columns: Vec<_> = rows.iter().flatten().map(|term| term.integral).collect();
+    columns.sort_unstable_by(|left, right| order.compare(left, right));
+    columns.dedup();
+    let variables =
+        FrameVariables::try_new(&rows, CoefficientVariableOrder::Original, &[]).unwrap();
+    let pivots: Vec<usize> = (0..columns.len())
+        .filter(|&column| {
+            materialize_many_factorized(&rows, &columns, &order, &[column], &variables).is_ok()
+        })
+        .collect();
+    assert!(pivots.len() >= 4, "{pivots:?}");
+    for targets in [pivots.clone(), pivots.iter().rev().copied().collect(), pivots[1..3].to_vec()]
+    {
+        let here = materialize_many_factorized(&rows, &columns, &order, &targets, &variables);
+        for threads in [1, 2, 5] {
+            let there = with_inner_map(&Threads(threads), || {
+                materialize_many_factorized(&rows, &columns, &order, &targets, &variables)
+            });
+            assert_eq!(there, here, "{threads} threads, targets {targets:?}");
+        }
+        let full = factorized::materialize_many(&rows, &columns, &order, &targets, &variables, |_| {});
+        assert_eq!(here, full);
+    }
+}
