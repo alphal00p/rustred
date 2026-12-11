@@ -948,8 +948,10 @@ impl<'a> Shared<'a> {
                 Some("needs chunks of at least one order")
             } else if options.certificate.is_some() {
                 Some("has no certificate (it is of a point, not of a series)")
-            } else if options.nulls.count > 0 {
-                Some("has no null rows")
+            } else if options.nulls.count > 0 && series.chunk().is_some() {
+                // T6 batch 2: null rows (orders 0 and 1) in one chunk only; the chunks
+                // join the terminals of the demands.
+                Some("in chunks of orders has no null rows")
             } else if series.chunk().is_some() && options.checkpoints.is_some() {
                 Some("in chunks of orders has no checkpoints")
             } else {
@@ -1152,7 +1154,15 @@ impl<'a> Run<'a> {
         if demands.is_empty() && !everywhere {
             return Err(input("a sweep needs a demand".into()));
         }
-        let rhs = demands.len() + options.nulls.count;
+        // A series sweep (T6): every right-hand side, a null one too, is `orders` of them.
+        let orders = options.series.as_ref().map_or(1, |series| series.orders);
+        if demands.len() % orders != 0 {
+            return Err(input(format!(
+                "a series sweep of {orders} orders has {} right-hand sides",
+                demands.len()
+            )));
+        }
+        let rhs = demands.len() + options.nulls.count * orders;
         let family_key = match &options.checkpoints {
             Some(_) => family_fingerprint(shared.family, point)?,
             None => 0,
@@ -2217,7 +2227,19 @@ fn process(
         .iter()
         .map(|array| Cow::Borrowed(&array[..]))
         .collect();
-    if let Some(seed_degree) = seeds {
+    if let (Some(series), Some(seed_degree)) = (&options.series, seeds) {
+        let rows1 = tables.templates.dimension_rows(arith);
+        let rows = SeriesNulls {
+            sector: &sector,
+            mask,
+            maxima,
+            seed_degree,
+            rows1: &rows1,
+            base,
+            orders: series.orders,
+        };
+        rows.seed(options, point, shape, layout, &mut own, &mut extra)?;
+    } else if let Some(seed_degree) = seeds {
         let mut random = rand::rngs::StdRng::seed_from_u64(options.seed ^ mask.rotate_left(17));
         // Every null row with the relations it is made of: checked at the level of the
         // integrand like a reduction (no masters, no pushes).
@@ -2442,6 +2464,79 @@ fn process(
         report,
         processor: started.elapsed().as_secs_f64(),
     })
+}
+
+/// T6 batch 2: the null right-hand sides of a series sweep. Null `m` is
+/// `own[base + m * orders + k]` (order `k`): the same random relations as the scalar
+/// sweep at the point make order 0, their dimension parts order 1
+/// ([`LearnedSector::random_relation_series`]); the rows have no higher order. Terms of
+/// other sectors go to `extra`, as in the scalar sweep.
+struct SeriesNulls<'a> {
+    sector: &'a LearnedSector,
+    mask: u64,
+    maxima: &'a [i16],
+    seed_degree: usize,
+    rows1: &'a super::rows::Rows,
+    base: usize,
+    orders: usize,
+}
+
+impl SeriesNulls<'_> {
+    fn seed(
+        &self,
+        options: &SweepOptions,
+        point: &SweepPoint,
+        shape: &SweepShape,
+        layout: &Layout,
+        own: &mut [Cow<'_, [Fe]>],
+        extra: &mut Vec<(usize, Vec<i16>, u64)>,
+    ) -> Result<(), SolverError> {
+        let arith = point.arith();
+        let nulls = &options.nulls;
+        let mut random =
+            rand::rngs::StdRng::seed_from_u64(options.seed ^ self.mask.rotate_left(17));
+        for null in 0..nulls.count {
+            let mut sums: [BTreeMap<Vec<i16>, Fe>; 2] = Default::default();
+            for _ in 0..nulls.rows {
+                // The weight and the relation are drawn as in the scalar sweep.
+                let weight = arith.from_u64(1 + random.random::<u64>() % (point.prime() - 1));
+                let (order0, order1, _) = self.sector.random_relation_series(
+                    &mut random,
+                    self.seed_degree,
+                    self.maxima,
+                    self.rows1,
+                )?;
+                for (sum, terms) in sums.iter_mut().zip([order0, order1]) {
+                    for (integral, value) in terms {
+                        let entry = sum.entry(integral).or_insert_with(|| arith.zero());
+                        *entry = arith.add_mul(*entry, arith.from_u64(value), weight);
+                    }
+                }
+            }
+            if options.fault == Some(SweepFault::ChangedNullRow)
+                && null == 0
+                && let Some(entry) = sums[0].values_mut().next()
+            {
+                *entry = arith.add(*entry, arith.one());
+            }
+            for (order, sum) in sums.into_iter().enumerate().take(self.orders) {
+                let index = self.base + null * self.orders + order;
+                let here = own[index].to_mut();
+                for (integral, value) in sum {
+                    if arith.is_zero(value) {
+                        continue;
+                    }
+                    let value = arith.to_u64(value);
+                    if sector_mask(&integral, u64::MAX)? == self.mask {
+                        place(point, shape, layout, here, &integral, value)?;
+                    } else {
+                        extra.push((index, integral, value));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Options of the local solve: the threads of the sweep's pool.

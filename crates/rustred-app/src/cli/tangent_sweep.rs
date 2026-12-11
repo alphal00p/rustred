@@ -1,6 +1,13 @@
 //! `rustred tangent-sweep --spec SPEC_JSON [--mode MODE] ... [--workers N]
 //! [--output FILE] [--force]`.
 //!
+//! `--series` (with `--mode exact`, the default; T6 batch 2, opt-in): per prime one
+//! series sweep at a point `d0` instead of a value per point, with `--series-orders N`
+//! (first orders, default 64), `--series-surplus N` (unused orders of an accepted
+//! Padé approximant, default 8), `--series-block N` (push block width, default 8),
+//! `--series-max-orders N` (default 16384). Every `--series-*` option implies
+//! `--series`. The plan, its files and the result file are those of the scalar mode.
+//!
 //! Exit codes: 0 done; 1 a certificate or a verification failed (the report is
 //! still written); 4 invalid request; 8 engine or execution failure; 9 points
 //! are missing (`--mode finish`; the report lists them); 2 usage; 3 and 7 input
@@ -8,7 +15,7 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-use rustred::solver::tangent_sweep::PointRange;
+use rustred::solver::tangent_sweep::{ExactSeriesOptions, PointRange};
 
 use super::args::StreamPath;
 use super::error::CliError;
@@ -19,6 +26,8 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
     let (mut spec, mut output, mut force, mut mode) = (None, None, false, None);
     let (mut prime_index, mut first, mut count) = (None, None, None);
     let (mut file, mut files, mut workers) = (None, Vec::new(), None);
+    let (mut series, mut series_options) = (false, ExactSeriesOptions::default());
+    let mut series_given = Vec::new();
     let mut arguments = arguments.into_iter();
     while let Some(option) = arguments.next() {
         let option = option
@@ -54,6 +63,19 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
             "--count" if count.is_none() => count = Some(number(value()?)?),
             "--points-file" if file.is_none() => file = Some(PathBuf::from(value()?)),
             "--points" => files.push(PathBuf::from(value()?)),
+            "--series" if !series => series = true,
+            "--series-orders" | "--series-surplus" | "--series-block" | "--series-max-orders"
+                if !series_given.contains(&option) =>
+            {
+                let number = number(value()?)?;
+                match option.as_str() {
+                    "--series-orders" => series_options.first_orders = number,
+                    "--series-surplus" => series_options.surplus = number,
+                    "--series-block" => series_options.block = number,
+                    _ => series_options.max_orders = number,
+                }
+                series_given.push(option);
+            }
             other => {
                 return Err(CliError::Input(format!(
                     "unexpected tangent-sweep option {other:?}"
@@ -75,6 +97,8 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
     };
     only("points", range != (None, None, None) || file.is_some())?;
     only("finish", !files.is_empty())?;
+    only("exact", series || !series_given.is_empty())?;
+    let series = (series || !series_given.is_empty()).then_some(series_options);
     let mode = match mode.as_str() {
         "exact" => TangentSweepMode::Exact,
         "plan" => TangentSweepMode::Plan,
@@ -104,7 +128,7 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
         .map_err(|error| CliError::InputIo(format!("{}: {error}", spec.display())))?;
     let output = output.unwrap_or(StreamPath::Stdio);
     preflight_output_destination(&output, force)?;
-    let outcome = crate::tangent_sweep_with(&spec, &mode, workers)?;
+    let outcome = crate::tangent_sweep_with_series(&spec, &mode, workers, series)?;
     let mut text = serde_json::to_string_pretty(&outcome.report)
         .map_err(|e| CliError::Input(e.to_string()))?;
     text.push('\n');

@@ -24,6 +24,7 @@
 mod late;
 mod push;
 mod series;
+mod series_nulls;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Instant;

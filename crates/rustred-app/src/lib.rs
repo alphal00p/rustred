@@ -87,7 +87,10 @@ pub use application::{
     SavedRoutePreparation, SavedRoutePreparationSource, check_saved_application_route_addon,
     load_saved_application_with_route_addon, write_saved_application_route_addon,
 };
-pub use application::{TangentSweepMode, TangentSweepOutcome, tangent_sweep, tangent_sweep_with};
+pub use application::{
+    TangentSweepMode, TangentSweepOutcome, tangent_sweep, tangent_sweep_with,
+    tangent_sweep_with_series,
+};
 #[cfg(feature = "layer-test-support")]
 #[doc(hidden)]
 pub use application::{saved_application_layer_tests, saved_application_unit_tests};

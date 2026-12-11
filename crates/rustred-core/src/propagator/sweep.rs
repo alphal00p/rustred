@@ -25,7 +25,7 @@ use crate::reduction::{ReductionError, ReductionLimits};
 use crate::solver::SolverError;
 use crate::solver::tangent_sweep::{
     BoxRules, CertificateOptions, ExactOptions, ExactReduction, ExactReport, ExactRequest,
-    ExactSum, PointRange, TerminalChoice, estimate_exact, reduce_exact,
+    ExactSeriesOptions, ExactSum, PointRange, TerminalChoice, estimate_exact, reduce_exact,
 };
 
 use super::basis::parse_coefficient;
@@ -87,6 +87,9 @@ pub struct PSweepOptions {
     /// A lasting directory of learned structures and plans
     /// ([`PSweepCacheLayout`]); the fields of a call are removed after it.
     pub cache: Option<PathBuf>,
+    /// T6 batch 2 (opt-in): the exact reduction of a sweep takes one series sweep per
+    /// prime ([`ExactOptions::series`]); `None`, the default, is the scalar reduction.
+    pub series: Option<ExactSeriesOptions>,
 }
 
 impl Default for PSweepOptions {
@@ -104,6 +107,7 @@ impl Default for PSweepOptions {
             data: None,
             accept_uncertified: false,
             cache: None,
+            series: None,
         }
     }
 }
@@ -914,6 +918,7 @@ impl PLibrary {
                     .as_ref()
                     .map_or_else(Vec::new, |layout| layout.older.clone()),
                 fields: scratch.as_ref().map(|scratch| scratch.0.clone()),
+                series: request.options.series.clone(),
                 ..ExactOptions::default()
             };
             let mut exact = exact.clone();

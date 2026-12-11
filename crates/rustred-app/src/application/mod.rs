@@ -109,7 +109,10 @@ pub use sector_box::{
     SECTOR_BOX_REDUCE_SPEC_SCHEMA, SectorBoxReduceOutcome, SectorBoxReduceSpec, SeedingSpec,
     TubeSpec, rejected_file_name, sector_box_reduce, solution_file_name,
 };
-pub use tangent_sweep::{TangentSweepMode, TangentSweepOutcome, tangent_sweep, tangent_sweep_with};
+pub use tangent_sweep::{
+    TangentSweepMode, TangentSweepOutcome, tangent_sweep, tangent_sweep_with,
+    tangent_sweep_with_series,
+};
 
 pub(crate) use routed_campaign::{
     DIAGNOSTIC_PAUSE_VARIABLE, EPOCH_WALK_CHECKPOINT_FORMAT, EPOCH_WALK_CHECKPOINT_SCHEMA,

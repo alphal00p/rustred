@@ -10,7 +10,7 @@ use crate::family::IntegralFamily;
 
 use super::super::SolverError;
 use super::basis::independent;
-use super::basis::{Expressed, TerminalBasis};
+use super::basis::{Expressed, ExpressedSeries, TerminalBasis};
 use super::boxes::BoxRules;
 use super::cache::{SweepCache, SweepCacheOptions, SweepCacheStatistics};
 use super::certificate::CertificateOptions;
@@ -18,7 +18,8 @@ use super::groups::{DotGroup, add_results, dot_groups, split};
 use super::point::SweepPoint;
 use super::structure::REFUSED;
 use super::sweep::{
-    Demand, FIELD_DEGREES, NullRows, SweepOptions, SweepResult, Terminals, sectors, sweep_points,
+    Demand, FIELD_DEGREES, NullRows, SeriesOptions, SweepFault, SweepOptions, SweepResult,
+    Terminals, sectors, sweep_points,
 };
 use super::threads::with_threads;
 
@@ -121,9 +122,16 @@ fn add_relations(
     again: Vec<Vec<i16>>,
     options: &SweepOptions,
 ) -> Result<(), SolverError> {
+    // A series sweep (T6): every terminal is the series `1 + 0 t + ...`.
+    let orders = options.series.as_ref().map_or(1, |series| series.orders);
     let demands: Vec<Demand> = again
         .iter()
-        .map(|terminal| vec![(terminal.clone(), 1)])
+        .flat_map(|terminal| {
+            (0..orders).map(move |order| match order {
+                0 => vec![(terminal.clone(), 1)],
+                _ => Demand::new(),
+            })
+        })
         .collect();
     let results = sweep_points(family, points, &vec![demands; points.len()], options)?;
     for ((all, result), point) in all.iter_mut().zip(results).zip(points) {
@@ -134,7 +142,7 @@ fn add_relations(
             Err(error) => *all = Err(error),
             Ok(sweep) => {
                 let mut found = sweep.terminals.clone();
-                for (sum, terminal) in found.iter_mut().zip(&again) {
+                for (sum, terminal) in found.iter_mut().step_by(orders).zip(&again) {
                     // terminal - its reduction = 0
                     let entry = sum.entry(terminal.clone()).or_insert(0);
                     *entry = match *entry {
@@ -173,7 +181,7 @@ fn relation_sweep(options: &SweepOptions, relations: &RelationOptions) -> SweepO
         seed: options.seed,
         nulls: NullRows::default(),
         fault: None,
-        series: None,
+        series: options.series.clone(),
     }
 }
 
@@ -419,6 +427,35 @@ pub fn value_points(
 pub type DemandAt =
     Arc<dyn Fn(&SweepPoint) -> Result<Option<Vec<Demand>>, SolverError> + Send + Sync>;
 
+/// T6 batch 2: the demands at a point `d0` as truncated series in `t = d - d0` with
+/// the given number of orders (right-hand side `m * orders + k` is order `k` of sum
+/// `m`); `None` at a pole of a coefficient.
+pub type DemandSeriesAt = Arc<
+    dyn Fn(&SweepPoint, usize) -> Result<Option<Vec<Demand>>, SolverError> + Send + Sync,
+>;
+
+/// Test hook of [`SweepFunctionAtPrime::series`]: a fault that a check must see.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeriesValueFault {
+    /// [`SweepOptions::fault`] of the series sweep of the demands.
+    Sweep(SweepFault),
+    /// Order 1 of the first relation that is not empty at order 0 (relation sweeps,
+    /// then null rows) is changed by one.
+    ChangedRelation,
+}
+
+/// T6 batch 2: the coefficients of the sums on a basis as truncated series in
+/// `t = d - d0`, from ONE series sweep at `d0` ([`SweepFunctionAtPrime::series`]).
+#[derive(Clone, Debug)]
+pub struct SeriesValue {
+    pub expressed: ExpressedSeries,
+    /// The series sweep of the demands (its terminals are those of the sums only).
+    pub sweep: SweepResult,
+    /// The series sweeps of the relations.
+    pub relations: SweepResult,
+}
+
 /// The coefficients of sums on fixed independent terminals, as functions of the
 /// dimension, the only parameter of the family: a black box for
 /// [`reconstruct_univariate`](crate::algebra::reconstruct::reconstruct_univariate).
@@ -438,6 +475,7 @@ pub struct SweepFunction {
     cache: SweepCacheOptions,
     error: Arc<Mutex<Option<String>>>,
     hook: Option<ValueHook>,
+    series: Option<DemandSeriesAt>,
 }
 
 /// Called after every value: prime, parameter, the value and its share of the
@@ -483,12 +521,19 @@ impl SweepFunction {
             cache,
             error: Arc::new(Mutex::new(None)),
             hook: None,
+            series: None,
         })
     }
 
     /// Call `hook` after every value.
     pub fn with_hook(mut self, hook: ValueHook) -> Self {
         self.hook = Some(hook);
+        self
+    }
+
+    /// T6 batch 2: the demands as series, for [`SweepFunctionAtPrime::series`].
+    pub fn with_series(mut self, demands: DemandSeriesAt) -> Self {
+        self.series = Some(demands);
         self
     }
 
@@ -537,11 +582,96 @@ pub struct SweepFunctionAtPrime {
     cache: Arc<SweepCache>,
     error: Arc<Mutex<Option<String>>>,
     hook: Option<ValueHook>,
+    series: Option<DemandSeriesAt>,
 }
 
 impl SweepFunctionAtPrime {
     pub fn statistics(&self) -> SweepCacheStatistics {
         self.cache.statistics()
+    }
+
+    pub fn prime(&self) -> u64 {
+        self.prime
+    }
+
+    /// T6 batch 2: the coefficients as truncated series in `t = d - x` (orders
+    /// `0..orders`) from one series sweep at `x` and the series sweeps of its
+    /// relations, all with the fields of this prime. Every sector is solved once at
+    /// `x`; the series sweeps have no certificate (it is per point). `expected` is
+    /// the number of relations that eliminate a terminal at a scalar point of this
+    /// prime: another number at `x` (a special point) is a refusal. `None` at a pole
+    /// of a coefficient of the demands.
+    pub fn series(
+        &self,
+        x: u64,
+        orders: usize,
+        block: usize,
+        expected: Option<usize>,
+        fault: Option<SeriesValueFault>,
+    ) -> Result<Option<SeriesValue>, SolverError> {
+        let demands = self.series.as_ref().ok_or_else(|| {
+            SolverError::InvalidInput("a series value needs the demands as series".into())
+        })?;
+        let point = SweepPoint::new(&self.family, self.prime, &[(&self.variable, x)])?;
+        let Some(demands) = demands(&point, orders)? else {
+            return Ok(None);
+        };
+        if demands.len() != self.sums * orders {
+            return Err(SolverError::InvalidInput(format!(
+                "{} series right-hand sides, expected {} sums of {orders} orders",
+                demands.len(),
+                self.sums
+            )));
+        }
+        let options = SweepOptions {
+            series: Some(SeriesOptions {
+                orders,
+                push_block_width: block.max(1),
+                chunk_orders: None,
+            }),
+            certificate: None,
+            fault: match fault {
+                Some(SeriesValueFault::Sweep(fault)) => Some(fault),
+                _ => self.options.fault,
+            },
+            ..self.options.clone()
+        };
+        let relations = RelationOptions {
+            certificate: None,
+            ..self.relations.clone()
+        };
+        let mut pieces = one(pieces(
+            &self.family,
+            std::slice::from_ref(&point),
+            &[demands],
+            &options,
+            &relations,
+        )?)?;
+        if fault == Some(SeriesValueFault::ChangedRelation)
+            && orders > 1
+            && let Some((index, terminal)) = pieces
+                .found
+                .iter()
+                .enumerate()
+                .step_by(orders)
+                .find_map(|(index, first)| first.keys().next().map(|key| (index, key.clone())))
+        {
+            let entry = pieces.found[index + 1].entry(terminal).or_insert(0);
+            *entry = (*entry + 1) % self.prime;
+        }
+        let expressed = self.basis.express_series(
+            self.prime,
+            orders,
+            &pieces.sweep.terminals,
+            &pieces.found,
+            self.options.seed ^ x,
+            expected,
+        )?;
+        Ok(Some(SeriesValue {
+            expressed,
+            sweep: pieces.sweep,
+            relations: pieces.relations,
+        }))
     }
 
     /// The coefficients at several values of the parameter, `None` at a pole of
@@ -619,6 +749,7 @@ impl BlackBox for SweepFunction {
             cache,
             error: self.error.clone(),
             hook: self.hook.clone(),
+            series: self.series.clone(),
         })
     }
 }

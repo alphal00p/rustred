@@ -12,8 +12,8 @@ use rustred::propagator::sweep::{
 };
 use rustred::solver::SolverError;
 use rustred::solver::tangent_sweep::{
-    CertificateOptions, ExactOptions, ExactOutcome, ExactPlan, ExactRequest, PointRange,
-    compute_points, estimate_exact, finish_exact, plan_exact, reduce_exact,
+    CertificateOptions, ExactOptions, ExactOutcome, ExactPlan, ExactRequest, ExactSeriesOptions,
+    PointRange, compute_points, estimate_exact, finish_exact, plan_exact, reduce_exact,
 };
 
 use super::AppError;
@@ -65,10 +65,26 @@ pub fn tangent_sweep_with(
     mode: &TangentSweepMode,
     workers: Option<usize>,
 ) -> Result<TangentSweepOutcome, AppError> {
+    tangent_sweep_with_series(spec, mode, workers, None)
+}
+
+/// As [`tangent_sweep_with`]; with `series` the exact reduction takes one series
+/// sweep per prime ([`ExactOptions::series`], T6 batch 2). The plan and its files are
+/// those of the scalar reduction; only [`TangentSweepMode::Exact`] takes series.
+pub fn tangent_sweep_with_series(
+    spec: &Path,
+    mode: &TangentSweepMode,
+    workers: Option<usize>,
+    series: Option<ExactSeriesOptions>,
+) -> Result<TangentSweepOutcome, AppError> {
+    if series.is_some() && *mode != TangentSweepMode::Exact {
+        return Err(AppError::input("series options need the mode exact"));
+    }
     let mut prepared = prepare(spec)?;
     if let Some(workers) = workers {
         prepared.options.workers = workers;
     }
+    prepared.options.series = series;
     let (request, options) = (&prepared.request, &prepared.options);
     let report =
         |status: &str| SweepReportFile::new(status, &prepared.digest, &prepared.demand.label);

@@ -39,13 +39,14 @@ mod sweep;
 mod threads;
 mod value;
 
-pub use basis::{Expressed, TerminalBasis};
+pub use basis::{Expressed, ExpressedSeries, TerminalBasis};
 pub use boxes::{BOX_RULES_VERSION, BoxRules, SectorBox};
 pub use cache::{SweepCache, SweepCacheOptions, SweepCacheStatistics};
 pub use certificate::{CertificateContext, CertificateOptions, certify, certify_all};
 pub use exact::{
     EXACT_PLAN_VERSION, ExactEstimate, ExactOptions, ExactOutcome, ExactPlan, ExactReduction,
-    ExactReport, ExactRequest, ExactSum, PointRange, PointReport, TerminalChoice, compute_points,
+    ExactReport, ExactRequest, ExactSeriesOptions, ExactSum, PointRange, PointReport,
+    SeriesExactReport, SeriesFault, SeriesPrimeReport, TerminalChoice, compute_points,
     estimate_exact, finish_exact, plan_exact, reduce_exact,
 };
 pub use fields::{ProductQuotient, TANGENT_FIELDS_VERSION, TangentFields, TangentOptions};
@@ -64,6 +65,6 @@ pub use sweep::{
     SweepFault, SweepOptions, SweepResult, Terminals, sweep, sweep_points,
 };
 pub use value::{
-    DemandAt, RelationOptions, SweepFunction, SweepFunctionAtPrime, SweepValue, ValueHook,
-    relations, value, value_points,
+    DemandAt, DemandSeriesAt, RelationOptions, SeriesValue, SeriesValueFault, SweepFunction,
+    SweepFunctionAtPrime, SweepValue, ValueHook, relations, value, value_points,
 };

@@ -42,6 +42,10 @@ use super::value::{
     sweep_in_groups, value, with_nulls,
 };
 
+mod series;
+
+pub use series::{ExactSeriesOptions, SeriesExactReport, SeriesFault, SeriesPrimeReport};
+
 /// Version of the plans that are made; those of version 1 are read as well when they
 /// were made with all relations among the terminals ([`COMPLETE_ROWS`]).
 pub const EXACT_PLAN_VERSION: u32 = 2;
@@ -218,6 +222,10 @@ pub struct ExactOptions {
     pub more_structures: Vec<PathBuf>,
     pub max_primes: usize,
     pub seed: u64,
+    /// T6 batch 2 (opt-in): per prime one series sweep at a point `d0` instead of
+    /// a value per point ([`ExactSeriesOptions`]); the plan and its files are those
+    /// of the scalar reduction. `None` is the scalar reduction.
+    pub series: Option<ExactSeriesOptions>,
 }
 
 impl Default for ExactOptions {
@@ -232,6 +240,7 @@ impl Default for ExactOptions {
             more_structures: Vec::new(),
             max_primes: 16,
             seed: 7,
+            series: None,
         }
     }
 }
@@ -261,6 +270,10 @@ pub struct ExactReport {
     /// Sector seconds of the values computed by this call.
     pub core_seconds: f64,
     pub wall_seconds: f64,
+    /// What the series did, for a reduction with [`ExactOptions::series`]; its series
+    /// sweeps are counted in [`Self::values`] and are not certified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<SeriesExactReport>,
 }
 
 /// An exact reduction.
@@ -1351,6 +1364,9 @@ pub fn reduce_exact(
     request: &ExactRequest,
     options: &ExactOptions,
 ) -> Result<ExactReduction, SolverError> {
+    if let Some(series) = &options.series {
+        return series::reduce_exact_series(request, options, series);
+    }
     let directory = Directory::new(options)?;
     let started = Instant::now();
     let plan = plan_in(request, options, &directory.path)?;
@@ -1469,6 +1485,7 @@ fn reduction(
             larger_boxes: tally.larger.load(Ordering::Relaxed),
             core_seconds: tally.seconds(),
             wall_seconds: started.elapsed().as_secs_f64(),
+            series: None,
         },
     })
 }

@@ -5,9 +5,12 @@
 //! dependent terminals are not determined, and reconstruct badly; so every
 //! value is written on one fixed set, the same at every point.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use rand::{Rng, SeedableRng};
 
 use super::super::SolverError;
+use super::structure::REFUSED;
 use super::sweep::Terminals;
 
 /// A fixed set of independent terminals.
@@ -257,6 +260,280 @@ impl TerminalBasis {
     }
 }
 
+/// T6 batch 2: sums on a [`TerminalBasis`] as truncated series in `t = d - d0`
+/// ([`TerminalBasis::express_series`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpressedSeries {
+    /// Orders of every series.
+    pub orders: usize,
+    /// `[sum][terminal of the basis][order]`.
+    pub coefficients: Vec<Vec<Vec<u64>>>,
+    /// Relations that eliminate a terminal (at `t = 0`).
+    pub relations: usize,
+    /// Relations that vanish on the basis at `t = 0`: their random combination is
+    /// checked to vanish at every order.
+    pub checks: usize,
+}
+
+/// A relation or a sum as series: `(column, orders)`, sorted by column.
+type SeriesRow = Vec<(usize, Vec<u64>)>;
+
+impl TerminalBasis {
+    /// [`Self::express`] for truncated series in `t = d - d0` (orders
+    /// `0..orders`): sum `m` is `sums[m * orders .. (m + 1) * orders]` (order `k` at
+    /// `m * orders + k`), and the relations likewise.
+    ///
+    /// The elimination is the one of [`Self::express`] at `t = 0` (the relations
+    /// that eliminate a terminal, their pivots and the combinations that make them),
+    /// factored ONCE; the multipliers `y(t)` of the relations are then lifted order by
+    /// order: with `R(t) = sum_j R_j t^j`,
+    ///
+    /// ```text
+    /// w_k = s_k + sum_{j=1..k} R_j^T y_{k-j},   y_k = -E^T w_k[P],   z_k = w_k + R_0^T y_k
+    /// ```
+    ///
+    /// (`E` the combinations at `t = 0`, `P` the pivots), and `z_k` vanishes on every
+    /// terminal outside the basis: its entries on the basis are order `k` of the
+    /// coefficients. Arithmetic modulo `t^orders` is exact, so every order below
+    /// `orders` is exact whatever the degrees of the terminals and relations that are
+    /// eliminated; the number of orders is set by the degrees of the coefficients on
+    /// the basis alone.
+    ///
+    /// Checks: the relations that vanish at `t = 0` (the surplus of the null rows) must
+    /// vanish at every order on the eliminated basis: a random combination of them is
+    /// reduced like a sum and must give zero series (a corrupted relation is an error).
+    /// `expected`: the number of relations that eliminate a terminal at a scalar point
+    /// of this prime; another number at `d0` means that `d0` is a special point of the
+    /// relations, and is refused (as a refused replay).
+    pub fn express_series(
+        &self,
+        prime: u64,
+        orders: usize,
+        sums: &[Terminals],
+        relations: &[Terminals],
+        seed: u64,
+        expected: Option<usize>,
+    ) -> Result<ExpressedSeries, SolverError> {
+        if orders == 0 || sums.len() % orders != 0 || relations.len() % orders != 0 {
+            return Err(SolverError::InvalidInput(format!(
+                "{} sums and {} relations are not series of {orders} orders",
+                sums.len(),
+                relations.len()
+            )));
+        }
+        let field = Residues(prime);
+        // The columns: the other terminals first, then the basis.
+        let other: BTreeSet<&Vec<i16>> = sums
+            .iter()
+            .chain(relations)
+            .flat_map(|sum| sum.keys())
+            .filter(|terminal| !self.position.contains_key(*terminal))
+            .collect();
+        let outside = other.len();
+        let width = outside + self.kept.len();
+        let column: HashMap<&Vec<i16>, usize> = other
+            .iter()
+            .enumerate()
+            .map(|(index, terminal)| (*terminal, index))
+            .collect();
+        let names: Vec<&Vec<i16>> = other.into_iter().collect();
+        let index_of = |terminal: &Vec<i16>| match self.position.get(terminal) {
+            Some(index) => outside + index,
+            None => column[terminal],
+        };
+        let gather = |flat: &[Terminals], index: usize| -> SeriesRow {
+            let mut row: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+            for (order, terms) in flat[index * orders..(index + 1) * orders].iter().enumerate() {
+                for (terminal, &value) in terms {
+                    let value = value % prime;
+                    if value != 0 {
+                        row.entry(index_of(terminal))
+                            .or_insert_with(|| vec![0; orders])[order] = value;
+                    }
+                }
+            }
+            row.into_iter().collect()
+        };
+        let rows: Vec<SeriesRow> = (0..relations.len() / orders)
+            .map(|index| gather(relations, index))
+            .collect();
+        let targets: Vec<SeriesRow> = (0..sums.len() / orders)
+            .map(|index| gather(sums, index))
+            .collect();
+        // Order 0: the elimination of `express`, with the combination of the relations
+        // that makes every pivot row.
+        let count = rows.len();
+        let mut pivots: Vec<(usize, Vec<u64>, Vec<u64>)> = Vec::new();
+        let mut checks: Vec<usize> = Vec::new();
+        for (index, relation) in rows.iter().enumerate() {
+            let mut row = vec![0u64; width];
+            for (column, series) in relation {
+                row[*column] = series[0];
+            }
+            let mut combination = vec![0u64; count];
+            combination[index] = 1;
+            for (pivot, other, other_combination) in &pivots {
+                let factor = row[*pivot];
+                if factor != 0 {
+                    field.eliminate(&mut row, other, factor);
+                    field.eliminate(&mut combination, other_combination, factor);
+                }
+            }
+            let Some(pivot) = row[..outside].iter().position(|&value| value != 0) else {
+                if let Some(bad) = row[outside..].iter().position(|&value| value != 0) {
+                    // With the count of a scalar point, d0 is a special point.
+                    let refused = if expected.is_some() {
+                        format!("{REFUSED}: ")
+                    } else {
+                        String::new()
+                    };
+                    return Err(SolverError::Certification(format!(
+                        "{refused}relation {index} is a relation among the terminals of the basis at d0, for example {:?}",
+                        self.kept[bad]
+                    )));
+                }
+                if !relation.is_empty() {
+                    checks.push(index);
+                }
+                continue;
+            };
+            let scale = inverse(row[pivot], prime);
+            for entry in row.iter_mut().chain(combination.iter_mut()) {
+                *entry = field.mul(*entry, scale);
+            }
+            for (_, other, other_combination) in &mut pivots {
+                let factor = other[pivot];
+                if factor != 0 {
+                    field.eliminate(other, &row, factor);
+                    field.eliminate(other_combination, &combination, factor);
+                }
+            }
+            pivots.push((pivot, row, combination));
+        }
+        if let Some(expected) = expected
+            && expected != pivots.len()
+        {
+            return Err(SolverError::Certification(format!(
+                "{REFUSED}: {} relations eliminate a terminal at d0, {expected} at a scalar point: a special point",
+                pivots.len()
+            )));
+        }
+        // The relations of the pivots, and E restricted to them.
+        let used: Vec<usize> = (0..count)
+            .filter(|&index| pivots.iter().any(|(_, _, c)| c[index] != 0))
+            .collect();
+        let combinations: Vec<(usize, Vec<u64>)> = pivots
+            .iter()
+            .map(|(pivot, _, combination)| {
+                (*pivot, used.iter().map(|&index| combination[index]).collect())
+            })
+            .collect();
+        // The check: a random combination of the relations that vanish at order 0.
+        let mut all = targets;
+        let sums_count = all.len();
+        if !checks.is_empty() {
+            let mut random = rand::rngs::StdRng::seed_from_u64(seed ^ 0x6e75_6c6c_6368_6b73);
+            let mut check: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
+            for &index in &checks {
+                let weight = 1 + random.random::<u64>() % (prime - 1);
+                for (column, series) in &rows[index] {
+                    let entry = check.entry(*column).or_insert_with(|| vec![0; orders]);
+                    for (target, &value) in entry.iter_mut().zip(series) {
+                        *target = field.add(*target, field.mul(weight, value));
+                    }
+                }
+            }
+            all.push(check.into_iter().collect());
+        }
+        let mut coefficients = Vec::with_capacity(sums_count);
+        for (target_index, target) in all.iter().enumerate() {
+            let is_check = target_index == sums_count;
+            // y per used relation, all orders.
+            let mut y: Vec<Vec<u64>> = vec![vec![0u64; orders]; used.len()];
+            let mut out: Vec<Vec<u64>> = vec![vec![0u64; orders]; self.kept.len()];
+            let mut w = vec![0u64; width];
+            for order in 0..orders {
+                w.iter_mut().for_each(|value| *value = 0);
+                for (column, series) in target {
+                    w[*column] = series[order];
+                }
+                if order > 0 {
+                    for (slot, &index) in used.iter().enumerate() {
+                        let multipliers = &y[slot][..order];
+                        if multipliers.iter().all(|&value| value == 0) {
+                            continue;
+                        }
+                        for (column, series) in &rows[index] {
+                            let value = field.convolve(&series[1..=order], multipliers);
+                            if value != 0 {
+                                w[*column] = field.add(w[*column], value);
+                            }
+                        }
+                    }
+                }
+                // y_k = -E^T w_k[P].
+                for (pivot, combination) in &combinations {
+                    let factor = w[*pivot];
+                    if factor == 0 {
+                        continue;
+                    }
+                    for (slot, &value) in combination.iter().enumerate() {
+                        if value != 0 {
+                            y[slot][order] = field.sub(y[slot][order], field.mul(factor, value));
+                        }
+                    }
+                }
+                // z_k = w_k + R_0^T y_k.
+                for (slot, &index) in used.iter().enumerate() {
+                    let multiplier = y[slot][order];
+                    if multiplier == 0 {
+                        continue;
+                    }
+                    for (column, series) in &rows[index] {
+                        if series[0] != 0 {
+                            w[*column] = field.add(w[*column], field.mul(series[0], multiplier));
+                        }
+                    }
+                }
+                if let Some(bad) = w[..outside].iter().position(|&value| value != 0) {
+                    return Err(SolverError::Certification(if is_check {
+                        format!(
+                            "the check of {} relations does not vanish at order {order} (on {:?}): a relation is wrong",
+                            checks.len(),
+                            names[bad]
+                        )
+                    } else {
+                        format!(
+                            "sum {target_index} keeps the terminal {:?} at order {order}, which is not in the basis",
+                            names[bad]
+                        )
+                    }));
+                }
+                for (series, &value) in out.iter_mut().zip(&w[outside..]) {
+                    series[order] = value;
+                }
+            }
+            if is_check {
+                if let Some(bad) = out.iter().position(|series| series.iter().any(|&v| v != 0)) {
+                    return Err(SolverError::Certification(format!(
+                        "the check of {} relations does not vanish on the kept terminals (on {:?}): a relation is wrong",
+                        checks.len(),
+                        self.kept[bad]
+                    )));
+                }
+            } else {
+                coefficients.push(out);
+            }
+        }
+        Ok(ExpressedSeries {
+            orders,
+            coefficients,
+            relations: pivots.len(),
+            checks: checks.len(),
+        })
+    }
+}
+
 /// Which of the relations are independent of those before them.
 pub(super) fn independent(prime: u64, relations: &[Terminals]) -> Vec<bool> {
     let field = Residues(prime);
@@ -299,6 +576,31 @@ struct Residues(u64);
 impl Residues {
     fn mul(&self, a: u64, b: u64) -> u64 {
         (u128::from(a) * u128::from(b) % u128::from(self.0)) as u64
+    }
+
+    fn add(&self, a: u64, b: u64) -> u64 {
+        let sum = a + b;
+        if sum >= self.0 { sum - self.0 } else { sum }
+    }
+
+    fn sub(&self, a: u64, b: u64) -> u64 {
+        if a >= b { a - b } else { a + (self.0 - b) }
+    }
+
+    /// `sum_{j=1..k} a[j - 1] * b[k - j]` for residues `a`, `b` of length `k`: the
+    /// products are summed in 128 bits and reduced before the sum can overflow.
+    fn convolve(&self, a: &[u64], b: &[u64]) -> u64 {
+        let modulus = u128::from(self.0);
+        let largest = (modulus - 1) * (modulus - 1);
+        let batch = (u128::MAX / largest.max(1)).saturating_sub(1).clamp(1, 32) as usize;
+        let mut total = 0u128;
+        for (step, (&x, &y)) in a.iter().zip(b.iter().rev()).enumerate() {
+            total += u128::from(x) * u128::from(y);
+            if step % batch == batch - 1 {
+                total %= modulus;
+            }
+        }
+        (total % modulus) as u64
     }
 
     /// `row -= factor * other`.
@@ -414,5 +716,71 @@ mod tests {
         assert!(basis.express(PRIME, &[sum(&[(1, 1)])], &bad).is_err());
         // A terminal that is given twice.
         assert!(TerminalBasis::new(vec![vec![1], vec![1]]).is_err());
+    }
+
+    /// Relations and sums as series in `t`: `(1 + t) [3] = [1] + t [2]`,
+    /// `[4] = (2 + t) [3]`, and `(1 - t)` times the first as a check. The sum
+    /// `[3] + t [4] + 5 [1]` is `(6 + t) [1] + (t + t^2) [2]`.
+    #[test]
+    fn series_are_written_on_the_basis_order_by_order() {
+        let orders = 4;
+        let basis = TerminalBasis::new(vec![vec![1], vec![2]]).unwrap();
+        let series = |orders_of: &[&[(i16, i64)]]| -> Vec<Terminals> {
+            (0..orders)
+                .map(|order| orders_of.get(order).map_or_else(Terminals::new, |terms| sum(terms)))
+                .collect()
+        };
+        let first = series(&[&[(3, 1), (1, -1)], &[(3, 1), (2, -1)]]);
+        let second = series(&[&[(4, 1), (3, -2)], &[(3, -1)]]);
+        let check = series(&[&[(3, 1), (1, -1)], &[(1, 1), (2, -1)], &[(3, -1), (2, 1)]]);
+        let relations: Vec<Terminals> = [first, second, check.clone()].concat();
+        let sums = series(&[&[(3, 1), (1, 5)], &[(4, 1)]]);
+        let out = basis
+            .express_series(PRIME, orders, &sums, &relations, 1, Some(2))
+            .unwrap();
+        assert_eq!(out.coefficients, vec![vec![vec![6, 1, 0, 0], vec![0, 1, 1, 0]]]);
+        assert_eq!((out.relations, out.checks), (2, 1));
+        // The scalar elimination at t = 0 agrees with order 0.
+        let scalar = basis
+            .express(
+                PRIME,
+                &sums[..1],
+                &[relations[0].clone(), relations[orders].clone(), relations[2 * orders].clone()],
+            )
+            .unwrap();
+        assert_eq!(scalar.coefficients, vec![vec![6, 0]]);
+        // A wrong order of the check is seen.
+        let mut wrong = relations.clone();
+        wrong[2 * orders + 2] = sum(&[(3, -1), (2, 2)]);
+        let error = basis
+            .express_series(PRIME, orders, &sums, &wrong, 1, Some(2))
+            .unwrap_err();
+        assert!(error.to_string().contains("a relation is wrong"), "{error}");
+        // Another number of relations than at a scalar point: a special point.
+        let error = basis
+            .express_series(PRIME, orders, &sums, &relations, 1, Some(3))
+            .unwrap_err();
+        assert!(error.to_string().contains(REFUSED), "{error}");
+        // At t = 0 the first relation degenerates to one among the basis: refused
+        // with the scalar count, an error without it.
+        let degenerate: Vec<Terminals> = [
+            series(&[&[(1, -1), (2, 1)], &[(3, 1)]]),
+            relations[orders..2 * orders].to_vec(),
+        ]
+        .concat();
+        let error = basis
+            .express_series(PRIME, orders, &sums, &degenerate, 1, Some(2))
+            .unwrap_err();
+        assert!(error.to_string().contains(REFUSED), "{error}");
+        let error = basis
+            .express_series(PRIME, orders, &sums, &degenerate, 1, None)
+            .unwrap_err();
+        assert!(!error.to_string().contains(REFUSED), "{error}");
+        // Series of other lengths.
+        assert!(
+            basis
+                .express_series(PRIME, orders, &sums[..3], &relations, 1, None)
+                .is_err()
+        );
     }
 }

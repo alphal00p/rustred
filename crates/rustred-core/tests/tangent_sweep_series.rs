@@ -491,16 +491,17 @@ fn series_options_are_checked() {
         &demands,
         "a certificate",
     );
+    // T6 batch 2: null rows are taken in one chunk (orders 0 and 1), refused in chunks.
     refused(
         SweepOptions {
             nulls: NullRows {
                 count: 1,
                 ..NullRows::default()
             },
-            ..with(orders, 64, None)
+            ..with(orders, 64, Some(2))
         },
         &demands,
-        "null rows",
+        "null rows in chunks",
     );
     refused(with(orders, 64, None), &demands[..orders - 1], "not whole series");
     refused(
