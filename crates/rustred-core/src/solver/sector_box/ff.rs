@@ -66,11 +66,8 @@ pub struct FfOptions {
     pub bunch: usize,
     /// Random stream of the probe points.
     pub seed: u64,
-    /// Reconstruction primes at most (a typed error when exceeded). A
-    /// corrupted prime image is recovered from only once a function holds 8
-    /// images (see
-    /// [`crate::algebra::reconstruct::UnivariateOptions::max_primes`]), so
-    /// with fewer than 8 the run fails loudly instead.
+    /// Image primes at most (a typed error when exceeded; see
+    /// [`crate::algebra::reconstruct::UnivariateOptions::max_primes`]).
     pub max_primes: usize,
     /// Probe points per prime at most, failed ones included.
     pub max_points_per_prime: usize,
@@ -79,8 +76,6 @@ pub struct FfOptions {
     /// Verification rounds (fresh prime each) before giving up; functions
     /// that fail a round are reconstructed again.
     pub max_verifications: usize,
-    /// Agreeing extra points before an interpolation terminates.
-    pub confirmations: u32,
     /// Probe values per prime are appended here after every round of
     /// bunches and replayed on resume. Files are bound to a key over the
     /// system, the request and the point stream.
@@ -88,10 +83,6 @@ pub struct FfOptions {
     /// Test hook (fault injection); `None` in production.
     #[doc(hidden)]
     pub fault: Option<FaultInjection>,
-    /// Denominator first: lift each target's common denominator and fit
-    /// numerators only in later primes (see
-    /// [`crate::algebra::reconstruct::UnivariateOptions::groups`]).
-    pub denominator_first: bool,
 }
 
 impl Default for FfOptions {
@@ -103,10 +94,8 @@ impl Default for FfOptions {
             max_points_per_prime: 4096,
             verify_points: 2,
             max_verifications: 3,
-            confirmations: 2,
             checkpoint_dir: None,
             fault: None,
-            denominator_first: false,
         }
     }
 }
@@ -379,25 +368,15 @@ pub(crate) fn reconstruct<const N: usize>(
         unlucky: Default::default(),
     };
     let reconstruct_options = UnivariateOptions {
-        confirmations: options.confirmations,
         bunch: options.bunch,
         parallel_bunches: workers.max(1),
         max_points_per_prime: options.max_points_per_prime,
         max_primes: options.max_primes,
-        // One extra point checks every known-shape fit.
-        check_points: 1,
         verify_points: options.verify_points,
         max_verifications: options.max_verifications,
         seed: options.seed,
         primes: Some(primes),
         forced_points: fault.special_points.clone(),
-        groups: options.denominator_first.then(|| {
-            let masters = request.system.masters.len().max(1);
-            (0..request.entries())
-                .map(|entry| entry / masters)
-                .collect()
-        }),
-        carry_denominators: false,
         split_denominators: false,
         denominator_hints: Vec::new(),
         output_denominator_hints: Vec::new(),

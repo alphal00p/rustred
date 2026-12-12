@@ -42,12 +42,10 @@
 //!   functions are reconstructed again with another seed, up to
 //!   `max_verifications` rounds.
 //!
-//! FireFly's settings without a counterpart are ignored: `confirmations` and
-//! `check_points` (Symbolica terminates and checks its interpolations itself),
-//! `carry_denominators` and `groups` (Symbolica's later primes reuse the
-//! support and the stable coefficients of the earlier ones, and remove
-//! confirmed univariate factors). `max_primes` bounds the image primes:
-//! Symbolica's limit, which also counts its check primes, is twice it.
+//! Symbolica terminates and checks its interpolations itself, and its later
+//! primes reuse the support and the stable coefficients of the earlier ones
+//! and remove confirmed univariate factors. `max_primes` bounds the image
+//! primes: Symbolica's limit, which also counts its check primes, is twice it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -87,7 +85,8 @@ use super::rational::{RationalFunction, rational_image};
 const IMAGE_PRIME_START: u64 = 1 << 61;
 /// Symbolica's check primes start above this bound.
 const CHECK_PRIME_START: u64 = 1 << 62;
-/// Salt of the fresh verification points (as in FireFly's driver).
+/// Salt of the fresh verification points (the value of the former FireFly
+/// driver).
 const VERIFY_SALT: u64 = 0x7665_7269_6679;
 /// Unusable image primes in a row after which Symbolica gives up
 /// (`MAX_CONSECUTIVE_UNUSABLE_PRIMES`).

@@ -7,7 +7,7 @@
 //! raced on the accumulated residues. A guess is accepted ("probably
 //! correct") once either method returns the same function for two
 //! consecutive moduli; the caller then checks it in a fresh prime (FireFly
-//! Alg. 3, see [`super::driver`]). An unlucky prime can only lower
+//! Alg. 3). An unlucky prime can only lower
 //! degrees or raise the normalisation index, so an image of a strictly larger
 //! shape restarts the accumulation (an unlucky FIRST prime is recovered), and
 //! an image of a smaller shape is rejected.
@@ -39,16 +39,6 @@ pub enum LiftStatus {
     Stable,
 }
 
-/// Which rational reconstruction produced an accepted guess.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum LiftMethod {
-    Wang,
-    Mqrr,
-    /// Maximal quotient reconstruction with a common denominator carried from
-    /// coefficient to coefficient ([`Lift::carrying`]).
-    Carried,
-}
-
 /// CRT accumulation and Wang/MQRR race for one function.
 #[derive(Clone, Debug, Default)]
 pub struct Lift {
@@ -56,8 +46,9 @@ pub struct Lift {
     residues: Vec<Integer>,
     modulus: Option<Integer>,
     primes: Vec<u64>,
+    /// The last guesses of Wang, MQRR and the carried denominator.
     previous: [Option<RationalFunction>; 3],
-    stable: Option<(RationalFunction, LiftMethod)>,
+    stable: Option<RationalFunction>,
     carry: bool,
 }
 
@@ -71,14 +62,6 @@ impl Lift {
     pub fn carrying() -> Self {
         Self {
             carry: true,
-            ..Self::default()
-        }
-    }
-
-    /// An empty lift of the same kind.
-    pub(super) fn fresh(&self) -> Self {
-        Self {
-            carry: self.carry,
             ..Self::default()
         }
     }
@@ -106,10 +89,6 @@ impl Lift {
         })
     }
 
-    pub fn shape(&self) -> Option<Shape> {
-        self.shape
-    }
-
     /// Primes accumulated so far.
     pub fn primes(&self) -> &[u64] {
         &self.primes
@@ -117,16 +96,7 @@ impl Lift {
 
     /// The accepted guess, if the last prime made it stable.
     pub fn result(&self) -> Option<&RationalFunction> {
-        self.stable.as_ref().map(|(function, _)| function)
-    }
-
-    pub fn method(&self) -> Option<LiftMethod> {
-        self.stable.as_ref().map(|(_, method)| *method)
-    }
-
-    /// Product of the accumulated primes.
-    pub fn modulus(&self) -> Option<&Integer> {
-        self.modulus.as_ref()
+        self.stable.as_ref()
     }
 
     /// Accumulate the normalised image `numerator / denominator` modulo
@@ -212,8 +182,7 @@ impl Lift {
     ///
     /// `Stable` is a probabilistic acceptance: a wrong guess survives one
     /// more prime with probability of order `1/p` per wrong coefficient. A
-    /// result must be checked at a fresh prime before it is used (the
-    /// black-box driver does).
+    /// result must be checked at a fresh prime before it is used.
     pub fn race(&mut self) -> LiftStatus {
         let (Some(shape), Some(modulus)) = (self.shape, self.modulus.clone()) else {
             return LiftStatus::Pending;
@@ -244,8 +213,7 @@ impl Lift {
                 && stable.is_none()
                 && self.previous[index].as_ref() == Some(guess)
             {
-                let method = [LiftMethod::Wang, LiftMethod::Mqrr, LiftMethod::Carried][index];
-                stable = Some((guess.clone(), method));
+                stable = Some(guess.clone());
             }
             self.previous[index] = guess;
         }
@@ -257,28 +225,13 @@ impl Lift {
         self.stable = stable;
         status
     }
-
-    /// Whether `candidate` reduces to the given normalised image.
-    pub fn matches(
-        candidate: &RationalFunction,
-        field: &Zp64,
-        numerator: &[Zp],
-        denominator: &[Zp],
-    ) -> bool {
-        match candidate.image(field) {
-            Some((n, d)) => n == numerator && d == denominator,
-            None => false,
-        }
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::algebra::reconstruct::interpolate::Thiele;
     use crate::algebra::reconstruct::known::fit_known_shape;
     use symbolica::domains::{Field, RingOps};
-    use symbolica::prelude::Ring;
 
     /// Coefficients with large numerators over one large common denominator:
     /// the carried lift needs the size of the numerators, the other methods
@@ -322,9 +275,15 @@ mod tests {
     }
 
     #[test]
-    fn thiele_then_known_shapes_lift_to_the_exact_function() {
+    fn known_shape_fits_lift_to_the_exact_function() {
         // f(x) = (3x^2 - 1/2) / (x (x + 7)), normalised at degree 1:
-        // (-1/14 + 3/7 x^2) / (x + x^2/7).
+        // (-1/14 + 3/7 x^2) / (x + x^2/7). The first image fixes the shape;
+        // the later ones are fits of that shape to probes of f.
+        let q = |n: i64, d: i64| Rational::from((Integer::from(n), Integer::from(d)));
+        let exact = RationalFunction {
+            numerator: vec![q(-1, 14), q(0, 1), q(3, 7)],
+            denominator: vec![q(0, 1), q(1, 1), q(1, 7)],
+        };
         let primes = [
             4611686018427387847u64,
             4611686018427387817,
@@ -345,12 +304,7 @@ mod tests {
             let ys: Vec<Zp> = xs.iter().map(&f).collect();
             let image = match shape {
                 None => {
-                    let mut thiele = Thiele::default();
-                    for (x, y) in xs.iter().zip(&ys) {
-                        thiele.feed(&field, x, y);
-                    }
-                    assert!(thiele.done() && !thiele.failed());
-                    let image = thiele.rational(&field).unwrap();
+                    let image = exact.image(&field).unwrap();
                     shape = Some(Shape::of(&field, &image.0, &image.1));
                     image
                 }
@@ -360,16 +314,12 @@ mod tests {
                 }
             };
             statuses.push(lift.add(&field, &image.0, &image.1));
-            let _ = field.zero();
         }
         assert_eq!(
             shape.map(|s| (s.numerator, s.denominator, s.low)),
             Some((2, 2, 1))
         );
         assert_eq!(statuses.last(), Some(&LiftStatus::Stable));
-        let q = |n: i64, d: i64| Rational::from((Integer::from(n), Integer::from(d)));
-        let result = lift.result().unwrap();
-        assert_eq!(result.numerator, vec![q(-1, 14), q(0, 1), q(3, 7)]);
-        assert_eq!(result.denominator, vec![q(0, 1), q(1, 1), q(1, 7)]);
+        assert_eq!(lift.result(), Some(&exact));
     }
 }

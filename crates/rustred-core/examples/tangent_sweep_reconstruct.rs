@@ -599,8 +599,6 @@ impl Job {
             max_primes: self.args.max_primes,
             verify_points: self.args.verify_points,
             primes,
-            groups: Some((0..outputs).map(|output| output / terminals).collect()),
-            carry_denominators: true,
             split_denominators: true,
             ..UnivariateOptions::default()
         };

@@ -1,20 +1,18 @@
 //! Regression tests from the adversarial audit of the primitives (review of
-//! #23, findings 2-4 and the robustness checks): repeated points, a Thiele
-//! failure, an unlucky first prime, large coefficients, Wang/MQRR consistency
-//! and primes above 2^63. Adapted from the auditor's scratch tests, with the
-//! assertions turned into the contract the fixes establish.
+//! #23, finding 4 and the robustness checks): an unlucky first prime, large
+//! coefficients, Wang/MQRR consistency and primes above 2^63. Adapted from
+//! the auditor's scratch tests, with the assertions turned into the contract
+//! the fixes establish. (Findings 2-3 concerned the Newton/Thiele
+//! interpolators of the former FireFly driver.)
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
+use symbolica::domains::Field;
 use symbolica::domains::finite_field::{FiniteFieldCore, Zp64};
 use symbolica::domains::integer::Integer;
 use symbolica::domains::rational::Rational;
-use symbolica::domains::{Field, RingOps};
-use symbolica::prelude::Ring;
 
-use super::Zp;
-use super::interpolate::{Interpolator, Newton, Thiele};
 use super::lift::{Lift, LiftStatus};
-use super::poly::normalise;
+use super::poly::{horner, normalise};
 use super::rational::{RationalFunction, mqrr_reconstruction, wang_reconstruction};
 
 fn q(v: i64) -> Rational {
@@ -47,79 +45,6 @@ fn primes(count: usize) -> Vec<u64> {
         c -= 2;
     }
     out
-}
-
-/// Review #23 finding 2: for `f = x^2`, `f(1) = f(-1)`, so feeding 1, -1, -1
-/// used to end with the constant 1. A repeated point is ignored now.
-#[test]
-fn a1_a_repeated_point_is_not_a_second_confirmation() {
-    let field = Zp64::new((1 << 61) - 1);
-    let e = |v: i64| {
-        let m = field.to_element(v.unsigned_abs());
-        if v < 0 { field.neg(&m) } else { m }
-    };
-    let f = |x: &Zp| field.mul(x, x);
-    let mut newton = Newton::default();
-    let mut thiele = Thiele::default();
-    let mut racer = Interpolator::default();
-    for x in [e(1), e(-1), e(-1), e(-1), e(1)] {
-        newton.feed(&field, &x, &f(&x));
-        thiele.feed(&field, &x, &f(&x));
-        racer.feed(&field, &x, &f(&x));
-    }
-    assert!(!newton.done() && !thiele.done() && !racer.done());
-    // Fresh points finish with the true degree.
-    for v in 2..20 {
-        let x = e(v);
-        racer.feed(&field, &x, &f(&x));
-        if racer.done() {
-            break;
-        }
-    }
-    let (n, d) = racer.rational(&field).unwrap();
-    assert_eq!((n.len() - 1, d.len() - 1), (2, 0));
-}
-
-/// Review #23 finding 3: a Thiele failure must not stop Newton.
-///
-/// `P(x) = c * prod_{i != 1} (x - x_i)` over `x_0 = 1, x_2..x_10 = 3..11`,
-/// normalised so that `P(x_1 = 2) = 1`. Thiele stores `x_0` (`a_0 = 0`) and
-/// `x_1`; at `x_2..x_10` the value equals `a_0` while the prediction
-/// `(x - x_0) / a_1` does not, so every one of these points is an accidental
-/// zero of the recursion and Thiele fails after its skip budget. Newton must
-/// keep going and finish with the degree-10 polynomial.
-#[test]
-fn a2_newton_keeps_running_after_a_thiele_failure() {
-    let field = Zp64::new(1_000_003);
-    let e = |v: u64| field.to_element(v);
-    let roots: Vec<u64> = std::iter::once(1).chain(3..=11).collect();
-    let product = |x: &Zp| {
-        roots
-            .iter()
-            .fold(field.one(), |acc, &r| field.mul(&acc, &field.sub(x, &e(r))))
-    };
-    let c = field.inv(&product(&e(2)));
-    let p = |x: &Zp| field.mul(&c, &product(x));
-    let mut racer = Interpolator::default();
-    let mut thiele = Thiele::default();
-    for x in 1..=11u64 {
-        racer.feed(&field, &e(x), &p(&e(x)));
-        thiele.feed(&field, &e(x), &p(&e(x)));
-    }
-    assert!(
-        thiele.failed(),
-        "Thiele must have failed on the accidental zeros"
-    );
-    assert!(racer.failed() && !racer.done());
-    for x in 12..40u64 {
-        racer.feed(&field, &e(x), &p(&e(x)));
-        if racer.done() {
-            break;
-        }
-    }
-    assert!(racer.done() && !racer.failed());
-    let (n, d) = racer.rational(&field).unwrap();
-    assert_eq!((n.len() - 1, d.len() - 1), (10, 0));
 }
 
 /// Review #23 finding 4: an unlucky FIRST prime (it divides the leading
@@ -210,7 +135,7 @@ fn a4b_wang_and_mqrr_outputs_are_consistent_with_the_residue() {
     }
 }
 
-/// Primes above 2^63 (up to 2^64 - 59) in interpolation and lifting.
+/// Primes above 2^63 (up to 2^64 - 59) in images, evaluation and lifting.
 #[test]
 fn a6_primes_above_2_63() {
     let mut primes = Vec::new();
@@ -227,16 +152,16 @@ fn a6_primes_above_2_63() {
     let mut rng = StdRng::seed_from_u64(3);
     for &p in &primes {
         let field = Zp64::new(p);
-        let mut racer = Interpolator::default();
-        while !racer.done() {
+        let (en, ed) = f.image(&field).unwrap();
+        let (n, d) = normalise(&field, &en, &ed).unwrap();
+        // The normalised image agrees with the evaluation of f.
+        for _ in 0..8 {
             let x = field.to_element(rng.random_range(1..p));
             if let Some(y) = f.evaluate(&field, &x) {
-                racer.feed(&field, &x, &y);
+                let image = field.div(&horner(&field, &n, &x), &horner(&field, &d, &x));
+                assert_eq!(image, y);
             }
         }
-        let (n, d) = racer.rational(&field).unwrap();
-        let (en, ed) = f.image(&field).unwrap();
-        assert_eq!(normalise(&field, &en, &ed).unwrap(), (n.clone(), d.clone()));
         if lift.add(&field, &n, &d) == LiftStatus::Stable {
             break;
         }

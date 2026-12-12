@@ -3125,8 +3125,6 @@ fn values_on_fixed_terminals_reconstruct_exactly() {
         &UnivariateOptions {
             bunch: 3,
             parallel_bunches: 2,
-            groups: Some(vec![0; outputs]),
-            carry_denominators: true,
             split_denominators: true,
             ..UnivariateOptions::default()
         },

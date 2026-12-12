@@ -341,14 +341,15 @@ the missing multivariate service listed below. Around Symbolica:
   never one that a reconstruction used; functions that fail are reconstructed
   again with another seed, up to `max_verifications` rounds.
 
-The FireFly driver that it replaces (`driver`, `reconstruct_univariate_firefly`:
-Newton/Thiele interpolation with early termination, known-shape fits, CRT with
-Wang and MQRR raced; arXiv:1904.00009, arXiv:2004.01463, implemented from the
-papers only) is kept for the A/B comparison. `rational` (`RationalFunction`
-over Q, Wang's reconstruction and MQRR), `lift` (`Lift`, used by the exact
-series sweep), `poly`, `factors` and `series` stay. The LiteRed lane's own
-reconstructor (`solver/litered/reconstruct.rs`, Thiele + CRT + MQRR) is
-unchanged.
+It replaced RustRed's own FireFly driver (Newton/Thiele interpolation with
+early termination, known-shape fits, CRT with Wang and MQRR raced;
+arXiv:1904.00009, arXiv:2004.01463, implemented from the papers only), which
+was removed after an A/B comparison on the same black boxes (identical exact
+functions). `driver` keeps the black-box contract, the options, reports and
+errors; `rational` (`RationalFunction` over Q, Wang's reconstruction and
+MQRR), `lift` (`Lift`, used by the exact series sweep), `known`, `poly`,
+`factors` and `series` stay. The LiteRed lane's own reconstructor
+(`solver/litered/reconstruct.rs`, Thiele + CRT + MQRR) is unchanged.
 
 ## Known public-API gaps
 

@@ -1,7 +1,7 @@
-//! Property tests of the primitives: random univariate rational functions
-//! over Q, up to degree 170/170, are interpolated modulo word-size primes
-//! ([`Interpolator`]) and lifted to Q ([`Lift`]); an unlucky prime (one
-//! that lowers a degree) is rejected as a shape mismatch.
+//! Property tests of the primitives: the normalised images of random
+//! univariate rational functions over Q, up to degree 170/170, modulo
+//! word-size primes are lifted to Q ([`Lift`]); an unlucky prime (one that
+//! lowers a degree) is rejected as a shape mismatch.
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use symbolica::domains::Field;
@@ -9,7 +9,6 @@ use symbolica::domains::finite_field::{FiniteFieldCore, Zp64};
 use symbolica::domains::integer::Integer;
 use symbolica::domains::rational::Rational;
 
-use super::interpolate::{DEFAULT_CONFIRMATIONS, Interpolator};
 use super::lift::{Lift, LiftStatus};
 use super::poly::{horner, normalise};
 use super::rational::RationalFunction;
@@ -59,20 +58,12 @@ fn random_function(rng: &mut StdRng, degrees: (usize, usize), bound: i64) -> Rat
     }
 }
 
-/// The interpolated, normalised image of `f` modulo `prime`.
-fn interpolate(f: &RationalFunction, prime: u64, rng: &mut StdRng) -> (Vec<Zp>, Vec<Zp>) {
+/// The normalised image of `f` modulo `prime` (lowest terms, the
+/// denominator's lowest nonzero coefficient one).
+fn normalised_image(f: &RationalFunction, prime: u64) -> (Vec<Zp>, Vec<Zp>) {
     let field = Zp64::new(prime);
-    let mut racer = Interpolator::new(DEFAULT_CONFIRMATIONS);
-    while !racer.done() {
-        let x = field.to_element(rng.random_range(1..prime));
-        // A pole of this prime's image is an unlucky point: skip it.
-        let Some(y) = f.evaluate(&field, &x) else {
-            continue;
-        };
-        racer.feed(&field, &x, &y);
-        assert!(!racer.failed(), "interpolation failed at prime {prime}");
-    }
-    racer.rational(&field).expect("terminated interpolation")
+    let (n, d) = f.image(&field).expect("no coefficient pole");
+    normalise(&field, &n, &d).expect("nonzero denominator")
 }
 
 fn same_function(left: &RationalFunction, right: &RationalFunction, rng: &mut StdRng) {
@@ -83,7 +74,7 @@ fn same_function(left: &RationalFunction, right: &RationalFunction, rng: &mut St
 }
 
 #[test]
-fn random_functions_are_interpolated_and_lifted_exactly() {
+fn random_functions_are_lifted_exactly() {
     let mut rng = StdRng::seed_from_u64(0x5072_696d_6974_6976);
     let primes = primes_below(1 << 62, 12);
     for (case, degrees) in [(0, 0), (4, 0), (0, 4), (7, 5), (40, 39), (170, 170)]
@@ -95,15 +86,7 @@ fn random_functions_are_interpolated_and_lifted_exactly() {
         let mut status = LiftStatus::Pending;
         for &prime in &primes {
             let field = Zp64::new(prime);
-            let (numerator, denominator) = interpolate(&f, prime, &mut rng);
-            // The image is the normalised image of the exact function.
-            let (n, d) = f.image(&field).unwrap();
-            let expected = normalise(&field, &n, &d).unwrap();
-            assert_eq!(
-                (&numerator, &denominator),
-                (&expected.0, &expected.1),
-                "case {case}"
-            );
+            let (numerator, denominator) = normalised_image(&f, prime);
             status = lift.add(&field, &numerator, &denominator);
             if status == LiftStatus::Stable {
                 break;
@@ -130,7 +113,7 @@ fn an_unlucky_prime_is_a_shape_mismatch() {
     let mut statuses = Vec::new();
     for &prime in &primes {
         let field = Zp64::new(prime);
-        let (numerator, denominator) = interpolate(&f, prime, &mut rng);
+        let (numerator, denominator) = normalised_image(&f, prime);
         let status = lift.add(&field, &numerator, &denominator);
         statuses.push(status);
         if prime == unlucky {

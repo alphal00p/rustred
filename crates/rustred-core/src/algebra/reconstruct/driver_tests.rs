@@ -294,10 +294,13 @@ fn repeated_caller_primes_are_used_once() {
     }
 }
 
+/// Probes of one prime: `(x, values)`, `None` for a failed point.
+type Probes = Vec<(u64, Option<Vec<u64>>)>;
+
 /// A probe log in memory that keeps the size of every append.
 #[derive(Default)]
 struct Appends {
-    probes: std::collections::HashMap<u64, Vec<(u64, Option<Vec<u64>>)>>,
+    probes: std::collections::HashMap<u64, Probes>,
     sizes: Vec<(u64, usize)>,
 }
 
@@ -315,11 +318,10 @@ impl ProbeLog for Appends {
     }
 }
 
-/// Batch 6: a known-shape prime (here every prime after the first: all
-/// shapes are known after it) is probed and logged in rounds of `bunch *
-/// parallel_bunches` points, as an interpolating prime is, never in one
-/// call for all the points it needs (the (170, 170) function alone needs
-/// 342); the result is the same as without a log.
+/// Batch 6: a later image prime (the shapes are known from the first) is
+/// probed and logged in rounds of `bunch * parallel_bunches` points, as the
+/// first prime is, never in one call for all the points it needs; the
+/// result is the same as without a log.
 #[test]
 fn a_known_shape_prime_is_probed_and_logged_in_rounds() {
     let black_box = Random::wide(0x726f_756e_6473, DEGREES);
@@ -350,9 +352,8 @@ fn a_known_shape_prime_is_probed_and_logged_in_rounds() {
     assert_eq!(logged.report.primes, plain.report.primes);
 }
 
-/// Batch 6: a run stopped inside a known-shape prime keeps the rounds it
-/// finished there (before, that prime logged nothing until all its points
-/// had returned), and the resumed run replays them and gives the identical
+/// Batch 6: a run stopped inside a later image prime keeps the rounds it
+/// finished there, and the resumed run replays them and gives the identical
 /// result.
 #[test]
 fn a_run_stopped_inside_a_known_shape_prime_resumes_from_its_finished_rounds() {

@@ -1428,22 +1428,16 @@ fn on_this_thread<T: Send>(
     with_threads(options.workers.min(1), || Ok(work()))
 }
 
-/// Options of the reconstruction: one group of functions per sum; the plan's
-/// primes are those of the fresh verification.
+/// Options of the reconstruction: the plan's primes are those of the fresh
+/// verification; the small linear denominator factors of every function
+/// are learned and passed to Symbolica as hints.
 fn univariate(plan: &ExactPlan, options: &ExactOptions) -> UnivariateOptions {
-    let terminals = plan.terminals.len().max(1);
     UnivariateOptions {
         bunch: options.batch.max(1),
         parallel_bunches: 1,
         max_primes: options.max_primes,
         verify_points: 1,
         primes: Some(plan.primes.clone()),
-        groups: Some(
-            (0..plan.outputs())
-                .map(|output| output / terminals)
-                .collect(),
-        ),
-        carry_denominators: true,
         split_denominators: true,
         ..UnivariateOptions::default()
     }
