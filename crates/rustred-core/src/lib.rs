@@ -30,7 +30,7 @@ pub mod propagator;
 pub mod reduction;
 /// Shared, cooperative RAM and elapsed-time budgets. A single scoped budget
 /// can span ingress, exact algebra, routing, and lower-family reduction.
-pub mod resources;
+pub use rustred_resources as resources;
 pub mod scalar_numerator;
 pub mod sector;
 pub mod solver;

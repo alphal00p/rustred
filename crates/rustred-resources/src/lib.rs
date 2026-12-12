@@ -1,7 +1,11 @@
 //! Moved verbatim from Symbolica `src/utils/resources.rs` at 394f6e16d (RustRed's pin until the
 //! community upgrade): Symbolica community e5203f6d ("Remove the cooperative resource budgets") dropped
-//! the module, so RustRed owns it. Symbolica itself no longer calls [`checkpoint`]; only RustRed's own
-//! checkpoints (and black boxes handed to Symbolica that call them) observe a budget.
+//! the module. It lives in this std-only crate because the active budgets are one thread-local
+//! stack: RustRed (re-exported as `rustred::resources`) and its hosts (vakint, spenso,
+//! three-dimensional-reps, gammalooprs) must link the same copy, or a budget installed by one
+//! crate is invisible to [`checkpoint`] in another. Symbolica itself no longer calls
+//! [`checkpoint`]; only these crates' checkpoints (and black boxes handed to Symbolica that call
+//! them) observe a budget.
 //!
 //! Cooperative process-memory and elapsed-time budgets shared by nested work.
 //!

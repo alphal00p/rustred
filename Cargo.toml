@@ -1,6 +1,7 @@
 [workspace]
 members = [
     "crates/rustred-order",
+    "crates/rustred-resources",
     "crates/rustred-core",
     "crates/rustred-app",
     "crates/rustred-python",
@@ -14,6 +15,7 @@ members = [
 ]
 default-members = [
     "crates/rustred-order",
+    "crates/rustred-resources",
     "crates/rustred-core",
     "crates/rustred-app",
     "crates/rustred-python",

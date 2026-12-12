@@ -1608,6 +1608,7 @@ dependencies = [
  "rayon",
  "rustred-campaign-contract",
  "rustred-order",
+ "rustred-resources",
  "rustred-topology",
  "serde",
  "serde_json",
@@ -1711,6 +1712,10 @@ dependencies = [
  "serde",
  "serde_json",
 ]
+
+[[package]]
+name = "rustred-resources"
+version = "0.1.0"
 
 [[package]]
 name = "rustred-topology"

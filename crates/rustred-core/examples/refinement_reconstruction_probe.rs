@@ -48,7 +48,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .max()
             .unwrap_or(0);
         // MAX_PRIMES is read as before but, as with 394f6e16d's options without
-        // diagnostics, not applied.
+        // diagnostics, not applied; the degree is the starting bound of the
+        // adaptive search, and the probe and attempt counters are not set.
         let _ = max_primes;
         let max_degree = degree.saturating_add(2).max(1);
         for method in [
@@ -59,9 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let started = Instant::now();
             let mut reconstructor = Reconstructor::<Coefficient>::new(&Z, variables.clone())
                 .method(method)
-                .max_degree(max_degree)
-                .max_probes(1_000_000)
-                .max_attempts(4)
+                .initial_degree_bound(max_degree)
                 .verification_points(3);
             let lifted = reconstructor.reconstruct(
                 |field: &Zp64, point: &[symbolica::domains::finite_field::FiniteFieldElement<u64>]| {
