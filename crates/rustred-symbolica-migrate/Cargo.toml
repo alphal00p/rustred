@@ -19,6 +19,8 @@ path = "src/main.rs"
 # The converter reads and writes bytes only: no Symbolica (old or new) is linked.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 serde_json = "1"
+# blake3 digests of saved-application payloads and parts, as RustRed records them.
+blake3 = "1"
 
 [dev-dependencies]
 # Cross-version checks import the converted fixtures with the Symbolica RustRed links

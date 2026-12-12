@@ -197,7 +197,7 @@ fn plan_library(root: &Path, dir: &str) -> Result<LibraryPlan> {
     })
 }
 
-fn walk(root: &Path, rel: &str, files: &mut Vec<String>, dirs: &mut Vec<String>) -> Result<()> {
+pub(crate) fn walk(root: &Path, rel: &str, files: &mut Vec<String>, dirs: &mut Vec<String>) -> Result<()> {
     let path = if rel.is_empty() { root.to_path_buf() } else { root.join(rel) };
     let mut names: Vec<String> = Vec::new();
     for e in fs::read_dir(&path).map_err(|e| Error::io(path.display().to_string(), e))? {
@@ -225,14 +225,14 @@ fn walk(root: &Path, rel: &str, files: &mut Vec<String>, dirs: &mut Vec<String>)
     Ok(())
 }
 
-struct Budget {
-    used: Mutex<u64>,
-    cv: Condvar,
-    limit: u64,
+pub(crate) struct Budget {
+    pub(crate) used: Mutex<u64>,
+    pub(crate) cv: Condvar,
+    pub(crate) limit: u64,
 }
 
 impl Budget {
-    fn acquire(&self, want: u64) -> u64 {
+    pub(crate) fn acquire(&self, want: u64) -> u64 {
         let want = want.min(self.limit);
         let mut used = self.used.lock().unwrap();
         while *used + want > self.limit {
@@ -241,26 +241,26 @@ impl Budget {
         *used += want;
         want
     }
-    fn release(&self, n: u64) {
+    pub(crate) fn release(&self, n: u64) {
         *self.used.lock().unwrap() -= n;
         self.cv.notify_all();
     }
 }
 
-fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = fs::File::create(path).map_err(|e| Error::io(path.display().to_string(), e))?;
     f.write_all(bytes).map_err(|e| Error::io(path.display().to_string(), e))?;
     set_mode(path, 0o644)
 }
 
 #[cfg(unix)]
-fn set_mode(path: &Path, mode: u32) -> Result<()> {
+pub(crate) fn set_mode(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
     fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|e| Error::io(path.display().to_string(), e))
 }
 
 #[cfg(not(unix))]
-fn set_mode(_: &Path, _: u32) -> Result<()> {
+pub(crate) fn set_mode(_: &Path, _: u32) -> Result<()> {
     Ok(())
 }
 

@@ -38,6 +38,9 @@ pub enum Error {
     Json { what: String },
     /// A library directory that does not match its `library.json`.
     Library { what: String },
+    /// A saved application that does not match its `application.json`, or
+    /// that cannot be rewritten in place.
+    Application { what: String },
     /// An error inside the named file.
     File { path: String, source: Box<Error> },
     /// The converter's own output failed its format-11 self-check (a bug).
@@ -98,6 +101,7 @@ impl Error {
             Error::Io { .. } => "io",
             Error::Json { .. } => "json",
             Error::Library { .. } => "library",
+            Error::Application { .. } => "application",
             Error::File { source, .. } => source.kind(),
             Error::SelfCheck { .. } => "self-check",
         }
@@ -142,6 +146,7 @@ impl fmt::Display for Error {
             Error::Io { path, source } => write!(f, "{path}: {source}"),
             Error::Json { what } => write!(f, "JSON: {what}"),
             Error::Library { what } => write!(f, "library: {what}"),
+            Error::Application { what } => write!(f, "saved application: {what}"),
             Error::File { path, source } => write!(f, "{path}: {source}"),
             Error::SelfCheck { what } => {
                 write!(f, "internal error, converted bytes fail the format-11 check: {what}")

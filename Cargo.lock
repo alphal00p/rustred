@@ -1725,6 +1725,7 @@ dependencies = [
 name = "rustred-symbolica-migrate"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "flate2",
  "serde_json",
  "symbolica",

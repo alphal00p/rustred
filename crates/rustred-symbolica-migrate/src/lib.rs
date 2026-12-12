@@ -16,7 +16,10 @@
 //!   Symbolica's own format-5 import does.
 //!
 //! On top, [`rustred`] converts RustRed's containers (family files, binary
-//! programs, coefficient and value tables, gzip) and [`library`] whole
+//! programs, coefficient and value tables, gzip; [`maps`] the terminal maps
+//! of saved applications), [`saved_app`] whole saved applications (chunked
+//! payloads, `application.json`, `selection.json`, route add-on) and
+//! [`library`] whole
 //! p-library packages and release directories, updating `library.json` and
 //! `manifest.json` in place ([`json_edit`]).
 
@@ -26,8 +29,10 @@ pub mod error;
 pub mod float;
 pub mod json_edit;
 pub mod library;
+pub mod maps;
 pub mod packed;
 pub mod rustred;
+pub mod saved_app;
 pub mod sha256;
 pub mod state;
 pub mod stream;

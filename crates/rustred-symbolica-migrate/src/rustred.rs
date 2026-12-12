@@ -14,6 +14,7 @@
 //!   varint length + atom record each, then RustRed's own polynomial
 //!   dictionary and parts, copied).
 //! - Value tables (kind 3): as a native coefficient table.
+//! - Saved-application terminal maps (`RR-APPLY-MAPS-01`): see [`crate::maps`].
 //!
 //! Every file may be gzip-compressed (owner payloads with
 //! `"encoding": "gzip"`); it is re-compressed with flate2 at level 6, as
@@ -43,6 +44,7 @@ const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 pub enum FileKind {
     Family,
     Program(u8),
+    Maps,
     RawState,
 }
 
@@ -51,6 +53,7 @@ impl FileKind {
         match self {
             FileKind::Family => "family".into(),
             FileKind::Program(k) => format!("program-kind-{k}"),
+            FileKind::Maps => "terminal-maps".into(),
             FileKind::RawState => "symbolica-stream".into(),
         }
     }
@@ -300,6 +303,14 @@ fn convert_plain(src: &[u8], stats: &mut Stats) -> Result<(Vec<u8>, FileKind)> {
         let kind = src.get(12).copied().unwrap_or(0);
         return Ok((convert_program(src, stats)?, FileKind::Program(kind)));
     }
+    if src.starts_with(crate::maps::MAPS_MAGIC) {
+        return Ok((crate::maps::convert_maps(src, stats)?, FileKind::Maps));
+    }
+    if let Some(what) = unsupported_symbolica(src) {
+        return Err(Error::UnsupportedContainer {
+            what: format!("{what}: carries Symbolica data in a layout this converter does not handle"),
+        });
+    }
     if src.len() >= 4 && u32::from_le_bytes(src[..4].try_into().unwrap()) == STATE_MAGIC {
         let (out, _, s) = crate::stream::convert_blob(src, None)?;
         stats.add(&s);
@@ -329,7 +340,7 @@ fn frame_parts<'a>(src: &'a [u8], parts: &mut Vec<Part<'a>>) -> Result<()> {
     Ok(())
 }
 
-fn table_parts<'a>(src: &'a [u8], parts: &mut Vec<Part<'a>>) -> Result<()> {
+pub(crate) fn table_parts<'a>(src: &'a [u8], parts: &mut Vec<Part<'a>>) -> Result<()> {
     if !src.starts_with(FACTORED_MAGIC) {
         return frame_parts(src, parts);
     }
@@ -373,9 +384,27 @@ pub fn symbolica_parts(src: &[u8]) -> Result<Vec<Part<'_>>> {
         }
         return Ok(parts);
     }
+    if src.starts_with(crate::maps::MAPS_MAGIC) {
+        return crate::maps::maps_parts(src);
+    }
     Err(Error::UnsupportedContainer {
-        what: "neither a RustRed family file nor a binary program".into(),
+        what: "neither a RustRed family file, a binary program nor terminal maps".into(),
     })
+}
+
+/// RustRed containers that embed Symbolica bytes (a state export and native
+/// coefficient table) in a layout the converter does not handle: runtime
+/// caches and proof artifacts, none of them shipped in a format-6 release
+/// (`RR-CACHE-FILE-01` only in a provenance copy). Refused, never copied.
+const UNSUPPORTED: [(&[u8], &str); 4] = [
+    (b"RR-CACHE-FILE-01", "RustRed saved-application cache file"),
+    (b"RR-CACHE-CHNK-01", "RustRed application cache chunk"),
+    (b"RR-APPLY-LAYER-01", "RustRed saved-application layer table"),
+    (b"RRPROOF\0", "RustRed foundry proof artifact"),
+];
+
+fn unsupported_symbolica(head: &[u8]) -> Option<&'static str> {
+    UNSUPPORTED.iter().find(|(m, _)| head.starts_with(m)).map(|(_, w)| *w)
 }
 
 /// Whether the first bytes announce Symbolica data this converter would
@@ -387,6 +416,10 @@ pub fn sniff_symbolica(head: &[u8]) -> Option<&'static str> {
         Some("RustRed binary program")
     } else if head.starts_with(FACTORED_MAGIC) {
         Some("factored coefficient table")
+    } else if head.starts_with(crate::maps::MAPS_MAGIC) {
+        Some("RustRed compact terminal maps")
+    } else if let Some(what) = unsupported_symbolica(head) {
+        Some(what)
     } else if head.len() >= 4 && u32::from_le_bytes(head[..4].try_into().unwrap()) == STATE_MAGIC {
         Some("Symbolica state export")
     } else {
