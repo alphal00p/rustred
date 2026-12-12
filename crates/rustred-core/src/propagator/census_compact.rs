@@ -254,6 +254,23 @@ impl CompactCensus {
             position: 0,
         }
     }
+
+    /// The sectors of one presentation in census order (support, owner fate
+    /// index; `None`: zero), as [`Self::iter`] gives them, without visiting
+    /// the other presentations. A presentation the census does not have has
+    /// none.
+    pub fn presentation_sectors(
+        &self,
+        presentation: PresentationId,
+    ) -> impl Iterator<Item = (u64, Option<u32>)> + '_ {
+        Sectors {
+            census: self,
+            presentation: presentation.0 as usize,
+            position: 0,
+        }
+        .take_while(move |((id, _), _)| *id == presentation)
+        .map(|((_, support), index)| (support, index))
+    }
 }
 
 /// Builds a [`CompactCensus`] from its class records and its sectors in
@@ -629,6 +646,37 @@ mod tests {
                         compact.index_of(id, support).is_some(),
                         census.sectors.contains_key(&(id, support)),
                         "seed {seed} ({presentation}, {support:#x})"
+                    );
+                }
+            }
+        }
+    }
+
+    /// routed-sweep: the sectors of one presentation are exactly that
+    /// presentation's part of the whole iteration, in the same order, for
+    /// dense and sorted tables, a presentation without sectors (5) and ids
+    /// beyond the last.
+    #[test]
+    fn the_sectors_of_one_presentation_are_its_part_of_the_census() {
+        for seed in 1..6 {
+            let compact = CompactCensus::new(census(seed)).unwrap();
+            let all: Vec<_> = compact.iter().collect();
+            for presentation in 0..10_u32 {
+                let id = PresentationId(presentation);
+                let expected: Vec<(u64, Option<u32>)> = all
+                    .iter()
+                    .filter(|((at, _), _)| *at == id)
+                    .map(|&((_, support), index)| (support, index))
+                    .collect();
+                assert_eq!(
+                    compact.presentation_sectors(id).collect::<Vec<_>>(),
+                    expected,
+                    "seed {seed} presentation {presentation}"
+                );
+                if presentation == 5 || presentation >= 7 {
+                    assert!(
+                        expected.is_empty(),
+                        "seed {seed} presentation {presentation}"
                     );
                 }
             }

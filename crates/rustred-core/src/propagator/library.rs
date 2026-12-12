@@ -737,6 +737,9 @@ pub struct PLibrary {
     /// chunk1: the split of requests into memory-bounded chunks; `None`: not
     /// set, the environment default applies ([`PChunking::from_environment`]).
     chunking: std::sync::RwLock<Option<Option<PChunking>>>,
+    /// routed-sweep: the owner classes of each presentation's sectors, read
+    /// on first use by [`PLibrary::sweep_route_facts`].
+    route_classes: OnceLock<super::sweep_route::PRouteClasses>,
 }
 
 impl fmt::Debug for PLibrary {
@@ -1485,6 +1488,11 @@ impl PLibrary {
     /// vk5l WP1: the nodes declared not closed.
     pub fn open_nodes(&self) -> &BTreeMap<OwnerClassId, POpenNode> {
         &self.open_nodes
+    }
+
+    /// routed-sweep: the memo of [`super::sweep_route`].
+    pub(super) fn route_classes(&self) -> &OnceLock<super::sweep_route::PRouteClasses> {
+        &self.route_classes
     }
 
     /// vk5l WP1: record where the library was loaded from (the package
@@ -4808,6 +4816,7 @@ impl PLibraryBuilder {
             orbit_prefer_high: AtomicBool::new(true),
             scheme_certificates_trusted: AtomicBool::new(false),
             chunking: std::sync::RwLock::new(None),
+            route_classes: OnceLock::new(),
         })
     }
 

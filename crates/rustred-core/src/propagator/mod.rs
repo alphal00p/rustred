@@ -58,6 +58,9 @@ pub mod diamond;
 // Keys through the tangent-field sweep.
 pub mod sweep;
 pub mod sweep_data;
+/// routed-sweep: the facts of a sweep routing decision
+/// ([`library::PLibrary::sweep_route_facts`]).
+pub mod sweep_route;
 mod sweep_terminals;
 
 // Scheme lane (M5 A1 schemes): Forcer's hand schemes as data-driven templates.
