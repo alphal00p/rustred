@@ -264,6 +264,79 @@ fn kernel_1_finds_the_common_denominator_and_refuses_other_dimensions() {
     );
 }
 
+/// The first nonzero coefficient one (the normalization `prime_image` applies to L).
+fn normalized(f: &Zp64, l: &[E]) -> Option<Vec<E>> {
+    let j = l.iter().position(|c| !f.is_zero(c))?;
+    let iv = f.inv(&l[j]);
+    Some(l.iter().map(|c| f.mul(c, &iv)).collect())
+}
+
+#[test]
+fn univariate_denominator_equals_kernel_1_on_every_outcome() {
+    let f = field(5);
+    let mut rng = Rng(8675309);
+    let mut outcomes = [0usize; 2];
+    for trial in 0..300 {
+        let (dn, dl) = ((rng.next() % 12) as usize, (rng.next() % 8) as usize);
+        let k = dn + dl + 2 + (rng.next() % 10) as usize;
+        let nodes = random_elements(&f, &mut rng, k);
+        // true degrees one below, at or one above the box
+        let tn = (dn + (rng.next() % 3) as usize).saturating_sub(1);
+        let tl = (dl + (rng.next() % 3) as usize).saturating_sub(1);
+        let mut n = random_elements(&f, &mut rng, tn + 1);
+        let mut l = random_elements(&f, &mut rng, tl + 1);
+        match trial % 7 {
+            // a common linear factor: the reduced degrees drop by one
+            0 => {
+                let c = random_elements(&f, &mut rng, 1)[0];
+                let times = |a: &[E]| {
+                    let mut out = vec![f.zero(); a.len() + 1];
+                    for (i, ai) in a.iter().enumerate() {
+                        out[i + 1] = f.add(&out[i + 1], ai);
+                        out[i] = f.sub(&out[i], &f.mul(ai, &c));
+                    }
+                    out
+                };
+                n = times(&n);
+                l = times(&l);
+            }
+            // F = 0
+            1 => n = vec![f.zero()],
+            _ => {}
+        }
+        let mut fv: Vec<E> = nodes
+            .iter()
+            .map(|x| f.div(&horner(&f, &n, x), &horner(&f, &l, x)))
+            .collect();
+        if trial % 5 == 4 {
+            let i = (rng.next() % k as u64) as usize;
+            fv[i] = f.add(&fv[i], &f.one());
+        }
+        let rows: Vec<Vec<E>> = nodes
+            .iter()
+            .zip(&fv)
+            .map(|(x, v)| {
+                let x = std::slice::from_ref(x);
+                let mut row = monomial_values(&f, &monomials(dn, &[dn]), x, dn.max(dl));
+                row.extend(
+                    monomial_values(&f, &monomials(dl, &[dl]), x, dn.max(dl))
+                        .into_iter()
+                        .map(|m| f.neg(&f.mul(v, &m))),
+                );
+                row
+            })
+            .collect();
+        let dense = kernel_1(&f, rows, dn + dl + 2).and_then(|v| normalized(&f, &v[dn + 1..]));
+        let fast = univariate_denominator(&f, &nodes, &fv, dn, dl).and_then(|v| normalized(&f, &v));
+        assert_eq!(
+            fast, dense,
+            "trial {trial}: dn {dn} dl {dl} k {k} tn {tn} tl {tl}"
+        );
+        outcomes[usize::from(dense.is_some())] += 1;
+    }
+    assert!(outcomes[0] > 30 && outcomes[1] > 30, "{outcomes:?}");
+}
+
 /// Columns n_c(x) / d_c(x) with integer coefficients in ascending degree.
 struct Univariate {
     cols: Vec<(Vec<i64>, Vec<i64>)>,

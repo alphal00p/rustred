@@ -7,7 +7,8 @@
 //!    column) gives per column total and per-variable (numerator, denominator) degrees, and the same for F = sum r_i c_i
 //!    with random r_i, whose reduced denominator is the common denominator L of the row (generic r);
 //! 2. per prime: a dense ansatz F*L - N_F = 0 with the exact degree boxes gives L (1-dim kernel, fixed normalization
-//!    monomial); then every column P_i = c_i*L is a polynomial in one shared monomial box, solved against all columns
+//!    monomial; with one active variable on distinct nodes the kernel is read off the extended Euclidean remainder
+//!    sequence of prod(x - x_i) and the interpolant of F in O(k^2), otherwise one `Matrix<Zp64>` row reduction); then every column P_i = c_i*L is a polynomial in one shared monomial box, solved against all columns
 //!    at once (extra sample rows must be consistent). With one active variable (the p-integral case, d only) the box is
 //!    1, x, ..., x^(u-1) and the sample matrix is a Vandermonde matrix: it is solved in Lagrange form on u distinct
 //!    nodes (weights and master polynomial from Symbolica's `VandermondeMatrix`, u^2 multiply-adds per column) and
@@ -386,6 +387,58 @@ fn kernel_1(f: &Zp64, a: Vec<Vec<E>>, u: usize) -> Option<Vec<E>> {
     Some(v)
 }
 
+/// The univariate case of the common-denominator ansatz (N_F box 1..x^dn, L box 1..x^dl, k > dn + dl DISTINCT nodes):
+/// the L part of the kernel of the rows [x_i^a | -F_i x_i^b] up to a scalar if that kernel is exactly one-dimensional,
+/// otherwise None; after the caller's normalization the same answer as [`kernel_1`] on those rows.
+///
+/// The kernel is {(N, L): N(x_i) = F_i L(x_i)} = {(N, L): N = G L mod M} with M = prod (x - x_i) and G the
+/// interpolant of the F_i. Let (r_j, t_j) be the first row of the extended Euclidean algorithm of (M, G) with
+/// deg r_j <= dn. Every solution with deg N <= dn, deg L <= dl is alpha (r_j, t_j) for a polynomial alpha: a solution
+/// has deg N + deg L < k = deg M, so it is a multiple of the EEA row selected by deg N (von zur Gathen and Gerhard,
+/// Modern Computer Algebra, Lemma 5.15), and a later row has deg t > k - 1 - dn >= dl (Lemma 3.15: deg t_i =
+/// k - deg r_(i-1)). Conversely every such multiple is a solution. Hence the kernel dimension is
+/// min(dn - deg r_j, dl - deg t_j) + 1 (with dn - deg 0 = infinity) when deg t_j <= dl, else 0, and the kernel
+/// vector is (r_j, t_j). O(k^2): one Vandermonde system for G and M, one EEA, instead of the O(k uf^2) reduction.
+fn univariate_denominator(f: &Zp64, nodes: &[E], fv: &[E], dn: usize, dl: usize) -> Option<Vec<E>> {
+    let k = nodes.len();
+    if k <= dn + dl {
+        return None;
+    }
+    let vandermonde = VandermondeMatrix::new(f, nodes).ok()?;
+    let variable: Arc<PolyVariable> = PolyVariable::Temporary(0).into();
+    let g =
+        UnivariatePolynomial::from_coefficients(f, vandermonde.solve(fv).ok()?, variable.clone());
+    // M = x^k - (the interpolant of x^k at the nodes)
+    let powers: Vec<E> = nodes.iter().map(|x| f.pow(x, k as u64)).collect();
+    let mut m: Vec<E> = vandermonde
+        .solve(&powers)
+        .ok()?
+        .iter()
+        .map(|c| f.neg(c))
+        .collect();
+    m.push(f.one());
+    let (mut r0, mut r1) = (UnivariatePolynomial::from_coefficients(f, m, variable), g);
+    let (mut t0, mut t1) = (r1.zero(), r1.one());
+    while !r1.is_zero() && r1.degree() > dn {
+        let (q, r) = r0.quot_rem(&r1);
+        let t = t0 - &q * &t1;
+        r0 = std::mem::replace(&mut r1, r);
+        t0 = std::mem::replace(&mut t1, t);
+    }
+    let dt = t1.degree();
+    let free = if r1.is_zero() {
+        dl.checked_sub(dt)
+    } else {
+        dl.checked_sub(dt).map(|s| s.min(dn - r1.degree()))
+    };
+    if free != Some(0) {
+        return None;
+    }
+    let mut l = t1.coefficients().to_vec();
+    l.resize(dl + 1, f.zero());
+    Some(l)
+}
+
 /// Solve V X = Y (V: k x u with k >= u, full column rank) for all right-hand sides at once by one row reduction of
 /// [V | Y]; the k-u extra rows must be consistent. Returns X (u rows x m columns) or None.
 fn solve_multi(f: &Zp64, v: Vec<Vec<E>>, y: Vec<Vec<E>>, u: usize) -> Option<Vec<Vec<E>>> {
@@ -615,26 +668,38 @@ pub fn prime_image<O: Oracle>(
     let ys: Vec<Vec<E>> = vals.iter().map(|y| residues(f, y)).collect();
     let weights = residues(f, weights);
     // (a) common denominator from F = sum w_i c_i: rows [N_F monomials | -F * L monomials]
-    let a: Vec<Vec<E>> = xs
+    let fv: Vec<E> = ys
         .iter()
-        .zip(&ys)
-        .map(|(x, y)| {
+        .map(|y| {
             let mut fv = f.zero();
             for (c, w) in y.iter().zip(&weights) {
                 f.add_mul_assign(&mut fv, c, w);
             }
-            let mut row = monomial_values(f, &b.nf_mons, x, b.maxdeg);
-            row.extend(
-                monomial_values(f, &b.l_mons, x, b.maxdeg)
-                    .into_iter()
-                    .map(|m| f.neg(&f.mul(&fv, &m))),
-            );
-            row
+            fv
         })
         .collect();
-    let kernel =
-        kernel_1(f, a, uf).ok_or("common-denominator ansatz: kernel is not one-dimensional")?;
-    let mut l: Vec<E> = kernel[b.nf_mons.len()..].to_vec();
+    let nodes: Option<Vec<E>> = (univariate_box(&b.nf_mons) && univariate_box(&b.l_mons))
+        .then(|| xs.iter().map(|x| x[0]).collect())
+        .filter(|nodes: &Vec<E>| nodes.iter().collect::<HashSet<_>>().len() == nodes.len());
+    let l = if let Some(nodes) = &nodes {
+        univariate_denominator(f, nodes, &fv, b.nf_mons.len() - 1, b.l_mons.len() - 1)
+    } else {
+        let a: Vec<Vec<E>> = xs
+            .iter()
+            .zip(&fv)
+            .map(|(x, fv)| {
+                let mut row = monomial_values(f, &b.nf_mons, x, b.maxdeg);
+                row.extend(
+                    monomial_values(f, &b.l_mons, x, b.maxdeg)
+                        .into_iter()
+                        .map(|m| f.neg(&f.mul(fv, &m))),
+                );
+                row
+            })
+            .collect();
+        kernel_1(f, a, uf).map(|kernel| kernel[b.nf_mons.len()..].to_vec())
+    };
+    let mut l = l.ok_or("common-denominator ansatz: kernel is not one-dimensional")?;
     let j = match *norm {
         Some(j) => j,
         None => {
