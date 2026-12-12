@@ -33,7 +33,8 @@ pub struct SweepCacheOptions {
     /// Fields, and the rows and push tables made of them, stay in memory (for
     /// several sweeps at one prime). Without, the cache keeps the encoded fields
     /// in memory up to a number of bytes ([`SweepCache::with_encoded_field_bytes`],
-    /// by default [`default_encoded_field_bytes`]).
+    /// by default [`default_encoded_field_bytes`]), and about as many bytes of the
+    /// fields that prefetch jobs made for sectors that have not taken them yet.
     pub keep_fields: bool,
 }
 
@@ -66,8 +67,13 @@ pub struct SweepCacheStatistics {
     /// sectors that waited for such a job (`super::prefetch`).
     pub fields_prefetched: usize,
     pub prefetch_waits: usize,
+    /// Sectors that took the fields a prefetch job made for them (decoded once).
+    pub fields_handed: usize,
     /// Bytes of the encoded fields in memory.
     pub encoded_field_bytes: usize,
+    /// Bytes of the fields that prefetch jobs made and no sector took yet (none
+    /// after a sweep).
+    pub handed_field_bytes: usize,
 }
 
 /// The point's kinematics (prime included), sector and degree.
@@ -111,6 +117,7 @@ pub struct SweepCache {
     family: u64,
     fields: Mutex<HashMap<FieldKey, Arc<TangentFields>>>,
     encoded: Mutex<EncodedFields>,
+    handed: Mutex<HandedFields>,
     structures: Mutex<Structures>,
     tables: Mutex<HashMap<TableKey, Arc<SectorTables>>>,
     shape: Arc<SweepShape>,
@@ -120,6 +127,7 @@ pub struct SweepCache {
     from_encoded: AtomicUsize,
     prefetched: AtomicUsize,
     prefetch_waits: AtomicUsize,
+    handed_taken: AtomicUsize,
 }
 
 /// The encoded fields that a cache without kept fields keeps in memory, up to a
@@ -147,6 +155,34 @@ impl EncodedFields {
     }
 }
 
+/// The fields that prefetch jobs made for sectors that have not taken them yet
+/// (`super::prefetch`), by kinematics and sector, with their bytes: a job hands its
+/// fields over while the total is below the budget (so the last one may pass it), and
+/// the sector takes them once, decoded, without a load of its own.
+#[derive(Default)]
+struct HandedFields {
+    fields: HashMap<(u64, u64), (Arc<TangentFields>, usize)>,
+    total: usize,
+    budget: usize,
+}
+
+impl HandedFields {
+    fn has_room(&self) -> bool {
+        self.total < self.budget
+    }
+}
+
+/// What a prefetch job does with the fields of a sector ([`SweepCache::prefetch_use`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PrefetchUse {
+    /// The cache keeps the fields in memory, where the sector finds them.
+    Kept,
+    /// The job hands the decoded fields to the sector ([`SweepCache::hand`]).
+    Handed,
+    /// The fields have no file yet: the job writes it, and the sector reads it.
+    Written,
+}
+
 impl SweepCache {
     pub fn new(family: &IntegralFamily, options: SweepCacheOptions) -> Result<Self, SolverError> {
         for dir in [&options.structures, &options.fields].into_iter().flatten() {
@@ -168,6 +204,10 @@ impl SweepCache {
                 budget,
                 ..EncodedFields::default()
             }),
+            handed: Mutex::new(HandedFields {
+                budget,
+                ..HandedFields::default()
+            }),
             fields: Mutex::new(HashMap::new()),
             tables: Mutex::new(HashMap::new()),
             shape: Arc::new(SweepShape::new(family.denominator_count())),
@@ -177,28 +217,76 @@ impl SweepCache {
             from_encoded: AtomicUsize::new(0),
             prefetched: AtomicUsize::new(0),
             prefetch_waits: AtomicUsize::new(0),
+            handed_taken: AtomicUsize::new(0),
         })
     }
 
-    /// At most `bytes` of encoded fields in memory (none with kept fields, which are
-    /// in memory themselves; `0`: none).
+    /// At most `bytes` of encoded fields in memory, and about as many of the fields
+    /// that prefetch jobs hand to their sectors (none with kept fields, which are in
+    /// memory themselves; `0`: none).
     pub fn with_encoded_field_bytes(self, bytes: usize) -> Self {
-        self.encoded.lock().expect("encoded fields").budget =
-            if self.options.keep_fields { 0 } else { bytes };
+        let budget = if self.options.keep_fields { 0 } else { bytes };
+        self.encoded.lock().expect("encoded fields").budget = budget;
+        self.handed.lock().expect("handed fields").budget = budget;
         self
     }
 
-    /// Whether a prefetch job for the fields of a sector keeps its work
-    /// (`super::prefetch`): with fields kept in memory, room in the encoded store, or
-    /// no file of them yet (the job writes it). Fields that are a file already and
-    /// that nothing would keep in memory are left to their sector: reading them twice
-    /// is no gain.
-    pub(super) fn prefetch_keeps(&self, point: &SweepPoint, mask: u64) -> bool {
-        self.options.keep_fields
-            || self.encoded.lock().expect("encoded fields").has_room()
-            || self
-                .field_file(point.prime(), mask, *FIELD_DEGREES.start())
-                .is_some_and(|path| !path.exists())
+    /// What a prefetch job for the fields of a sector does with them
+    /// (`super::prefetch`): kept fields stay in memory; else the job hands the
+    /// decoded fields to the sector while the handed fields have room, or writes
+    /// their file when there is none yet. `None` (the job is skipped) for fields that
+    /// are a file already with no room to hand them over: the job would read the
+    /// file only for the sector to read it again.
+    pub(super) fn prefetch_use(&self, point: &SweepPoint, mask: u64) -> Option<PrefetchUse> {
+        if self.options.keep_fields {
+            Some(PrefetchUse::Kept)
+        } else if self.handed.lock().expect("handed fields").has_room() {
+            Some(PrefetchUse::Handed)
+        } else if self
+            .field_file(point.prime(), mask, *FIELD_DEGREES.start())
+            .is_some_and(|path| !path.exists())
+        {
+            Some(PrefetchUse::Written)
+        } else {
+            None
+        }
+    }
+
+    /// Hand the fields that a prefetch job made to the sector of `mask`.
+    pub(super) fn hand(&self, point: &SweepPoint, mask: u64, fields: Arc<TangentFields>) {
+        let bytes = fields.heap_bytes();
+        let mut handed = self.handed.lock().expect("handed fields");
+        if let Some((_, old)) = handed
+            .fields
+            .insert((point.kinematics(), mask), (fields, bytes))
+        {
+            handed.total -= old;
+        }
+        handed.total += bytes;
+    }
+
+    /// The fields that a prefetch job handed to the sector of `mask`, once.
+    pub(super) fn take_handed(&self, point: &SweepPoint, mask: u64) -> Option<Arc<TangentFields>> {
+        let mut handed = self.handed.lock().expect("handed fields");
+        let (fields, bytes) = handed.fields.remove(&(point.kinematics(), mask))?;
+        handed.total -= bytes;
+        drop(handed);
+        self.handed_taken.fetch_add(1, Ordering::Relaxed);
+        Some(fields)
+    }
+
+    /// Drop the handed fields of the point's kinematics that no sector took (after
+    /// its sweep).
+    pub(super) fn drop_handed(&self, point: &SweepPoint) {
+        let kinematics = point.kinematics();
+        let mut handed = self.handed.lock().expect("handed fields");
+        let HandedFields { fields, total, .. } = &mut *handed;
+        fields.retain(|&(own, _), (_, bytes)| {
+            if own == kinematics {
+                *total -= *bytes;
+            }
+            own != kinematics
+        });
     }
 
     /// Count a sector whose fields a prefetch job made, or one that waited for it.
@@ -217,7 +305,9 @@ impl SweepCache {
             fields_from_encoded: self.from_encoded.load(Ordering::Relaxed),
             fields_prefetched: self.prefetched.load(Ordering::Relaxed),
             prefetch_waits: self.prefetch_waits.load(Ordering::Relaxed),
+            fields_handed: self.handed_taken.load(Ordering::Relaxed),
             encoded_field_bytes: self.encoded.lock().expect("encoded fields").total,
+            handed_field_bytes: self.handed.lock().expect("handed fields").total,
         }
     }
 
@@ -236,6 +326,10 @@ impl SweepCache {
         encoded.bytes.clear();
         encoded.total = 0;
         drop(encoded);
+        let mut handed = self.handed.lock().expect("handed fields");
+        handed.fields.clear();
+        handed.total = 0;
+        drop(handed);
         self.tables.lock().expect("tables").clear();
     }
 

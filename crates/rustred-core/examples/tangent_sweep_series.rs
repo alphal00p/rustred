@@ -288,7 +288,8 @@ fn cache_json(cache: &SweepCache) -> serde_json::Value {
         "fields_from_memory": s.fields_from_memory, "fields_from_files": s.fields_from_files,
         "fields_generated": s.fields_generated, "fields_from_encoded": s.fields_from_encoded,
         "fields_prefetched": s.fields_prefetched, "prefetch_waits": s.prefetch_waits,
-        "encoded_field_bytes": s.encoded_field_bytes,
+        "fields_handed": s.fields_handed, "encoded_field_bytes": s.encoded_field_bytes,
+        "handed_field_bytes": s.handed_field_bytes,
     })
 }
 

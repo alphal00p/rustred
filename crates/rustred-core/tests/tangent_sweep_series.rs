@@ -662,8 +662,8 @@ fn prefetched_fields_give_the_same_sweeps() {
     let orders = 12;
     let demands = case.series(orders, false);
     let dir = std::env::temp_dir().join(format!("tangent-sweep-prefetch-{}", std::process::id()));
-    let run = |keep: bool, encoded: usize, files: bool, prefetch: bool| {
-        let fields = files.then(|| dir.join(format!("{keep}-{encoded}-{prefetch}")));
+    let run = |keep: bool, encoded: usize, files: Option<&str>, prefetch: bool| {
+        let fields = files.map(|name| dir.join(name));
         let cache = SweepCache::new(
             &case.family,
             SweepCacheOptions {
@@ -690,9 +690,9 @@ fn prefetched_fields_give_the_same_sweeps() {
         .unwrap();
         ([digest(&values), digest(&series)], cache.statistics())
     };
-    let (reference, _) = run(true, 0, false, false);
+    let (reference, _) = run(true, 0, None, false);
     // A budget that keeps about half of the encoded fields.
-    let (all, statistics) = run(false, usize::MAX, false, false);
+    let (all, statistics) = run(false, usize::MAX, None, false);
     assert_eq!(all, reference);
     let some = statistics.encoded_field_bytes / 2;
     assert!(some > 0);
@@ -703,7 +703,8 @@ fn prefetched_fields_give_the_same_sweeps() {
         (false, 0, false),
     ] {
         for prefetch in [false, true] {
-            let (found, statistics) = run(keep, encoded, files, prefetch);
+            let name = format!("{keep}-{encoded}-{prefetch}");
+            let (found, statistics) = run(keep, encoded, files.then_some(name.as_str()), prefetch);
             let what =
                 format!("keep {keep}, encoded {encoded}, files {files}, prefetch {prefetch}");
             assert_eq!(found, reference, "{what}");
@@ -720,14 +721,28 @@ fn prefetched_fields_give_the_same_sweeps() {
                 assert!(statistics.encoded_field_bytes <= encoded, "{what}");
                 assert!(statistics.fields_from_encoded > 0, "{what}: {statistics:?}");
             }
+            // Room to hand fields over: the sectors take those of their jobs.
+            assert_eq!(
+                statistics.fields_handed > 0,
+                prefetch && !keep && encoded > 0,
+                "{what}: {statistics:?}"
+            );
+            assert_eq!(statistics.handed_field_bytes, 0, "{what}");
         }
     }
     // Fields that are files already, with nothing kept in memory: no job reads a file
     // that its sector reads again.
-    let (again, statistics) = run(false, 0, true, true);
+    let (again, statistics) = run(false, 0, Some("false-0-true"), true);
     assert_eq!(again, reference);
     assert_eq!(statistics.fields_prefetched, 0, "{statistics:?}");
     assert!(statistics.fields_from_files > 0, "{statistics:?}");
+    // The same files with room to hand fields over: the jobs read them and their
+    // sectors take the fields; none is left over.
+    let (handed, statistics) = run(false, usize::MAX, Some("false-0-true"), true);
+    assert_eq!(handed, reference);
+    assert!(statistics.fields_handed > 0, "{statistics:?}");
+    assert!(statistics.fields_from_files > 0, "{statistics:?}");
+    assert_eq!(statistics.handed_field_bytes, 0, "{statistics:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 

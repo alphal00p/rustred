@@ -216,6 +216,23 @@ struct Kernel {
 }
 
 impl TangentFields {
+    /// About the bytes of the terms of these fields in memory (actions and
+    /// components), for the budget of the fields that prefetch jobs hand to their
+    /// sectors.
+    pub(crate) fn heap_bytes(&self) -> usize {
+        let terms: usize = self
+            .actions
+            .iter()
+            .map(|action| {
+                action.dimension.len()
+                    + action.divergence.len()
+                    + action.derivatives.iter().map(Vec::len).sum::<usize>()
+            })
+            .sum::<usize>()
+            + self.components.iter().map(Vec::len).sum::<usize>();
+        terms * std::mem::size_of::<(u32, Fe)>()
+    }
+
     /// The fields of `degree` tangent to every line of `lines`, at a point.
     ///
     /// The dimension does not enter, but the masses and invariants of the

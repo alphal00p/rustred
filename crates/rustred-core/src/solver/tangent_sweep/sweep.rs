@@ -31,7 +31,9 @@ use crate::family::IntegralFamily;
 
 use super::super::SolverError;
 use super::boxes::{BoxRules, MAX_DOTTED, MAX_POWER, SectorBox};
-use super::cache::{SectorTables, SweepCache, SweepCacheOptions, TableKey, write_atomic};
+use super::cache::{
+    PrefetchUse, SectorTables, SweepCache, SweepCacheOptions, TableKey, write_atomic,
+};
 use super::certificate::{CertificateContext, CertificateOptions};
 use super::fields::TangentFields;
 use super::flat::{Bundle, Layout, SweepShape, add_to_bundle, unite};
@@ -1036,7 +1038,8 @@ fn sweep_runs(
 /// The levels of a sweep with the fields of `candidates` made ahead
 /// (`super::prefetch`): the level loop is installed in a pool of the sweep's own, and
 /// only then does a helper thread outside the pool inject one job per sector, which
-/// the workers take when they have nothing else to do.
+/// the workers take when they have nothing else to do. Handed fields that no sector
+/// took are dropped at the end.
 fn prefetched_levels(
     shared: &Shared<'_>,
     runs: &mut [Run<'_>],
@@ -1049,7 +1052,7 @@ fn prefetched_levels(
     let prefetch = Prefetch::new(candidates);
     let point = runs[0].point;
     let installed = std::sync::Barrier::new(2);
-    std::thread::scope(|scope| {
+    let result = std::thread::scope(|scope| {
         scope.spawn(|| {
             installed.wait();
             pool.in_place_scope(|jobs| {
@@ -1058,10 +1061,17 @@ fn prefetched_levels(
                     jobs.spawn(move |_| {
                         let mut kept = false;
                         let made = prefetch.run(mask, || {
-                            if shared.cache.prefetch_keeps(point, mask) {
-                                let lines = lines_of(mask, shared.slots);
-                                kept =
-                                    fields_of(&shared.cache, shared.family, point, &lines).is_ok();
+                            let Some(using) = shared.cache.prefetch_use(point, mask) else {
+                                return;
+                            };
+                            let lines = lines_of(mask, shared.slots);
+                            if let Ok(fields) =
+                                fields_of(&shared.cache, shared.family, point, &lines)
+                            {
+                                if using == PrefetchUse::Handed {
+                                    shared.cache.hand(point, mask, fields);
+                                }
+                                kept = true;
                             }
                         });
                         shared.cache.count_prefetch(made && kept, false);
@@ -1084,7 +1094,9 @@ fn prefetched_levels(
         });
         drop(stop);
         result
-    })
+    });
+    shared.cache.drop_handed(point);
+    result
 }
 
 /// The sectors whose fields a prefetch job may make: those below the sweep's first
@@ -1468,13 +1480,16 @@ impl Tables {
         let started = Instant::now();
         let point = runs[list[0].0].point;
         // A prefetch job that makes these fields is waited for; one that has not
-        // started does not run.
+        // started does not run. Fields that a job handed over are taken as they are.
         if let Some(prefetch) = prefetch
             && prefetch.claim(mask)
         {
             shared.cache.count_prefetch(false, true);
         }
-        let fields = fields_of(&shared.cache, shared.family, point, &lines)?;
+        let fields = match prefetch.and_then(|_| shared.cache.take_handed(point, mask)) {
+            Some(fields) => fields,
+            None => fields_of(&shared.cache, shared.family, point, &lines)?,
+        };
         let field_seconds = started.elapsed().as_secs_f64();
         let started = Instant::now();
         let mut known = Known {

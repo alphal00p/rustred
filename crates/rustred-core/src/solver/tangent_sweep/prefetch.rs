@@ -20,10 +20,12 @@
 //! is making waits for that job (on a condition variable), which runs on another
 //! thread and makes progress; a sector whose job has not started takes it over.
 //!
-//! A job warms the sweep's cache: kept fields in memory, else the encoded fields
-//! in the cache's memory store or in the fields file ([`super::SweepCache`]); the
-//! sector reads them from there. The fields are the same whoever makes them, so
-//! the result of a sweep does not depend on the prefetch.
+//! A job puts its fields where the sector finds them ([`super::SweepCache`]): in
+//! memory with kept fields; else it hands the decoded fields to the sector while the
+//! handed fields are below their budget (the sector takes them once, without a load
+//! of its own), or writes the fields file when there is none yet. A job whose fields
+//! are a file already, with no room to hand them over, is skipped. The fields are the
+//! same whoever makes them, so the result of a sweep does not depend on the prefetch.
 
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};

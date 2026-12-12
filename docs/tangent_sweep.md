@@ -275,10 +275,14 @@ ahead (`SweepOptions::prefetch_fields`, on by default, `RUSTRED_SWEEP_PREFETCH=0
 switches the default off): one job per sector, most lines first, which a worker
 takes only when it has nothing else to do, for example while a level waits for its
 largest sector. A sector whose job is running waits for it; one whose job has not
-started makes its own fields. The jobs put the fields into the cache (in memory, in
-the encoded store or in a new file); a job whose work nothing would keep (fields
-that are a file already, with no room in memory) is skipped, and its sector reads
-them itself. The terminals are the same with and without.
+started makes its own fields. With fields kept in memory a job puts them there;
+without, it hands the decoded fields to its sector while the handed fields are
+below their budget (as many bytes as the encoded store's), and the sector takes
+them once without a load of its own; with no room there it writes a new file of
+fields that have none. A job whose work nothing would use (fields that are a file
+already, with no room to hand them over) is skipped, and its sector reads them
+itself. Handed fields that no sector took are dropped after the sweep. The
+terminals are the same with and without.
 
 The demands that the sectors hand down are flat arrays: the relations never raise
 a denominator power, so the powers of the lines are bounded by the demand's and
