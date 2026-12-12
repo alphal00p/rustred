@@ -20,7 +20,7 @@ use symbolica::domains::finite_field::{FiniteFieldCore, ToFiniteField, Zp64};
 use symbolica::domains::integer::Integer;
 use symbolica::domains::rational::Rational;
 use symbolica::domains::rational_polynomial::FromNumeratorAndDenominator;
-use symbolica::domains::{Field, Ring, SelfRing};
+use symbolica::domains::{Field, Ring, RingOps, SelfRing};
 use symbolica::poly::polynomial::MultivariatePolynomial;
 use symbolica::prelude::{IntegerRing, Z};
 use symbolica::tensors::sparse::{LuLMode, SparseMatrix, SparseRowReducer};
@@ -35,7 +35,7 @@ use super::{
 
 mod recon;
 pub(super) use recon::MAX_BOX;
-use recon::{Fp, Oracle, Rng};
+use recon::{Oracle, Rng};
 
 struct Frame {
     rows: Vec<Vec<(u32, Coefficient)>>,
@@ -236,7 +236,7 @@ pub(super) fn materialize<const N: usize>(
         support: support.clone(),
         pivots,
     };
-    let f0 = Fp { p: primes[0] };
+    let f0 = Zp64::new(primes[0]);
     let info = recon::probe_degrees(&oracle, &f0, rng.next(), threads, 4000).map_err(err)?;
     let boxes = recon::boxes(&info);
     eprintln!(
@@ -282,7 +282,7 @@ pub(super) fn materialize<const N: usize>(
     let mut confirmed = false;
     for (k, &p) in primes.iter().take(12).enumerate() {
         crate::resources::checkpoint().map_err(MaterializationError::Resources)?;
-        let f = Fp { p };
+        let f = Zp64::new(p);
         let weights: Vec<u64> = info.weights.iter().map(|&w| w % p).collect();
         match recon::prime_image(
             &oracle,
@@ -318,7 +318,7 @@ pub(super) fn materialize<const N: usize>(
     let coeffs = lift.candidate.clone().expect("confirmed candidate");
     // authority: fresh prime, 3 values of d, 2 points each; mutation control
     let vp = recon::primes_below_2_62(1, 40)[0];
-    let fv = Fp { p: vp };
+    let fv = Zp64::new(vp);
     let dpos = variables
         .active_variables()
         .iter()
@@ -526,13 +526,12 @@ impl Oracle for WeightOracle<'_> {
         let weights =
             super::target_only::solve_transposed_lower(&square, target_u_row, field.one(), false)
                 .ok()?;
-        let f = Fp { p };
-        let mut sum = 0u64;
+        let mut sum = field.zero();
         for (&k, value) in weights.col_idcs().iter().zip(weights.values()) {
-            let w = field.from_element(value);
-            sum = f.add(sum, f.mul(self.multipliers[inputs[k as usize]] % p, w));
+            let r = field.to_element(self.multipliers[inputs[k as usize]] % p);
+            field.add_mul_assign(&mut sum, &r, value);
         }
-        Some(vec![sum])
+        Some(vec![field.from_element(&sum)])
     }
 }
 
@@ -563,7 +562,7 @@ fn witness_lift<O: Oracle>(
     let mut lift = recon::Lift::new();
     let mut norm = None;
     for &p in primes.iter().take(cap) {
-        let f = Fp { p };
+        let f = Zp64::new(p);
         let weights: Vec<u64> = probe_weights.iter().map(|&w| w % p).collect();
         let image =
             recon::prime_image(oracle, &f, boxes, &weights, &mut norm, rng.next(), threads)?;
@@ -594,7 +593,7 @@ fn weight_denominator<const N: usize>(
         multipliers,
     };
     let primes = recon::primes_below_2_62(14, 0);
-    let f0 = Fp { p: primes[0] };
+    let f0 = Zp64::new(primes[0]);
     let info = recon::probe_degrees(&oracle, &f0, rng.next(), threads, 4000)?;
     let boxes = recon::boxes(&info);
     let mut extra: Vec<CoefficientPolynomial> = rows
@@ -624,7 +623,7 @@ fn weight_denominator<const N: usize>(
     }
     let coeffs = lift.candidate.clone().ok_or("no weight candidate")?;
     let vp = recon::primes_below_2_62(1, 41)[0];
-    let fv = Fp { p: vp };
+    let fv = Zp64::new(vp);
     let points: Vec<Vec<u64>> = (0..6)
         .map(|_| (0..frame.nvars).map(|_| rng.element(vp)).collect())
         .collect();
@@ -729,7 +728,7 @@ pub(crate) fn screen<const N: usize>(
         support,
         pivots,
     };
-    let f = Fp { p };
+    let f = Zp64::new(p);
     let weights: Vec<u64> = (0..oracle.ncols()).map(|_| rng.element(p)).collect();
     let base: Vec<u64> = (0..frame.nvars).map(|_| rng.element(p)).collect();
     let dir: Vec<u64> = (0..frame.nvars).map(|_| rng.element(p)).collect();
@@ -754,9 +753,11 @@ pub(crate) fn screen<const N: usize>(
 
 #[cfg(test)]
 mod witness_prime_tests {
-    use super::recon::{self, Fp, Oracle, Rng};
+    use super::recon::{self, Oracle, Rng};
     use super::{WITNESS_PRIME_CAP, witness_lift, witness_multipliers};
+    use symbolica::domains::finite_field::{FiniteFieldCore, ToFiniteField, Zp64};
     use symbolica::domains::integer::Integer;
+    use symbolica::domains::{Field, Ring, RingOps};
 
     #[test]
     fn witness_multipliers_are_62_bit_and_never_zero() {
@@ -786,9 +787,11 @@ mod witness_prime_tests {
             1
         }
         fn eval(&self, p: u64, point: &[u64]) -> Option<Vec<u64>> {
-            let f = Fp { p };
-            let den = f.add(1, point[0]);
-            (den != 0).then(|| vec![f.mul(f.add(f.of_integer(&self.a), point[0]), f.inv(den))])
+            let f = Zp64::new(p);
+            let x = f.to_element(point[0]);
+            let den = f.add(&f.one(), &x);
+            let num = f.add(&self.a.to_finite_field(&f), &x);
+            (!f.is_zero(&den)).then(|| vec![f.from_element(&f.div(&num, &den))])
         }
     }
 
@@ -797,7 +800,7 @@ mod witness_prime_tests {
         let toy = Toy { a };
         let primes = recon::primes_below_2_62(14, 0);
         let mut rng = Rng(7);
-        let info = recon::probe_degrees(&toy, &Fp { p: primes[0] }, rng.next(), 1, 4000).unwrap();
+        let info = recon::probe_degrees(&toy, &Zp64::new(primes[0]), rng.next(), 1, 4000).unwrap();
         let boxes = recon::boxes(&info);
         let (lift, confirmed) =
             witness_lift(&toy, &primes, cap, &boxes, &info.weights, 1, &mut rng).unwrap();

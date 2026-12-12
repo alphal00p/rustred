@@ -7,12 +7,15 @@
 //!    column) gives per column total and per-variable (numerator, denominator) degrees, and the same for F = sum r_i c_i
 //!    with random r_i, whose reduced denominator is the common denominator L of the row (generic r);
 //! 2. per prime: a dense ansatz F*L - N_F = 0 with the exact degree boxes gives L (1-dim kernel, fixed normalization
-//!    monomial); then every column P_i = c_i*L is a polynomial in one shared monomial box, solved with ONE elimination of
-//!    the sample Vandermonde matrix against all columns at once (extra sample rows must be consistent);
+//!    monomial); then every column P_i = c_i*L is a polynomial in one shared monomial box, solved against all columns
+//!    at once (extra sample rows must be consistent). With one active variable (the p-integral case, d only) the box is
+//!    1, x, ..., x^(u-1) and the sample matrix is a Vandermonde matrix: it is solved in Lagrange form on u distinct
+//!    nodes (weights and master polynomial from Symbolica's `VandermondeMatrix`, u^2 multiply-adds per column) and
+//!    every other sample row is checked; otherwise one row reduction of [V | Y] (`Matrix<Zp64>`);
 //! 3. CRT over primes + maximal-quotient rational reconstruction, accepted when the next prime agrees.
 //! Nothing here is authority: the caller verifies the result at fresh points of a fresh prime (and a mutation control).
-//! Self-contained (u64/u128 modular arithmetic + Symbolica Integer/Rational for CRT), shared verbatim by the standalone
-//! trace_probe tool and the engine backend.
+//! Arithmetic is Symbolica's branch-free Montgomery `Zp64`; the oracle boundary, the prime images and the CRT keep
+//! standard u64 residues, so every result is the same residue as before.
 
 #![allow(
     clippy::too_many_arguments,
@@ -24,66 +27,20 @@
     reason = "self-contained numeric kernel (p5l-lift-sampled), kept close to its standalone trace_probe source"
 )]
 
+use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 
+use symbolica::domains::finite_field::{FiniteFieldCore, ToFiniteField, Zp64};
 use symbolica::domains::integer::Integer;
 use symbolica::domains::rational::Rational;
+use symbolica::domains::{Field, Ring, RingOps, Set};
+use symbolica::poly::PolyVariable;
+use symbolica::poly::univariate::UnivariatePolynomial;
+use symbolica::tensors::matrix::{Matrix, VandermondeMatrix};
 
-#[derive(Clone, Copy, Debug)]
-pub struct Fp {
-    pub p: u64,
-}
-
-impl Fp {
-    #[inline]
-    pub fn mul(&self, a: u64, b: u64) -> u64 {
-        ((a as u128 * b as u128) % self.p as u128) as u64
-    }
-    #[inline]
-    pub fn add(&self, a: u64, b: u64) -> u64 {
-        let s = a as u128 + b as u128;
-        if s >= self.p as u128 {
-            (s - self.p as u128) as u64
-        } else {
-            s as u64
-        }
-    }
-    #[inline]
-    pub fn sub(&self, a: u64, b: u64) -> u64 {
-        if a >= b {
-            a - b
-        } else {
-            (a as u128 + self.p as u128 - b as u128) as u64
-        }
-    }
-    pub fn pow(&self, mut a: u64, mut e: u64) -> u64 {
-        let mut r = 1u64;
-        while e > 0 {
-            if e & 1 == 1 {
-                r = self.mul(r, a);
-            }
-            a = self.mul(a, a);
-            e >>= 1;
-        }
-        r
-    }
-    pub fn inv(&self, a: u64) -> u64 {
-        debug_assert!(a != 0);
-        self.pow(a, self.p - 2)
-    }
-    pub fn of_integer(&self, x: &Integer) -> u64 {
-        let p = Integer::from(self.p);
-        let mut r = x % &p;
-        if r.is_negative() {
-            r = &r + &p;
-        }
-        match r {
-            Integer::Single(v) => v as u64,
-            Integer::Double(v) => v.get() as u64,
-            other => panic!("residue out of range: {other}"),
-        }
-    }
-}
+/// A residue of the prime's `Zp64` (Montgomery form).
+type E = <Zp64 as Set>::Element;
 
 /// Deterministic xorshift generator (reproducible sample points per seed).
 pub struct Rng(pub u64);
@@ -135,11 +92,19 @@ pub fn eval_many<O: Oracle>(
     out.into_iter().map(|m| m.into_inner().unwrap()).collect()
 }
 
+fn residues(f: &Zp64, values: &[u64]) -> Vec<E> {
+    values.iter().map(|&c| f.to_element(c)).collect()
+}
+
+fn standard(f: &Zp64, values: &[E]) -> Vec<u64> {
+    values.iter().map(|c| f.from_element(c)).collect()
+}
+
 /// Incremental Thiele interpolation; `confirmed` counts consecutive fresh points already reproduced.
 #[derive(Clone)]
 struct Thiele {
-    xs: Vec<u64>,
-    a: Vec<u64>,
+    xs: Vec<E>,
+    a: Vec<E>,
     confirmed: usize,
     failed: bool,
 }
@@ -153,23 +118,20 @@ impl Thiele {
             failed: false,
         }
     }
-    fn matches(&self, f: &Fp, x: u64, y: u64) -> bool {
-        if self.a.is_empty() {
+    fn matches(&self, f: &Zp64, x: E, y: E) -> bool {
+        let Some(&a0) = self.a.first() else {
             return false;
-        }
-        let (mut pm2, mut qm2, mut pm1, mut qm1) = (1u64, 0u64, self.a[0], 1u64);
+        };
+        let (mut pm2, mut qm2, mut pm1, mut qm1) = (f.one(), f.zero(), a0, f.one());
         for j in 1..self.a.len() {
-            let l = f.sub(x, self.xs[j - 1]);
-            let p = f.add(f.mul(self.a[j], pm1), f.mul(l, pm2));
-            let q = f.add(f.mul(self.a[j], qm1), f.mul(l, qm2));
-            pm2 = pm1;
-            qm2 = qm1;
-            pm1 = p;
-            qm1 = q;
+            let l = f.sub(&x, &self.xs[j - 1]);
+            let p = f.add(&f.mul(&self.a[j], &pm1), &f.mul(&l, &pm2));
+            let q = f.add(&f.mul(&self.a[j], &qm1), &f.mul(&l, &qm2));
+            (pm2, qm2, pm1, qm1) = (pm1, qm1, p, q);
         }
-        qm1 != 0 && pm1 == f.mul(y, qm1)
+        !f.is_zero(&qm1) && pm1 == f.mul(&y, &qm1)
     }
-    fn push(&mut self, f: &Fp, x: u64, y: u64) {
+    fn push(&mut self, f: &Zp64, x: E, y: E) {
         if self.failed || self.confirmed >= 3 {
             return;
         }
@@ -178,96 +140,44 @@ impl Thiele {
             return;
         }
         self.confirmed = 0;
-        let (mut vn, mut vd) = (y, 1u64);
+        let (mut vn, mut vd) = (y, f.one());
         for j in 0..self.a.len() {
-            let dd = f.sub(vn, f.mul(self.a[j], vd));
-            if dd == 0 {
+            let dd = f.sub(&vn, &f.mul(&self.a[j], &vd));
+            if f.is_zero(&dd) {
                 self.failed = true;
                 return;
             }
-            vn = f.mul(f.sub(x, self.xs[j]), vd);
+            vn = f.mul(&f.sub(&x, &self.xs[j]), &vd);
             vd = dd;
         }
         self.xs.push(x);
-        self.a.push(f.mul(vn, f.inv(vd)));
+        self.a.push(f.div(&vn, &vd));
     }
     /// Degrees (numerator, denominator) of the reduced interpolant.
-    fn degrees(&self, f: &Fp) -> (usize, usize) {
-        let k = self.a.len();
-        let mut pm2 = vec![1u64];
-        let mut qm2 = vec![0u64];
-        let mut pm1 = vec![self.a[0]];
-        let mut qm1 = vec![1u64];
-        for j in 1..k {
-            let lin = |p: &Vec<u64>| {
-                let mut r = vec![0u64; p.len() + 1];
-                for (i, &c) in p.iter().enumerate() {
-                    r[i + 1] = f.add(r[i + 1], c);
-                    r[i] = f.sub(r[i], f.mul(c, self.xs[j - 1]));
-                }
-                r
-            };
-            let comb = |p1: &Vec<u64>, p2: &Vec<u64>| {
-                let l = lin(p2);
-                let mut r = vec![0u64; p1.len().max(l.len())];
-                for (i, &c) in p1.iter().enumerate() {
-                    r[i] = f.add(r[i], f.mul(c, self.a[j]));
-                }
-                for (i, &c) in l.iter().enumerate() {
-                    r[i] = f.add(r[i], c);
-                }
-                r
-            };
-            let p = comb(&pm1, &pm2);
-            let q = comb(&qm1, &qm2);
-            pm2 = pm1;
-            qm2 = qm1;
-            pm1 = p;
-            qm1 = q;
+    fn degrees(&self, f: &Zp64) -> (usize, usize) {
+        let variable: Arc<PolyVariable> = PolyVariable::Temporary(0).into();
+        let poly = |c: Vec<E>| UnivariatePolynomial::from_coefficients(f, c, variable.clone());
+        // a zero factor would leave untrimmed zero coefficients in `mul_coeff`
+        let times = |p: &UnivariatePolynomial<Zp64>, c: &E| {
+            if f.is_zero(c) {
+                p.zero()
+            } else {
+                p.clone().mul_coeff(c)
+            }
+        };
+        // convergents p_j / q_j with p_j = a_j p_(j-1) + (x - x_(j-1)) p_(j-2), and likewise q_j
+        let (mut pm2, mut qm2) = (poly(vec![f.one()]), poly(vec![]));
+        let (mut pm1, mut qm1) = (poly(vec![self.a[0]]), poly(vec![f.one()]));
+        for j in 1..self.a.len() {
+            let lin = poly(vec![f.neg(&self.xs[j - 1]), f.one()]);
+            let p = times(&pm1, &self.a[j]) + &lin * &pm2;
+            let q = times(&qm1, &self.a[j]) + &lin * &qm2;
+            pm2 = std::mem::replace(&mut pm1, p);
+            qm2 = std::mem::replace(&mut qm1, q);
         }
-        let n = trim(pm1);
-        let d = trim(qm1);
-        let g = pgcd(f, n.clone(), d.clone());
-        (deg(&n) - deg(&g), deg(&d) - deg(&g))
+        let g = pm1.gcd_euclidean(&qm1);
+        (pm1.degree() - g.degree(), qm1.degree() - g.degree())
     }
-}
-
-fn trim(mut p: Vec<u64>) -> Vec<u64> {
-    while p.len() > 1 && *p.last().unwrap() == 0 {
-        p.pop();
-    }
-    p
-}
-fn is_zero_poly(p: &[u64]) -> bool {
-    p.len() == 1 && p[0] == 0
-}
-fn deg(p: &[u64]) -> usize {
-    if is_zero_poly(p) { 0 } else { p.len() - 1 }
-}
-fn prem(f: &Fp, a: &[u64], b: &[u64]) -> Vec<u64> {
-    let mut r = trim(a.to_vec());
-    let lb = f.inv(*b.last().unwrap());
-    while !is_zero_poly(&r) && r.len() >= b.len() {
-        let c = f.mul(*r.last().unwrap(), lb);
-        let sh = r.len() - b.len();
-        for (i, &bc) in b.iter().enumerate() {
-            r[sh + i] = f.sub(r[sh + i], f.mul(c, bc));
-        }
-        r.pop();
-        if r.is_empty() {
-            r.push(0);
-        }
-        r = trim(r);
-    }
-    r
-}
-fn pgcd(f: &Fp, mut a: Vec<u64>, mut b: Vec<u64>) -> Vec<u64> {
-    while !is_zero_poly(&b) {
-        let r = prem(f, &a, &b);
-        a = b;
-        b = r;
-    }
-    a
 }
 
 #[derive(Clone, Debug, Default)]
@@ -287,7 +197,7 @@ pub struct DegreeInfo {
 /// Thiele along one line base + t*dir; returns per-column degrees and F's degrees.
 pub fn probe_line<O: Oracle>(
     oracle: &O,
-    f: &Fp,
+    f: &Zp64,
     base: &[u64],
     dir: &[u64],
     weights: &[u64],
@@ -297,7 +207,9 @@ pub fn probe_line<O: Oracle>(
     used: &mut usize,
     bad: &mut usize,
 ) -> Result<(Vec<(usize, usize)>, (usize, usize)), String> {
+    let p = f.get_prime();
     let s = oracle.ncols();
+    let (base, dir, weights) = (residues(f, base), residues(f, dir), residues(f, weights));
     let mut th = vec![Thiele::new(); s + 1];
     let mut batch = (2 * threads).max(8);
     let mut local = 0usize;
@@ -307,30 +219,31 @@ pub fn probe_line<O: Oracle>(
                 "degree probe: line not converged after {local} points"
             ));
         }
-        let ts: Vec<u64> = (0..batch).map(|_| rng.element(f.p)).collect();
+        let ts: Vec<E> = (0..batch).map(|_| f.to_element(rng.element(p))).collect();
         let points: Vec<Vec<u64>> = ts
             .iter()
-            .map(|&t| {
+            .map(|t| {
                 base.iter()
-                    .zip(dir)
-                    .map(|(&b, &d)| f.add(b, f.mul(d, t)))
+                    .zip(&dir)
+                    .map(|(b, d)| f.from_element(&f.add(b, &f.mul(d, t))))
                     .collect()
             })
             .collect();
-        let values = eval_many(oracle, f.p, &points, threads);
-        for (t, v) in ts.iter().zip(values) {
+        let values = eval_many(oracle, p, &points, threads);
+        for (&t, v) in ts.iter().zip(values) {
             *used += 1;
             local += 1;
             let Some(v) = v else {
                 *bad += 1;
                 continue;
             };
-            let mut fv = 0u64;
+            let mut fv = f.zero();
             for (k, x) in th.iter_mut().take(s).enumerate() {
-                x.push(f, *t, v[k]);
-                fv = f.add(fv, f.mul(weights[k], v[k]));
+                let y = f.to_element(v[k]);
+                x.push(f, t, y);
+                f.add_mul_assign(&mut fv, &weights[k], &y);
             }
-            th[s].push(f, *t, fv);
+            th[s].push(f, t, fv);
         }
         batch = (batch * 2).min(256);
     }
@@ -344,21 +257,22 @@ pub fn probe_line<O: Oracle>(
 
 pub fn probe_degrees<O: Oracle>(
     oracle: &O,
-    f: &Fp,
+    f: &Zp64,
     seed: u64,
     threads: usize,
     max_points_per_line: usize,
 ) -> Result<DegreeInfo, String> {
+    let p = f.get_prime();
     let v = oracle.nvars();
     let mut rng = Rng(seed | 1);
-    let weights: Vec<u64> = (0..oracle.ncols()).map(|_| rng.element(f.p)).collect();
+    let weights: Vec<u64> = (0..oracle.ncols()).map(|_| rng.element(p)).collect();
     let mut info = DegreeInfo {
         weights: weights.clone(),
         ..Default::default()
     };
     let (mut used, mut bad) = (0, 0);
     for var in 0..v {
-        let base: Vec<u64> = (0..v).map(|_| rng.element(f.p)).collect();
+        let base: Vec<u64> = (0..v).map(|_| rng.element(p)).collect();
         let mut dir = vec![0u64; v];
         dir[var] = 1;
         let (cols, fd) = probe_line(
@@ -376,8 +290,8 @@ pub fn probe_degrees<O: Oracle>(
         info.per_var.push(cols);
         info.f_per_var.push(fd);
     }
-    let base: Vec<u64> = (0..v).map(|_| rng.element(f.p)).collect();
-    let dir: Vec<u64> = (0..v).map(|_| rng.element(f.p)).collect();
+    let base: Vec<u64> = (0..v).map(|_| rng.element(p)).collect();
+    let dir: Vec<u64> = (0..v).map(|_| rng.element(p)).collect();
     let (cols, fd) = probe_line(
         oracle,
         f,
@@ -427,113 +341,172 @@ pub fn monomials(total: usize, bound: &[usize]) -> Vec<Vec<u16>> {
     out
 }
 
-fn monomial_values(f: &Fp, mons: &[Vec<u16>], point: &[u64], maxdeg: usize) -> Vec<u64> {
-    let pows: Vec<Vec<u64>> = point
+fn monomial_values(f: &Zp64, mons: &[Vec<u16>], point: &[E], maxdeg: usize) -> Vec<E> {
+    let pows: Vec<Vec<E>> = point
         .iter()
-        .map(|&x| {
-            let mut p = vec![1u64; maxdeg + 1];
+        .map(|x| {
+            let mut p = vec![f.one(); maxdeg + 1];
             for i in 1..=maxdeg {
-                p[i] = f.mul(p[i - 1], x);
+                p[i] = f.mul(&p[i - 1], x);
             }
             p
         })
         .collect();
     mons.iter()
         .map(|e| {
-            e.iter().enumerate().fold(1u64, |acc, (v, &k)| {
+            e.iter().enumerate().fold(f.one(), |acc, (v, &k)| {
                 if k == 0 {
                     acc
                 } else {
-                    f.mul(acc, pows[v][k as usize])
+                    f.mul(&acc, &pows[v][k as usize])
                 }
             })
         })
         .collect()
 }
 
-/// Kernel of a (rows x u) matrix mod p if it is exactly one-dimensional.
-fn kernel_1(f: &Fp, mut a: Vec<Vec<u64>>, u: usize) -> Option<Vec<u64>> {
-    let mut pivcol = Vec::new();
-    let mut r = 0;
-    for c in 0..u {
-        let Some(k) = (r..a.len()).find(|&k| a[k][c] != 0) else {
-            continue;
-        };
-        a.swap(r, k);
-        let iv = f.inv(a[r][c]);
-        for x in a[r].iter_mut() {
-            *x = f.mul(*x, iv);
-        }
-        let prow = a[r].clone();
-        for (k, row) in a.iter_mut().enumerate() {
-            if k != r && row[c] != 0 {
-                let m = row[c];
-                for (x, &y) in row.iter_mut().zip(&prow).skip(c) {
-                    *x = f.sub(*x, f.mul(m, y));
-                }
-            }
-        }
-        pivcol.push(c);
-        r += 1;
-        if r == a.len() {
-            break;
-        }
-    }
-    if pivcol.len() + 1 != u {
+/// Kernel of a (rows x u) matrix mod p if it is exactly one-dimensional: the free column of the reduced row echelon
+/// form set to one.
+fn kernel_1(f: &Zp64, a: Vec<Vec<E>>, u: usize) -> Option<Vec<E>> {
+    let rows = a.len();
+    let mut m = Matrix::from_linear(a.concat(), rows as u32, u as u32, f.clone()).ok()?;
+    let rank = m.row_reduce(u as u32);
+    if rank + 1 != u {
         return None;
     }
+    let pivcol: Vec<usize> = (0..rank)
+        .map(|r| m[r as u32].iter().position(|c| !f.is_zero(c)))
+        .collect::<Option<_>>()?;
     let free = (0..u).find(|c| !pivcol.contains(c))?;
-    let mut v = vec![0u64; u];
-    v[free] = 1;
+    let mut v = vec![f.zero(); u];
+    v[free] = f.one();
     for (row, &c) in pivcol.iter().enumerate() {
-        v[c] = f.sub(0, a[row][free]);
+        v[c] = f.neg(&m[(row as u32, free as u32)]);
     }
     Some(v)
 }
 
-/// Solve V X = Y (V: k x u with k >= u, full column rank) for all right-hand sides at once; the k-u extra rows must be
-/// consistent. Returns X (u rows x m columns) or None.
-fn solve_multi(
-    f: &Fp,
-    mut v: Vec<Vec<u64>>,
-    mut y: Vec<Vec<u64>>,
-    u: usize,
-) -> Option<Vec<Vec<u64>>> {
+/// Solve V X = Y (V: k x u with k >= u, full column rank) for all right-hand sides at once by one row reduction of
+/// [V | Y]; the k-u extra rows must be consistent. Returns X (u rows x m columns) or None.
+fn solve_multi(f: &Zp64, v: Vec<Vec<E>>, y: Vec<Vec<E>>, u: usize) -> Option<Vec<Vec<E>>> {
     let k = v.len();
-    let mut r = 0;
-    for c in 0..u {
-        let piv = (r..k).find(|&i| v[i][c] != 0)?;
-        v.swap(r, piv);
-        y.swap(r, piv);
-        let iv = f.inv(v[r][c]);
-        for x in v[r].iter_mut() {
-            *x = f.mul(*x, iv);
+    let m = y.first().map_or(0, Vec::len);
+    let data: Vec<E> = v
+        .into_iter()
+        .zip(y)
+        .flat_map(|(vr, yr)| vr.into_iter().chain(yr))
+        .collect();
+    let mut a = Matrix::from_linear(data, k as u32, (u + m) as u32, f.clone()).ok()?;
+    if (a.partial_row_reduce(u as u32) as usize) < u {
+        return None;
+    }
+    // below the u pivot rows the V part is zero: the Y part is the residual of the extra rows
+    if (u..k).any(|r| a[r as u32][u..].iter().any(|c| !f.is_zero(c))) {
+        return None;
+    }
+    a.back_substitution(u as u32);
+    Some((0..u).map(|r| a[r as u32][u..].to_vec()).collect())
+}
+
+/// Whether a monomial box is 1, x, ..., x^(u-1) in one variable, u >= 1 (sample matrix = Vandermonde matrix of the
+/// nodes).
+fn univariate_box(mons: &[Vec<u16>]) -> bool {
+    !mons.is_empty()
+        && mons
+            .iter()
+            .enumerate()
+            .all(|(j, e)| e.len() == 1 && e[0] as usize == j)
+}
+
+/// The univariate case of [`solve_multi`]: V[i][j] = nodes[i]^j for j < u. Returns the m coefficient vectors (one per
+/// column of Y, ascending degree) or None, under the same contract: None iff V has rank < u (fewer than u distinct
+/// nodes) or some row is inconsistent. The u x u system on the first u distinct nodes is solved in Lagrange form,
+/// sum_i y_i w_i M(T) / (T - x_i), for all columns at once: `VandermondeMatrix` gives the weights w_i = 1 / M'(x_i)
+/// (`solve_transposed` of the last unit vector) and the master polynomial M = T^u - (interpolant of x^u) in O(u^2);
+/// each quotient M(T) / (T - x_i) is then formed once and added, scaled, to every column: u^2 m multiply-adds, half
+/// the work of one `VandermondeMatrix::solve` per column. Every other row, a repeated node included, must then agree.
+/// Columns go in tiles of about 2^16 / u, so that one tile of every coefficient row (about 512 KiB) stays in a core's
+/// L2 while all u nodes, and then all extra rows, pass over it.
+fn solve_vandermonde(f: &Zp64, nodes: &[E], y: &[Vec<E>], u: usize) -> Option<Vec<Vec<E>>> {
+    solve_vandermonde_in_tiles(f, nodes, y, u, (65536 / u.max(1)).max(8))
+}
+
+/// [`solve_vandermonde`] with a given tile width (columns per pass).
+fn solve_vandermonde_in_tiles(
+    f: &Zp64,
+    nodes: &[E],
+    y: &[Vec<E>],
+    u: usize,
+    tile: usize,
+) -> Option<Vec<Vec<E>>> {
+    let m = y.first().map_or(0, Vec::len);
+    if u == 0 {
+        // the dense contract for an empty box: consistent iff every value is zero
+        return y
+            .iter()
+            .flatten()
+            .all(|v| f.is_zero(v))
+            .then(|| vec![Vec::new(); m]);
+    }
+    let mut seen = HashSet::with_capacity(u);
+    let (mut basis, mut rest) = (Vec::with_capacity(u), Vec::new());
+    for (i, x) in nodes.iter().enumerate() {
+        if basis.len() < u && seen.insert(*x) {
+            basis.push(i);
+        } else {
+            rest.push(i);
         }
-        for x in y[r].iter_mut() {
-            *x = f.mul(*x, iv);
-        }
-        let (vr, yr) = (v[r].clone(), y[r].clone());
-        for i in 0..k {
-            if i != r && v[i][c] != 0 {
-                let m = v[i][c];
-                for (x, &z) in v[i].iter_mut().zip(&vr).skip(c) {
-                    *x = f.sub(*x, f.mul(m, z));
+    }
+    if basis.len() < u {
+        return None;
+    }
+    let square: Vec<E> = basis.iter().map(|&i| nodes[i]).collect();
+    let vandermonde = VandermondeMatrix::new(f, &square).ok()?;
+    let mut last = vec![f.zero(); u];
+    last[u - 1] = f.one();
+    let weights = vandermonde.solve_transposed(&last).ok()?;
+    let powers: Vec<E> = square.iter().map(|x| f.pow(x, u as u64)).collect();
+    let interpolant = vandermonde.solve(&powers).ok()?;
+    // rows[j][c]: coefficient j of column c
+    let mut rows = vec![vec![f.zero(); m]; u];
+    let tile = tile.clamp(1, m.max(1));
+    let (mut scaled, mut at) = (vec![f.zero(); tile], vec![f.zero(); tile]);
+    for c0 in (0..m).step_by(tile) {
+        let c1 = (c0 + tile).min(m);
+        let (scaled, at) = (&mut scaled[..c1 - c0], &mut at[..c1 - c0]);
+        for ((&i, x), w) in basis.iter().zip(&square).zip(&weights) {
+            for (s, v) in scaled.iter_mut().zip(&y[i][c0..c1]) {
+                *s = f.mul(w, v);
+            }
+            // synthetic division of M by T - x from the top: q_(u-1) = 1, q_(j-1) = M_j + x q_j = x q_j - interpolant_j
+            let mut q = f.one();
+            for j in (0..u).rev() {
+                for (r, s) in rows[j][c0..c1].iter_mut().zip(scaled.iter()) {
+                    f.add_mul_assign(r, &q, s);
                 }
-                for (x, &z) in y[i].iter_mut().zip(&yr) {
-                    *x = f.sub(*x, f.mul(m, z));
+                if j > 0 {
+                    q = f.sub(&f.mul(x, &q), &interpolant[j]);
                 }
             }
         }
-        r += 1;
-    }
-    // consistency of the extra rows
-    for i in u..k {
-        if y[i].iter().any(|&x| x != 0) {
-            return None;
+        for &i in &rest {
+            let x = nodes[i];
+            at.copy_from_slice(&rows[u - 1][c0..c1]);
+            for row in rows[..u - 1].iter().rev() {
+                for (a, r) in at.iter_mut().zip(&row[c0..c1]) {
+                    *a = f.add(&f.mul(&*a, &x), r);
+                }
+            }
+            if at[..] != y[i][c0..c1] {
+                return None;
+            }
         }
     }
-    y.truncate(u);
-    Some(y)
+    Some(
+        (0..m)
+            .map(|c| rows.iter().map(|row| row[c]).collect())
+            .collect(),
+    )
 }
 
 /// The reconstructed row in one prime: common denominator L and numerators P_i (coefficients over the monomial boxes).
@@ -595,15 +568,15 @@ pub const MAX_BOX: usize = 4000;
 /// One prime image. `norm` = index of the L monomial whose coefficient is fixed to 1 (chosen at the first prime).
 pub fn prime_image<O: Oracle>(
     oracle: &O,
-    f: &Fp,
+    f: &Zp64,
     b: &Boxes,
     weights: &[u64],
     norm: &mut Option<usize>,
     seed: u64,
     threads: usize,
 ) -> Result<PrimeImage, String> {
+    let prime = f.get_prime();
     let v = oracle.nvars();
-    let s = oracle.ncols();
     let uf = b.nf_mons.len() + b.l_mons.len();
     if uf > MAX_BOX || b.p_mons.len() > MAX_BOX {
         return Err(format!(
@@ -622,9 +595,9 @@ pub fn prime_image<O: Oracle>(
     while pts.len() < need {
         let want = need - pts.len();
         let cand: Vec<Vec<u64>> = (0..want)
-            .map(|_| (0..v).map(|_| rng.element(f.p)).collect())
+            .map(|_| (0..v).map(|_| rng.element(prime)).collect())
             .collect();
-        for (x, y) in cand.iter().zip(eval_many(oracle, f.p, &cand, threads)) {
+        for (x, y) in cand.iter().zip(eval_many(oracle, prime, &cand, threads)) {
             total += 1;
             match y {
                 Some(y) => {
@@ -638,70 +611,80 @@ pub fn prime_image<O: Oracle>(
             return Err(format!("too many unusable points ({bad} of {total})"));
         }
     }
+    let xs: Vec<Vec<E>> = pts.iter().map(|x| residues(f, x)).collect();
+    let ys: Vec<Vec<E>> = vals.iter().map(|y| residues(f, y)).collect();
+    let weights = residues(f, weights);
     // (a) common denominator from F = sum w_i c_i: rows [N_F monomials | -F * L monomials]
-    let a: Vec<Vec<u64>> = pts
+    let a: Vec<Vec<E>> = xs
         .iter()
-        .zip(&vals)
+        .zip(&ys)
         .map(|(x, y)| {
-            let fv = y
-                .iter()
-                .zip(weights)
-                .fold(0u64, |acc, (&c, &w)| f.add(acc, f.mul(c, w)));
+            let mut fv = f.zero();
+            for (c, w) in y.iter().zip(&weights) {
+                f.add_mul_assign(&mut fv, c, w);
+            }
             let mut row = monomial_values(f, &b.nf_mons, x, b.maxdeg);
             row.extend(
                 monomial_values(f, &b.l_mons, x, b.maxdeg)
                     .into_iter()
-                    .map(|m| f.sub(0, f.mul(fv, m))),
+                    .map(|m| f.neg(&f.mul(&fv, &m))),
             );
             row
         })
         .collect();
     let kernel =
         kernel_1(f, a, uf).ok_or("common-denominator ansatz: kernel is not one-dimensional")?;
-    let mut l: Vec<u64> = kernel[b.nf_mons.len()..].to_vec();
+    let mut l: Vec<E> = kernel[b.nf_mons.len()..].to_vec();
     let j = match *norm {
         Some(j) => j,
         None => {
             let j = l
                 .iter()
-                .position(|&c| c != 0)
+                .position(|c| !f.is_zero(c))
                 .ok_or("zero common denominator")?;
             *norm = Some(j);
             j
         }
     };
-    if l[j] == 0 {
+    if f.is_zero(&l[j]) {
         return Err("normalization monomial vanishes in this prime".into());
     }
-    let iv = f.inv(l[j]);
+    let iv = f.inv(&l[j]);
     for c in l.iter_mut() {
-        *c = f.mul(*c, iv);
+        *c = f.mul(&*c, &iv);
     }
     // (b) P_i = c_i * L in the shared box, all columns at once
-    let vmat: Vec<Vec<u64>> = pts
+    let y: Vec<Vec<E>> = xs
         .iter()
-        .map(|x| monomial_values(f, &b.p_mons, x, b.maxdeg))
-        .collect();
-    let y: Vec<Vec<u64>> = pts
-        .iter()
-        .zip(&vals)
+        .zip(&ys)
         .map(|(x, row)| {
-            let lv = monomial_values(f, &b.l_mons, x, b.maxdeg)
-                .iter()
-                .zip(&l)
-                .fold(0u64, |acc, (&m, &c)| f.add(acc, f.mul(m, c)));
-            row.iter().map(|&c| f.mul(c, lv)).collect()
+            let mut lv = f.zero();
+            for (m, c) in monomial_values(f, &b.l_mons, x, b.maxdeg).iter().zip(&l) {
+                f.add_mul_assign(&mut lv, m, c);
+            }
+            row.iter().map(|c| f.mul(c, &lv)).collect()
         })
         .collect();
-    let sol = solve_multi(f, vmat, y, b.p_mons.len())
-        .ok_or("numerator box: singular or inconsistent sample system")?;
-    // transpose: per column coefficient vector
-    let p: Vec<Vec<u64>> = (0..s)
-        .map(|i| sol.iter().map(|row| row[i]).collect())
-        .collect();
+    let u = b.p_mons.len();
+    let p = if univariate_box(&b.p_mons) {
+        let nodes: Vec<E> = xs.iter().map(|x| x[0]).collect();
+        solve_vandermonde(f, &nodes, &y, u)
+    } else {
+        let vmat: Vec<Vec<E>> = xs
+            .iter()
+            .map(|x| monomial_values(f, &b.p_mons, x, b.maxdeg))
+            .collect();
+        // transpose: per column coefficient vector
+        solve_multi(f, vmat, y, u).map(|sol| {
+            (0..oracle.ncols())
+                .map(|i| sol.iter().map(|row| row[i]).collect())
+                .collect()
+        })
+    }
+    .ok_or("numerator box: singular or inconsistent sample system")?;
     Ok(PrimeImage {
-        l,
-        p,
+        l: standard(f, &l),
+        p: p.iter().map(|c| standard(f, c)).collect(),
         points: total,
         bad_points: bad,
     })
@@ -734,14 +717,12 @@ impl Lift {
     /// Add one prime image; returns true when a candidate reconstructed from the earlier primes is confirmed by it.
     pub fn add(&mut self, p: u64, img: &PrimeImage) -> bool {
         let flat = Self::flatten(img);
-        let f = Fp { p };
+        let f = Zp64::new(p);
         if let Some(c) = &self.candidate {
             if c.len() == flat.len()
-                && c.iter().zip(&flat).all(|(q, &r)| {
-                    let n = f.of_integer(&q.numerator());
-                    let d = f.of_integer(&q.denominator());
-                    d != 0 && f.mul(n, f.inv(d)) == r
-                })
+                && c.iter()
+                    .zip(&flat)
+                    .all(|(q, &r)| rational_residue(&f, q) == Some(f.to_element(r)))
             {
                 self.primes.push(p);
                 return true;
@@ -777,6 +758,12 @@ impl Lift {
     }
 }
 
+/// q mod p, or None when p divides the denominator.
+fn rational_residue(f: &Zp64, q: &Rational) -> Option<E> {
+    let d = q.denominator_ref().to_finite_field(f);
+    (!f.is_zero(&d)).then(|| f.div(&q.numerator_ref().to_finite_field(f), &d))
+}
+
 /// Primes just below 2^62 (Miller-Rabin via Symbolica's Integer::is_prime), descending.
 pub fn primes_below_2_62(count: usize, skip: usize) -> Vec<u64> {
     let mut out = Vec::new();
@@ -796,40 +783,37 @@ pub fn primes_below_2_62(count: usize, skip: usize) -> Vec<u64> {
 
 /// Evaluate a reconstructed coefficient vector (rationals) at a point mod p: returns the column values c_i = P_i / L.
 pub fn eval_rational_row(
-    f: &Fp,
+    f: &Zp64,
     b: &Boxes,
     coeffs: &[Rational],
     point: &[u64],
 ) -> Option<Vec<u64>> {
-    let to = |q: &Rational| -> Option<u64> {
-        let d = f.of_integer(&q.denominator());
-        if d == 0 {
-            return None;
-        }
-        Some(f.mul(f.of_integer(&q.numerator()), f.inv(d)))
-    };
-    let lm = monomial_values(f, &b.l_mons, point, b.maxdeg);
-    let pm = monomial_values(f, &b.p_mons, point, b.maxdeg);
+    let x = residues(f, point);
+    let lm = monomial_values(f, &b.l_mons, &x, b.maxdeg);
+    let pm = monomial_values(f, &b.p_mons, &x, b.maxdeg);
     let nl = b.l_mons.len();
-    let mut lv = 0u64;
+    let mut lv = f.zero();
     for (m, q) in lm.iter().zip(&coeffs[..nl]) {
-        lv = f.add(lv, f.mul(*m, to(q)?));
+        f.add_mul_assign(&mut lv, m, &rational_residue(f, q)?);
     }
-    if lv == 0 {
+    if f.is_zero(&lv) {
         return None;
     }
-    let il = f.inv(lv);
+    let il = f.inv(&lv);
     let np = b.p_mons.len();
     let ncols = (coeffs.len() - nl) / np;
     let mut out = Vec::with_capacity(ncols);
     for i in 0..ncols {
-        let mut s = 0u64;
+        let mut s = f.zero();
         for (m, q) in pm.iter().zip(&coeffs[nl + i * np..nl + (i + 1) * np]) {
             if !q.is_zero() {
-                s = f.add(s, f.mul(*m, to(q)?));
+                f.add_mul_assign(&mut s, m, &rational_residue(f, q)?);
             }
         }
-        out.push(f.mul(s, il));
+        out.push(f.from_element(&f.mul(&s, &il)));
     }
     Some(out)
 }
+
+#[cfg(test)]
+mod tests;
