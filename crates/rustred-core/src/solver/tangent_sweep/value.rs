@@ -182,6 +182,7 @@ fn relation_sweep(options: &SweepOptions, relations: &RelationOptions) -> SweepO
         nulls: NullRows::default(),
         fault: None,
         series: options.series.clone(),
+        prefetch_fields: options.prefetch_fields,
     }
 }
 

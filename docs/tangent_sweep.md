@@ -248,7 +248,11 @@ A `SweepCache` is shared by the sweeps of one family:
 
 - the fields of every sector, per prime and degree, in memory and (by option) in
   files; a file is bound to its prime and sector and every field in it is applied
-  to every line of the sector again;
+  to every line of the sector again. Without fields kept in memory
+  (`keep_fields`), the cache keeps their encoded bytes up to a budget
+  (`SweepCache::with_encoded_field_bytes`, by default 4 GiB or
+  `RUSTRED_SWEEP_FIELD_CACHE_GIB`): decoding them again costs far less than
+  reading a file or generating them;
 - the structures, in memory and in files, several boxes of a sector side by side.
   The smallest box that holds the degree a fresh run would start from (demand plus
   margin) is replayed when it is not open at the demanded degrees, or is one that a
@@ -256,6 +260,15 @@ A `SweepCache` is shared by the sweeps of one family:
   kept beside the others. Several threads may ask for the structure of one sector
   at once, and each of them finds it;
 - the rows of every sector without the dimension, and the targets of its pushes.
+
+With several workers the fields of the sectors below the first level are made
+ahead (`SweepOptions::prefetch_fields`, on by default, `RUSTRED_SWEEP_PREFETCH=0`
+switches the default off): one job per sector, most lines first, which a worker
+takes only when it has nothing else to do, for example while a level waits for its
+largest sector. A sector whose job is running waits for it; one whose job has not
+started makes its own fields. The jobs put the fields into the cache (in memory, in
+the encoded store or in a file), so a cache that keeps none of them gets no jobs.
+The terminals are the same with and without.
 
 The demands that the sectors hand down are flat arrays: the relations never raise
 a denominator power, so the powers of the lines are bounded by the demand's and

@@ -33,6 +33,7 @@ mod local;
 mod monomials;
 mod point;
 mod points;
+mod prefetch;
 mod rows;
 mod structure;
 mod sweep;

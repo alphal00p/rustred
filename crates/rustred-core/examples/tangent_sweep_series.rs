@@ -7,7 +7,15 @@
 //!     [--chunk-orders none,K,...] [--workers W] [--prime P] [--d0 X] [--d1 Y]
 //!     [--group L1,L2] [--cut L1,..] [--individual] [--max-terms K] [--gate-sample K]
 //!     [--perturb] [--skip-base] [--structures DIR] [--fields DIR] [--no-keep-fields]
+//!     [--field-cache-gib G] [--no-prefetch] [--learn-only]
 //! ```
+//!
+//! `--field-cache-gib G`: the encoded fields kept in memory with `--no-keep-fields`
+//! (default `SweepCache`'s); `--no-prefetch`: no fields made ahead of their level
+//! (`SweepOptions::prefetch_fields`); `--learn-only`: step 1 only (a scaling
+//! measurement), with its report. The report has a digest of the terminals of the
+//! learn (blake3 of every right-hand side's terminals and values: equal digests,
+//! equal results, nothing physical printed) and the cache's counts.
 //!
 //! Steps, in one process with one cache of fields, rows and structures:
 //! 1. `learn_d0`: the sweep of values at `d0` (learns every sector);
@@ -76,6 +84,9 @@ struct Args {
     fields: Option<PathBuf>,
     keep_fields: bool,
     individual: bool,
+    field_cache_gib: Option<f64>,
+    prefetch: bool,
+    learn_only: bool,
 }
 
 fn list(text: &str) -> Result<Vec<usize>, String> {
@@ -120,6 +131,9 @@ fn parse() -> Result<Args, String> {
         fields: None,
         keep_fields: true,
         individual: false,
+        field_cache_gib: None,
+        prefetch: true,
+        learn_only: false,
     };
     let mut argv = std::env::args().skip(1);
     while let Some(flag) = argv.next() {
@@ -145,6 +159,17 @@ fn parse() -> Result<Args, String> {
             "--structures" => args.structures = Some(value()?.into()),
             "--fields" => args.fields = Some(value()?.into()),
             "--no-keep-fields" => args.keep_fields = false,
+            "--field-cache-gib" => {
+                let text = value()?;
+                args.field_cache_gib = Some(
+                    text.parse::<f64>()
+                        .ok()
+                        .filter(|gib| gib.is_finite() && *gib >= 0.0)
+                        .ok_or_else(|| format!("bad --field-cache-gib {text}"))?,
+                );
+            }
+            "--no-prefetch" => args.prefetch = false,
+            "--learn-only" => args.learn_only = true,
             "--individual" => args.individual = true,
             "--perturb" => args.perturb = true,
             "--skip-base" => args.skip_base = true,
@@ -236,6 +261,35 @@ struct Step {
     wall: f64,
     cpu: f64,
     peak_kib: u64,
+}
+
+/// A digest of the terminals of a sweep: blake3 of every right-hand side's terminals
+/// (powers and values, in order). Equal digests, equal results; nothing physical is
+/// printed.
+fn terminal_digest(result: &SweepResult) -> String {
+    let mut hasher = blake3::Hasher::new();
+    for (index, terminals) in result.terminals.iter().enumerate() {
+        hasher.update(&(index as u64).to_le_bytes());
+        hasher.update(&(terminals.len() as u64).to_le_bytes());
+        for (powers, value) in terminals {
+            for power in powers {
+                hasher.update(&power.to_le_bytes());
+            }
+            hasher.update(&value.to_le_bytes());
+        }
+    }
+    hasher.finalize().to_hex().to_string()
+}
+
+/// The counts of the cache of fields.
+fn cache_json(cache: &SweepCache) -> serde_json::Value {
+    let s = cache.statistics();
+    serde_json::json!({
+        "fields_from_memory": s.fields_from_memory, "fields_from_files": s.fields_from_files,
+        "fields_generated": s.fields_generated, "fields_from_encoded": s.fields_from_encoded,
+        "fields_prefetched": s.fields_prefetched, "prefetch_waits": s.prefetch_waits,
+        "encoded_field_bytes": s.encoded_field_bytes,
+    })
 }
 
 fn timed<T>(steps: &mut Vec<Step>, name: &str, work: impl FnOnce() -> T) -> T {
@@ -474,7 +528,11 @@ fn run() -> Result<bool, String> {
         fields: args.fields.clone(),
         keep_fields: args.keep_fields,
     };
-    let cache = Arc::new(SweepCache::new(&family, cache_options).map_err(|e| e.to_string())?);
+    let mut cache = SweepCache::new(&family, cache_options).map_err(|e| e.to_string())?;
+    if let Some(gib) = args.field_cache_gib {
+        cache = cache.with_encoded_field_bytes((gib * (1u64 << 30) as f64) as usize);
+    }
+    let cache = Arc::new(cache);
     let base_options = SweepOptions {
         top: spec.top.clone(),
         cut: args.cut.clone(),
@@ -484,6 +542,7 @@ fn run() -> Result<bool, String> {
         certificate: None,
         seed: spec.seed,
         learn: true,
+        prefetch_fields: args.prefetch,
         ..SweepOptions::default()
     };
     let point0 = SweepPoint::new(&family, p, &[("d", args.d0)]).map_err(|e| e.to_string())?;
@@ -496,6 +555,32 @@ fn run() -> Result<bool, String> {
         sweep(&family, &point0, &demand0, &base_options)
     })
     .map_err(|e| format!("learn at d0: {e}"))?;
+    let learn_digest = terminal_digest(&learn);
+    eprintln!(
+        "[series] learn_d0 terminals digest {learn_digest}; cache {:?}",
+        cache.statistics()
+    );
+    if args.learn_only {
+        let report = serde_json::json!({
+            "schema": "tangent-sweep-series.learn.v1",
+            "spec": args.spec, "group": args.group, "cut": args.cut,
+            "workers": args.workers, "keep_fields": args.keep_fields,
+            "prefetch": args.prefetch, "field_cache_gib": args.field_cache_gib,
+            "prime": p, "d0": args.d0, "right_hand_sides": learn.terminals.len(),
+            "learn_terminals_digest": learn_digest,
+            "learn_sectors": learn.sectors.len(),
+            "cache": cache_json(&cache),
+            "steps": steps.iter().map(|s| serde_json::json!({"name": s.name, "wall_seconds": s.wall,
+                "cpu_seconds": s.cpu, "peak_rss_gib": s.peak_kib as f64 / 1048576.0})).collect::<Vec<_>>(),
+            "learn": value_totals(&learn),
+        });
+        std::fs::write(
+            args.out.join("report.json"),
+            serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+        )
+        .map_err(|e| e.to_string())?;
+        return Ok(true);
+    }
     let mut replay_options = base_options.clone();
     replay_options.learn = false;
     let base0 = timed(&mut steps, "base_d0_replay", || {
@@ -727,6 +812,9 @@ fn run() -> Result<bool, String> {
             "solve_seconds": s.solve_seconds, "reduce_seconds": s.reduce_seconds,
             "series": s.series})).collect::<Vec<_>>(),
         "learn": value_totals(&learn),
+        "learn_terminals_digest": learn_digest,
+        "prefetch": args.prefetch, "field_cache_gib": args.field_cache_gib,
+        "cache": cache_json(&cache),
         "base_d0_replay": value_totals(&base0),
         "base_d1": base.as_ref().map(value_totals),
     });

@@ -557,6 +557,80 @@ fn series_options_are_checked() {
     assert_eq!(accepted.terminals.len(), demands.len());
 }
 
+/// Fields made ahead of their level (`SweepOptions::prefetch_fields`) change no
+/// terminal and no box: a sweep of values that learns and a series sweep, with and
+/// without prefetching, with the fields kept in memory, only encoded (a budget that
+/// keeps some), only in files, and nowhere.
+#[test]
+fn prefetched_fields_give_the_same_sweeps() {
+    let case = Case::new(&LA, &[(14, 2, 0xABCD), (6, 1, 0x77)]);
+    let point = case.point(D0);
+    let orders = 12;
+    let demands = case.series(orders, false);
+    let dir = std::env::temp_dir().join(format!("tangent-sweep-prefetch-{}", std::process::id()));
+    let run = |keep: bool, encoded: usize, files: bool, prefetch: bool| {
+        let fields = files.then(|| dir.join(format!("{keep}-{encoded}-{prefetch}")));
+        let cache = SweepCache::new(
+            &case.family,
+            SweepCacheOptions {
+                fields,
+                keep_fields: keep,
+                ..SweepCacheOptions::default()
+            },
+        )
+        .unwrap()
+        .with_encoded_field_bytes(encoded);
+        let cache = Arc::new(cache);
+        let options = SweepOptions {
+            workers: 4,
+            prefetch_fields: prefetch,
+            ..case.options(&cache)
+        };
+        let values = sweep(&case.family, &point, &case.values(D0), &options).unwrap();
+        let series = sweep(
+            &case.family,
+            &point,
+            &demands,
+            &series_options(&options, orders, 64, None),
+        )
+        .unwrap();
+        ([digest(&values), digest(&series)], cache.statistics())
+    };
+    let (reference, _) = run(true, 0, false, false);
+    // A budget that keeps about half of the encoded fields.
+    let (all, statistics) = run(false, usize::MAX, false, false);
+    assert_eq!(all, reference);
+    let some = statistics.encoded_field_bytes / 2;
+    assert!(some > 0);
+    for (keep, encoded, files) in [
+        (true, 0, false),
+        (false, some, false),
+        (false, 0, true),
+        (false, 0, false),
+    ] {
+        for prefetch in [false, true] {
+            let (found, statistics) = run(keep, encoded, files, prefetch);
+            let what =
+                format!("keep {keep}, encoded {encoded}, files {files}, prefetch {prefetch}");
+            assert_eq!(found, reference, "{what}");
+            let kept_somewhere = keep || encoded > 0 || files;
+            assert_eq!(
+                statistics.fields_prefetched > 0,
+                prefetch && kept_somewhere,
+                "{what}: {statistics:?}"
+            );
+            if !prefetch {
+                assert_eq!(statistics.prefetch_waits, 0, "{what}");
+            }
+            if encoded > 0 {
+                assert!(statistics.encoded_field_bytes <= encoded, "{what}");
+                assert!(statistics.fields_from_encoded > 0, "{what}: {statistics:?}");
+            }
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A digest of the terminals and the boxes of a sweep (independent of the order
 /// in which its sectors finished).
 fn digest(result: &SweepResult) -> u64 {

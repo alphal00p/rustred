@@ -37,6 +37,7 @@ use super::fields::TangentFields;
 use super::flat::{Bundle, Layout, SweepShape, add_to_bundle, unite};
 use super::local::{FlatReduction, LearnOptions, LearnedSector, SectorReduction, WeightedIntegral};
 use super::point::{Fe, SweepPoint};
+use super::prefetch::Prefetch;
 use super::structure::{
     BoxChoice, SECTION_COST, SECTION_PROVENANCE, SectionTag, SectorStructure, is_refusal,
 };
@@ -105,7 +106,16 @@ pub struct SweepOptions {
     /// A series sweep ([`SeriesOptions`]); `None` (the default) is the sweep of
     /// values.
     pub series: Option<SeriesOptions>,
+    /// With `workers > 1`: the fields of the sectors below the top level are made
+    /// ahead by workers that would wait at a level barrier (`super::prefetch`); the
+    /// result is the same. On by default ([`PREFETCH_VARIABLE`] `=0` switches the
+    /// default off, for measurements).
+    pub prefetch_fields: bool,
 }
+
+/// The variable that switches the default of [`SweepOptions::prefetch_fields`] off
+/// with `0`.
+pub const PREFETCH_VARIABLE: &str = "RUSTRED_SWEEP_PREFETCH";
 
 /// A sweep of truncated series in `t = d - d0` (T6): the point of the sweep is
 /// `d0`, and right-hand side `m * orders + k` is the coefficient of `t^k` of
@@ -251,6 +261,8 @@ impl Default for SweepOptions {
             nulls: NullRows::default(),
             fault: None,
             series: None,
+            prefetch_fields: std::env::var(PREFETCH_VARIABLE)
+                .map_or(true, |value| value.trim() != "0"),
         }
     }
 }
@@ -602,6 +614,14 @@ type Pending = HashMap<u64, Vec<Bundle>>;
 type PointDemand = (usize, Vec<Bundle>);
 
 const SHARDS: usize = 64;
+const _: () = assert!(SHARDS == 1 << 6);
+
+/// The shard of the pending terms of a child sector: the high six bits of a 64-bit
+/// multiplicative hash of the whole mask. (The low bits of a product depend only on
+/// the low bits of the mask, the first six lines: most shards stayed empty.)
+fn shard_of(mask: u64) -> usize {
+    (mask.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+}
 
 /// Reduce the right-hand sides to terminals.
 pub fn sweep(
@@ -792,64 +812,190 @@ fn sweep_runs(
         .zip(ids)
         .map(|((point, demands), &id)| Run::start(&shared, point, demands, id))
         .collect::<Result<_, _>>()?;
-    with_threads(options.workers, || {
-        let top = runs.iter().map(|run| run.start).max().unwrap_or(0);
-        for lines in (options.min_lines..=top).rev() {
-            let mut work: BTreeMap<u64, Vec<PointDemand>> = BTreeMap::new();
-            for (index, run) in runs.iter_mut().enumerate() {
-                for (mask, demand) in run.take_level(&shared, lines) {
-                    work.entry(mask).or_default().push((index, demand));
-                }
-            }
-            if work.is_empty() {
-                continue;
-            }
-            let work: Vec<_> = work.into_iter().collect();
-            let level = || {
-                work.par_iter().for_each(|(mask, list)| {
-                    let tables = match Tables::new(&shared, &runs, *mask, list) {
-                        Ok(tables) => tables,
-                        Err(error) => {
-                            for (index, _) in list {
-                                runs[*index].fail(match &error {
-                                    SolverError::InvalidInput(message) => {
-                                        SolverError::InvalidInput(message.clone())
-                                    }
-                                    SolverError::Certification(message) => {
-                                        SolverError::Certification(message.clone())
-                                    }
-                                    error => SolverError::Certification(error.to_string()),
-                                });
+    let candidates = match options.prefetch_fields && options.workers > 1 {
+        true => prefetch_candidates(&shared, &runs)?,
+        false => Vec::new(),
+    };
+    if candidates.is_empty() {
+        with_threads(options.workers, || levels(&shared, &mut runs, None))?;
+    } else {
+        prefetched_levels(&shared, &mut runs, &candidates)?;
+    }
+    Ok(runs.into_iter().map(|run| run.finish(&shared)).collect())
+}
+
+/// The levels of a sweep with the fields of `candidates` made ahead
+/// (`super::prefetch`): the level loop is installed in a pool of the sweep's own, and
+/// only then does a helper thread outside the pool inject one job per sector, which
+/// the workers take when they have nothing else to do.
+fn prefetched_levels(
+    shared: &Shared<'_>,
+    runs: &mut [Run<'_>],
+    candidates: &[u64],
+) -> Result<(), SolverError> {
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(shared.options.workers)
+        .build()
+        .map_err(|error| SolverError::InvalidInput(format!("thread pool: {error}")))?;
+    let prefetch = Prefetch::new(candidates);
+    let point = runs[0].point;
+    let installed = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            installed.wait();
+            pool.in_place_scope(|jobs| {
+                for &mask in candidates {
+                    let prefetch = &prefetch;
+                    jobs.spawn(move |_| {
+                        let mut kept = false;
+                        let made = prefetch.run(mask, || {
+                            if shared.cache.can_keep_fields() {
+                                let lines = lines_of(mask, shared.slots);
+                                kept =
+                                    fields_of(&shared.cache, shared.family, point, &lines).is_ok();
                             }
-                            return;
-                        }
-                    };
-                    list.par_iter().zip(&tables.plans).enumerate().for_each(
-                        |(position, ((index, _), plan))| {
-                            let run = &runs[*index];
-                            let Some(plan) = plan.as_ref().filter(|_| !run.has_failed()) else {
-                                return;
-                            };
-                            let result = run.sector(&shared, &tables, plan, position == 0);
-                            if let Err(error) = result {
-                                run.fail(error);
-                            }
-                        },
-                    );
-                });
-            };
-            level();
-            for run in &mut runs {
-                if !run.has_failed()
-                    && let Err(error) = run.end_level(&shared, lines)
-                {
-                    run.fail(error);
+                        });
+                        shared.cache.count_prefetch(made && kept, false);
+                    });
                 }
+            });
+        });
+        // The jobs that have not started return at once after the levels, also
+        // when a level panics.
+        struct Stop<'a>(&'a Prefetch);
+        impl Drop for Stop<'_> {
+            fn drop(&mut self) {
+                self.0.stop();
             }
         }
-        Ok(())
-    })?;
-    Ok(runs.into_iter().map(|run| run.finish(&shared)).collect())
+        let stop = Stop(&prefetch);
+        let result = pool.install(|| {
+            installed.wait();
+            levels(shared, runs, Some(&prefetch))
+        });
+        drop(stop);
+        result
+    })
+}
+
+/// The sectors whose fields a prefetch job may make: those below the sweep's first
+/// level that do not vanish, under the sectors with a demand (and the lattice of the
+/// null rows, and the sectors whose multipliers continue into this chunk), most lines
+/// first.
+fn prefetch_candidates(shared: &Shared<'_>, runs: &[Run<'_>]) -> Result<Vec<u64>, SolverError> {
+    let first = runs.iter().map(|run| run.start).max().unwrap_or(0);
+    let mut roots: Vec<u64> = runs
+        .iter()
+        .flat_map(|run| run.pending.keys().copied())
+        .chain(shared.lattice.iter().copied())
+        .collect();
+    if let Some(chunks) = shared.chunks {
+        roots.extend(
+            chunks
+                .carry
+                .lock()
+                .expect("carry")
+                .keys()
+                .map(|(_, mask)| *mask),
+        );
+    }
+    roots.sort_by_key(|&mask| (std::cmp::Reverse(mask.count_ones()), mask));
+    roots.dedup();
+    let mut seen = HashSet::new();
+    let mut list = Vec::new();
+    for root in roots {
+        // A root under one seen before: all its sectors were seen with it.
+        if seen.contains(&root) {
+            continue;
+        }
+        let mut mask = root;
+        loop {
+            if seen.insert(mask) {
+                let lines = mask.count_ones() as usize;
+                if lines >= shared.options.min_lines.max(1)
+                    && lines < first
+                    && !shared.vanishes(mask)?
+                {
+                    list.push(mask);
+                }
+            }
+            if mask == 0 {
+                break;
+            }
+            mask = (mask - 1) & root;
+        }
+    }
+    list.sort_by_key(|&mask| (std::cmp::Reverse(mask.count_ones()), mask));
+    Ok(list)
+}
+
+/// The lines of a mask.
+fn lines_of(mask: u64, slots: usize) -> Vec<usize> {
+    (0..slots).filter(|slot| mask >> slot & 1 == 1).collect()
+}
+
+/// The levels of a sweep, top down: per level the sectors in parallel, then the
+/// end of the level per point.
+fn levels(
+    shared: &Shared<'_>,
+    runs: &mut [Run<'_>],
+    prefetch: Option<&Prefetch>,
+) -> Result<(), SolverError> {
+    let options = shared.options;
+    let top = runs.iter().map(|run| run.start).max().unwrap_or(0);
+    for lines in (options.min_lines..=top).rev() {
+        let mut work: BTreeMap<u64, Vec<PointDemand>> = BTreeMap::new();
+        for (index, run) in runs.iter_mut().enumerate() {
+            for (mask, demand) in run.take_level(shared, lines) {
+                work.entry(mask).or_default().push((index, demand));
+            }
+        }
+        if work.is_empty() {
+            continue;
+        }
+        let work: Vec<_> = work.into_iter().collect();
+        let all: &[Run<'_>] = runs;
+        work.par_iter().for_each(|(mask, list)| {
+            let runs = all;
+            let tables = match Tables::new(shared, runs, *mask, list, prefetch) {
+                Ok(tables) => tables,
+                Err(error) => {
+                    for (index, _) in list {
+                        runs[*index].fail(match &error {
+                            SolverError::InvalidInput(message) => {
+                                SolverError::InvalidInput(message.clone())
+                            }
+                            SolverError::Certification(message) => {
+                                SolverError::Certification(message.clone())
+                            }
+                            error => SolverError::Certification(error.to_string()),
+                        });
+                    }
+                    return;
+                }
+            };
+            list.par_iter().zip(&tables.plans).enumerate().for_each(
+                |(position, ((index, _), plan))| {
+                    let run = &runs[*index];
+                    let Some(plan) = plan.as_ref().filter(|_| !run.has_failed()) else {
+                        return;
+                    };
+                    let result = run.sector(shared, &tables, plan, position == 0);
+                    if let Err(error) = result {
+                        run.fail(error);
+                    }
+                },
+            );
+        });
+        for run in runs.iter_mut() {
+            if !run.has_failed()
+                && let Err(error) = run.end_level(shared, lines)
+            {
+                run.fail(error);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// What a sector of a series sweep in chunks of orders keeps from one chunk to
@@ -1108,12 +1254,18 @@ impl Tables {
         runs: &[Run<'_>],
         mask: u64,
         list: &[PointDemand],
+        prefetch: Option<&Prefetch>,
     ) -> Result<Self, SolverError> {
-        let lines: Vec<usize> = (0..shared.slots)
-            .filter(|slot| mask >> slot & 1 == 1)
-            .collect();
+        let lines = lines_of(mask, shared.slots);
         let started = Instant::now();
         let point = runs[list[0].0].point;
+        // A prefetch job that makes these fields is waited for; one that has not
+        // started does not run.
+        if let Some(prefetch) = prefetch
+            && prefetch.claim(mask)
+        {
+            shared.cache.count_prefetch(false, true);
+        }
         let fields = fields_of(&shared.cache, shared.family, point, &lines)?;
         let field_seconds = started.elapsed().as_secs_f64();
         let started = Instant::now();
@@ -1626,7 +1778,7 @@ impl<'a> Run<'a> {
         }
         let mut own_dropped = vec![vec![zero; checks]; base];
         let shard = |child: u64| {
-            self.level.shards[(child as usize).wrapping_mul(0x9E37_79B9) % SHARDS]
+            self.level.shards[shard_of(child)]
                 .lock()
                 .expect("push shard")
         };
@@ -2693,4 +2845,32 @@ fn read_checkpoint(dir: &Path, key: &CheckpointKey<'_>) -> Result<Option<Checkpo
         )));
     }
     Ok(Some(checkpoint))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SHARDS, shard_of};
+
+    /// The sectors of one level differ in their high lines too: those that agree
+    /// in their first six lines still spread over the shards (the old hash put
+    /// them all into one).
+    #[test]
+    fn shards_spread_sectors_that_share_their_first_lines() {
+        let mut used = [0usize; SHARDS];
+        // All sectors of 12 of the lines 6..24 (lines 0..6 fixed), a level of a
+        // 24-line family.
+        let mut count = 0;
+        for high in 0u64..(1 << 18) {
+            if high.count_ones() == 12 {
+                used[shard_of(0b10_1101 | (high << 6))] += 1;
+                count += 1;
+            }
+        }
+        let fullest = *used.iter().max().unwrap();
+        assert!(used.iter().all(|&n| n > 0), "an empty shard: {used:?}");
+        assert!(
+            fullest * SHARDS < 2 * count,
+            "a shard with {fullest} of {count} sectors"
+        );
+    }
 }

@@ -31,8 +31,26 @@ pub struct SweepCacheOptions {
     /// Fields are read from and written to this directory.
     pub fields: Option<PathBuf>,
     /// Fields, and the rows and push tables made of them, stay in memory (for
-    /// several sweeps at one prime).
+    /// several sweeps at one prime). Without, the cache keeps the encoded fields
+    /// in memory up to a number of bytes ([`SweepCache::with_encoded_field_bytes`],
+    /// by default [`default_encoded_field_bytes`]).
     pub keep_fields: bool,
+}
+
+/// The variable that sets the default bytes of the encoded fields a cache keeps in
+/// memory when it does not keep the fields: GiB, `0` for none.
+pub const ENCODED_FIELDS_VARIABLE: &str = "RUSTRED_SWEEP_FIELD_CACHE_GIB";
+
+/// The default bytes of the encoded fields that a cache without kept fields keeps in
+/// memory: [`ENCODED_FIELDS_VARIABLE`] in GiB, else 4 GiB (all fields of the
+/// largest six-loop sweeps measured fit: s6m 1.12 GB).
+pub fn default_encoded_field_bytes() -> usize {
+    let gib = std::env::var(ENCODED_FIELDS_VARIABLE)
+        .ok()
+        .and_then(|value| value.trim().parse::<f64>().ok())
+        .filter(|gib| gib.is_finite() && *gib >= 0.0)
+        .unwrap_or(4.0);
+    (gib * (1u64 << 30) as f64) as usize
 }
 
 /// How often a [`SweepCache`] answered from memory, from files, or not at all.
@@ -41,6 +59,15 @@ pub struct SweepCacheStatistics {
     pub fields_from_memory: usize,
     pub fields_from_files: usize,
     pub fields_generated: usize,
+    /// Fields decoded from the encoded fields in memory (a cache that does not
+    /// keep the fields).
+    pub fields_from_encoded: usize,
+    /// Sectors whose fields a prefetch job made or read ahead of their level, and
+    /// sectors that waited for such a job (`super::prefetch`).
+    pub fields_prefetched: usize,
+    pub prefetch_waits: usize,
+    /// Bytes of the encoded fields in memory.
+    pub encoded_field_bytes: usize,
 }
 
 /// The point's kinematics (prime included), sector and degree.
@@ -83,12 +110,41 @@ pub struct SweepCache {
     router: IdentityRouter,
     family: u64,
     fields: Mutex<HashMap<FieldKey, Arc<TangentFields>>>,
+    encoded: Mutex<EncodedFields>,
     structures: Mutex<Structures>,
     tables: Mutex<HashMap<TableKey, Arc<SectorTables>>>,
     shape: Arc<SweepShape>,
     from_memory: AtomicUsize,
     from_files: AtomicUsize,
     generated: AtomicUsize,
+    from_encoded: AtomicUsize,
+    prefetched: AtomicUsize,
+    prefetch_waits: AtomicUsize,
+}
+
+/// The encoded fields that a cache without kept fields keeps in memory, up to a
+/// number of bytes: only bytes it made itself or read and checked, which are read
+/// again without the check ([`TangentFields::from_verified_bytes`]). The first ones
+/// stay (a sweep passes the sectors in a cycle, where the most recent ones are the
+/// last to come again).
+#[derive(Default)]
+struct EncodedFields {
+    bytes: HashMap<FieldKey, Arc<Vec<u8>>>,
+    total: usize,
+    budget: usize,
+}
+
+impl EncodedFields {
+    fn has_room(&self) -> bool {
+        self.total < self.budget
+    }
+
+    fn keep(&mut self, key: FieldKey, bytes: Vec<u8>) {
+        if self.total + bytes.len() <= self.budget && !self.bytes.contains_key(&key) {
+            self.total += bytes.len();
+            self.bytes.insert(key, Arc::new(bytes));
+        }
+    }
 }
 
 impl SweepCache {
@@ -98,18 +154,54 @@ impl SweepCache {
                 SolverError::InvalidInput(format!("directory {}: {error}", dir.display()))
             })?;
         }
+        let budget = if options.keep_fields {
+            0
+        } else {
+            default_encoded_field_bytes()
+        };
         Ok(Self {
             structures: Mutex::new(Structures::of(&options)),
             options,
             router: IdentityRouter::new(family)?,
             family: family_number(family),
+            encoded: Mutex::new(EncodedFields {
+                budget,
+                ..EncodedFields::default()
+            }),
             fields: Mutex::new(HashMap::new()),
             tables: Mutex::new(HashMap::new()),
             shape: Arc::new(SweepShape::new(family.denominator_count())),
             from_memory: AtomicUsize::new(0),
             from_files: AtomicUsize::new(0),
             generated: AtomicUsize::new(0),
+            from_encoded: AtomicUsize::new(0),
+            prefetched: AtomicUsize::new(0),
+            prefetch_waits: AtomicUsize::new(0),
         })
+    }
+
+    /// At most `bytes` of encoded fields in memory (none with kept fields, which are
+    /// in memory themselves; `0`: none).
+    pub fn with_encoded_field_bytes(self, bytes: usize) -> Self {
+        self.encoded.lock().expect("encoded fields").budget =
+            if self.options.keep_fields { 0 } else { bytes };
+        self
+    }
+
+    /// Whether fields made now are kept somewhere: in memory, in the encoded store
+    /// or in a file (a prefetch job that could keep nothing is not run).
+    pub(super) fn can_keep_fields(&self) -> bool {
+        self.options.keep_fields
+            || self.options.fields.is_some()
+            || self.encoded.lock().expect("encoded fields").has_room()
+    }
+
+    /// Count a sector whose fields a prefetch job made, or one that waited for it.
+    pub(super) fn count_prefetch(&self, made: bool, waited: bool) {
+        self.prefetched
+            .fetch_add(usize::from(made), Ordering::Relaxed);
+        self.prefetch_waits
+            .fetch_add(usize::from(waited), Ordering::Relaxed);
     }
 
     pub fn statistics(&self) -> SweepCacheStatistics {
@@ -117,6 +209,10 @@ impl SweepCache {
             fields_from_memory: self.from_memory.load(Ordering::Relaxed),
             fields_from_files: self.from_files.load(Ordering::Relaxed),
             fields_generated: self.generated.load(Ordering::Relaxed),
+            fields_from_encoded: self.from_encoded.load(Ordering::Relaxed),
+            fields_prefetched: self.prefetched.load(Ordering::Relaxed),
+            prefetch_waits: self.prefetch_waits.load(Ordering::Relaxed),
+            encoded_field_bytes: self.encoded.lock().expect("encoded fields").total,
         }
     }
 
@@ -131,6 +227,10 @@ impl SweepCache {
     /// of another prime).
     pub fn forget_fields(&self) {
         self.fields.lock().expect("field cache").clear();
+        let mut encoded = self.encoded.lock().expect("encoded fields");
+        encoded.bytes.clear();
+        encoded.total = 0;
+        drop(encoded);
         self.tables.lock().expect("tables").clear();
     }
 
@@ -211,9 +311,9 @@ impl SweepCache {
         Ok(())
     }
 
-    /// The fields of a sector at a degree: from memory, a file, or generated
-    /// (and stored). A sector without a field of this degree gives a set
-    /// without actions.
+    /// The fields of a sector at a degree: from memory (kept, or encoded), a file,
+    /// or generated (and stored). A sector without a field of this degree gives a
+    /// set without actions.
     pub(super) fn fields(
         &self,
         family: &IntegralFamily,
@@ -227,6 +327,19 @@ impl SweepCache {
             self.from_memory.fetch_add(1, Ordering::Relaxed);
             return Ok(fields.clone());
         }
+        let encoded = self
+            .encoded
+            .lock()
+            .expect("encoded fields")
+            .bytes
+            .get(&key)
+            .cloned();
+        if let Some(bytes) = encoded {
+            self.from_encoded.fetch_add(1, Ordering::Relaxed);
+            return Ok(Arc::new(TangentFields::from_verified_bytes(
+                &bytes, family, point, lines, degree,
+            )?));
+        }
         let path = self.field_file(point.prime(), mask, degree);
         let stored = match &path {
             Some(path) => read_if_present(path)?,
@@ -235,7 +348,9 @@ impl SweepCache {
         let fields = match stored {
             Some(bytes) => {
                 self.from_files.fetch_add(1, Ordering::Relaxed);
-                TangentFields::from_bytes(&bytes, family, point, lines, degree)?
+                let fields = TangentFields::from_bytes(&bytes, family, point, lines, degree)?;
+                self.keep_encoded(key, bytes);
+                fields
             }
             None => {
                 self.generated.fetch_add(1, Ordering::Relaxed);
@@ -249,8 +364,13 @@ impl SweepCache {
                     }
                     None => TangentFields::generate_here(family, point, lines, degree)?,
                 };
-                if let Some(path) = &path {
-                    write_atomic(path, &fields.to_bytes(point)?)?;
+                let room = self.encoded.lock().expect("encoded fields").has_room();
+                if path.is_some() || room {
+                    let bytes = fields.to_bytes(point)?;
+                    if let Some(path) = &path {
+                        write_atomic(path, &bytes)?;
+                    }
+                    self.keep_encoded(key, bytes);
                 }
                 fields
             }
@@ -263,6 +383,14 @@ impl SweepCache {
                 .insert(key, fields.clone());
         }
         Ok(fields)
+    }
+
+    /// Keep encoded fields that this process made or checked, while there is room.
+    fn keep_encoded(&self, key: FieldKey, bytes: Vec<u8>) {
+        self.encoded
+            .lock()
+            .expect("encoded fields")
+            .keep(key, bytes);
     }
 
     /// The structure of the smallest box of at least `rank` of a sector and its dotted

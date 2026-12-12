@@ -11,6 +11,8 @@
 //! times the integrand, with `D = sum_i f_{i k_i}` and `E` the derivative
 //! part of the divergence. Fields do not depend on the dimension.
 
+use std::cell::Cell;
+
 use rayon::prelude::*;
 
 use rand::{Rng, SeedableRng, rngs::StdRng};
@@ -32,6 +34,36 @@ const POINT_SEED: u64 = 0x5441_4e47;
 
 /// A polynomial as `(monomial position, coefficient)` terms.
 pub(crate) type Polynomial = Vec<(u32, Fe)>;
+
+thread_local! {
+    /// Whether the parallel loops of the fields run unsplit on this thread
+    /// ([`sequentially`]).
+    static SEQUENTIAL: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Run `work` with the parallel loops of the fields unsplit on this thread: none
+/// of them forks or waits for another job (a prefetch job, `super::prefetch`, whose
+/// worker must never run a task of a level nested on top of it).
+pub(super) fn sequentially<T>(work: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            SEQUENTIAL.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(SEQUENTIAL.with(|flag| flag.replace(true)));
+    work()
+}
+
+/// The least length of a piece of a parallel loop of the fields: all of it on a
+/// thread that runs [`sequentially`] (no fork, no join), else any.
+fn min_len() -> usize {
+    if SEQUENTIAL.with(Cell::get) {
+        usize::MAX
+    } else {
+        1
+    }
+}
 
 /// The action of one field: what its relations need.
 #[derive(Clone)]
@@ -271,6 +303,7 @@ impl TangentFields {
         let failed = kernel
             .vectors
             .par_iter()
+            .with_min_len(min_len())
             .filter(|vector| !is_tangent(geometry, tables, arith, lines, vector))
             .count();
         if failed > 0 {
@@ -305,6 +338,7 @@ impl TangentFields {
         let signatures = kernel
             .vectors
             .par_iter()
+            .with_min_len(min_len())
             .map(|vector| evaluations.signature(arith, vector))
             .collect::<Vec<_>>();
         let mut order: Vec<usize> = (0..nullity).collect();
@@ -321,6 +355,7 @@ impl TangentFields {
         }
         let actions = kept
             .par_iter()
+            .with_min_len(min_len())
             .map(|vector| action(geometry, tables, arith, vector))
             .collect::<Vec<_>>();
         Ok(Self {
@@ -380,6 +415,32 @@ impl TangentFields {
         lines: &[usize],
         degree: usize,
     ) -> Result<Self, SolverError> {
+        Self::decode(bytes, family, point, lines, degree, true)
+    }
+
+    /// As [`Self::from_bytes`] for bytes that this process made with
+    /// [`Self::to_bytes`] or already read with [`Self::from_bytes`] (the encoded
+    /// fields a [`super::SweepCache`] keeps in memory): the fields are not applied to
+    /// the lines again; the header (version, prime, degree, lines, denominators) is
+    /// checked as there.
+    pub(super) fn from_verified_bytes(
+        bytes: &[u8],
+        family: &IntegralFamily,
+        point: &SweepPoint,
+        lines: &[usize],
+        degree: usize,
+    ) -> Result<Self, SolverError> {
+        Self::decode(bytes, family, point, lines, degree, false)
+    }
+
+    fn decode(
+        bytes: &[u8],
+        family: &IntegralFamily,
+        point: &SweepPoint,
+        lines: &[usize],
+        degree: usize,
+        check: bool,
+    ) -> Result<Self, SolverError> {
         let (stored, used): (StoredFields, usize) =
             bincode::serde::decode_from_slice(bytes, bincode::config::standard())
                 .map_err(|error| input(format!("stored fields: {error}")))?;
@@ -413,11 +474,15 @@ impl TangentFields {
                     .collect()
             })
             .collect();
-        let bad = vectors.par_iter().any(|vector: &Vec<(u32, Fe)>| {
-            vector.iter().any(|&(column, _)| column as usize >= limit)
-                || vector.windows(2).any(|w| w[0].0 >= w[1].0)
-                || !is_tangent(&geometry, &tables, arith, lines, vector)
-        });
+        // Columns in range and in order always; tangency only for bytes from outside.
+        let bad = vectors
+            .par_iter()
+            .with_min_len(min_len())
+            .any(|vector: &Vec<(u32, Fe)>| {
+                vector.iter().any(|&(column, _)| column as usize >= limit)
+                    || vector.windows(2).any(|w| w[0].0 >= w[1].0)
+                    || (check && !is_tangent(&geometry, &tables, arith, lines, vector))
+            });
         if bad {
             return Err(SolverError::Certification(
                 "stored fields are not tangent to the lines of the sector".into(),
@@ -425,6 +490,7 @@ impl TangentFields {
         }
         let actions = vectors
             .par_iter()
+            .with_min_len(min_len())
             .map(|vector| action(&geometry, &tables, arith, vector))
             .collect();
         Ok(Self {
@@ -726,6 +792,7 @@ fn kernel(
     let free: Vec<usize> = (0..columns).filter(|&c| pivots[c].is_empty()).collect();
     let vectors = free
         .par_iter()
+        .with_min_len(min_len())
         .map_init(
             || vec![arith.zero(); columns],
             |values, &column| {
@@ -937,6 +1004,7 @@ impl Evaluation {
         let width = (denominators + 2) * count;
         let images = (0..tables.middle.len() * components)
             .into_par_iter()
+            .with_min_len(min_len())
             .map(|column| {
                 let (t, component) = (column / components, column % components);
                 let exponents = &tables.middle.list()[t];
