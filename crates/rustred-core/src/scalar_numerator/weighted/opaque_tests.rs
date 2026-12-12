@@ -327,9 +327,8 @@ fn opaque_rejection_reports_shape_bound_and_denominator_relation() {
         .build()
         .unwrap();
     let polynomial = (&p.scalar_products[0] + &p.scalar_products[1]).pow(12);
-    let expression = Atom::add_many(
-        (1..=9).map(|index| &polynomial * call(tensor, &[Atom::num(index)]) / (&d + 1)),
-    );
+    let expression =
+        Atom::sum((1..=9).map(|index| &polynomial * call(tensor, &[Atom::num(index)]) / (&d + 1)));
     let rejection = observed_rejection(|| {
         // Its stricter metadata refusal must not replace the opaque reason.
         assert!(collect(&p, &expression).is_none());
@@ -822,7 +821,7 @@ fn opaque_hybrid_accumulated_coefficient_support_stays_bounded() {
     let b = Atom::var(symbol("hybrid_support_b"));
     let c = Atom::var(symbol("hybrid_support_c"));
     let d = Atom::var(symbol("hybrid_support_d"));
-    let dense = |variable: &Atom, terms: i32| Atom::add_many((0..terms).map(|i| variable.pow(i)));
+    let dense = |variable: &Atom, terms: i32| Atom::sum((0..terms).map(|i| variable.pow(i)));
     // Each scalar input has31 terms. Outer support stays at most4, while
     // the final constant coefficient has31^3=29791 formal terms. No individual
     // scalar conversion sees that oversized coefficient; multiplication does.

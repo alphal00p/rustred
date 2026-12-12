@@ -116,7 +116,7 @@ fn custom_heads_reduce_the_rank_two_single_scale_sentinel() {
         TensorLimits::default(),
     )
     .unwrap();
-    let numerator = Atom::mul_many(vec![
+    let numerator = Atom::product(vec![
         call(heads.dot(), loop_id.clone(), external_id.clone()),
         call(heads.loop_vector(), loop_id, mu.clone()),
         opaque.clone(),
@@ -236,18 +236,18 @@ fn opaque_scalars_cannot_hide_loop_momentum_dependence() {
     let hidden = FunctionBuilder::new(symbol("hidden_loop_dependence"))
         .add_arg(loop_id.clone())
         .finish();
-    let numerator = Atom::mul_many(vec![hidden, call(heads.loop_vector(), loop_id, mu)]);
+    let numerator = Atom::product(vec![hidden, call(heads.loop_vector(), loop_id, mu)]);
     assert!(matches!(
         service.project(&numerator, &base),
         Err(TensorError::LoopMomentumInOpaqueScalar { .. })
     ));
-    let hidden_sum = Atom::add_many(vec![
+    let hidden_sum = Atom::sum(vec![
         FunctionBuilder::new(symbol("hidden_sum_dependence"))
             .add_arg(symbol("hidden_loop_id"))
             .finish(),
         Atom::num(1),
     ]);
-    let nested = Atom::mul_many(vec![
+    let nested = Atom::product(vec![
         hidden_sum,
         call(
             heads.loop_vector(),
@@ -421,7 +421,7 @@ fn retained_tensor_index_contractions_are_rejected_until_canonicalized() {
     let k_nu = call(heads.loop_vector(), loop_id, nu.clone());
     let base = IntegralKey::try_new([1]).unwrap();
 
-    let metric_contraction = Atom::mul_many(vec![
+    let metric_contraction = Atom::product(vec![
         call(heads.metric(), mu.clone(), nu.clone()),
         k_mu.clone(),
         k_nu.clone(),
@@ -430,7 +430,7 @@ fn retained_tensor_index_contractions_are_rejected_until_canonicalized() {
         service.project(&metric_contraction, &base),
         Err(TensorError::UnsupportedLorentzIndexContraction { .. })
     ));
-    let external_contraction = Atom::mul_many(vec![
+    let external_contraction = Atom::product(vec![
         call(heads.external_vector(), external_id, mu.clone()),
         k_mu.clone(),
         k_nu,
@@ -439,7 +439,7 @@ fn retained_tensor_index_contractions_are_rejected_until_canonicalized() {
         service.project(&external_contraction, &base),
         Err(TensorError::UnsupportedLorentzIndexContraction { .. })
     ));
-    let repeated_free_index = Atom::mul_many(vec![k_mu.clone(), k_mu]);
+    let repeated_free_index = Atom::product(vec![k_mu.clone(), k_mu]);
     assert!(matches!(
         service.project(&repeated_free_index, &base),
         Err(TensorError::ReservedHeadInUnsupportedPosition {
@@ -463,7 +463,7 @@ fn nonzero_constant_dimension_needs_no_exceptional_guard() {
         TensorLimits::default(),
     )
     .unwrap();
-    let numerator = Atom::mul_many(vec![
+    let numerator = Atom::product(vec![
         call(heads.dot(), loop_id.clone(), external_id),
         call(heads.loop_vector(), loop_id, mu),
     ]);
@@ -489,7 +489,7 @@ fn identically_zero_dimension_is_rejected_before_exact_division() {
         TensorLimits::default(),
     )
     .unwrap();
-    let numerator = Atom::mul_many(vec![
+    let numerator = Atom::product(vec![
         call(heads.dot(), loop_id.clone(), external_id),
         call(heads.loop_vector(), loop_id, mu),
     ]);

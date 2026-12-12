@@ -38,7 +38,7 @@ pub(super) fn authenticated_token_to_atom(
                     symbols,
                     "authenticated product factors",
                 )?;
-                Atom::mul_many(factors).as_view().clone_into(out);
+                Atom::product(factors).as_view().clone_into(out);
             }
             Operator::Add => {
                 let terms = authenticated_token_arguments_to_atoms(
@@ -47,7 +47,7 @@ pub(super) fn authenticated_token_to_atom(
                     symbols,
                     "authenticated sum terms",
                 )?;
-                Atom::add_many(terms).as_view().clone_into(out);
+                Atom::sum(terms).as_view().clone_into(out);
             }
             Operator::Pow => {
                 let mut base = workspace.new_atom();

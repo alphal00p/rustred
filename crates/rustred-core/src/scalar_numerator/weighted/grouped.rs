@@ -461,7 +461,7 @@ pub(super) fn collect(
     );
     let variables = Arc::new(variables);
     let convert = |terms: Vec<Atom>| -> Option<MultivariatePolynomial<RationalField, u32>> {
-        let polynomial: MultivariatePolynomial<_, u32> = Atom::add_many(terms)
+        let polynomial: MultivariatePolynomial<_, u32> = Atom::sum(terms)
             .try_to_polynomial(&Q, variables.clone())
             .ok()?;
         // Symbolica may add unknown expressions as variables; never accept that.
@@ -519,7 +519,7 @@ pub(super) fn collect(
         let leaf = if leaves.is_empty() {
             Atom::one()
         } else {
-            Atom::mul_many(leaves)
+            Atom::product(leaves)
         };
         let part = part
             .into_iter()
@@ -595,7 +595,7 @@ pub(super) fn collect(
     for (exponents, terms) in coefficients {
         // Native normalization merges equal non-numeric parts exactly as the
         // generic coefficient sums do; a literal zero is a value zero here.
-        polynomial.append_monomial(Atom::add_many(terms), &exponents);
+        polynomial.append_monomial(Atom::sum(terms), &exponents);
     }
     Some(polynomial)
 }

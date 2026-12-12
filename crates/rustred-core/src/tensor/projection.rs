@@ -215,6 +215,6 @@ fn product_or_one(factors: Vec<Atom>) -> Atom {
     if factors.is_empty() {
         Atom::num(1)
     } else {
-        Atom::mul_many(factors)
+        Atom::product(factors)
     }
 }

@@ -199,7 +199,7 @@ where
     let mut result = if denominators.is_empty() {
         None
     } else {
-        let denominator = Atom::mul_many(denominators)
+        let denominator = Atom::product(denominators)
             .try_to_factorized_rational_polynomial::<R, RO, u32>(field, out_field, variables)
             .ok()?;
         (denominator.get_variables() == variables.as_slice()).then_some(())?;
@@ -261,7 +261,7 @@ where
             .into_iter()
             .partition(|factor| is_negative_power(*factor));
         groups
-            .entry(Atom::mul_many(denominator))
+            .entry(Atom::product(denominator))
             .or_default()
             .push(numerator);
     }
