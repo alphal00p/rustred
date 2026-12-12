@@ -7,8 +7,10 @@
 //! maximal quotient rule (*Maximal quotient rational reconstruction*, ISSAC
 //! 2004; von zur Gathen and Gerhard, *Modern Computer Algebra*, sec. 5.9):
 //! among the pairs `(r_i, t_i)` with `r_i = t_i s mod t^N` and `t_i(0) != 0`, the
-//! one after the largest quotient. [`series_quotient`] and [`taylor_shift`] make
-//! the series of a known rational function (a demand's coefficients, a check).
+//! one after the largest quotient. [`unique_pade`] is the same algorithm for the
+//! exact series driver (`solver::tangent_sweep::exact`), which needs the largest
+//! quotient to be the only one of its degree. [`series_quotient`] and [`taylor_shift`] make the series of a known
+//! rational function (a demand's coefficients, a check).
 
 use symbolica::domains::finite_field::Zp64;
 use symbolica::domains::{Field, RingOps};
@@ -25,11 +27,7 @@ pub fn taylor_shift(field: &Zp64, coefficients: &[Zp], x0: &Zp) -> Vec<Zp> {
     for coefficient in coefficients.iter().rev() {
         shifted.push(field.zero());
         for i in (0..shifted.len()).rev() {
-            let lower = if i == 0 {
-                field.zero()
-            } else {
-                shifted[i - 1]
-            };
+            let lower = if i == 0 { field.zero() } else { shifted[i - 1] };
             let mut value = field.mul(&shifted[i], x0);
             field.add_assign(&mut value, &lower);
             shifted[i] = value;
@@ -103,6 +101,25 @@ impl Pade {
     }
 }
 
+/// The extended Euclidean algorithm on `(t^N, s)` (`N = orders`, `s` nonzero and
+/// trimmed): `visit(r_i, t_i, quotient)` for every pair with `r_i = t_i s mod t^N`
+/// and `r_i != 0`, `quotient` the degree of `q_i = r_{i-1} div r_i`, so that
+/// `deg r_i + deg t_i = N - quotient`.
+fn euclid(field: &Zp64, s: Vec<Zp>, orders: usize, mut visit: impl FnMut(&[Zp], &[Zp], usize)) {
+    let mut r0 = vec![field.zero(); orders + 1];
+    r0[orders] = field.one();
+    let mut r1 = s;
+    let mut t0 = vec![field.zero()];
+    let mut t1 = vec![field.one()];
+    while !poly::is_zero(field, &r1) {
+        let (q, r) = poly::div_rem(field, &r0, &r1);
+        visit(&r1, &t1, poly::degree(&q));
+        let t = sub_mul(field, &t0, &q, &t1);
+        r0 = std::mem::replace(&mut r1, r);
+        t0 = std::mem::replace(&mut t1, t);
+    }
+}
+
 /// The Pade approximant of the truncated series `series` (its coefficients from
 /// order zero) by maximal quotient rational reconstruction; `None` for an empty
 /// series. The zero series gives `0 / 1`.
@@ -120,24 +137,14 @@ pub fn pade(field: &Zp64, series: &[Zp]) -> Option<Pade> {
             surplus: orders - 1,
         });
     }
-    // r_i = t_i s mod t^N; deg r_i + deg t_i = N - deg q_i with q_i = r_{i-1} div
-    // r_i, so the pair after the largest quotient has the most orders to spare.
-    let mut r0 = vec![field.zero(); orders + 1];
-    r0[orders] = field.one();
-    let mut r1 = s;
-    let mut t0 = vec![field.zero()];
-    let mut t1 = vec![field.one()];
+    // The pair after the largest quotient has the most orders to spare; the
+    // first of them with t_i(0) != 0.
     let mut best: Option<(Vec<Zp>, Vec<Zp>, usize)> = None;
-    while !poly::is_zero(field, &r1) {
-        let (q, r) = poly::div_rem(field, &r0, &r1);
-        let quotient = poly::degree(&q);
-        if best.as_ref().is_none_or(|(_, _, best)| quotient > *best) && !field.is_zero(&t1[0]) {
-            best = Some((r1.clone(), t1.clone(), quotient));
+    euclid(field, s, orders, |r, t, quotient| {
+        if best.as_ref().is_none_or(|(_, _, best)| quotient > *best) && !field.is_zero(&t[0]) {
+            best = Some((r.to_vec(), t.to_vec(), quotient));
         }
-        let t = sub_mul(field, &t0, &q, &t1);
-        r0 = std::mem::replace(&mut r1, r);
-        t0 = std::mem::replace(&mut t1, t);
-    }
+    });
     let (numerator, denominator, _) = best?;
     let (numerator, denominator) = poly::normalise(field, &numerator, &denominator)?;
     let used = poly::degree(&numerator) + poly::degree(&denominator) + 1;
@@ -145,6 +152,62 @@ pub fn pade(field: &Zp64, series: &[Zp]) -> Option<Pade> {
         numerator,
         denominator,
         surplus: orders.saturating_sub(used),
+    })
+}
+
+/// The Pade approximant after the largest quotient of the extended Euclidean
+/// algorithm on `(t^N, s)`, for a driver that must know it is the only one:
+/// `None` for an empty series, for two quotients of the largest degree (no
+/// unique approximant) and for a largest quotient of degree zero (no order
+/// unused). Its surplus is the largest quotient's degree minus one, and
+/// `denominator(0) = 1`.
+///
+/// The pair `(r_i, t_i)` has no common factor but powers of `t` (`r_i = t_i s +
+/// u_i t^N` with `gcd(t_i, u_i) = 1`), and `r_i = t_i s mod t^N` vanishes at
+/// `t = 0` to at least the order of `t_i`: once the common powers are removed the
+/// denominator does not vanish at zero (a series has no pole there; a
+/// denominator that still did would be refused, `None`). The zero series gives
+/// `0 / 1` with all orders but one unused.
+pub fn unique_pade(field: &Zp64, series: &[Zp]) -> Option<Pade> {
+    let orders = series.len();
+    if orders == 0 {
+        return None;
+    }
+    let mut s = series.to_vec();
+    poly::trim(field, &mut s);
+    if poly::is_zero(field, &s) {
+        return Some(Pade {
+            numerator: vec![field.zero()],
+            denominator: vec![field.one()],
+            surplus: orders - 1,
+        });
+    }
+    let mut best: Option<(usize, Vec<Zp>, Vec<Zp>)> = None;
+    let mut tie = false;
+    euclid(field, s, orders, |r, t, quotient| match &best {
+        Some((top, _, _)) if quotient < *top => {}
+        Some((top, _, _)) if quotient == *top => tie = true,
+        _ => {
+            best = Some((quotient, r.to_vec(), t.to_vec()));
+            tie = false;
+        }
+    });
+    let (quotient, mut numerator, mut denominator) = best?;
+    if tie || quotient == 0 {
+        return None;
+    }
+    // Both are nonzero (`r_i != 0`, `t_i != 0`), so neither empties.
+    let common = poly::low_degree(field, &numerator).min(poly::low_degree(field, &denominator));
+    numerator.drain(..common);
+    denominator.drain(..common);
+    let scale = field.try_inv(&denominator[0])?;
+    for value in numerator.iter_mut().chain(denominator.iter_mut()) {
+        field.mul_assign(value, &scale);
+    }
+    Some(Pade {
+        numerator,
+        denominator,
+        surplus: quotient - 1,
     })
 }
 
@@ -244,6 +307,8 @@ mod tests {
                     assert_eq!(found.evaluate(&field, &x), Some(want), "{a}/{b}+{extra}");
                     assert_eq!(found.degrees(), (a, b), "{a}/{b}+{extra}");
                     assert_eq!(found.surplus, extra, "{a}/{b}+{extra}");
+                    // The driver's variant takes the same (and only) largest quotient.
+                    assert_eq!(unique_pade(&field, &series), Some(found), "{a}/{b}+{extra}");
                 } else if a + b > 0 {
                     let short = pade(&field, &series[..orders - 1]).unwrap();
                     assert_ne!(short.evaluate(&field, &x), Some(want), "{a}/{b} one short");

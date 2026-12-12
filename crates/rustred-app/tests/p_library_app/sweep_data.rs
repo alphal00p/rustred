@@ -22,7 +22,9 @@ use rustred::propagator::sweep_data::{
     write_json,
 };
 use rustred::reduction::{OrderedSchedulerOptions, OrderedWeightArithmetic, ReductionLimits};
-use rustred::solver::tangent_sweep::{ExactOptions, ExactRequest, reduce_exact};
+use rustred::solver::tangent_sweep::{
+    ExactOptions, ExactRequest, ExactSeriesOptions, reduce_exact,
+};
 
 type Sum = Vec<(IntegralKey, Coefficient)>;
 
@@ -168,6 +170,8 @@ struct Made {
     presentation: PresentationId,
     family: String,
     digest: String,
+    /// The lines of the top of the stored sums.
+    top: Vec<usize>,
     terminals: Vec<IntegralKey>,
     /// The sweep of the stored sums without data.
     inline: Vec<PReduction>,
@@ -265,6 +269,7 @@ fn made() -> &'static Made {
             presentation,
             family,
             digest,
+            top,
             terminals: reduction.terminals,
             inline,
         }
@@ -602,6 +607,72 @@ fn an_uncertified_stored_result_is_refused_unless_accepted() {
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(0), "{output:?}");
+}
+
+/// T6: a result of the series mode (`ExactOptions::series`) in place of the stored
+/// one. With a certificate its series sweeps count as certified (through the certified
+/// scalar values that check every image and the lifted functions), so stored data
+/// takes it without `accept_uncertified`, and it is the scalar result; without a
+/// certificate it is refused unless the request accepts uncertified values.
+#[test]
+fn a_series_result_is_used_only_when_certified() {
+    let made = made();
+    let p = library().presentation(made.presentation);
+    let sums = stored_sums(made.presentation);
+    let labels: Vec<String> = (0..sums.len()).map(|index| index.to_string()).collect();
+    let exact = ExactRequest::new(p.family.clone(), made.top.clone(), sums.clone());
+    let stored = PSweepData::open(&made.directory)
+        .unwrap()
+        .result(library(), made.presentation, &made.digest, false)
+        .unwrap()
+        .unwrap();
+    for certificate in [true, false] {
+        let defaults = ExactOptions::default();
+        let options = ExactOptions {
+            workers: 4,
+            series: Some(ExactSeriesOptions::default()),
+            certificate: if certificate {
+                defaults.certificate
+            } else {
+                None
+            },
+            ..defaults
+        };
+        let reduction = reduce_exact(&exact, &options).unwrap();
+        assert!(reduction.report.series.is_some());
+        let report = SweepReportFile::done(&reduction, "stored", &labels);
+        let directory = scratch(if certificate {
+            "series-certified"
+        } else {
+            "series-uncertified"
+        });
+        copy_tree(&made.directory, &directory);
+        let results = directory.join(&made.family).join("results");
+        let path = std::fs::read_dir(&results)
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        write_json(&path, &report).unwrap();
+        let data = PSweepData::open(&directory).unwrap();
+        let found = data.result(library(), made.presentation, &made.digest, false);
+        if certificate {
+            assert_eq!(report.uncertified(), Some(0));
+            assert_eq!(found.unwrap().unwrap(), stored);
+        } else {
+            assert_eq!(report.uncertified(), Some(reduction.report.values));
+            let error = found.expect_err("an uncertified series result is refused");
+            assert!(
+                error.to_string().contains("not every value certified"),
+                "{error}"
+            );
+            let accepted = data
+                .result(library(), made.presentation, &made.digest, true)
+                .unwrap();
+            assert_eq!(accepted.unwrap(), stored);
+        }
+    }
 }
 
 /// Every path below a directory.

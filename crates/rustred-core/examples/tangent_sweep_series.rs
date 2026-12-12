@@ -24,6 +24,9 @@
 //! 6. `series_d0_perturbed` (with `--perturb`): control (b), order 1 of the
 //!    first demand term changed by one must change a reconstructed terminal.
 //!
+//! Exit code 0 when the gate, the chunked runs and both controls pass (a control
+//! that did not run passes), 1 when one of them fails, 2 on an error.
+//!
 //! `--group L1,L2`: only the demand terms whose dotted lines are among these
 //! lines (one dot group). `--cut`: the sweep's cut. `--individual`: every demand
 //! term is its own right-hand side. Only physics-free data is written
@@ -121,7 +124,10 @@ fn parse() -> Result<Args, String> {
     let mut argv = std::env::args().skip(1);
     while let Some(flag) = argv.next() {
         let mut value = || argv.next().ok_or_else(|| format!("{flag} needs a value"));
-        let number = |text: String| text.parse::<u64>().map_err(|_| format!("bad number {text}"));
+        let number = |text: String| {
+            text.parse::<u64>()
+                .map_err(|_| format!("bad number {text}"))
+        };
         match flag.as_str() {
             "--spec" => args.spec = value()?.into(),
             "--out" => args.out = value()?.into(),
@@ -184,7 +190,10 @@ fn polynomial(
         if out.len() <= degree {
             out.resize(degree + 1, field.zero());
         }
-        field.add_assign(&mut out[degree], &decimal(field, &monomial.coefficient.to_string()));
+        field.add_assign(
+            &mut out[degree],
+            &decimal(field, &monomial.coefficient.to_string()),
+        );
     }
     Ok(out)
 }
@@ -197,7 +206,12 @@ fn cpu_seconds() -> f64 {
         return 0.0;
     };
     let fields: Vec<&str> = text[rest + 1..].split_whitespace().collect();
-    let tick = |i: usize| fields.get(i).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0);
+    let tick = |i: usize| {
+        fields
+            .get(i)
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
     (tick(11) + tick(12)) / 100.0
 }
 
@@ -264,7 +278,10 @@ fn select_keys(keys: Vec<Vec<i16>>, top: &[usize], sample: usize) -> Vec<Vec<i16
     let lines = |key: &Vec<i16>| top.iter().filter(|&&l| key[l] > 0).count();
     let mut buckets: BTreeMap<usize, Vec<(u64, Vec<i16>)>> = BTreeMap::new();
     for key in keys {
-        buckets.entry(lines(&key)).or_default().push((key_hash(&key), key));
+        buckets
+            .entry(lines(&key))
+            .or_default()
+            .push((key_hash(&key), key));
     }
     let mut out = Vec::new();
     for (count, mut list) in buckets {
@@ -396,12 +413,17 @@ fn run() -> Result<bool, String> {
             .map(|list| {
                 list.iter()
                     .map(|(powers, numerator, denominator)| {
-                        let below = rustred::algebra::reconstruct::poly::horner(&field, denominator, &d);
+                        let below =
+                            rustred::algebra::reconstruct::poly::horner(&field, denominator, &d);
                         if field.is_zero(&below) {
                             return Err("a denominator vanishes at the point".to_string());
                         }
-                        let above = rustred::algebra::reconstruct::poly::horner(&field, numerator, &d);
-                        Ok((powers.clone(), field.from_element(&field.mul(&above, &field.inv(&below)))))
+                        let above =
+                            rustred::algebra::reconstruct::poly::horner(&field, numerator, &d);
+                        Ok((
+                            powers.clone(),
+                            field.from_element(&field.mul(&above, &field.inv(&below))),
+                        ))
                     })
                     .collect::<Result<Demand, String>>()
             })
@@ -498,8 +520,10 @@ fn run() -> Result<bool, String> {
             Some(k) => format!("series_d0_k{k}"),
         };
         let options = series_options(chunk);
-        let result = timed(&mut steps, &name, || sweep(&family, &point0, &demands, &options))
-            .map_err(|e| format!("{name}: {e}"))?;
+        let result = timed(&mut steps, &name, || {
+            sweep(&family, &point0, &demands, &options)
+        })
+        .map_err(|e| format!("{name}: {e}"))?;
         runs.push((chunk, result));
     }
     drop(demands);
@@ -554,7 +578,11 @@ fn run() -> Result<bool, String> {
     for m in 0..sums_count {
         let mut keys: BTreeMap<Vec<i16>, ()> = BTreeMap::new();
         for k in 0..n {
-            keys.extend(series.terminals[m * n + k].keys().map(|key| (key.clone(), ())));
+            keys.extend(
+                series.terminals[m * n + k]
+                    .keys()
+                    .map(|key| (key.clone(), ())),
+            );
         }
         if let Some(base) = &base {
             keys.extend(base.terminals[m].keys().map(|key| (key.clone(), ())));
@@ -617,6 +645,7 @@ fn run() -> Result<bool, String> {
 
     // 6. Control (b): a perturbed input.
     let mut perturbed = serde_json::Value::Null;
+    let mut perturbed_detected = true;
     if args.perturb && base.is_some() {
         let demands = series_demands(true);
         let options = series_options(args.chunks[0]);
@@ -632,7 +661,11 @@ fn run() -> Result<bool, String> {
                 keys.extend(base.terminals[m].keys().map(|key| (key.clone(), ())));
             }
             for k in 0..n {
-                keys.extend(altered.terminals[m * n + k].keys().map(|key| (key.clone(), ())));
+                keys.extend(
+                    altered.terminals[m * n + k]
+                        .keys()
+                        .map(|key| (key.clone(), ())),
+                );
             }
             for key in select_keys(keys.into_keys().collect(), &spec.top, args.gate_sample) {
                 count += 1;
@@ -645,11 +678,14 @@ fn run() -> Result<bool, String> {
                 }
             }
         }
+        perturbed_detected = differ > 0;
         perturbed = serde_json::json!({"terminals": count, "mismatches_at_d1": differ,
-            "change": "order 1 of the first demand term + 1"});
+            "change": "order 1 of the first demand term + 1", "detected": perturbed_detected});
     }
 
     let gate_ok = mismatches == 0 && order0_mismatches == 0 && replay0_equal;
+    // Gate P3: a control that does not see its change fails the run.
+    let controls_ok = control_detected == control_eligible && perturbed_detected;
     let verdict = if base.is_none() {
         "no-base"
     } else if gate_ok {
@@ -681,6 +717,7 @@ fn run() -> Result<bool, String> {
                 "terminals": c, "max_needed": need, "mismatches": mis})).collect::<Vec<_>>(),
             "control_one_order_short": {"eligible": control_eligible, "detected": control_detected},
             "control_perturbed_input": perturbed,
+            "controls_ok": controls_ok,
             "verdict": verdict,
         },
         "series": runs.iter().map(|(chunk, result)| serde_json::json!({"chunk_orders": chunk,
@@ -699,9 +736,9 @@ fn run() -> Result<bool, String> {
     )
     .map_err(|e| e.to_string())?;
     eprintln!(
-        "[series] gate {verdict}: terminals {gate} mismatches {mismatches} (surplus<1: {insufficient}) order0 {order0_mismatches} replay0 {replay0_equal} max_needed {max_needed} control {control_detected}/{control_eligible}; chunked runs identical: {all_identical}"
+        "[series] gate {verdict}: terminals {gate} mismatches {mismatches} (surplus<1: {insufficient}) order0 {order0_mismatches} replay0 {replay0_equal} max_needed {max_needed} control {control_detected}/{control_eligible} perturbed detected {perturbed_detected}; chunked runs identical: {all_identical}"
     );
-    Ok(gate_ok && all_identical)
+    Ok(gate_ok && all_identical && controls_ok)
 }
 
 fn main() -> ExitCode {

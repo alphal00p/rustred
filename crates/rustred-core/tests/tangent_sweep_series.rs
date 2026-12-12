@@ -533,16 +533,16 @@ fn series_options_are_checked() {
         &demands[..orders - 1],
         "not whole series",
     );
-    refused(
-        SweepOptions {
-            checkpoints: Some(
-                std::env::temp_dir().join(format!("tangent-sweep-series-{}", std::process::id())),
-            ),
-            ..with(orders, 64, Some(2))
-        },
-        &demands,
-        "checkpoints in chunks",
-    );
+    // Gate P1: no series sweep has checkpoints (a checkpoint holds the pending terms
+    // of values, not of series), in chunks or in one.
+    let checkpoints = |chunk: Option<usize>| SweepOptions {
+        checkpoints: Some(
+            std::env::temp_dir().join(format!("tangent-sweep-series-{}", std::process::id())),
+        ),
+        ..with(orders, 64, chunk)
+    };
+    refused(checkpoints(Some(2)), &demands, "checkpoints in chunks");
+    refused(checkpoints(None), &demands, "checkpoints in one chunk");
     // The defaults: one chunk, 64 orders a push.
     assert_eq!(
         SeriesOptions::new(5),

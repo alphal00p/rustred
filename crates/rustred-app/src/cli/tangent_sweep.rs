@@ -4,9 +4,11 @@
 //! `--series` (with `--mode exact`, the default; T6 batch 2, opt-in): per prime one
 //! series sweep at a point `d0` instead of a value per point, with `--series-orders N`
 //! (first orders, default 64), `--series-surplus N` (unused orders of an accepted
-//! Padé approximant, default 8), `--series-block N` (push block width, default 8),
-//! `--series-max-orders N` (default 16384). Every `--series-*` option implies
-//! `--series`. The plan, its files and the result file are those of the scalar mode.
+//! Padé approximant, default 8, at least 1), `--series-block N` (push block width,
+//! default 64), `--series-max-orders N` (default 16384). Every `--series-*` option
+//! implies `--series`; options the reduction refuses (a surplus of 0, no orders) are
+//! an invalid request. The plan, its files and the result file are those of the
+//! scalar mode.
 //!
 //! Exit codes: 0 done; 1 a certificate or a verification failed (the report is
 //! still written); 4 invalid request; 8 engine or execution failure; 9 points
@@ -99,6 +101,11 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
     only("finish", !files.is_empty())?;
     only("exact", series || !series_given.is_empty())?;
     let series = (series || !series_given.is_empty()).then_some(series_options);
+    if let Some(options) = &series {
+        options
+            .validate()
+            .map_err(|error| CliError::Input(format!("tangent-sweep: {error}")))?;
+    }
     let mode = match mode.as_str() {
         "exact" => TangentSweepMode::Exact,
         "plan" => TangentSweepMode::Plan,

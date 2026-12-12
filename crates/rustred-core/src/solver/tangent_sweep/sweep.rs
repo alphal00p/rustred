@@ -42,8 +42,9 @@ use super::structure::{
 };
 use super::threads::with_threads;
 
-/// Version of the sweep's files (checkpoints, structure names).
-pub const SWEEP_VERSION: u32 = 4;
+/// Version of the sweep's files (checkpoints, structure names). 5 since the sector
+/// reports of a checkpoint are JSON (a report leaves out the series it does not have).
+pub const SWEEP_VERSION: u32 = 5;
 
 /// Largest degree of the numerator of a free column that counts as a local
 /// master; a free column of a higher degree within the demanded degrees means
@@ -300,8 +301,9 @@ pub struct SectorReport {
     pub push_seconds: f64,
     pub certificate_seconds: f64,
     /// The series reduction of a series sweep ([`SweepOptions::series`]); `None`
-    /// in a sweep of values.
-    #[serde(default)]
+    /// in a sweep of values, whose report leaves it out (the reports of values are as
+    /// before the series sweeps).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series: Option<SeriesReport>,
 }
 
@@ -564,8 +566,33 @@ struct Checkpoint {
     /// `(sector, right-hand side, integral, coefficient)` per pending term.
     pending: Vec<(u64, u32, Vec<i16>, u64)>,
     terminals: Vec<Vec<(Vec<i16>, u64)>>,
+    #[serde(with = "json_sectors")]
     sectors: Vec<SectorReport>,
     dropped: u64,
+}
+
+/// The sector reports of a checkpoint as JSON text inside the binary file: a report
+/// leaves out what it does not have ([`SectorReport::series`]), which a binary
+/// format without field names cannot read back.
+mod json_sectors {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    use super::SectorReport;
+
+    pub(super) fn serialize<S: Serializer>(
+        sectors: &[SectorReport],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let text = serde_json::to_string(sectors).map_err(serde::ser::Error::custom)?;
+        serializer.serialize_str(&text)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<SectorReport>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        serde_json::from_str(&text).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Pending demand: per sector, per right-hand side, flat arrays.
@@ -959,8 +986,11 @@ impl<'a> Shared<'a> {
                 // T6 batch 2: null rows (orders 0 and 1) in one chunk only; the chunks
                 // join the terminals of the demands.
                 Some("in chunks of orders has no null rows")
-            } else if series.chunk().is_some() && options.checkpoints.is_some() {
-                Some("in chunks of orders has no checkpoints")
+            } else if options.checkpoints.is_some() {
+                // Gate P1: a checkpoint holds the pending terms of values (one per
+                // right-hand side), not of series; in chunks or in one, a series sweep
+                // starts again.
+                Some("has no checkpoints")
             } else {
                 None
             };

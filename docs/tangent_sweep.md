@@ -233,9 +233,11 @@ A checkpoint is written after every line count. It is of exactly one sweep: the
 prime, the dimension, the family (its derivative table at the point), the top
 sector, the cut, the box rules, the demands, the null rows and the points of the
 certificate must agree, otherwise the sweep stops with an error that names the
-difference. It is also of one version of the sweep (`SWEEP_VERSION`, 4 since the fields
-of the next degree): a checkpoint of another version, as of the first releases of
-this sweep (3), is refused, and that sweep starts again.
+difference. It is also of one version of the sweep (`SWEEP_VERSION`, 5 since its
+sector reports are JSON, which leaves out the series a sweep of values does not
+have; 4 since the fields of the next degree): a checkpoint of another version, as
+of the first releases of this sweep (3), is refused, and that sweep starts again. A
+series sweep has no checkpoints.
 
 `sweep_points` runs several points of one prime side by side, each with its own
 demands: the fields and the rows of a sector are made once for all of them and

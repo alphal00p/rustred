@@ -393,8 +393,11 @@ impl TerminalBasis {
                     } else {
                         String::new()
                     };
+                    // Worded without "the basis", which a caller with stored terminals
+                    // takes for terminals that do not cover the demand (a scalar point
+                    // says so first); here it is a point of the series.
                     return Err(SolverError::Certification(format!(
-                        "{refused}relation {index} is a relation among the terminals of the basis at d0, for example {:?}",
+                        "{refused}relation {index} is a relation among the kept terminals at d0 of the series, for example {:?}",
                         self.kept[bad]
                     )));
                 }
@@ -512,8 +515,10 @@ impl TerminalBasis {
                             names[bad]
                         )
                     } else {
+                        // Not "the basis" (see the relations above): a series that
+                        // order 0 did not show is a wrong series, not other terminals.
                         format!(
-                            "sum {target_index} keeps the terminal {:?} at order {order}, which is not in the basis",
+                            "sum {target_index} keeps the terminal {:?} at order {order} of its series, which is not a kept terminal",
                             names[bad]
                         )
                     }));

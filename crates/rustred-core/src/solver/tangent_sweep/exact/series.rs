@@ -12,17 +12,26 @@
 //!    raised sets, null rows; every sector solved once at `d0`) gives the coefficients
 //!    on the plan's terminals as series ([`super::TerminalBasis::express_series`], with
 //!    the null rows' surplus checked at every order);
-//! 3. every coefficient's Padé approximant (extended Euclid on `t^N` and the series;
-//!    the step with the largest quotient) is its image modulo `p`; it is accepted when
-//!    it leaves at least `surplus` orders unused. The first prime doubles `N` until
-//!    every coefficient is accepted; later primes take the largest degree of the open
-//!    coefficients plus the surplus;
-//! 4. the images, shifted back to `d`, must give the scalar value at `d1`.
+//! 3. every coefficient's Padé approximant ([`unique_pade`]: extended Euclid on `t^N`
+//!    and the series, the step with the largest quotient) is its image modulo `p`; it
+//!    is accepted when it leaves at least `surplus` orders unused. The first prime
+//!    doubles `N` until every coefficient is accepted; later primes take the largest
+//!    degree of the open coefficients plus the surplus (at most `max_orders`);
+//! 4. the images, shifted back to `d`, must give the scalar value at `d1`. An image
+//!    whose denominator vanishes at `d1` cannot be checked there: another scalar value
+//!    at a fresh `d1` checks all images again (at most `attempts` points `d1`), and
+//!    with none left the prime fails. No image enters the lift unchecked.
 //!
 //! The images are lifted to Q by the CRT and the Wang / MQRR race of the scalar
 //! reconstruction ([`Lift`], accepted when stable over two primes), and the
 //! functions are verified against a scalar value at a fresh prime, as the scalar
 //! reconstruction does (FireFly Alg. 3).
+//!
+//! With a certificate, every scalar value (the checks and the verification) is a
+//! certified sweep, and the series sweeps are certified through them: an image is
+//! used only after it gave the certified value at `d1`, and the lifted functions
+//! only after they gave the certified value at the fresh prime
+//! ([`ExactReport::certified`]). Without a certificate nothing is certified.
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -36,13 +45,16 @@ use symbolica::domains::finite_field::{FiniteFieldCore, ToFiniteField, Zp64};
 use symbolica::prelude::Ring;
 
 use crate::algebra::reconstruct::poly::{from_u64, horner, normalise};
-use crate::algebra::reconstruct::{Lift, LiftStatus, PrimeBlackBox, RationalFunction, Zp};
+use crate::algebra::reconstruct::{
+    Lift, LiftStatus, Pade, PrimeBlackBox, RationalFunction, Zp, series_quotient, taylor_shift,
+    unique_pade,
+};
 use crate::algebra::{Coefficient, CoefficientPolynomial};
 
 use super::super::super::SolverError;
 use super::super::point::SweepPoint;
 use super::super::structure::REFUSED;
-use super::super::sweep::{Demand, SweepFault};
+use super::super::sweep::{Demand, SeriesOptions, SweepFault};
 use super::super::value::{SeriesValueFault, SweepFunction, SweepFunctionAtPrime};
 use super::{
     Directory, ExactOptions, ExactPlan, ExactReduction, ExactReport, ExactRequest, Tally,
@@ -60,9 +72,11 @@ pub struct ExactSeriesOptions {
     pub surplus: usize,
     /// Most orders of one series.
     pub max_orders: usize,
-    /// Block width of the pushes of the series sweeps.
+    /// Block width of the pushes of the series sweeps (by default
+    /// [`SeriesOptions::DEFAULT_PUSH_BLOCK_WIDTH`], as a series sweep).
     pub block: usize,
-    /// Points `d0` (and `d1`) tried per prime before the prime is given up.
+    /// Points `d0` tried per prime before the prime is given up; also the points
+    /// `d1` of its check (another `d1` when an image has a pole at it).
     pub attempts: usize,
     /// Test hook: a fault that a check must see.
     #[doc(hidden)]
@@ -72,13 +86,38 @@ pub struct ExactSeriesOptions {
     pub forced_points: Vec<u64>,
 }
 
+impl ExactSeriesOptions {
+    /// The options a reduction refuses: no orders, block width or attempts, the most
+    /// orders below the first, and no surplus (with no order to spare any split of
+    /// the degrees fits a series, so no approximant would be the function).
+    pub fn validate(&self) -> Result<(), SolverError> {
+        if self.first_orders == 0
+            || self.block == 0
+            || self.attempts == 0
+            || self.max_orders < self.first_orders
+        {
+            return Err(SolverError::InvalidInput(
+                "series options: orders, block width and attempts must be positive, the most orders at least the first"
+                    .into(),
+            ));
+        }
+        if self.surplus == 0 {
+            return Err(SolverError::InvalidInput(
+                "series options: the surplus must be at least one (an approximant that leaves no order unused is not the function)"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for ExactSeriesOptions {
     fn default() -> Self {
         Self {
             first_orders: 64,
             surplus: 8,
             max_orders: 1 << 14,
-            block: 8,
+            block: SeriesOptions::DEFAULT_PUSH_BLOCK_WIDTH,
             attempts: 8,
             fault: None,
             forced_points: Vec::new(),
@@ -100,6 +139,9 @@ pub enum SeriesFault {
     ChangedSeries,
     /// A coefficient of the first lifted function is wrong by one.
     ChangedFunction,
+    /// The first open image of every prime counts as having a pole at the first
+    /// point `d1` of the prime's check.
+    PoleAtCheck,
 }
 
 /// What the series of one prime did.
@@ -123,6 +165,10 @@ pub struct SeriesPrimeReport {
     /// Relations that eliminate a terminal; relations checked at every order.
     pub relations: usize,
     pub checks: usize,
+    /// Scalar points `d1` of the check: more than one when an image had a pole at
+    /// one.
+    #[serde(default)]
+    pub check_points: usize,
     /// Sector seconds of the series sweeps (demands and relations) and of the check value.
     pub series_seconds: f64,
     pub check_seconds: f64,
@@ -143,49 +189,27 @@ pub struct SeriesExactReport {
     pub verification_values: usize,
 }
 
-/// A Padé approximant of a series in `t`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct Pade {
-    pub(super) numerator: Vec<u64>,
-    pub(super) denominator: Vec<u64>,
-    /// Orders of the series that the approximant leaves unused.
-    pub(super) surplus: usize,
-    /// The denominator vanishes at `t = 0`: the point is a pole of the function
-    /// (the approximant is not normalised then).
-    pub(super) pole: bool,
-}
-
-impl Pade {
-    /// Orders it needs: numerator and denominator degrees plus one.
-    pub(super) fn needed(&self) -> usize {
-        self.numerator.len() + self.denominator.len() - 1
-    }
-}
-
-fn mul(a: u64, b: u64, prime: u64) -> u64 {
-    (u128::from(a) * u128::from(b) % u128::from(prime)) as u64
-}
-
-fn sub(a: u64, b: u64, prime: u64) -> u64 {
-    if a >= b { a - b } else { a + (prime - b) }
-}
-
-fn inverse(value: u64, prime: u64) -> u64 {
-    let (mut base, mut exponent, mut result) = (value % prime, prime - 2, 1u64);
-    while exponent > 0 {
-        if exponent & 1 == 1 {
-            result = mul(result, base, prime);
-        }
-        base = mul(base, base, prime);
-        exponent >>= 1;
-    }
-    result
+/// What an image (in `d`, normalised) gives at a scalar point: `None` where its
+/// denominator vanishes (it cannot be checked there), else whether it gives the
+/// value.
+fn image_at(
+    field: &Zp64,
+    numerator: &[Zp],
+    denominator: &[Zp],
+    d1: u64,
+    value: u64,
+) -> Option<bool> {
+    let x = field.to_element(d1);
+    let inverse = field.try_inv(&horner(field, denominator, &x))?;
+    let predicted = field.mul(&horner(field, numerator, &x), &inverse);
+    Some(field.from_element(&predicted) == value)
 }
 
 /// The check of one coefficient's image (in `d`, normalised) at the prime's scalar
 /// point `d1`, whose scalar value `value` is finite. `normalise` has cancelled the
 /// common factors, so a denominator that vanishes at `d1` is a pole that the
-/// coefficient does not have: refused like a wrong value, never skipped.
+/// coefficient does not have at a check of its own: refused like a wrong value,
+/// never skipped. [`run`] checks all images again at another `d1` then.
 fn check_image_at(
     field: &Zp64,
     numerator: &[Zp],
@@ -195,197 +219,71 @@ fn check_image_at(
     index: usize,
     prime: u64,
 ) -> Result<(), SolverError> {
-    let x = field.to_element(d1);
-    let Some(inverse) = field.try_inv(&horner(field, denominator, &x)) else {
-        return Err(SolverError::Certification(format!(
+    match image_at(field, numerator, denominator, d1, value) {
+        Some(true) => Ok(()),
+        None => Err(SolverError::Certification(format!(
             "the series of coefficient {index} has a pole at the scalar point d1 = {d1} of the prime {prime}, where its scalar value is finite (d0-series check)"
-        )));
-    };
-    let predicted = field.mul(&horner(field, numerator, &x), &inverse);
-    if field.from_element(&predicted) != value {
-        return Err(SolverError::Certification(format!(
+        ))),
+        Some(false) => Err(SolverError::Certification(format!(
             "the series of coefficient {index} does not give the scalar value at a second point of the prime {prime} (d0-series check)"
-        )));
-    }
-    Ok(())
-}
-
-fn trim(polynomial: &mut Vec<u64>) {
-    while polynomial.len() > 1 && polynomial.last() == Some(&0) {
-        polynomial.pop();
+        ))),
     }
 }
 
-fn is_zero(polynomial: &[u64]) -> bool {
-    polynomial.iter().all(|&value| value == 0)
-}
-
-/// `a - q b` for dense polynomials (low to high).
-fn sub_product(a: &[u64], q: &[u64], b: &[u64], prime: u64) -> Vec<u64> {
-    let mut out = a.to_vec();
-    out.resize(a.len().max(q.len() + b.len() - 1), 0);
-    for (i, &x) in q.iter().enumerate() {
-        if x == 0 {
+/// The check of all images at one scalar point `d1` with the values `check`: an
+/// error for an image that gives another value, else the first image (if any) whose
+/// denominator vanishes at `d1`, which must be checked at another point. `pole` (a
+/// test hook) makes the first image count as one with a pole.
+fn check_images(
+    field: &Zp64,
+    images: &[Option<(Vec<Zp>, Vec<Zp>)>],
+    d1: u64,
+    check: &[u64],
+    prime: u64,
+    pole: bool,
+) -> Result<Option<usize>, SolverError> {
+    let mut first_pole = None;
+    for (index, image) in images.iter().enumerate() {
+        let Some((numerator, denominator)) = image else {
             continue;
-        }
-        for (j, &y) in b.iter().enumerate() {
-            out[i + j] = sub(out[i + j], mul(x, y, prime), prime);
-        }
-    }
-    trim(&mut out);
-    out
-}
-
-/// Quotient and remainder of dense polynomials (`b` nonzero, trimmed).
-fn div_rem(a: &[u64], b: &[u64], prime: u64) -> (Vec<u64>, Vec<u64>) {
-    let mut remainder = a.to_vec();
-    trim(&mut remainder);
-    let degree = b.len() - 1;
-    let lead = inverse(b[degree], prime);
-    if remainder.len() < b.len() || is_zero(&remainder) {
-        return (vec![0], remainder);
-    }
-    let mut quotient = vec![0u64; remainder.len() - degree];
-    for position in (0..quotient.len()).rev() {
-        let factor = mul(remainder[position + degree], lead, prime);
-        quotient[position] = factor;
-        if factor != 0 {
-            for (j, &y) in b.iter().enumerate() {
-                remainder[position + j] =
-                    sub(remainder[position + j], mul(factor, y, prime), prime);
+        };
+        let at = if pole && first_pole.is_none() {
+            None
+        } else {
+            image_at(field, numerator, denominator, d1, check[index])
+        };
+        match at {
+            Some(true) => {}
+            Some(false) => {
+                return Err(check_image_at(
+                    field,
+                    numerator,
+                    denominator,
+                    d1,
+                    check[index],
+                    index,
+                    prime,
+                )
+                .expect_err("another value"));
+            }
+            None => {
+                first_pole.get_or_insert(index);
             }
         }
     }
-    remainder.truncate(degree.max(1));
-    trim(&mut remainder);
-    trim(&mut quotient);
-    (quotient, remainder)
+    Ok(first_pole)
 }
 
-/// The Padé approximant `a / b` of a series modulo `t^N` (`N` its length) with the
-/// most unused orders: the extended Euclidean algorithm on `t^N` and the series,
-/// where the pair `(r_i, u_i)` (`u_i f = r_i mod t^N`) leaves `deg q_i - 1` orders
-/// unused, `q_i` the quotient that follows it. `None` when that approximant is not
-/// unique (two quotients of the largest degree); [`Pade::pole`] when its
-/// denominator vanishes at `t = 0` after the common powers of `t` are removed.
-pub(super) fn pade(series: &[u64], prime: u64) -> Option<Pade> {
-    let orders = series.len();
-    let mut f: Vec<u64> = series.iter().map(|&value| value % prime).collect();
-    trim(&mut f);
-    if orders == 0 {
-        return None;
-    }
-    if is_zero(&f) {
-        return Some(Pade {
-            numerator: vec![0],
-            denominator: vec![1],
-            surplus: orders - 1,
-            pole: false,
-        });
-    }
-    let mut r0 = vec![0u64; orders + 1];
-    r0[orders] = 1;
-    let (mut r1, mut u0, mut u1) = (f, vec![0u64], vec![1u64]);
-    let mut best: Option<(usize, Vec<u64>, Vec<u64>)> = None;
-    let mut tie = false;
-    loop {
-        let quality = (r0.len() - 1) - (r1.len() - 1);
-        match &best {
-            Some((top, _, _)) if quality < *top => {}
-            Some((top, _, _)) if quality == *top => tie = true,
-            _ => {
-                best = Some((quality, r1.clone(), u1.clone()));
-                tie = false;
-            }
-        }
-        if r1.len() == 1 {
-            break;
-        }
-        let (q, r2) = div_rem(&r0, &r1, prime);
-        let u2 = sub_product(&u0, &q, &u1, prime);
-        if is_zero(&r2) {
-            break;
-        }
-        (r0, r1, u0, u1) = (r1, r2, u1, u2);
-    }
-    let (quality, mut numerator, mut denominator) = best?;
-    if tie || quality == 0 {
-        return None;
-    }
-    // Common powers of t.
-    while denominator.len() > 1 && denominator[0] == 0 && numerator[0] == 0 {
-        denominator.remove(0);
-        if numerator.len() > 1 {
-            numerator.remove(0);
-        }
-    }
-    if denominator[0] == 0 {
-        return Some(Pade {
-            numerator,
-            denominator,
-            surplus: quality - 1,
-            pole: true,
-        });
-    }
-    // Denominator one at t = 0.
-    let scale = inverse(denominator[0], prime);
-    let normal = |polynomial: Vec<u64>| -> Vec<u64> {
-        polynomial
-            .into_iter()
-            .map(|value| mul(value, scale, prime))
-            .collect()
-    };
-    Some(Pade {
-        numerator: normal(numerator),
-        denominator: normal(denominator),
-        surplus: quality - 1,
-        pole: false,
-    })
-}
-
-/// `p(t)` as a polynomial in `d = t + d0`: `p(d - d0)`.
-pub(super) fn to_dimension(polynomial: &[u64], d0: u64, prime: u64) -> Vec<u64> {
-    let shift = sub(0, d0 % prime, prime);
-    let mut out = vec![0u64];
-    for &coefficient in polynomial.iter().rev() {
-        // out = out * (d + shift) + coefficient
-        let mut next = vec![0u64; out.len() + 1];
-        for (i, &value) in out.iter().enumerate() {
-            next[i + 1] = (next[i + 1] + value) % prime;
-            next[i] = (next[i] + mul(value, shift, prime)) % prime;
-        }
-        next[0] = (next[0] + coefficient) % prime;
-        out = next;
-    }
-    trim(&mut out);
-    out
-}
-
-/// `p(d0 + t)` modulo `t^orders` for `p` in `d`.
-fn at_shift(polynomial: &[u64], d0: u64, orders: usize, prime: u64) -> Vec<u64> {
-    let mut out = vec![0u64; orders.max(1)];
-    let mut length = 1usize;
-    for &coefficient in polynomial.iter().rev() {
-        // out = out * (t + d0) + coefficient, truncated.
-        let top = (length + 1).min(orders);
-        for i in (0..top).rev() {
-            let mut value = mul(out[i], d0, prime);
-            if i > 0 {
-                value = (value + out[i - 1]) % prime;
-            }
-            out[i] = value;
-        }
-        out[0] = (out[0] + coefficient) % prime;
-        length = top;
-    }
-    out.truncate(orders);
-    out
+/// A polynomial in `t = d - d0` as a polynomial in `d`: `p(d - d0)`.
+fn to_dimension(field: &Zp64, polynomial: &[Zp], d0: u64) -> Vec<Zp> {
+    let minus_d0 = field.neg(&field.to_element(d0 % field.get_prime()));
+    taylor_shift(field, polynomial, &minus_d0)
 }
 
 /// A coefficient polynomial of the family modulo the prime, dense in its only
 /// variable (the dimension).
-fn univariate(polynomial: &CoefficientPolynomial, field: &Zp64) -> Result<Vec<u64>, SolverError> {
-    let mut out = vec![0u64];
+fn univariate(polynomial: &CoefficientPolynomial, field: &Zp64) -> Result<Vec<Zp>, SolverError> {
+    let mut out = vec![field.zero()];
     for term in polynomial {
         if term.exponents.iter().skip(1).any(|&exponent| exponent != 0) {
             return Err(SolverError::InvalidInput(
@@ -394,48 +292,24 @@ fn univariate(polynomial: &CoefficientPolynomial, field: &Zp64) -> Result<Vec<u6
         }
         let degree = term.exponents.first().copied().unwrap_or(0) as usize;
         if out.len() <= degree {
-            out.resize(degree + 1, 0);
+            out.resize(degree + 1, field.zero());
         }
-        let value = field.from_element(&term.coefficient.to_finite_field(field));
-        out[degree] = (out[degree] + value) % field.get_prime();
+        field.add_assign(&mut out[degree], &term.coefficient.to_finite_field(field));
     }
     Ok(out)
 }
 
 /// The Taylor series of a coefficient at `d0` modulo `t^orders`; `None` at a pole.
-pub(super) fn coefficient_series(
+fn coefficient_series(
     coefficient: &Coefficient,
-    prime: u64,
+    field: &Zp64,
     d0: u64,
     orders: usize,
-) -> Result<Option<Vec<u64>>, SolverError> {
-    let field = Zp64::new(prime);
-    let numerator = at_shift(
-        &univariate(&coefficient.numerator, &field)?,
-        d0,
-        orders,
-        prime,
-    );
-    let denominator = at_shift(
-        &univariate(&coefficient.denominator, &field)?,
-        d0,
-        orders,
-        prime,
-    );
-    if denominator[0] == 0 {
-        return Ok(None);
-    }
-    // numerator / denominator modulo t^orders.
-    let lead = inverse(denominator[0], prime);
-    let mut out = vec![0u64; orders];
-    for k in 0..orders {
-        let mut value = numerator[k];
-        for j in 1..=k.min(denominator.len() - 1) {
-            value = sub(value, mul(denominator[j], out[k - j], prime), prime);
-        }
-        out[k] = mul(value, lead, prime);
-    }
-    Ok(Some(out))
+) -> Result<Option<Vec<Zp>>, SolverError> {
+    let x0 = field.to_element(d0 % field.get_prime());
+    let numerator = taylor_shift(field, &univariate(&coefficient.numerator, field)?, &x0);
+    let denominator = taylor_shift(field, &univariate(&coefficient.denominator, field)?, &x0);
+    Ok(series_quotient(field, &numerator, &denominator, orders))
 }
 
 /// The sums at a point as series of `orders` orders (right-hand side `m * orders + k`
@@ -445,17 +319,18 @@ pub(super) fn demands_series_at(
     point: &SweepPoint,
     orders: usize,
 ) -> Result<Option<Vec<Demand>>, SolverError> {
-    let prime = point.prime();
+    let field = Zp64::new(point.prime());
     let d0 = point.arith().to_u64(point.dimension());
     let mut demands = vec![Demand::new(); sums.len() * orders];
     for (index, sum) in sums.iter().enumerate() {
         for (powers, coefficient) in sum {
-            let Some(series) = coefficient_series(coefficient, prime, d0, orders)? else {
+            let Some(series) = coefficient_series(coefficient, &field, d0, orders)? else {
                 return Ok(None);
             };
-            for (order, value) in series.into_iter().enumerate() {
-                if value != 0 {
-                    demands[index * orders + order].push((powers.clone(), value));
+            for (order, value) in series.iter().enumerate() {
+                if !field.is_zero(value) {
+                    demands[index * orders + order]
+                        .push((powers.clone(), field.from_element(value)));
                 }
             }
         }
@@ -469,16 +344,7 @@ pub(super) fn reduce_exact_series(
     options: &ExactOptions,
     series: &ExactSeriesOptions,
 ) -> Result<ExactReduction, SolverError> {
-    if series.first_orders == 0
-        || series.block == 0
-        || series.attempts == 0
-        || series.max_orders < series.first_orders
-    {
-        return Err(SolverError::InvalidInput(
-            "series options: orders, block width and attempts must be positive, the most orders at least the first"
-                .into(),
-        ));
-    }
+    series.validate()?;
     let directory = Directory::new(options)?;
     let started = Instant::now();
     let plan = plan_in(request, options, &directory.path)?;
@@ -518,6 +384,7 @@ pub(super) fn reduce_exact_series(
         denominator = denominator.max(d);
     }
     let scalar = tally.values.load(Ordering::Relaxed) as usize;
+    let scalar_certified = tally.certified.load(Ordering::Relaxed) as usize;
     let Run {
         verification_primes: verification,
         series: series_report,
@@ -527,12 +394,15 @@ pub(super) fn reduce_exact_series(
         .iter()
         .map(|prime| prime.prime)
         .collect();
+    let series_certified =
+        certified_series_sweeps(options, scalar, scalar_certified, series_report.sweeps);
     Ok(ExactReduction {
         digest: plan.request.clone(),
         terminals: plan.keys.clone(),
         coefficients,
         report: ExactReport {
-            // The series sweeps are values without a certificate.
+            // The series sweeps are values; certified through the scalar values
+            // ([`certified_series_sweeps`]).
             values: scalar + series_report.sweeps,
             computed: scalar + series_report.sweeps,
             primes,
@@ -541,13 +411,33 @@ pub(super) fn reduce_exact_series(
             max_denominator_degree: denominator,
             relations: plan.relations,
             raw_terminals: plan.raw_terminals,
-            certified: tally.certified.load(Ordering::Relaxed) as usize,
+            certified: scalar_certified + series_certified,
             larger_boxes: tally.larger.load(Ordering::Relaxed),
             core_seconds: tally.seconds() + series_seconds,
             wall_seconds: started.elapsed().as_secs_f64(),
             series: Some(series_report),
         },
     })
+}
+
+/// The series sweeps that count as certified: all of them when the reduction has a
+/// certificate and every scalar value (`scalar_certified` of `scalar`: the checks at
+/// `d1` and the verification) is a certified sweep, else none. With them certified,
+/// no image of the result was used before it gave a certified scalar value at `d1`
+/// of its prime, and the lifted functions gave a certified value at a fresh prime; a
+/// series sweep with too few orders gave no image. Without a certificate (or with a
+/// scalar value without the mark) the series sweeps are uncertified values.
+fn certified_series_sweeps(
+    options: &ExactOptions,
+    scalar: usize,
+    scalar_certified: usize,
+    sweeps: usize,
+) -> usize {
+    if options.certificate.is_some() && scalar > 0 && scalar_certified == scalar {
+        sweeps
+    } else {
+        0
+    }
 }
 
 /// What [`run`] gives before the report is made.
@@ -560,18 +450,24 @@ fn refused(error: &SolverError) -> bool {
     matches!(error, SolverError::Certification(message) if message.starts_with(REFUSED))
 }
 
-/// The scalar value at a random point of the prime: `(d1, values, relations)`.
+/// A scalar value at a random point of the prime not in `avoid`: `(d1, values,
+/// relations, seconds)`; `None` when `attempts` points were refused.
 fn check_value(
     at: &SweepFunctionAtPrime,
     random: &mut impl Rng,
     attempts: usize,
+    avoid: &[u64],
     tally: &Tally,
     certified: bool,
     refused_points: &mut usize,
-) -> Result<(u64, Vec<u64>, usize, f64), SolverError> {
+) -> Result<Option<(u64, Vec<u64>, usize, f64)>, SolverError> {
     let prime = at.prime();
     for _ in 0..attempts {
         let x = random.random_range(1 << 20..prime);
+        if avoid.contains(&x) {
+            *refused_points += 1;
+            continue;
+        }
         match at.values(&[x])?.pop().flatten() {
             None => *refused_points += 1,
             Some(Err(error)) if refused(&error) => *refused_points += 1,
@@ -579,18 +475,16 @@ fn check_value(
             Some(Ok(value)) => {
                 let seconds = value.sweep.processor_seconds + value.relations.processor_seconds;
                 tally.add((prime, x), seconds, certified && value.sweep.telescoped);
-                return Ok((
+                return Ok(Some((
                     x,
                     value.expressed.coefficients.concat(),
                     value.expressed.relations,
                     seconds,
-                ));
+                )));
             }
         }
     }
-    Err(SolverError::Certification(format!(
-        "no scalar value at {attempts} points of the prime {prime}"
-    )))
+    Ok(None)
 }
 
 #[allow(clippy::type_complexity)]
@@ -649,17 +543,28 @@ fn run(
             open,
             ..SeriesPrimeReport::default()
         };
+        let certified = options.certificate.is_some();
         let (d1, check, expected, check_seconds) = check_value(
             &at,
             &mut random,
             series.attempts,
+            &[],
             tally,
-            options.certificate.is_some(),
+            certified,
             &mut record.refused,
-        )?;
+        )?
+        .ok_or_else(|| {
+            SolverError::Certification(format!(
+                "no scalar value at {} points of the prime {prime}",
+                series.attempts
+            ))
+        })?;
         record.check_seconds = check_seconds;
+        record.check_points = 1;
         report.check_values += 1;
-        let mut orders = known.map_or(series.first_orders, |needed| needed + series.surplus);
+        let mut orders = known.map_or(series.first_orders, |needed| {
+            (needed + series.surplus).min(series.max_orders)
+        });
         let mut forced = series.forced_points.iter().copied();
         let mut attempts = 0usize;
         let (d0, approximants) = loop {
@@ -717,14 +622,10 @@ fn run(
                     if done {
                         return None;
                     }
-                    pade(coefficient, prime).filter(|pade| pade.surplus >= series.surplus)
+                    unique_pade(&field, &from_u64(&field, coefficient))
+                        .filter(|pade| pade.surplus >= series.surplus)
                 })
                 .collect();
-            // A pole of a coefficient at d0: another point.
-            if approximants.iter().flatten().any(|pade| pade.pole) {
-                refuse(&mut record, format!("d0 = {d0}: a pole of a coefficient"));
-                continue;
-            }
             let complete = approximants
                 .iter()
                 .zip(&done)
@@ -746,30 +647,73 @@ fn run(
             }
             orders = (2 * orders).min(series.max_orders);
         };
-        // Images in d, checked at d1, lifted.
+        // Images in d, checked at d1 (all of them again at a fresh d1 while one has a
+        // pole there), lifted.
         let mut needed = 0usize;
-        let mut still_open = 0usize;
+        let mut images: Vec<Option<(Vec<Zp>, Vec<Zp>)>> = Vec::with_capacity(outputs);
         for (index, pade) in approximants.into_iter().enumerate() {
             let Some(pade) = pade else {
+                images.push(None);
                 continue;
             };
-            needed = needed.max(pade.needed());
-            let numerator = from_u64(&field, &to_dimension(&pade.numerator, d0, prime));
-            let denominator = from_u64(&field, &to_dimension(&pade.denominator, d0, prime));
-            let Some((numerator, denominator)) = normalise(&field, &numerator, &denominator) else {
+            needed = needed.max(pade.orders_used());
+            let numerator = to_dimension(&field, &pade.numerator, d0);
+            let denominator = to_dimension(&field, &pade.denominator, d0);
+            let Some(image) = normalise(&field, &numerator, &denominator) else {
                 return Err(SolverError::Certification(format!(
                     "a zero denominator of coefficient {index} at the prime {prime}"
                 )));
             };
-            check_image_at(
-                &field,
-                &numerator,
-                &denominator,
-                d1,
-                check[index],
-                index,
-                prime,
-            )?;
+            images.push(Some(image));
+        }
+        let (mut d1, mut check) = (d1, check);
+        let mut avoid = vec![d0 % prime, d1];
+        // Points d1 drawn after the first that gave no value of the prime's kind.
+        let mut check_refused = 0usize;
+        loop {
+            let pole = series.fault == Some(SeriesFault::PoleAtCheck) && record.check_points == 1;
+            let Some(index) = check_images(&field, &images, d1, &check, prime, pole)? else {
+                break;
+            };
+            if record.reasons.len() < 8 {
+                record.reasons.push(format!(
+                    "d1 = {d1}: the image of coefficient {index} has a pole"
+                ));
+            }
+            let mut fresh = None;
+            while fresh.is_none() {
+                if record.check_points + check_refused >= series.attempts {
+                    return Err(SolverError::Certification(format!(
+                        "the series of coefficient {index} has a pole at the scalar point d1 = {d1} of the prime {prime}, and no other of {} points d1 checks the images (d0-series check)",
+                        series.attempts
+                    )));
+                }
+                fresh = check_value(
+                    &at,
+                    &mut random,
+                    1,
+                    &avoid,
+                    tally,
+                    certified,
+                    &mut record.refused,
+                )?
+                .filter(|(_, _, relations, _)| *relations == expected);
+                if fresh.is_none() {
+                    check_refused += 1;
+                }
+            }
+            let (x, values, _, seconds) = fresh.expect("a value");
+            record.check_seconds += seconds;
+            record.check_points += 1;
+            report.check_values += 1;
+            avoid.push(x);
+            (d1, check) = (x, values);
+        }
+        let mut still_open = 0usize;
+        for (index, image) in images.into_iter().enumerate() {
+            let Some((numerator, denominator)) = image else {
+                continue;
+            };
             match lifts[index].add(&field, &numerator, &denominator) {
                 LiftStatus::Stable => {
                     done[index] = true;
@@ -875,70 +819,103 @@ fn run(
 
 #[cfg(test)]
 mod tests {
+    use symbolica::domains::Field;
+
     use super::*;
 
     const PRIME: u64 = 2_305_843_009_213_693_951;
 
-    fn evaluate(polynomial: &[u64], x: u64) -> u64 {
-        polynomial
-            .iter()
-            .rev()
-            .fold(0u64, |value, &c| (mul(value, x, PRIME) + c) % PRIME)
+    fn value(field: &Zp64, numerator: &[Zp], denominator: &[Zp], x: u64) -> Zp {
+        let x = field.to_element(x);
+        field.div(
+            &horner(field, numerator, &x),
+            &horner(field, denominator, &x),
+        )
     }
 
-    /// Series of random rational functions in `d` at `d0`: the approximant has their
-    /// degrees with enough orders and is refused with one order too few.
+    /// Series of random rational functions in `d` at `d0` (as [`coefficient_series`]
+    /// makes them): the approximant has their degrees with enough orders, gives the
+    /// function back in `d`, and leaves no order unused with one order too few.
     #[test]
     fn pade_recovers_rational_functions_and_refuses_short_series() {
+        let field = Zp64::new(PRIME);
         let mut random = rand::rngs::StdRng::seed_from_u64(11);
+        let mut draw = |n: usize| -> Vec<Zp> {
+            (0..=n)
+                .map(|_| field.to_element(random.random_range(1..PRIME)))
+                .collect()
+        };
         for (n, m) in [(0, 0), (3, 0), (0, 4), (5, 7), (20, 13), (40, 40)] {
-            let numerator: Vec<u64> = (0..=n).map(|_| random.random_range(1..PRIME)).collect();
-            let denominator: Vec<u64> = (0..=m).map(|_| random.random_range(1..PRIME)).collect();
-            let d0 = random.random_range(1..PRIME);
+            let numerator = draw(n);
+            let denominator = draw(m);
+            let d0 = field.from_element(&draw(0)[0]);
+            let x0 = field.to_element(d0);
             for surplus in [1usize, 4] {
                 let orders = n + m + 1 + surplus;
-                let num = at_shift(&numerator, d0, orders, PRIME);
-                let den = at_shift(&denominator, d0, orders, PRIME);
-                // The series by long division.
-                let lead = inverse(den[0], PRIME);
-                let mut series = vec![0u64; orders];
-                for k in 0..orders {
-                    let mut value = num[k];
-                    for j in 1..=k.min(den.len() - 1) {
-                        value = sub(value, mul(den[j], series[k - j], PRIME), PRIME);
-                    }
-                    series[k] = mul(value, lead, PRIME);
-                }
-                let found = pade(&series, PRIME).expect("an approximant");
-                assert_eq!(found.needed(), n + m + 1, "({n}, {m})");
+                let series = series_quotient(
+                    &field,
+                    &taylor_shift(&field, &numerator, &x0),
+                    &taylor_shift(&field, &denominator, &x0),
+                    orders,
+                )
+                .unwrap();
+                let found = unique_pade(&field, &series).expect("an approximant");
+                assert_eq!(found.orders_used(), n + m + 1, "({n}, {m})");
                 assert_eq!(found.surplus, surplus);
                 // Back in d: the same function at a random point.
-                let a = to_dimension(&found.numerator, d0, PRIME);
-                let b = to_dimension(&found.denominator, d0, PRIME);
-                let x = random.random_range(1..PRIME);
-                let left = mul(evaluate(&a, x), evaluate(&denominator, x), PRIME);
-                let right = mul(evaluate(&numerator, x), evaluate(&b, x), PRIME);
-                assert_eq!(left, right, "({n}, {m})");
+                let a = to_dimension(&field, &found.numerator, d0);
+                let b = to_dimension(&field, &found.denominator, d0);
+                let x = 987_654_321;
+                assert_eq!(
+                    value(&field, &a, &b, x),
+                    value(&field, &numerator, &denominator, x),
+                    "({n}, {m})"
+                );
                 if n + m > 0 {
                     // One order fewer than the degrees need: no approximant that
                     // leaves an order unused.
                     let short = &series[..n + m];
                     assert!(
-                        pade(short, PRIME).is_none_or(|p| p.surplus == 0),
+                        unique_pade(&field, short).is_none_or(|pade| pade.surplus == 0),
                         "({n}, {m})"
                     );
                 }
             }
         }
-        assert_eq!(pade(&[0, 0, 0], PRIME).unwrap().needed(), 1);
+        let zero = unique_pade(&field, &from_u64(&field, &[0, 0, 0])).unwrap();
+        assert_eq!((zero.orders_used(), zero.surplus), (1, 2));
+    }
+
+    /// The approximant after the largest quotient: `t / (1 + t)` from its series
+    /// (the step after `t^8 = (1 + t) s - t` has the quotient `s div t`, of degree 6);
+    /// `t^5 / 1` from `t^5` (quotient `t^3`); none from `1 + t^4` modulo `t^8`, whose
+    /// two quotients `t^4 - 1` and `1 + t^4` tie; none from an empty series.
+    #[test]
+    fn unique_pade_takes_the_largest_quotient_and_refuses_ties() {
+        let field = Zp64::new(PRIME);
+        let e = |values: &[u64]| from_u64(&field, values);
+        let minus = PRIME - 1;
+        let found = unique_pade(&field, &e(&[0, 1, minus, 1, minus, 1, minus, 1])).unwrap();
+        assert_eq!(found.numerator, e(&[0, 1]));
+        assert_eq!(found.denominator, e(&[1, 1]));
+        assert_eq!(found.surplus, 5);
+        let found = unique_pade(&field, &e(&[0, 0, 0, 0, 0, 1, 0, 0])).unwrap();
+        assert_eq!((found.degrees(), found.surplus), ((5, 0), 2));
+        assert!(unique_pade(&field, &e(&[1, 0, 0, 0, 1, 0, 0, 0])).is_none());
+        // t modulo t^2: quotient t, no order unused.
+        let found = unique_pade(&field, &e(&[0, 1])).unwrap();
+        assert_eq!((found.degrees(), found.surplus), ((1, 0), 0));
+        assert!(unique_pade(&field, &[]).is_none());
     }
 
     #[test]
     fn shifts_are_inverse() {
-        let polynomial = vec![3u64, 0, 7, 1, 9];
+        let field = Zp64::new(PRIME);
+        let polynomial = from_u64(&field, &[3, 0, 7, 1, 9]);
         let d0 = 123_456_789;
-        let there = at_shift(&polynomial, d0, 10, PRIME);
-        assert_eq!(to_dimension(&there[..5], d0, PRIME), polynomial);
+        let mut there = taylor_shift(&field, &polynomial, &field.to_element(d0));
+        there.resize(10, field.zero());
+        assert_eq!(to_dimension(&field, &there[..5], d0), polynomial);
     }
 
     /// The `d1` check of an image: the scalar value passes; another value is refused,
@@ -951,7 +928,7 @@ mod tests {
         // f(d) = (d + 2) / (d - 5), finite at d1.
         let numerator = from_u64(&field, &[2, 1]);
         let denominator = from_u64(&field, &[PRIME - 5, 1]);
-        let value = mul(d1 + 2, inverse(d1 - 5, PRIME), PRIME);
+        let value = field.from_element(&self::value(&field, &numerator, &denominator, d1));
         check_image_at(&field, &numerator, &denominator, d1, value, 0, PRIME).unwrap();
         let wrong = check_image_at(
             &field,
@@ -982,6 +959,40 @@ mod tests {
                 && text.contains(&format!("prime {PRIME}"))
                 && text.contains("pole"),
             "{text}"
+        );
+        // All images at once: the pole is reported (to be checked at another d1),
+        // never passed; another value is an error, whichever image comes first.
+        let good = Some((numerator.clone(), denominator.clone()));
+        let images = vec![good.clone(), None, Some((numerator.clone(), pole.clone()))];
+        let check = vec![value, 0, value];
+        assert_eq!(
+            check_images(&field, &images, d1, &check, PRIME, false).unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            check_images(&field, &images[..2], d1, &check, PRIME, false).unwrap(),
+            None
+        );
+        assert_eq!(
+            check_images(&field, &images[..2], d1, &check, PRIME, true).unwrap(),
+            Some(0)
+        );
+        let mut differs = check.clone();
+        differs[0] = (value + 1) % PRIME;
+        assert!(check_images(&field, &images, d1, &differs, PRIME, false).is_err());
+        // At another point the image with the pole at d1 is checked like any other.
+        let other = 777u64;
+        let at_other: Vec<u64> = [&good, &None, &Some((numerator.clone(), pole.clone()))]
+            .iter()
+            .map(|image| {
+                image.as_ref().map_or(0, |(n, m)| {
+                    field.from_element(&self::value(&field, n, m, other))
+                })
+            })
+            .collect();
+        assert_eq!(
+            check_images(&field, &images, other, &at_other, PRIME, false).unwrap(),
+            None
         );
     }
 }

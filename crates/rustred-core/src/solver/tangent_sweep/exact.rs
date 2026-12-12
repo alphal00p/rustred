@@ -262,7 +262,10 @@ pub struct ExactReport {
     /// Terminals of a value before the elimination.
     pub raw_terminals: usize,
     /// Values, computed or read, whose sweeps were certified: all of them when it
-    /// is [`Self::values`]. The files of points carry the mark.
+    /// is [`Self::values`]. The files of points carry the mark. A reduction with
+    /// [`ExactOptions::series`] counts its series sweeps as certified when it has a
+    /// certificate and all its scalar values (the check of every image at `d1` and the
+    /// fresh-prime verification) are certified, else none of them.
     pub certified: usize,
     /// As [`PointReport::larger_boxes`], for the values computed by this call.
     #[serde(default)]
@@ -271,7 +274,8 @@ pub struct ExactReport {
     pub core_seconds: f64,
     pub wall_seconds: f64,
     /// What the series did, for a reduction with [`ExactOptions::series`]; its series
-    /// sweeps are counted in [`Self::values`] and are not certified.
+    /// sweeps are counted in [`Self::values`], and in [`Self::certified`] through the
+    /// certified scalar values that check every image and the lifted functions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub series: Option<SeriesExactReport>,
 }

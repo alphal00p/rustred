@@ -61,7 +61,7 @@ pub use interpolate::{Interpolator, Newton, Thiele};
 pub use known::{Shape, fit_known_shape};
 pub use lift::{Lift, LiftMethod, LiftStatus};
 pub use rational::{RationalFunction, mqrr_reconstruction, rational_image, wang_reconstruction};
-pub use series::{Pade, pade, series_quotient, taylor_shift};
+pub use series::{Pade, pade, series_quotient, taylor_shift, unique_pade};
 
 #[cfg(test)]
 mod audit_driver_tests;

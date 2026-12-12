@@ -2,7 +2,9 @@
 //! ([`ExactOptions::series`]) give the coefficients of the scalar reductions, string
 //! for string, with the plan and the files of the scalar reduction; the checks see a
 //! changed relation, a changed series and a changed function; points at a pole or a
-//! special point are refused and others taken.
+//! special point are refused and others taken; an image with a pole at the check
+//! point is checked at another one, never skipped; the series sweeps are certified
+//! through the certified scalar values, and only then.
 
 mod support;
 
@@ -10,6 +12,7 @@ use std::path::{Path, PathBuf};
 
 use rustred::algebra::ExactAlgebraLimits;
 use rustred::family::IntegralKey;
+use rustred::propagator::sweep::SweepReportFile;
 use rustred::solver::tangent_sweep::{
     ExactOptions, ExactReduction, ExactRequest, ExactSeriesOptions, ExactSum, SeriesExactReport,
     SeriesFault, TerminalChoice, reduce_exact,
@@ -223,12 +226,19 @@ fn series_reductions_give_the_scalar_coefficients() {
         found.sweeps,
         found.primes.iter().map(|p| p.sweeps).sum::<usize>()
     );
-    // The series sweeps are values without a certificate; the scalar values (the check
-    // of every prime and the verification) have one.
-    assert_eq!(series.report.values - series.report.certified, found.sweeps);
+    // The scalar values (the check of every prime and the verification) are certified
+    // sweeps, and the series sweeps through them.
     assert_eq!(
-        series.report.certified,
-        found.check_values + found.verification_values
+        series.report.values,
+        found.sweeps + found.check_values + found.verification_values
+    );
+    assert_eq!(series.report.certified, series.report.values);
+    assert!(found.primes.iter().all(|prime| prime.check_points == 1));
+    assert!(
+        found
+            .primes
+            .iter()
+            .all(|prime| prime.orders <= ExactSeriesOptions::default().max_orders)
     );
     assert!(scalar.report.series.is_none());
     // The scalar reduction is unchanged after the series: resumed from its points.
@@ -437,4 +447,114 @@ fn series_points_at_poles_and_special_points_are_refused() {
         report(&series_at(&request, &options, 4)).primes[0].reasons
     );
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// The report of a series reduction as the result file has it: with a certificate
+/// every value counts as certified (the series sweeps through the certified scalar
+/// values that check every image at `d1` and the lifted functions at a fresh prime),
+/// so stored data takes it; without one none does, and the series sweeps are
+/// uncertified values.
+#[test]
+fn series_sweeps_are_certified_through_certified_scalar_values() {
+    let request = la_request(false);
+    let labels = ["0".to_owned(), "1".to_owned()];
+    let certified = reduce_exact(
+        &request,
+        &with_series(&options(None), ExactSeriesOptions::default()),
+    )
+    .unwrap();
+    let found = report(&certified);
+    assert!(found.sweeps > 0);
+    assert_eq!(certified.report.certified, certified.report.values);
+    let file = SweepReportFile::done(&certified, "series", &labels);
+    assert_eq!(file.uncertified(), Some(0));
+    let plain = reduce_exact(
+        &request,
+        &with_series(
+            &ExactOptions {
+                certificate: None,
+                ..options(None)
+            },
+            ExactSeriesOptions::default(),
+        ),
+    )
+    .unwrap();
+    same(&certified, &plain);
+    assert_eq!(plain.report.certified, 0);
+    let file = SweepReportFile::done(&plain, "series", &labels);
+    assert_eq!(file.uncertified(), Some(plain.report.values));
+}
+
+/// Options without an order to spare are refused before anything runs; the push
+/// block width of the series sweeps is that of a series sweep.
+#[test]
+fn series_options_without_a_surplus_are_refused() {
+    assert_eq!(ExactSeriesOptions::default().block, 64);
+    let error = reduce_exact(
+        &la_request(false),
+        &with_series(
+            &options(None),
+            ExactSeriesOptions {
+                surplus: 0,
+                ..ExactSeriesOptions::default()
+            },
+        ),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(error, rustred::solver::SolverError::InvalidInput(_)),
+        "{error}"
+    );
+    assert!(error.to_string().contains("surplus"), "{error}");
+}
+
+/// An image whose denominator vanishes at the prime's check point `d1` (the test
+/// hook makes the first open image count as one) is not skipped: all images are
+/// checked again at a fresh `d1`, and with no point left the prime fails.
+#[test]
+fn an_image_with_a_pole_at_the_check_point_is_checked_at_another() {
+    let request = la_request(false);
+    let scalar = reduce_exact(&request, &options(None)).unwrap();
+    let run = |attempts: usize| {
+        reduce_exact(
+            &request,
+            &with_series(
+                &options(None),
+                ExactSeriesOptions {
+                    fault: Some(SeriesFault::PoleAtCheck),
+                    attempts,
+                    ..ExactSeriesOptions::default()
+                },
+            ),
+        )
+    };
+    let series = run(8).unwrap();
+    same(&scalar, &series);
+    let found = report(&series);
+    println!("pole at d1: {found:?}");
+    for prime in &found.primes {
+        assert_eq!(prime.check_points, 2, "{prime:?}");
+        assert!(
+            prime
+                .reasons
+                .iter()
+                .any(|reason| reason.starts_with("d1 = ") && reason.contains("has a pole")),
+            "{prime:?}"
+        );
+    }
+    assert_eq!(
+        found.check_values,
+        found
+            .primes
+            .iter()
+            .map(|prime| prime.check_points)
+            .sum::<usize>()
+    );
+    assert_eq!(series.report.certified, series.report.values);
+    let error = run(1).unwrap_err().to_string();
+    println!("no other point: {error}");
+    assert!(
+        error.contains("has a pole at the scalar point d1") && error.contains("d0-series check"),
+        "{error}"
+    );
 }
