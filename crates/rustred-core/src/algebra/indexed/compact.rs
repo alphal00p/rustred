@@ -67,7 +67,7 @@ fn bits(value: &Integer) -> u64 {
     match value {
         Integer::Single(v) => u64::from(i64::BITS - v.unsigned_abs().leading_zeros()),
         Integer::Double(v) => u64::from(i128::BITS - v.get().unsigned_abs().leading_zeros()),
-        Integer::Large(v) => u64::from(v.significant_bits()),
+        Integer::Large(v) => v.significant_bits(),
     }
 }
 
@@ -341,7 +341,7 @@ pub(crate) mod census {
 
     fn limbs(value: &Integer) -> i64 {
         match value {
-            Integer::Large(v) => (u64::from(v.significant_bits()).div_ceil(64) * 8) as i64,
+            Integer::Large(v) => (v.significant_bits().div_ceil(64) * 8) as i64,
             _ => 0,
         }
     }

@@ -134,6 +134,7 @@ impl<'a, const N: usize> CandidateEvaluator<'a, N> {
     /// (ascending rule positions; `None` = every rule). The p library's
     /// owner step passes every rule that can apply to `target`
     /// (`PointRuleIndex::candidates`), so the selection is the same.
+    #[allow(clippy::type_complexity)]
     pub(super) fn apply_with_conditions_rule_among(
         &self,
         target: &IntegralKey,
@@ -410,6 +411,7 @@ impl<'a, const N: usize> CandidateEvaluator<'a, N> {
 
     /// Exact arithmetic beneath dispatch, terminal stopping, and descent.
     /// This operation does not replay a candidate's source provenance.
+    #[allow(clippy::type_complexity)]
     pub(super) fn applicable_identity(
         &self,
         rule: &PreparedRule<N>,

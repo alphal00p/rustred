@@ -303,8 +303,7 @@ impl IndexedCoefficientContext {
                     for (position, value) in assignment.iter().copied().enumerate() {
                         let exponent = exponents[base_count + position];
                         if exponent != 0 {
-                            specialized =
-                                specialized * Integer::from(value).pow(u64::from(exponent));
+                            specialized *= Integer::from(value).pow(u64::from(exponent));
                         }
                     }
                     specialized
@@ -624,6 +623,7 @@ pub(super) fn fixed_index_execution_order(
         )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_coefficient_specialization_normalization_limits(
     numerator_source: &CoefficientPolynomial,
     denominator_source: &CoefficientPolynomial,
@@ -687,6 +687,7 @@ fn check_coefficient_specialization_normalization_limits(
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn normalized_factor_envelope_from_source(
     source: &CoefficientPolynomial,
     first_variable: usize,
@@ -1240,7 +1241,7 @@ fn specialize_compact_term(
         None => {
             let mut specialized = coefficient;
             for &(position, exponent) in part {
-                specialized = specialized * Integer::from(assignment[usize::from(position)]).pow(u64::from(exponent));
+                specialized *= Integer::from(assignment[usize::from(position)]).pow(u64::from(exponent));
             }
             specialized
         }

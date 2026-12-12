@@ -6685,6 +6685,7 @@ mod tests {
 
     /// One whole reduction of [`staged_inputs`] on one thread, through the
     /// scheduler and its frontier.
+    #[allow(clippy::mutable_key_type)]
     fn staged_reduction(
         library: &PLibrary,
         staged: bool,
@@ -6761,6 +6762,7 @@ mod tests {
 
     /// One whole sampled reduction of [`staged_inputs`] (one-step transport)
     /// on `threads` threads.
+    #[allow(clippy::mutable_key_type)]
     fn threaded_reduction(library: &PLibrary, threads: usize) -> OrderedOutput {
         let engine = PEngine::with_staging(library, false).unwrap();
         let limits = ReductionLimits::default();

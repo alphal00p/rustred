@@ -217,7 +217,7 @@ impl<const N: usize> CandidateOwnerPrograms<N> {
                                 let ex = tally.examples.entry(class).or_default();
                                 if ex.len() < 3 || ex.last().is_some_and(|e| e.0 < count) {
                                     ex.push((count, format!("{factor}")));
-                                    ex.sort_by(|a, b| b.0.cmp(&a.0));
+                                    ex.sort_by_key(|e| std::cmp::Reverse(e.0));
                                     ex.truncate(3);
                                 }
                             }

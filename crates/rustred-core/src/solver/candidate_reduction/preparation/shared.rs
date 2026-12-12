@@ -374,8 +374,11 @@ impl SharedPolynomials {
 /// to read the candidates of a hash and to insert, candidates are compared
 /// outside it.
 pub(crate) struct Shards<T> {
-    shards: Box<[std::sync::Mutex<std::collections::HashMap<u64, Vec<Arc<T>>>>]>,
+    shards: Box<[Shard<T>]>,
 }
+
+/// One shard: the values of each hash.
+type Shard<T> = std::sync::Mutex<std::collections::HashMap<u64, Vec<Arc<T>>>>;
 
 impl<T> Default for Shards<T> {
     fn default() -> Self {
