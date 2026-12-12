@@ -15,7 +15,9 @@
 //!   converted file, edited in place ([`crate::json_edit`]); a release
 //!   `manifest.json` (or an external one given with `--manifest`): `bytes`
 //!   and `sha256` of every changed file. Every digest the manifest records is
-//!   first checked against the input.
+//!   first checked against the input. A `SHA256SUMS` listing (`sha256sum`
+//!   format) is checked against the input the same way and gets the new
+//!   digests.
 //! - Files are processed by `workers` threads under a memory budget; the
 //!   output bytes do not depend on either.
 
@@ -37,6 +39,8 @@ use crate::sha256::{Sha256, sha256_hex};
 
 pub const LIBRARY_FILE: &str = "library.json";
 pub const MANIFEST_FILE: &str = "manifest.json";
+/// `sha256sum` listings some packages carry (batch p-library-1-4 packages).
+pub const SUMS_FILE: &str = "SHA256SUMS";
 pub const REPORT_SCHEMA: &str = "rustred.symbolica-migrate.report.v1";
 
 /// Options of [`convert_tree`].
@@ -464,6 +468,50 @@ fn manifest_edits(
     Ok((edited, checked, n))
 }
 
+/// Update a `sha256sum` listing (`<64 hex> <space or *><path>` per line,
+/// paths relative to its directory `dir`): every listed file must exist and
+/// match its recorded input digest; converted files get their new digest;
+/// every other byte is kept. Returns the text, digests checked and edited.
+fn sums_edits(
+    text: &[u8],
+    dir: &str,
+    results: &BTreeMap<String, FileResult>,
+    what: &str,
+) -> Result<(Vec<u8>, usize, usize)> {
+    let text = std::str::from_utf8(text).map_err(|_| Error::Library {
+        what: format!("{what}: not UTF-8"),
+    })?;
+    let mut out = String::with_capacity(text.len());
+    let (mut checked, mut edited) = (0, 0);
+    for line in text.split_inclusive('\n') {
+        let body = line.strip_suffix('\n').unwrap_or(line);
+        let bad = || Error::Library {
+            what: format!("{what}: not a sha256sum line: {body:?}"),
+        };
+        let (digest, rest) = body.split_at_checked(64).ok_or_else(bad)?;
+        let name = rest.strip_prefix("  ").or_else(|| rest.strip_prefix(" *")).ok_or_else(bad)?;
+        if !digest.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) || name.is_empty() {
+            return Err(bad());
+        }
+        let rel = rel_join(dir, name);
+        let r = results.get(&rel).ok_or_else(|| Error::Library {
+            what: format!("{what}: lists {name}, which the output does not have (or is listed before it is written)"),
+        })?;
+        if r.in_sha256 != digest {
+            return Err(Error::Library {
+                what: format!("{what}: records {digest} for {name}, the input has {}", r.in_sha256),
+            });
+        }
+        checked += 1;
+        if r.out_sha256 != r.in_sha256 {
+            edited += 1;
+        }
+        out.push_str(&r.out_sha256);
+        out.push_str(&line[64..]);
+    }
+    Ok((out.into_bytes(), checked, edited))
+}
+
 /// Convert the tree at `input` into `output` (which must not exist).
 pub fn convert_tree(input: &Path, output: &Path, opts: &Options) -> Result<Report> {
     let started = Instant::now();
@@ -545,10 +593,16 @@ pub fn convert_tree(input: &Path, output: &Path, opts: &Options) -> Result<Repor
             });
         }
     }
+    let sums: Vec<String> = files
+        .iter()
+        .filter(|f| f.rsplit('/').next() == Some(SUMS_FILE))
+        .cloned()
+        .collect();
     let special: BTreeSet<String> = plans
         .iter()
         .map(|p| rel_join(&p.dir, LIBRARY_FILE))
         .chain(release_manifest.then(|| MANIFEST_FILE.to_owned()))
+        .chain(sums.iter().cloned())
         .collect();
     let mut jobs: Vec<(String, Job, u64)> = Vec::new();
     for rel in &files {
@@ -685,6 +739,30 @@ pub fn convert_tree(input: &Path, output: &Path, opts: &Options) -> Result<Repor
             );
         }
 
+        // SHA256SUMS listings (after library.json, before manifest.json, which may list them).
+        let mut sums_report = Vec::new();
+        for rel in &sums {
+            let text = read(&input.join(rel))?;
+            let dir = rel.rsplit_once('/').map_or("", |(d, _)| d);
+            let (edited, checked, n) = sums_edits(&text, dir, &results, rel)?;
+            write_file(&tmp.join(rel), &edited)?;
+            sums_report.push(json!({"file": rel, "digests_checked": checked, "digests_edited": n}));
+            results.insert(
+                rel.clone(),
+                FileResult {
+                    action: "rewritten",
+                    kind: SUMS_FILE.into(),
+                    in_bytes: text.len() as u64,
+                    out_bytes: edited.len() as u64,
+                    in_sha256: sha256_hex(&text),
+                    out_sha256: sha256_hex(&edited),
+                    gzip: false,
+                    stats: Stats::default(),
+                    seconds: 0.0,
+                },
+            );
+        }
+
         // Manifests.
         let mut manifest_report = Value::Null;
         if release_manifest {
@@ -783,6 +861,7 @@ pub fn convert_tree(input: &Path, output: &Path, opts: &Options) -> Result<Repor
                           "rat_polys_unverified": totals.rat_polys_unverified,
                           "atom_bytes_in": totals.atom_bytes_in, "atom_bytes_out": totals.atom_bytes_out},
             "manifest": manifest_report,
+            "sha256sums": sums_report,
             "wall_seconds": (started.elapsed().as_secs_f64() * 1000.0).round() / 1000.0,
             "peak_rss_kib": peak_rss_kib(),
             "entries": file_rows,
@@ -813,4 +892,46 @@ pub fn peak_rss_kib() -> Option<u64> {
         .nth(1)?
         .parse()
         .ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn result(i: &str, o: &str) -> FileResult {
+        FileResult {
+            action: "converted",
+            kind: "family".into(),
+            in_bytes: 1,
+            out_bytes: 1,
+            in_sha256: i.repeat(64),
+            out_sha256: o.repeat(64),
+            gzip: false,
+            stats: Stats::default(),
+            seconds: 0.0,
+        }
+    }
+
+    #[test]
+    fn sha256sums_get_new_digests_and_refuse_mismatches() {
+        let mut r = BTreeMap::new();
+        r.insert("lib/families/a.rrbin".to_owned(), result("a", "b"));
+        r.insert("lib/census.json".to_owned(), result("c", "c"));
+        let text = format!("{}  families/a.rrbin\n{} *census.json\n", "a".repeat(64), "c".repeat(64));
+        let (out, checked, edited) = sums_edits(text.as_bytes(), "lib", &r, "SHA256SUMS").unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            format!("{}  families/a.rrbin\n{} *census.json\n", "b".repeat(64), "c".repeat(64))
+        );
+        assert_eq!((checked, edited), (2, 1));
+        // A recorded digest that is not the input's, a missing file, a bad line.
+        for bad in [
+            format!("{}  families/a.rrbin\n", "d".repeat(64)),
+            format!("{}  families/missing.rrbin\n", "a".repeat(64)),
+            format!("{} families/a.rrbin\n", "a".repeat(64)),
+            format!("{}  families/a.rrbin\n", "A".repeat(64)),
+        ] {
+            assert!(sums_edits(bad.as_bytes(), "lib", &r, "SHA256SUMS").is_err(), "{bad}");
+        }
+    }
 }
