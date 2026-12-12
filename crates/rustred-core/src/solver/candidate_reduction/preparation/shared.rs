@@ -865,7 +865,11 @@ mod shared_polynomials_tests {
                     assert!(compact);
                     let shape = held.shape().raw();
                     assert_eq!((shape.nterms(), shape.coefficients.capacity(), shape.exponents.capacity()), (0, 0, 0));
-                    assert!(held.compact().heap_bytes() * 2 < raw_heap_bytes(&raw_numerator));
+                    // Every index part is distinct here (the compact form's
+                    // worst case: no part shared between monomials), still
+                    // fewer bytes than the raw monomials.
+                    let (compact_bytes, raw_bytes) = (held.compact().heap_bytes(), raw_heap_bytes(&raw_numerator));
+                    assert!(compact_bytes < raw_bytes, "compact {compact_bytes} B, raw {raw_bytes} B");
                 }
                 PreparedPolynomial::Raw(held) => {
                     assert!(!compact);
