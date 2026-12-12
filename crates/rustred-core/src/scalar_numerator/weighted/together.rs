@@ -11,11 +11,14 @@
 //! the number of terms. Weights of tensor-reduced fermion numerators have
 //! thousands of terms and hundreds to thousands of such calls.
 //!
-//! Here the complete variable map is built first, in the converter's own order
-//! (first occurrence in a depth-first walk of the received weight, a function
-//! call being one opaque variable; over Q(i) also the imaginary unit, which
-//! the converter adds where it first inverts a denominator that splits over
-//! the Gaussian rationals, such as d^2+1). The weight, a product of collected
+//! Here the complete variable map is built first: the variables the converter
+//! meets in a depth-first walk of the received weight (a function call being
+//! one opaque variable; over Q(i) also the imaginary unit, which the converter
+//! adds where it first inverts a denominator that splits over the Gaussian
+//! rationals, such as d^2+1), in the order `together` returns them: called
+//! without a map, the converter sorts the map it built and renormalizes the
+//! result (Symbolica since bafc1e22), and the normalization below depends on
+//! the variable order. The weight, a product of collected
 //! factors, is then converted factor by factor as Symbolica does, with three
 //! kinds of factors:
 //! - negative powers: converted by Symbolica (inverted and factored),
@@ -597,9 +600,11 @@ type AtomHash = BuildHasherDefault<AtomHasher>;
 /// Position of each variable atom (a symbol or a call) in the complete map.
 type VariableIndex<'v> = HashMap<AtomView<'v>, u32, AtomHash>;
 
-/// The variables of the factorized converter, in its order: first occurrence
-/// in a depth-first, left-to-right walk; a symbol or a function call is one
-/// variable, an integer power contributes its base. Over Q(i) the converter
+/// The variables of the factorized converter, in the order it meets them
+/// (sorted afterwards by [`VariableWalk::variables`], as `together` sorts
+/// them): first occurrence in a depth-first, left-to-right walk; a symbol or
+/// a function call is one variable, an integer power contributes its base.
+/// Over Q(i) the converter
 /// factors the base of every negative power when it inverts it; the first
 /// base whose factors involve the imaginary unit (a base that splits over the
 /// Gaussian rationals) adds the unit as a variable right after the variables
@@ -704,17 +709,20 @@ impl<'a> VariableWalk<'a> {
     }
 
     /// The complete variable map (with the imaginary unit at `imaginary`)
-    /// and the position of each variable atom in it.
+    /// and the position of each variable atom in it, sorted as `together`
+    /// sorts it: the converter called without a map sorts the map it built
+    /// (`sort_unstable` when it is not sorted) and renormalizes, so the signs
+    /// (and over Q(i) the units) of the numerator and of the denominator
+    /// factors are those of the sorted order.
     fn variables(&self, imaginary: Option<usize>) -> (Arc<Vec<PolyVariable>>, VariableIndex<'a>) {
         let unit = || AlgebraicExtension::complex(Q).poly().get_vars_ref()[0].clone();
         let mut variables = Vec::with_capacity(self.atoms.len() + 1);
-        let mut index =
-            VariableIndex::with_capacity_and_hasher(self.atoms.len(), AtomHash::default());
+        let mut positions = Vec::with_capacity(self.atoms.len());
         for (position, atom) in self.atoms.iter().enumerate() {
             if imaginary == Some(position) {
                 variables.push(unit());
             }
-            index.insert(*atom, variables.len() as u32);
+            positions.push(variables.len());
             variables.push(match atom {
                 AtomView::Var(variable) => PolyVariable::Symbol(variable.get_symbol()),
                 AtomView::Fun(function) => {
@@ -726,7 +734,23 @@ impl<'a> VariableWalk<'a> {
         if imaginary == Some(self.atoms.len()) {
             variables.push(unit());
         }
-        (Arc::new(variables), index)
+        // The variables are distinct: any sort gives Symbolica's order.
+        let mut order: Vec<usize> = (0..variables.len()).collect();
+        order.sort_unstable_by(|&x, &y| variables[x].cmp(&variables[y]));
+        let mut rank = vec![0u32; variables.len()];
+        for (sorted, &position) in order.iter().enumerate() {
+            rank[position] = sorted as u32;
+        }
+        let mut index =
+            VariableIndex::with_capacity_and_hasher(self.atoms.len(), AtomHash::default());
+        for (atom, position) in self.atoms.iter().zip(positions) {
+            index.insert(*atom, rank[position]);
+        }
+        let sorted = order
+            .iter()
+            .map(|&position| variables[position].clone())
+            .collect();
+        (Arc::new(sorted), index)
     }
 }
 
@@ -795,7 +819,9 @@ mod tests {
     /// same place.
     #[test]
     fn gaussian_splitting_denominator_is_symbolica_together() {
-        let terms = (0..40)
+        // 80 term triples: about 6.9 kB (40 were 3.4 kB with Symbolica's
+        // inline small integers, below MIN_BYTES)
+        let terms = (0..80)
             .map(|k| {
                 format!(
                     "a*b*f({k})*(d^2+1)^-1*(-3𝑖/4) + 2*a*f({})*(d^2+1)^-1 + g({k})*(d-2)^-1",
@@ -817,8 +843,9 @@ mod tests {
 
     #[test]
     fn cancellation_to_zero_and_to_a_polynomial() {
-        // f(k)*(d-2)/(d-2) - f(k) vanishes only over the common denominator
-        let zero = (0..60)
+        // f(k)*(d-2)/(d-2) - f(k) vanishes only over the common denominator;
+        // 120 triples: about 7.2 kB (60 were 3.6 kB, below MIN_BYTES)
+        let zero = (0..120)
             .map(|k| format!("f({k})*d*(d-2)^-1 - 2*f({k})*(d-2)^-1 - f({k})"))
             .collect::<Vec<_>>()
             .join("+");
@@ -848,9 +875,9 @@ mod tests {
         }
     }
 
-    /// The imaginary unit sits where the converter adds it: after the
-    /// variables met before the first negative-power base that splits over
-    /// Q(i), here in the middle of the map; and nowhere when no base splits.
+    /// The imaginary unit is in the map when the converter adds it (a
+    /// negative-power base that splits over Q(i), here met in the middle of
+    /// the walk), at its sorted place; and nowhere when no base splits.
     #[test]
     fn imaginary_unit_position_is_symbolica_together() {
         let head = (0..60)
@@ -903,6 +930,41 @@ mod tests {
             assert_eq!(grouped(&weight).expect("admitted"), expected, "{complex}");
             assert_eq!(together(&weight), expected, "{complex}");
         }
+    }
+
+    /// The complete map is the one `together` converts in: Symbolica's
+    /// converter, called without a map, sorts the map it built and
+    /// renormalizes. Here the walk meets `m` (the factor `m^-2`) first, the
+    /// sorted map starts elsewhere; on the larger weight of the same shape
+    /// below, the first-occurrence map gave the opposite sign normalization
+    /// of the numerator (`7/3*(-N)` against `together`'s `-7/3*N`).
+    #[test]
+    fn the_variable_map_is_the_sorted_map_of_together() {
+        let nested = (0..12)
+            .map(|k| format!("f({k})*(d+{k})*(2*m+d)*(m^2-{k}*d) + g({})*(d-2)", k % 5))
+            .collect::<Vec<_>>()
+            .join("+");
+        let fractions = (0..8)
+            .map(|k| format!("h({k})*(d-2)^-1 + {k}*h({})*(d+3)^-2*m", k + 8))
+            .collect::<Vec<_>>()
+            .join("+");
+        let weight = parse!(&format!("7/3*m^-2*(d-2)^-1*s(1)*({nested})*({fractions})"));
+        let mut walk = VariableWalk::default();
+        walk.visit(weight.as_view()).expect("admitted");
+        let (variables, index) = walk.variables(None);
+        let symbolica = weight
+            .try_to_factorized_rational_polynomial::<_, _, u32>(&Q, &Z, None)
+            .unwrap();
+        assert_ne!(
+            walk.atoms[0].to_owned(),
+            variables[0].to_atom(),
+            "a reordered map"
+        );
+        assert_eq!(variables.as_slice(), symbolica.get_variables());
+        for (atom, position) in &index {
+            assert_eq!(atom.to_owned(), variables[*position as usize].to_atom());
+        }
+        assert_eq!(grouped(&weight).expect("admitted"), weight.together());
     }
 
     /// The shape of collected lowering weights: a product of denominators
