@@ -1749,6 +1749,10 @@ impl PhaseStats {
             progress.peak_frontier_keys,
             crate::reduction::ordered_reduction::memstats::rss_bytes() as f64 / 1e9,
         );
+        // compact-poly-land: the prepared coefficient parts by stored form (`RUSTRED_P_COMPACT_CENSUS=1`)
+        if crate::algebra::indexed::compact::census::enabled() {
+            eprintln!("{}", crate::algebra::indexed::compact::census::line());
+        }
     }
 }
 

@@ -776,8 +776,23 @@ for it compares rows, not statistics.
 - `RUSTRED_P_SORTED_MERGE=map|0|off|false`: the step result as a B-tree map
   (`map`) or the pair-by-pair B-tree merge (`0`/`off`/`false`) instead of the
   sorted vector (default).
-- `RUSTRED_P_COMPACT_TERMS=1`: evaluates prepared rule terms from their compact
-  stored form (off by default).
+- `RUSTRED_P_COMPACT_TERMS=0|off|false`: keeps the coefficient parts of lazily
+  loaded rule bodies (numerators and coefficient denominators, shared per
+  chart) in their raw form and evaluates them on the raw path, as before
+  2026-12-12. By default (unset, or `1|on|true`) each part a chart shares is
+  held ONLY in its compact form (base exponent, slot of the distinct index part
+  and `i64` coefficient per monomial, larger coefficients aside: about 16 B per
+  monomial against about 66 B raw) and the walk evaluates it from that form;
+  the two forms are never both in memory. Readers of a whole coefficient
+  outside the walk's evaluation rebuild it from the compact form. A part the
+  compact form refuses (an exponent above 255, more than 256 index variables)
+  and eagerly prepared tables stay raw. Rows, walk digests and refusals are the
+  same in both forms (`0` is the A/B and rollback switch).
+- `RUSTRED_P_COMPACT_CENSUS=1` (diagnostics): with `RUSTRED_P_PHASE_STATS=1`,
+  one more line per phase end, `rustred compact-terms census: ...`, with the
+  live and peak bytes (GB = 1e9 B), parts and monomials of the coefficient parts
+  held raw and held compact. Off by default (its counters cost atomic updates
+  on every part created and dropped).
 
 ## Inspect saved candidate programs
 
