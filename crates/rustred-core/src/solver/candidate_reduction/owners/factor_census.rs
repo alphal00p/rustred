@@ -127,6 +127,8 @@ impl<const N: usize> CandidateOwnerPrograms<N> {
                 };
                 let mut polys: BTreeMap<&'static str, HashMap<&CoefficientPolynomial, usize>> =
                     BTreeMap::new();
+                // compact-poly-land: coefficient parts held compact are rebuilt here
+                let mut rebuilt: Vec<(&'static str, CoefficientPolynomial)> = Vec::new();
                 let mut refs: Vec<(&'static str, &CoefficientPolynomial)> = Vec::new();
                 for batch in &owner.batches {
                     for rule in &batch.rules {
@@ -143,15 +145,19 @@ impl<const N: usize> CandidateOwnerPrograms<N> {
                         for term in &rule.rhs {
                             out.rhs_terms += 1;
                             refs.push(("term_denominator", term.denominator.raw()));
-                            if term.coefficient_denominator.raw() != term.denominator.raw() {
+                            if *term.coefficient_denominator.coefficient_polynomial() != *term.denominator.raw() {
                                 out.coefficient_denominator_mismatches += 1;
                             }
                             if limits.coefficient_numerators {
-                                refs.push(("coefficient_numerator", term.numerator.raw()));
+                                match term.numerator.coefficient_polynomial() {
+                                    std::borrow::Cow::Borrowed(p) => refs.push(("coefficient_numerator", p)),
+                                    std::borrow::Cow::Owned(p) => rebuilt.push(("coefficient_numerator", p)),
+                                }
                             }
                         }
                     }
                 }
+                refs.extend(rebuilt.iter().map(|(role, p)| (*role, p)));
                 for (role, p) in refs {
                     *polys.entry(role).or_default().entry(p).or_default() += 1;
                 }

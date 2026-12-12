@@ -473,29 +473,19 @@ impl<'a, const N: usize> CandidateEvaluator<'a, N> {
         target: &IntegralKey,
         nonzero: &mut impl FnMut(&CoefficientPolynomial),
     ) -> Result<Option<(IntegralKey, Coefficient)>, CandidateReductionError> {
-        // memlow1 + walk1: a term whose shared parts carry their compact forms
-        // (RUSTRED_P_COMPACT_TERMS=1) is evaluated from them: the same checks,
-        // arithmetic and result as the raw parts give.
-        let (coefficient, denominator) = match term.compact_parts() {
-            Some((numerator, coefficient_denominator)) => {
-                compact_memo::with(target.powers(), &term.coefficient_denominator, |memo| {
-                    let raw_numerator: &IndexedPolynomial = &term.numerator;
-                    let raw_denominator: &IndexedPolynomial = &term.coefficient_denominator;
-                    self.context.specialize_sealed_compact(
-                        (raw_numerator, numerator),
-                        (raw_denominator, coefficient_denominator),
-                        target.powers(),
-                        self.limits.indexed_algebra,
-                        Some(memo),
-                    )
-                })?
-            }
-            None => self.context.specialize_sealed_parts(
-                &term.numerator,
-                &term.coefficient_denominator,
-                target.powers(),
-                self.limits.indexed_algebra,
-            )?,
+        // memlow1 + walk1: a term whose shared parts are held compact (the
+        // default; compact-poly-land) is evaluated from them: the same checks,
+        // arithmetic and result as the raw parts give. Raw parts
+        // (`RUSTRED_P_COMPACT_TERMS=0`, eager tables) take the raw path; a term
+        // with one part of each form (a refused compile) rebuilds its compact
+        // part for it.
+        let limits = self.limits.indexed_algebra;
+        let (coefficient, denominator) = if term.compact_parts().is_some() {
+            compact_memo::with(target.powers(), &term.coefficient_denominator, |memo| {
+                term.specialize(self.context, target.powers(), limits, Some(memo))
+            })?
+        } else {
+            term.specialize(self.context, target.powers(), limits, None)?
         };
         if let Some(denominator) = denominator {
             nonzero(&denominator);

@@ -342,13 +342,14 @@ pub(crate) struct TermInterner {
 }
 
 /// memlow1: the polynomials shared by the bodies of one lazy chart, without a
-/// global lock: one [`Shards`] per kind (term denominators, coefficient parts);
-/// with `RUSTRED_P_COMPACT_TERMS=1` a coefficient part is compiled to its compact
-/// form once, when it is first inserted.
+/// global lock: one [`Shards`] per kind (term denominators, coefficient parts).
+/// compact-poly-land: a coefficient part is compiled to its compact form when
+/// it is first inserted and the chart keeps ONLY that form (unless
+/// `RUSTRED_P_COMPACT_TERMS=0|off|false`: then it keeps the raw part).
 pub(crate) struct SharedPolynomials {
     denominators: Shards<IndexedPolynomial>,
     parts: Shards<PreparedPolynomial>,
-    /// Compile the coefficient parts (default: `RUSTRED_P_COMPACT_TERMS`).
+    /// Compile the coefficient parts (default: [`compact_terms`]).
     compact: bool,
 }
 
@@ -428,15 +429,18 @@ impl std::hash::Hasher for PolyHasher {
     }
 }
 
-/// memlow1: `RUSTRED_P_COMPACT_TERMS=1` (with walk1's evaluation).
+/// memlow1 (with walk1's evaluation); compact-poly-land (2026-12-12): the
+/// shared coefficient parts are held compact by default; only
+/// `RUSTRED_P_COMPACT_TERMS=0|off|false` keeps them raw (any other value but
+/// `1|on|true` is refused at the request's start, `switches::check`).
 pub(crate) fn compact_terms() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| {
-        matches!(
-            std::env::var("RUSTRED_P_COMPACT_TERMS").as_deref(),
-            Ok("1" | "on" | "true")
-        )
-    })
+    *ON.get_or_init(|| compact_terms_from(std::env::var("RUSTRED_P_COMPACT_TERMS").ok().as_deref()))
+}
+
+/// [`compact_terms`] of the switch's value (`None`: unset).
+fn compact_terms_from(value: Option<&str>) -> bool {
+    !matches!(value, Some("0" | "off" | "false"))
 }
 
 impl<T: Hash + Eq> Shards<T> {
@@ -479,12 +483,13 @@ impl SharedPolynomials {
 
     /// memlow1: replace the polynomials of `terms` (prepared with a body's own
     /// interner) by the chart's equal ones, adding the new values: the bodies
-    /// of one chart then share every repeated polynomial.
+    /// of one chart then share every repeated polynomial. compact-poly-land: a
+    /// new coefficient part enters the chart in its compact form (the body's
+    /// raw part is dropped with the body's interner).
     pub(crate) fn canonicalize<const N: usize>(&self, terms: &mut [PreparedTerm<N>]) {
         let compact = self.compact;
         let compile = |part: &Arc<PreparedPolynomial>| {
-            (compact && part.compact.is_none())
-                .then(|| Arc::new(PreparedPolynomial::compiled(part.raw.clone())))
+            if compact { part.compiled().map(Arc::new) } else { None }
         };
         for term in terms {
             self.parts.share(&mut term.numerator, compile);
@@ -755,25 +760,44 @@ pub(in crate::solver::candidate_reduction) fn prepare_batch_from<
 mod shared_polynomials_tests {
     use std::sync::Arc;
 
-    use super::{PreparedTerm, SharedPolynomials};
-    use crate::algebra::{CoefficientContext, IndexedCoefficientContext};
+    use super::{PreparedTerm, SharedPolynomials, compact_terms_from};
+    use crate::algebra::{
+        CoefficientContext, IndexedCoefficient, IndexedCoefficientContext, IndexedPolynomial,
+    };
+    use crate::solver::candidate_reduction::model::PreparedPolynomial;
 
-    /// memlow1: the bodies of one chart share equal parts, and with the
-    /// compact form on, each shared part carries a form that rebuilds to it.
+    fn context() -> IndexedCoefficientContext {
+        let base = CoefficientContext::new(["d"]);
+        IndexedCoefficientContext::try_new(&base, "shared-parts", 2).unwrap()
+    }
+
+    /// (n0 + 3) / (n1 + 2) and its term denominator.
+    fn coefficient(c: &IndexedCoefficientContext) -> (IndexedCoefficient, IndexedPolynomial) {
+        let num = c.add(&c.index(0).unwrap(), &c.integer(3)).unwrap();
+        let den = c.add(&c.index(1).unwrap(), &c.integer(2)).unwrap();
+        let denominator = c.numerator_condition_with_limits(&den, Default::default()).unwrap();
+        (c.div(&num, &den).unwrap(), denominator)
+    }
+
+    /// Heap bytes of a raw polynomial's monomials (as the census counts them).
+    fn raw_heap_bytes(p: &IndexedPolynomial) -> usize {
+        p.raw().coefficients.capacity() * std::mem::size_of::<symbolica::prelude::Integer>()
+            + p.raw().exponents.capacity() * std::mem::size_of::<u16>()
+    }
+
+    /// memlow1: the bodies of one chart share equal parts; compact-poly-land:
+    /// with the compact form on, each shared part is held ONLY compact (and
+    /// rebuilds to the raw part), with it off ONLY raw.
     #[test]
     fn shared_parts_are_interned_and_compiled_once() {
-        let base = CoefficientContext::new(["d"]);
-        let c = IndexedCoefficientContext::try_new(&base, "shared-parts", 2).unwrap();
-        let n0 = c.index(0).unwrap();
-        let num = c.add(&n0, &c.integer(3)).unwrap();
-        let den = c.add(&c.index(1).unwrap(), &c.integer(2)).unwrap();
-        let coefficient = c.div(&num, &den).unwrap();
-        let denominator = c.numerator_condition_with_limits(&den, Default::default()).unwrap();
+        let c = context();
+        let (coefficient, denominator) = coefficient(&c);
+        let (raw_numerator, raw_denominator) = coefficient.split_sealed();
         let term = || PreparedTerm::<2>::new([0, 0], Arc::new(coefficient.clone()), Arc::new(denominator.clone()));
-        let mut first = vec![term()];
-        let mut second = vec![term()];
-        assert!(!Arc::ptr_eq(&first[0].coefficient_denominator, &second[0].coefficient_denominator));
         for compact in [false, true] {
+            let mut first = vec![term()];
+            let mut second = vec![term()];
+            assert!(!Arc::ptr_eq(&first[0].coefficient_denominator, &second[0].coefficient_denominator));
             let shared = SharedPolynomials::with_compact(compact);
             shared.canonicalize(&mut first);
             shared.canonicalize(&mut second);
@@ -781,16 +805,120 @@ mod shared_polynomials_tests {
             assert!(Arc::ptr_eq(&first[0].coefficient_denominator, &second[0].coefficient_denominator));
             assert!(Arc::ptr_eq(&first[0].denominator, &second[0].denominator));
             assert_eq!(first[0].coefficient(), coefficient);
-            match first[0].compact_parts() {
-                Some((n, d)) => {
-                    assert!(compact);
-                    assert_eq!(&n.rebuild(first[0].numerator.raw()), first[0].numerator.raw());
-                    assert_eq!(&d.rebuild(first[0].coefficient_denominator.raw()), first[0].coefficient_denominator.raw());
+            for (part, raw) in [(&first[0].numerator, &raw_numerator), (&first[0].coefficient_denominator, &raw_denominator)] {
+                match &**part {
+                    PreparedPolynomial::Compact(held) => {
+                        assert!(compact);
+                        assert_eq!(&held.rebuild(), raw);
+                        assert!(held.matches(raw));
+                    }
+                    PreparedPolynomial::Raw(held) => {
+                        assert!(!compact);
+                        assert_eq!(held, raw);
+                    }
                 }
-                None => assert!(!compact),
             }
-            first = vec![term()];
-            second = vec![term()];
+            assert_eq!(first[0].compact_parts().is_some(), compact);
         }
+    }
+
+    /// compact-poly-land (a, c): the switch's default is the compact form;
+    /// `0`, `off`, `false` select the raw form.
+    #[test]
+    fn the_compact_form_is_the_default_and_zero_selects_raw() {
+        assert!(compact_terms_from(None));
+        for on in ["1", "on", "true"] {
+            assert!(compact_terms_from(Some(on)), "{on}");
+        }
+        for off in ["0", "off", "false"] {
+            assert!(!compact_terms_from(Some(off)), "{off}");
+        }
+    }
+
+    /// compact-poly-land (a, c): the two stored forms are mutually exclusive.
+    /// Compact: no raw monomials kept (the shape has no capacity), fewer heap
+    /// bytes than the raw part; raw (`=0`): no compact form compiled.
+    #[test]
+    fn a_shared_part_is_held_in_one_form_only() {
+        let c = context();
+        // a non-trivial numerator: (n0 + 3)^6 (n1 - 5)^3 d^2, 28 monomials
+        let mut p = c.integer(1);
+        for _ in 0..6 {
+            p = c.mul(&p, &c.add(&c.index(0).unwrap(), &c.integer(3)).unwrap()).unwrap();
+        }
+        for _ in 0..3 {
+            p = c.mul(&p, &c.sub(&c.index(1).unwrap(), &c.integer(5)).unwrap()).unwrap();
+        }
+        let d = c.lift(&c.base().parameter("d").unwrap()).unwrap();
+        p = c.mul(&p, &c.mul(&d, &d).unwrap()).unwrap();
+        let (coefficient, denominator) = (p.clone(), c.integer(1).split_sealed().1);
+        let (raw_numerator, _) = coefficient.split_sealed();
+        assert_eq!(raw_numerator.raw().nterms(), 28);
+        for compact in [true, false] {
+            let mut terms = vec![PreparedTerm::<2>::new([0, 0], Arc::new(coefficient.clone()), Arc::new(denominator.clone()))];
+            SharedPolynomials::with_compact(compact).canonicalize(&mut terms);
+            match &*terms[0].numerator {
+                PreparedPolynomial::Compact(held) => {
+                    assert!(compact);
+                    let shape = held.shape().raw();
+                    assert_eq!((shape.nterms(), shape.coefficients.capacity(), shape.exponents.capacity()), (0, 0, 0));
+                    assert!(held.compact().heap_bytes() * 2 < raw_heap_bytes(&raw_numerator));
+                }
+                PreparedPolynomial::Raw(held) => {
+                    assert!(!compact);
+                    assert_eq!(held, &raw_numerator);
+                    assert!(terms[0].numerator.compact().is_none());
+                }
+            }
+            assert_eq!(terms[0].coefficient(), coefficient);
+        }
+    }
+
+    /// compact-poly-land (d): a compact part equals and hashes as the raw part
+    /// it came from (the chart finds a body's raw part among compact ones);
+    /// a part the compact form refuses (an exponent above 255) stays raw.
+    #[test]
+    fn compact_and_raw_parts_compare_and_hash_alike() {
+        use std::hash::{BuildHasher, BuildHasherDefault};
+        let c = context();
+        let hash = |p: &PreparedPolynomial| BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(p);
+        let n0 = c.index(0).unwrap();
+        let power = |base: &IndexedCoefficient, k: usize| (0..k).fold(c.integer(1), |acc, _| c.mul(&acc, base).unwrap());
+        let big = c.integer(i64::MAX);
+        let big = c.mul(&big, &big).unwrap();
+        let polynomials = [
+            c.zero(),
+            c.integer(1),
+            c.integer(-7),
+            c.integer(i64::MIN),
+            c.add(&big, &n0).unwrap(),
+            power(&n0, 255),
+            c.add(&power(&c.add(&n0, &c.index(1).unwrap()).unwrap(), 9), &c.integer(i64::MAX)).unwrap(),
+        ];
+        for (i, p) in polynomials.iter().enumerate() {
+            let (raw, _) = p.split_sealed();
+            let raw_part = PreparedPolynomial::new(raw.clone());
+            let compact_part = raw_part.compiled().expect("compiles");
+            assert!(matches!(compact_part, PreparedPolynomial::Compact(_)));
+            assert!(compact_part.compiled().is_none(), "already compact");
+            assert!(compact_part == raw_part && raw_part == compact_part, "polynomial {i}");
+            assert_eq!(hash(&compact_part), hash(&raw_part), "polynomial {i}");
+            assert_eq!(&*compact_part.full(), &raw);
+            for (j, q) in polynomials.iter().enumerate() {
+                if i != j {
+                    let other = PreparedPolynomial::new(q.split_sealed().0);
+                    assert!(compact_part != other && other != compact_part, "{i} vs {j}");
+                    assert!(other.compiled().is_some_and(|other| other != compact_part), "{i} vs {j}");
+                }
+            }
+        }
+        let refused = PreparedPolynomial::new(power(&n0, 256).split_sealed().0);
+        assert!(refused.compiled().is_none());
+        let mut terms = vec![PreparedTerm::<2>::new([0, 0], Arc::new(power(&n0, 256)), Arc::new(c.integer(1).split_sealed().1))];
+        SharedPolynomials::with_compact(true).canonicalize(&mut terms);
+        assert!(matches!(&*terms[0].numerator, PreparedPolynomial::Raw(_)));
+        assert!(matches!(&*terms[0].coefficient_denominator, PreparedPolynomial::Compact(_)));
+        assert!(terms[0].compact_parts().is_none());
+        assert_eq!(terms[0].coefficient(), power(&n0, 256));
     }
 }

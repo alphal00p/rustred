@@ -2,8 +2,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
 
+use crate::algebra::indexed::compact::{CompactIndexedPolynomial, census};
 use crate::algebra::{
-    Coefficient, ExactAlgebraError, IndexedAlgebraError, IndexedCoefficient, IndexedPolynomial,
+    Coefficient, CoefficientPolynomial, CompactDenominatorMemo, ExactAlgebraError, IndexedAlgebraError,
+    IndexedAlgebraLimits, IndexedCoefficient, IndexedCoefficientContext, IndexedPolynomial,
 };
 use crate::family::IntegralKey;
 use crate::reduction::{ReductionError, ReductionStatistics};
@@ -555,46 +557,111 @@ pub(crate) struct PreparedTerm<const N: usize> {
     pub denominator: Arc<IndexedPolynomial>,
 }
 
-/// memlow1 (with walk1): an interned polynomial of a prepared coefficient and,
-/// when `RUSTRED_P_COMPACT_TERMS=1`, its compact stored form (compiled once
-/// per distinct polynomial of a chart; walk1's evaluation reads it). Equality
-/// and hashing are the raw polynomial's; it dereferences to it.
+/// memlow1 (with walk1): an interned polynomial of a prepared coefficient.
+///
+/// compact-poly-land (2026-12-12): held in ONE stored form, never both:
+/// - [`Self::Compact`]: only the compact form (~16 B per monomial against
+///   ~66 B raw). The default for every part a chart shares
+///   ([`crate::solver::SharedPolynomials::canonicalize`] compiles a part when it
+///   first enters the chart); the walk's evaluation reads it
+///   (`specialize_sealed_compact`), the few readers of the whole polynomial
+///   rebuild it ([`Self::full`]).
+/// - [`Self::Raw`]: the polynomial itself: every part under
+///   `RUSTRED_P_COMPACT_TERMS=0|off|false` (the storage and evaluation of the
+///   raw path, as before), a body's parts before its chart shares them,
+///   eagerly prepared tables, and a part the compact form refuses (an
+///   exponent above 255, more than 256 index variables).
+///
+/// Equality and hashing are the polynomial's, whatever the form: a compact
+/// part equals the raw part it was compiled from (compared without
+/// rebuilding), so a chart finds a body's raw part among its compact ones.
 #[derive(Debug)]
-pub(crate) struct PreparedPolynomial {
-    pub raw: IndexedPolynomial,
-    pub compact: Option<crate::algebra::indexed::compact::CompactPoly>,
+pub(crate) enum PreparedPolynomial {
+    Compact(CompactIndexedPolynomial),
+    Raw(IndexedPolynomial),
 }
 
 impl PreparedPolynomial {
     pub fn new(raw: IndexedPolynomial) -> Self {
-        Self { raw, compact: None }
+        census::raw(&raw, 1);
+        Self::Raw(raw)
     }
 
-    /// `raw` with its compact form (None when the form refuses it).
-    pub fn compiled(raw: IndexedPolynomial) -> Self {
-        let compact = crate::algebra::indexed::compact::CompactPoly::compile(raw.raw(), 1);
-        Self { raw, compact }
+    /// The compact form of a raw part (`None`: already compact, or refused).
+    pub fn compiled(&self) -> Option<Self> {
+        match self {
+            Self::Raw(raw) => {
+                let compact = CompactIndexedPolynomial::compile(raw)?;
+                census::compact(&compact, 1);
+                Some(Self::Compact(compact))
+            }
+            Self::Compact(_) => None,
+        }
+    }
+
+    /// The compact form, when this part is held in it.
+    pub fn compact(&self) -> Option<&CompactIndexedPolynomial> {
+        match self {
+            Self::Compact(compact) => Some(compact),
+            Self::Raw(_) => None,
+        }
+    }
+
+    /// The polynomial: borrowed when raw, rebuilt when compact (readers
+    /// outside the walk's evaluation).
+    pub fn full(&self) -> std::borrow::Cow<'_, IndexedPolynomial> {
+        match self {
+            Self::Compact(compact) => std::borrow::Cow::Owned(compact.rebuild()),
+            Self::Raw(raw) => std::borrow::Cow::Borrowed(raw),
+        }
+    }
+
+    /// The polynomial's raw (Symbolica) form: borrowed when raw, rebuilt when
+    /// compact (readers outside the walk's evaluation).
+    pub fn coefficient_polynomial(&self) -> std::borrow::Cow<'_, CoefficientPolynomial> {
+        match self {
+            Self::Compact(compact) => std::borrow::Cow::Owned(compact.rebuild_raw()),
+            Self::Raw(raw) => std::borrow::Cow::Borrowed(raw.raw()),
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        match self {
+            Self::Compact(compact) => compact.is_zero(),
+            Self::Raw(raw) => raw.is_zero(),
+        }
     }
 }
 
-impl std::ops::Deref for PreparedPolynomial {
-    type Target = IndexedPolynomial;
-    fn deref(&self) -> &IndexedPolynomial {
-        &self.raw
+impl Drop for PreparedPolynomial {
+    fn drop(&mut self) {
+        match self {
+            Self::Compact(compact) => census::compact(compact, -1),
+            Self::Raw(raw) => census::raw(raw, -1),
+        }
     }
 }
 
 impl PartialEq for PreparedPolynomial {
     fn eq(&self, other: &Self) -> bool {
-        self.raw == other.raw
+        match (self, other) {
+            (Self::Raw(a), Self::Raw(b)) => a == b,
+            (Self::Compact(a), Self::Compact(b)) => a == b,
+            (Self::Compact(compact), Self::Raw(raw)) | (Self::Raw(raw), Self::Compact(compact)) => {
+                compact.matches(raw)
+            }
+        }
     }
 }
 
 impl Eq for PreparedPolynomial {}
 
+/// The polynomial's hash in either form. The interners hash only the raw
+/// parts they are offered (a body's own parts), so the rebuild of a compact
+/// part is not on the walk's path.
 impl std::hash::Hash for PreparedPolynomial {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.raw.hash(state);
+        self.full().hash(state);
     }
 }
 
@@ -615,21 +682,40 @@ impl<const N: usize> PreparedTerm<N> {
         }
     }
 
-    /// memlow1 (for walk1's evaluation; unused until it lands): the compact forms of the numerator
-    /// and of the coefficient denominator, when both were compiled.
-    #[allow(dead_code)]
-    pub fn compact_parts(
+    /// memlow1 + walk1: the compact forms of the numerator and of the
+    /// coefficient denominator, when both are held compact.
+    pub fn compact_parts(&self) -> Option<(&CompactIndexedPolynomial, &CompactIndexedPolynomial)> {
+        Some((self.numerator.compact()?, self.coefficient_denominator.compact()?))
+    }
+
+    /// The coefficient and its guard at `assignment`
+    /// ([`IndexedCoefficientContext::specialize_sealed_parts`]): from the
+    /// compact parts when both are compact (`memo`: one assignment's
+    /// specialised denominators), else on the raw path (a compact part of a
+    /// mixed term rebuilt for it). The same result, refusal and guard either way.
+    pub fn specialize(
         &self,
-    ) -> Option<(
-        &crate::algebra::indexed::compact::CompactPoly,
-        &crate::algebra::indexed::compact::CompactPoly,
-    )> {
-        Some((self.numerator.compact.as_ref()?, self.coefficient_denominator.compact.as_ref()?))
+        context: &IndexedCoefficientContext,
+        assignment: &[i64],
+        limits: IndexedAlgebraLimits,
+        memo: Option<&mut CompactDenominatorMemo>,
+    ) -> Result<(Coefficient, Option<CoefficientPolynomial>), IndexedAlgebraError> {
+        match self.compact_parts() {
+            Some((numerator, denominator)) => {
+                context.specialize_sealed_compact(numerator, denominator, assignment, limits, memo)
+            }
+            None => context.specialize_sealed_parts(
+                &self.numerator.full(),
+                &self.coefficient_denominator.full(),
+                assignment,
+                limits,
+            ),
+        }
     }
 
     /// The coefficient, rebuilt from its parts (for readers outside the walk).
     pub fn coefficient(&self) -> IndexedCoefficient {
-        IndexedCoefficient::from_sealed_parts(&self.numerator, &self.coefficient_denominator)
+        IndexedCoefficient::from_sealed_parts(&self.numerator.full(), &self.coefficient_denominator.full())
     }
 
     /// Replace the coefficient (tests and overlays).

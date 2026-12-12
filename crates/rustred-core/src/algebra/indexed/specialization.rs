@@ -13,7 +13,7 @@ use super::limits::{
     IndexedAlgebraLimits, ceil_log2, check_limit, estimated_indexed_add, estimated_indexed_mul,
     integer_magnitude_bits, verify_polynomial_execution_envelope,
 };
-use super::compact::{CompactPoly, ESCAPE};
+use super::compact::{CompactIndexedPolynomial, CompactPoly, ESCAPE};
 use super::value::{IndexedCoefficient, IndexedPolynomial};
 
 /// Prospective mathematical bounds used immediately by one specialization.
@@ -938,7 +938,6 @@ mod engine_specialize_tests {
 /// walk1: a step's memo of specialised denominators. Valid for ONE assignment
 /// (one key): the caller clears it before the next key. Keyed by the address
 /// of the interned compact denominator, which the rule body keeps alive.
-#[allow(dead_code)] // until the prepared-term integration (memlow1's storage) calls it
 #[derive(Default)]
 pub(crate) struct CompactDenominatorMemo {
     entries: std::collections::HashMap<usize, (SpecializationPreflight, CoefficientPolynomial)>,
@@ -957,7 +956,6 @@ impl CompactDenominatorMemo {
 }
 
 /// The bit bound of one slot at one assignment (see `compact_slot_bits`).
-#[allow(dead_code)]
 #[derive(Clone, Copy)]
 enum SlotBits {
     /// An index of the part is assigned 0: every term of the slot bounds to 0.
@@ -968,31 +966,34 @@ enum SlotBits {
     Exact,
 }
 
-#[allow(dead_code)]
 impl IndexedCoefficientContext {
     /// walk1: [`Self::specialize_sealed_parts`] read from the compact forms of
     /// the numerator and the denominator (same context check, same limits in
     /// the same order, same arithmetic, same result). `memo` (one assignment)
     /// reuses the specialised denominator of an interned compact denominator.
+    /// compact-poly-land: the parts are held only compact; the evaluation
+    /// reads their context and the compact monomials (a context with more
+    /// than one base variable rebuilds them for the raw path).
     pub(crate) fn specialize_sealed_compact(
         &self,
-        numerator: (&IndexedPolynomial, &CompactPoly),
-        denominator: (&IndexedPolynomial, &CompactPoly),
+        numerator: &CompactIndexedPolynomial,
+        denominator: &CompactIndexedPolynomial,
         assignment: &[i64],
         limits: IndexedAlgebraLimits,
         memo: Option<&mut CompactDenominatorMemo>,
     ) -> Result<(Coefficient, Option<CoefficientPolynomial>), IndexedAlgebraError> {
-        if !self.owns_fingerprint(&numerator.0.context) || !self.owns_fingerprint(&denominator.0.context) {
+        if !self.owns_fingerprint(&numerator.shape().context) || !self.owns_fingerprint(&denominator.shape().context) {
             return Err(IndexedAlgebraError::WrongContext);
         }
         self.validate_index_arity(assignment)?;
         let assignment = &assignment[..self.index_count()];
         if self.base.variables().len() != 1 {
-            // a compact form exists only for one base variable (memlow1's compile)
-            return self.specialize_raw_parts(&numerator.0.raw, &denominator.0.raw, assignment, limits);
+            // the compact evaluation serves one base variable (memlow1's compile)
+            let (numerator, denominator) = (numerator.rebuild(), denominator.rebuild());
+            return self.specialize_raw_parts(&numerator.raw, &denominator.raw, assignment, limits);
         }
         let value_bits: Vec<IndexValueBits> = assignment.iter().copied().map(IndexValueBits::of).collect();
-        let (num, den) = (numerator.1, denominator.1);
+        let (num, den) = (numerator.compact(), denominator.compact());
         let numerator_preflight = self.preflight_specialize_compact(num, &value_bits, limits)?;
         let key = std::ptr::from_ref(den) as usize;
         let memoized = memo.as_ref().and_then(|memo| memo.entries.get(&key).cloned());
@@ -1155,7 +1156,6 @@ impl IndexedCoefficientContext {
 /// The bit bound of each slot at one assignment: [`SlotBits::Bits`] when the
 /// raw path's checked loop cannot overflow on that part, [`SlotBits::Zero`]
 /// when it meets a zero-valued index before any possible overflow.
-#[allow(dead_code)]
 fn compact_slot_bits(source: &CompactPoly, value_bits: &[IndexValueBits]) -> Vec<SlotBits> {
     let slots = source.offsets.len().saturating_sub(1);
     (0..slots as u32)
@@ -1177,7 +1177,6 @@ fn compact_slot_bits(source: &CompactPoly, value_bits: &[IndexValueBits]) -> Vec
 }
 
 /// [`specialization_integer_bit_bound_with`] of one term from its slot.
-#[allow(dead_code)]
 fn compact_term_bits(
     coefficient: &Integer,
     part: &[(u8, u8)],
@@ -1213,7 +1212,6 @@ fn compact_term_bits(
 
 /// [`small_index_power_product`] of each slot (the same checked operations in
 /// the same order).
-#[allow(dead_code)]
 fn compact_slot_products(source: &CompactPoly, assignment: &[i64]) -> Vec<Option<i128>> {
     let slots = source.offsets.len().saturating_sub(1);
     (0..slots as u32)
@@ -1230,7 +1228,6 @@ fn compact_slot_products(source: &CompactPoly, assignment: &[i64]) -> Vec<Option
 
 /// The raw path's term arithmetic for an escaped coefficient or a part whose
 /// product leaves i128.
-#[allow(dead_code)]
 fn specialize_compact_term(
     coefficient: Integer,
     product: Option<i128>,
@@ -1252,7 +1249,6 @@ fn specialize_compact_term(
 
 /// [`check_coefficient_specialization_normalization_limits`] from the compact
 /// forms (one base variable: its degree is the summary's).
-#[allow(dead_code)]
 fn check_compact_normalization_limits(
     numerator_source: &CompactPoly,
     denominator_source: &CompactPoly,
@@ -1311,7 +1307,6 @@ fn check_compact_normalization_limits(
 }
 
 /// [`normalized_factor_envelope_from_source`] over the one base variable.
-#[allow(dead_code)]
 fn normalized_factor_envelope_compact(
     source: &CompactPoly,
     mapped_term_bound: usize,
@@ -1341,7 +1336,6 @@ fn normalized_factor_envelope_compact(
 }
 
 /// `is_one` of the polynomial a compact form was compiled from.
-#[allow(dead_code)]
 fn compact_is_one(source: &CompactPoly) -> bool {
     source.nterms() == 1
         && source.coefficients[0] == 1
@@ -1415,8 +1409,11 @@ mod compact_eval_tests {
         }
     }
 
-    fn compiled(p: &IndexedPolynomial) -> CompactPoly {
-        CompactPoly::compile(&p.raw, 1).expect("compiles")
+    /// compact-poly-land: the part held ONLY compact (no raw monomials).
+    fn compiled(p: &IndexedPolynomial) -> CompactIndexedPolynomial {
+        let compact = CompactIndexedPolynomial::compile(p).expect("compiles");
+        assert_eq!(compact.shape().raw.nterms(), 0);
+        compact
     }
 
     fn assignment(rng: &mut Rng, indices: usize) -> Vec<i64> {
@@ -1463,8 +1460,7 @@ mod compact_eval_tests {
                 let key = assignment(&mut rng, indices);
                 for limits in limit_sets() {
                     let raw = c.specialize_sealed_parts(&numerator, &denominator, &key, limits);
-                    let compact =
-                        c.specialize_sealed_compact((&numerator, &cn), (&denominator, &cd), &key, limits, None);
+                    let compact = c.specialize_sealed_compact(&cn, &cd, &key, limits, None);
                     assert_eq!(compact, raw, "round {round} key {key:?}");
                     if let (Ok((a, _)), Ok((b, _))) = (&compact, &raw) {
                         assert_eq!(a.numerator.coefficients, b.numerator.coefficients, "integer variants");
@@ -1494,16 +1490,128 @@ mod compact_eval_tests {
             for numerator in &numerators {
                 let cn = compiled(numerator);
                 let raw = c.specialize_sealed_parts(numerator, &denominator, &key, limits);
-                let compact = c.specialize_sealed_compact(
-                    (numerator, &cn),
-                    (&denominator, &cd),
-                    &key,
-                    limits,
-                    Some(&mut memo),
-                );
+                let compact = c.specialize_sealed_compact(&cn, &cd, &key, limits, Some(&mut memo));
                 assert_eq!(compact, raw, "round {round}");
             }
             memo.clear();
+        }
+    }
+
+    /// compact-poly-land (b, d): compact-only and raw evaluations agree on
+    /// many-index polynomials of high degree (exponents up to 255, the
+    /// compact form's bound) at keys with negative and large indices, with
+    /// zero, constant and extreme (i64::MIN, i64::MAX, beyond i128)
+    /// coefficients: the same coefficient, guard and refusal.
+    #[test]
+    fn compact_only_and_raw_agree_on_high_degrees_and_negative_indices() {
+        let mut rng = Rng(0x6a09_e667_f3bc_c908);
+        let indices = 8;
+        let c = context(indices);
+        let template = c.zero().split_sealed().0;
+        let build = |terms: &[(Integer, [u16; 9])]| {
+            let mut p = template.raw.zero();
+            for (value, exponents) in terms {
+                p.append_monomial(value.clone(), exponents);
+            }
+            IndexedPolynomial { raw: p, context: Arc::clone(&template.context) }
+        };
+        let huge = Integer::from(i128::MAX) * Integer::from(i128::MAX);
+        let fixed = [
+            build(&[]),
+            build(&[(Integer::from(1), [0; 9])]),
+            build(&[(Integer::from(i64::MIN), [0; 9])]),
+            build(&[(Integer::from(i64::MAX), [255, 0, 0, 0, 0, 0, 0, 0, 0])]),
+            build(&[(huge.clone(), [0, 255, 0, 0, 0, 0, 0, 0, 255]), (Integer::from(-3), [1, 0, 0, 0, 0, 0, 0, 0, 0])]),
+            build(&[(Integer::from(2), [3, 1, 1, 1, 1, 1, 1, 1, 1]), (Integer::from(-1), [0, 2, 0, 9, 0, 0, 0, 0, 1])]),
+        ];
+        let high_degree = |rng: &mut Rng| {
+            let mut terms: Vec<(Integer, [u16; 9])> = Vec::new();
+            for _ in 0..1 + rng.below(24) {
+                let mut exponents = [0_u16; 9];
+                for e in exponents.iter_mut() {
+                    *e = match rng.below(8) {
+                        0..=4 => 0,
+                        5 => 1 + rng.below(3) as u16,
+                        6 => 200 + rng.below(56) as u16,
+                        _ => 255,
+                    };
+                }
+                let value = match rng.below(6) {
+                    0 => Integer::from(i64::MIN),
+                    1 => Integer::from(i64::MAX),
+                    2 => huge.clone() * Integer::from(rng.signed(9) | 1),
+                    _ => Integer::from(rng.signed(100) | 1),
+                };
+                terms.push((value, exponents));
+            }
+            build(&terms)
+        };
+        let negative = |rng: &mut Rng| -> Vec<i64> {
+            (0..indices)
+                .map(|_| match rng.below(6) {
+                    0 => 0,
+                    1 => -1,
+                    2 => -(1 + rng.below(9) as i64),
+                    3 => -(1 << 40) - rng.below(1000) as i64,
+                    4 => i64::MIN + rng.below(2) as i64,
+                    _ => rng.signed(5),
+                })
+                .collect()
+        };
+        let (mut ok, mut refused) = (0, 0);
+        for round in 0..120 {
+            let numerator = if round < fixed.len() { fixed[round].clone() } else { high_degree(&mut rng) };
+            let denominator = match round % 3 {
+                0 => c.zero().split_sealed().1,
+                1 => fixed[round % fixed.len()].clone(),
+                _ => high_degree(&mut rng),
+            };
+            if denominator.raw.is_zero() {
+                continue;
+            }
+            let (cn, cd) = (compiled(&numerator), compiled(&denominator));
+            assert_eq!(cn.rebuild(), numerator);
+            for _ in 0..4 {
+                let key = negative(&mut rng);
+                for limits in limit_sets() {
+                    let raw = c.specialize_sealed_parts(&numerator, &denominator, &key, limits);
+                    let compact = c.specialize_sealed_compact(&cn, &cd, &key, limits, None);
+                    assert_eq!(compact, raw, "round {round} key {key:?}");
+                    if let (Ok((a, _)), Ok((b, _))) = (&compact, &raw) {
+                        assert_eq!(a.numerator.coefficients, b.numerator.coefficients, "integer variants");
+                        assert_eq!(a.denominator.coefficients, b.denominator.coefficients, "integer variants");
+                    }
+                    if raw.is_ok() { ok += 1 } else { refused += 1 }
+                }
+            }
+        }
+        assert!(ok > 100 && refused > 20, "both outcomes covered: {ok} / {refused}");
+    }
+
+    /// compact-poly-land (d): a context with two base variables has no
+    /// compact evaluation; its compact-only parts rebuild for the raw path
+    /// and give its result.
+    #[test]
+    fn two_base_variables_rebuild_the_compact_parts() {
+        let base = CoefficientContext::new(["d", "x"]);
+        let c = IndexedCoefficientContext::try_new(&base, "compact-two-base", 2).unwrap();
+        let (d, x) = (c.lift(&base.parameter("d").unwrap()).unwrap(), c.lift(&base.parameter("x").unwrap()).unwrap());
+        let (n0, n1) = (c.index(0).unwrap(), c.index(1).unwrap());
+        let mut numerator = c.integer(1);
+        let factor = c.sub(&c.add(&x, &c.mul(&d, &n0).unwrap()).unwrap(), &c.integer(3)).unwrap();
+        for _ in 0..3 {
+            numerator = c.mul(&numerator, &factor).unwrap();
+        }
+        numerator = c.mul(&numerator, &c.add(&n1, &c.integer(2)).unwrap()).unwrap();
+        let denominator = c.add(&c.mul(&x, &n1).unwrap(), &c.integer(5)).unwrap();
+        let (numerator, _) = numerator.split_sealed();
+        let (denominator, _) = denominator.split_sealed();
+        let (cn, cd) = (compiled(&numerator), compiled(&denominator));
+        for key in [[0, 0], [1, -1], [-3, 7], [-1_000_000, 2], [5, -5]] {
+            let raw = c.specialize_sealed_parts(&numerator, &denominator, &key, IndexedAlgebraLimits::default());
+            let compact = c.specialize_sealed_compact(&cn, &cd, &key, IndexedAlgebraLimits::default(), None);
+            assert!(raw.is_ok(), "{key:?}");
+            assert_eq!(compact, raw, "{key:?}");
         }
     }
 }
