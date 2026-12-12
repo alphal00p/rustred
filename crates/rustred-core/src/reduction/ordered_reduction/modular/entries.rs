@@ -15,6 +15,13 @@
 //! a resumed request rebuilds it from the saved state, and it is removed when
 //! the dictionary is dropped.
 //!
+//! reg480: the value is read by [`parse_spill_threshold`], which the
+//! request-start check (`switches.rs`) shares: `off` or `false` is off (as
+//! unset is), a non-negative integer is `n` (`0`: every entry that has heap
+//! bytes is spilled), both with surrounding spaces allowed; anything else
+//! (e.g. `1G`, `on`, empty) refuses every ordered request at its start,
+//! naming the variable (it used to mean off).
+//!
 //! memlow1 (one exact copy): in a THREADED walk the recorder's entries are
 //! the workers' shared-table entries themselves ([`Entries::push_shared`]),
 //! which the table holds until the walk ends. memlow2: the table spills
@@ -76,12 +83,32 @@ pub(super) struct Entries {
     shared_values: Option<std::sync::Arc<SharedValues>>,
 }
 
+/// The value of `RUSTRED_DICTIONARY_SPILL_BYTES`, for the reader below AND
+/// the request-start check (`switches.rs`), so that the two cannot differ:
+/// `off` or `false` is `None` (off); a non-negative integer (`usize`) is the
+/// threshold in bytes (`0` is NOT off: it spills every entry that has heap
+/// bytes); surrounding spaces are allowed; anything else is refused.
+pub(crate) fn parse_spill_threshold(text: &str) -> Result<Option<usize>, String> {
+    match text.trim() {
+        "off" | "false" => Ok(None),
+        bytes => bytes.parse::<usize>().map(Some).map_err(|_| {
+            format!(
+                "RUSTRED_DICTIONARY_SPILL_BYTES={text:?} is not a number of bytes (a non-negative integer, e.g. \
+                 1048576; 0 spills every entry with heap bytes), off or false"
+            )
+        }),
+    }
+}
+
+/// The threshold of `RUSTRED_DICTIONARY_SPILL_BYTES` (`None`: off). A value
+/// [`parse_spill_threshold`] refuses (or one that is not UTF-8) never gets
+/// here: `switches::check` refuses it at the request's start.
 fn spill_threshold() -> Option<usize> {
     static N: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("RUSTRED_DICTIONARY_SPILL_BYTES")
             .ok()
-            .and_then(|v| v.parse().ok())
+            .and_then(|text| parse_spill_threshold(&text).ok().flatten())
     })
 }
 
@@ -393,5 +420,48 @@ mod tests {
             64,
             "InternEntry (Coefficient {coefficient} B)"
         );
+    }
+
+    /// reg480: the grammar of `RUSTRED_DICTIONARY_SPILL_BYTES` (shared by the
+    /// reader and the request-start check): `0` is a threshold, not off.
+    #[test]
+    fn the_dictionary_spill_threshold_grammar() {
+        use super::parse_spill_threshold as parse;
+        assert_eq!(parse("0"), Ok(Some(0)));
+        assert_eq!(parse("256"), Ok(Some(256)));
+        assert_eq!(parse(" 1024 "), Ok(Some(1024)));
+        assert_eq!(parse("\t4096\n"), Ok(Some(4096)));
+        assert_eq!(parse("+256"), Ok(Some(256)));
+        assert_eq!(parse("007"), Ok(Some(7)));
+        assert_eq!(parse(&usize::MAX.to_string()), Ok(Some(usize::MAX)));
+        for off in ["off", "false", " off ", "\tfalse\n"] {
+            assert_eq!(parse(off), Ok(None), "{off:?}");
+        }
+        let overflow = format!("{}0", usize::MAX);
+        for bad in [
+            "",
+            " ",
+            "1K",
+            "1G",
+            "-1",
+            "on",
+            "yes",
+            "true",
+            "OFF",
+            "False",
+            "none",
+            "0x10",
+            "1 024",
+            "1_024",
+            "1.5",
+            "+",
+            overflow.as_str(),
+        ] {
+            let refused = parse(bad).unwrap_err();
+            assert!(
+                refused.starts_with("RUSTRED_DICTIONARY_SPILL_BYTES="),
+                "{bad:?}: {refused}"
+            );
+        }
     }
 }

@@ -34,6 +34,9 @@ mod executor;
 #[cfg(test)]
 pub(crate) use executor::pools_built_on_this_thread;
 mod entries;
+/// reg480: `RUSTRED_DICTIONARY_SPILL_BYTES`'s grammar, for the request-start
+/// check (`switches.rs`).
+pub(super) use entries::parse_spill_threshold;
 mod field;
 mod lift;
 mod polynomial;

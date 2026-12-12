@@ -30,9 +30,19 @@
 //!   `off`, `none` or `auto` (surrounding spaces allowed, empty = unset); a
 //!   malformed value (e.g. `16G`) ran with no budget after a warning.
 //!
+//! reg480 (BETA's six-loop corner buckets: refused here before GammaLoop
+//! admits them at its sink): two more switches whose readers took a malformed
+//! value for off:
+//! - `RUSTRED_DICTIONARY_SPILL_BYTES`: a number of bytes (`0` spills every
+//!   dictionary entry with heap bytes), `off` or `false`; surrounding spaces
+//!   allowed. Checked by the dictionary's own parser
+//!   (`modular::entries::parse_spill_threshold`), so check and reader agree.
+//! - `RUSTRED_P_CACHE_REPORT`: `0`, `off`, `false` or `1`, `on`, `true`.
+//!
 //! A value that is not UTF-8 is refused for every checked switch. Unset is
 //! always valid (the default).
 
+use std::ffi::OsString;
 use std::sync::OnceLock;
 
 /// `Ok` when every checked switch is unset or valid (read once per process).
@@ -40,18 +50,14 @@ pub(crate) fn check() -> Result<(), String> {
     static CHECKED: OnceLock<Result<(), String>> = OnceLock::new();
     CHECKED
         .get_or_init(|| {
-            for name in CHECKED_NAMES {
-                if std::env::var_os(name).is_some() && std::env::var(name).is_err() {
-                    return Err(format!("{name} is not UTF-8"));
-                }
-            }
+            check_utf8(|name| std::env::var_os(name))?;
             check_values(|name| std::env::var(name).ok())
         })
         .clone()
 }
 
 /// Every switch [`check`] reads.
-const CHECKED_NAMES: [&str; 15] = [
+const CHECKED_NAMES: [&str; 17] = [
     "RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES",
     "RUSTRED_ORDERED_JOURNAL_CLOSURE_ORDER",
     "RUSTRED_REPLAY_PREFETCH",
@@ -67,7 +73,20 @@ const CHECKED_NAMES: [&str; 15] = [
     "RUSTRED_REPLAY_SIMD",
     "RUSTRED_SAMPLED_KNOWN_DENOMINATOR",
     "RUSTRED_P_CACHE_BUDGET_GB",
+    "RUSTRED_DICTIONARY_SPILL_BYTES",
+    "RUSTRED_P_CACHE_REPORT",
 ];
+
+/// [`check`]: a checked switch whose value (`get`, `None`: unset) is not
+/// UTF-8 is refused.
+fn check_utf8(get: impl Fn(&str) -> Option<OsString>) -> Result<(), String> {
+    for name in CHECKED_NAMES {
+        if get(name).is_some_and(|value| value.to_str().is_none()) {
+            return Err(format!("{name} is not UTF-8"));
+        }
+    }
+    Ok(())
+}
 
 /// `0`, `off`, `false`, `1`, `on`, `true`.
 fn on_off(text: &str) -> bool {
@@ -113,6 +132,7 @@ fn check_values(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
         "RUSTRED_P_RELEASE_KERNEL_MEMOS",
         "RUSTRED_SHARED_VALUES_SPILL",
         "RUSTRED_P_COMPACT_TERMS",
+        "RUSTRED_P_CACHE_REPORT",
     ] {
         if let Some(text) = get(name)
             && !on_off(&text)
@@ -160,12 +180,15 @@ fn check_values(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
             "RUSTRED_P_CACHE_BUDGET_GB={text:?} is not a number of decimal GB >= 0 (e.g. 16), off, none or auto"
         ));
     }
+    if let Some(text) = get("RUSTRED_DICTIONARY_SPILL_BYTES") {
+        super::modular::parse_spill_threshold(&text)?;
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
-    use super::check_values;
+    use super::{CHECKED_NAMES, check_utf8, check_values};
 
     fn with(pairs: &[(&str, &str)]) -> Result<(), String> {
         check_values(|name| {
@@ -218,8 +241,39 @@ mod tests {
             ("RUSTRED_P_CACHE_BUDGET_GB", "None"),
             ("RUSTRED_P_CACHE_BUDGET_GB", "auto"),
             ("RUSTRED_P_CACHE_BUDGET_GB", ""),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", "0"),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", "256"),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", " 1024 "),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", "off"),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", "false"),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", " off "),
+            ("RUSTRED_P_CACHE_REPORT", "0"),
+            ("RUSTRED_P_CACHE_REPORT", "off"),
+            ("RUSTRED_P_CACHE_REPORT", "false"),
+            ("RUSTRED_P_CACHE_REPORT", "1"),
+            ("RUSTRED_P_CACHE_REPORT", "on"),
+            ("RUSTRED_P_CACHE_REPORT", "true"),
         ] {
             assert_eq!(with(&[(name, value)]), Ok(()), "{name}={value:?}");
+        }
+    }
+
+    /// reg480: a value that is not UTF-8 is refused for every checked switch,
+    /// the two added here included.
+    #[test]
+    fn a_switch_value_that_is_not_utf8_is_refused_naming_the_variable() {
+        use std::os::unix::ffi::OsStringExt;
+        assert_eq!(check_utf8(|_| None), Ok(()));
+        assert_eq!(check_utf8(|_| Some("off".into())), Ok(()));
+        for name in ["RUSTRED_DICTIONARY_SPILL_BYTES", "RUSTRED_P_CACHE_REPORT"] {
+            assert!(CHECKED_NAMES.contains(&name), "{name}");
+        }
+        for name in CHECKED_NAMES {
+            let refused = check_utf8(|key| {
+                (key == name).then(|| std::ffi::OsString::from_vec(vec![b'1', 0xff]))
+            })
+            .unwrap_err();
+            assert_eq!(refused, format!("{name} is not UTF-8"));
         }
     }
 
@@ -251,6 +305,19 @@ mod tests {
             ("RUSTRED_P_CACHE_BUDGET_GB", "inf"),
             ("RUSTRED_P_CACHE_BUDGET_GB", "NaN"),
             ("RUSTRED_P_CACHE_BUDGET_GB", "unbounded"),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", ""),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", "1K"),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", "1G"),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", "-1"),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", "on"),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", "yes"),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", "OFF"),
+            ("RUSTRED_DICTIONARY_SPILL_BYTES", "none"),
+            ("RUSTRED_P_CACHE_REPORT", ""),
+            ("RUSTRED_P_CACHE_REPORT", "yes"),
+            ("RUSTRED_P_CACHE_REPORT", "2"),
+            ("RUSTRED_P_CACHE_REPORT", "ON"),
+            ("RUSTRED_P_CACHE_REPORT", " 1 "),
         ] {
             let refused = with(&[(name, value)]).unwrap_err();
             assert!(refused.starts_with(name), "{name}={value:?}: {refused}");

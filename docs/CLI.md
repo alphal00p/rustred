@@ -654,11 +654,13 @@ default. A malformed value (also a value that is not UTF-8) of the switches
 listed here and of `RUSTRED_P_RELEASE_PROGRAMS_BY_PHASE`,
 `RUSTRED_P_RELEASE_MEMOS_BY_PHASE`, `RUSTRED_P_RELEASE_MEMOS_BY_OWNER`,
 `RUSTRED_P_RELEASE_KERNEL_MEMOS`, `RUSTRED_SHARED_VALUES_SPILL`,
-`RUSTRED_P_COMPACT_TERMS` (`0`/`off`/`false`/`1`/`on`/`true`),
+`RUSTRED_P_COMPACT_TERMS`, `RUSTRED_P_CACHE_REPORT`
+(`0`/`off`/`false`/`1`/`on`/`true`),
 `RUSTRED_P_SORTED_MERGE` (those or `map`), `RUSTRED_ORDERED_JOURNAL_WINDOW` (a
 number of keys), `RUSTRED_REPLAY_SIMD` (`off`/`0`/`scalar`/`mont`/`avx2`/`avx512`),
-`RUSTRED_SAMPLED_KNOWN_DENOMINATOR` (empty/`0`/`1`/`mutate`) and
+`RUSTRED_SAMPLED_KNOWN_DENOMINATOR` (empty/`0`/`1`/`mutate`),
 `RUSTRED_P_CACHE_BUDGET_GB` (a number of decimal GB >= 0, `off`/`none`/`auto`)
+and `RUSTRED_DICTIONARY_SPILL_BYTES` (a number of bytes, `off`/`false`)
 is refused: an
 error at the start of every ordered request naming the variable;
 `tangent-sweep-data masters` exits 4 before loading the library;
@@ -713,11 +715,13 @@ for it compares rows, not statistics.
   that is not a number >= 0, `off`, `none` or `auto` (e.g. `16G`, or one that
   is not UTF-8) is refused like a malformed engine switch (next section; since
   batch 5: it used to mean no bound, after a message).
-- `RUSTRED_P_CACHE_REPORT=1`: one line per forward pass with the covered bytes,
-  the sweeps, the evictions and re-insertions and what is not covered; with
-  `RUSTRED_P_RELEASE_MEMOS_BY_PHASE` on, one line per Apply phase end with what
-  it released (and one with what the releases at its owner changes gave back,
-  their number and their time).
+- `RUSTRED_P_CACHE_REPORT=1|on|true`: one line per forward pass with the
+  covered bytes, the sweeps, the evictions and re-insertions and what is not
+  covered; with `RUSTRED_P_RELEASE_MEMOS_BY_PHASE` on, one line per Apply phase
+  end with what it released (and one with what the releases at its owner
+  changes gave back, their number and their time). `0`/`off`/`false`, as unset,
+  prints none. Any other value (e.g. `yes`, `ON`, ` 1 `, empty) is refused like
+  a malformed engine switch (since reg480: it meant no line).
 - `RUSTRED_P_PHASE_STATS=1`: one line per phase end (and one every 2^20 popped
   keys) with the scheduler's counters, and at the end of each forward pass the
   process totals of the orbit canonicalisation (keys computed / moved, Apply and
@@ -773,6 +777,17 @@ for it compares rows, not statistics.
   (`shared-dict-<pid>-<n>.bin`, as large as the values the table holds, removed
   with the table; a killed process can leave it, and `dict-*` files, behind);
   `off` keeps them in memory.
+- `RUSTRED_DICTIONARY_SPILL_BYTES=<bytes>|off|false` (off by default): with a
+  trace spill directory (`RUSTRED_TRACE_SPILL_DIR`) or a resume directory, a new
+  entry of the recorder's coefficient dictionary whose heap size exceeds
+  `<bytes>` is written to `dict-<pid>-<n>.bin` there (removed with the
+  dictionary) and only its 128-bit digest stays in memory; `0` spills every
+  entry that has heap bytes (it does NOT mean off). `off`/`false`, as unset,
+  keeps every entry in memory. A threaded walk's entries that are the shared
+  table's own are never spilled by it (see `RUSTRED_SHARED_VALUES_SPILL`).
+  Surrounding spaces are allowed; any other value (e.g. `1G`, `1K`, `-1`, `on`,
+  `OFF`, `none`, empty) is refused like a malformed engine switch (since reg480:
+  it meant off).
 - `RUSTRED_P_SORTED_MERGE=map|0|off|false`: the step result as a B-tree map
   (`map`) or the pair-by-pair B-tree merge (`0`/`off`/`false`) instead of the
   sorted vector (default).

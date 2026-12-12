@@ -953,7 +953,11 @@ pub fn thread_step_bytes() -> u64 {
     super::step_memo::local_bytes()
 }
 
-/// `RUSTRED_P_CACHE_REPORT=1`: one report line per forward pass.
+/// `RUSTRED_P_CACHE_REPORT=1`: one report line per forward pass (`1`, `on`,
+/// `true`; `0`, `off`, `false` or unset: none). reg480: any other value (e.g.
+/// `yes`, `ON`, ` 1 `, empty; or one that is not UTF-8), which this reader
+/// took for off, is refused at the request's start (`switches::check`, with
+/// the exact `0|off|false|1|on|true` grammar read here, no trimming).
 pub(crate) fn report_requested() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
