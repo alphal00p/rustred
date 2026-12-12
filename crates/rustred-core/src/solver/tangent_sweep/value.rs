@@ -430,9 +430,8 @@ pub type DemandAt =
 /// T6 batch 2: the demands at a point `d0` as truncated series in `t = d - d0` with
 /// the given number of orders (right-hand side `m * orders + k` is order `k` of sum
 /// `m`); `None` at a pole of a coefficient.
-pub type DemandSeriesAt = Arc<
-    dyn Fn(&SweepPoint, usize) -> Result<Option<Vec<Demand>>, SolverError> + Send + Sync,
->;
+pub type DemandSeriesAt =
+    Arc<dyn Fn(&SweepPoint, usize) -> Result<Option<Vec<Demand>>, SolverError> + Send + Sync>;
 
 /// Test hook of [`SweepFunctionAtPrime::series`]: a fault that a check must see.
 #[doc(hidden)]

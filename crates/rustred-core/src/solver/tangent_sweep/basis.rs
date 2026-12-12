@@ -343,7 +343,10 @@ impl TerminalBasis {
         };
         let gather = |flat: &[Terminals], index: usize| -> SeriesRow {
             let mut row: BTreeMap<usize, Vec<u64>> = BTreeMap::new();
-            for (order, terms) in flat[index * orders..(index + 1) * orders].iter().enumerate() {
+            for (order, terms) in flat[index * orders..(index + 1) * orders]
+                .iter()
+                .enumerate()
+            {
                 for (terminal, &value) in terms {
                     let value = value % prime;
                     if value != 0 {
@@ -425,7 +428,10 @@ impl TerminalBasis {
         let combinations: Vec<(usize, Vec<u64>)> = pivots
             .iter()
             .map(|(pivot, _, combination)| {
-                (*pivot, used.iter().map(|&index| combination[index]).collect())
+                (
+                    *pivot,
+                    used.iter().map(|&index| combination[index]).collect(),
+                )
             })
             .collect();
         // The check: a random combination of the relations that vanish at order 0.
@@ -727,7 +733,11 @@ mod tests {
         let basis = TerminalBasis::new(vec![vec![1], vec![2]]).unwrap();
         let series = |orders_of: &[&[(i16, i64)]]| -> Vec<Terminals> {
             (0..orders)
-                .map(|order| orders_of.get(order).map_or_else(Terminals::new, |terms| sum(terms)))
+                .map(|order| {
+                    orders_of
+                        .get(order)
+                        .map_or_else(Terminals::new, |terms| sum(terms))
+                })
                 .collect()
         };
         let first = series(&[&[(3, 1), (1, -1)], &[(3, 1), (2, -1)]]);
@@ -738,14 +748,21 @@ mod tests {
         let out = basis
             .express_series(PRIME, orders, &sums, &relations, 1, Some(2))
             .unwrap();
-        assert_eq!(out.coefficients, vec![vec![vec![6, 1, 0, 0], vec![0, 1, 1, 0]]]);
+        assert_eq!(
+            out.coefficients,
+            vec![vec![vec![6, 1, 0, 0], vec![0, 1, 1, 0]]]
+        );
         assert_eq!((out.relations, out.checks), (2, 1));
         // The scalar elimination at t = 0 agrees with order 0.
         let scalar = basis
             .express(
                 PRIME,
                 &sums[..1],
-                &[relations[0].clone(), relations[orders].clone(), relations[2 * orders].clone()],
+                &[
+                    relations[0].clone(),
+                    relations[orders].clone(),
+                    relations[2 * orders].clone(),
+                ],
             )
             .unwrap();
         assert_eq!(scalar.coefficients, vec![vec![6, 0]]);

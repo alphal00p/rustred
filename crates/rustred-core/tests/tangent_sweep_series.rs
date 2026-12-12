@@ -213,7 +213,12 @@ impl Case {
 }
 
 /// The options of a series sweep of `orders` orders, replaying.
-fn series_options(base: &SweepOptions, orders: usize, width: usize, chunk: Option<usize>) -> SweepOptions {
+fn series_options(
+    base: &SweepOptions,
+    orders: usize,
+    width: usize,
+    chunk: Option<usize>,
+) -> SweepOptions {
     SweepOptions {
         learn: false,
         series: Some(SeriesOptions {
@@ -240,7 +245,13 @@ struct Gate {
 
 /// Reconstruct every terminal of a series sweep at `t1 = D1 - D0` and compare
 /// with the sweep of values at `D1`; order zero with the sweep at `D0`.
-fn gate(case: &Case, series: &SweepResult, orders: usize, at_d0: &SweepResult, at_d1: &SweepResult) -> Gate {
+fn gate(
+    case: &Case,
+    series: &SweepResult,
+    orders: usize,
+    at_d0: &SweepResult,
+    at_d1: &SweepResult,
+) -> Gate {
     let field = &case.field;
     let t1 = field.sub(&field.to_element(D1), &field.to_element(D0));
     let mut out = Gate::default();
@@ -330,7 +341,11 @@ fn series_terminals_are_the_sweep_at_another_dimension() {
         assert_eq!(found.order0_mismatches, 0, "{}: {found:?}", family.name);
         assert!(found.max_used < orders, "{}: {found:?}", family.name);
         assert!(found.short_eligible > 0, "{}: {found:?}", family.name);
-        assert_eq!(found.short_detected, found.short_eligible, "{}: {found:?}", family.name);
+        assert_eq!(
+            found.short_detected, found.short_eligible,
+            "{}: {found:?}",
+            family.name
+        );
         // Several levels of sectors, each reduced once per order.
         let lines: std::collections::BTreeSet<usize> =
             series.sectors.iter().map(|s| s.lines.len()).collect();
@@ -447,7 +462,11 @@ fn chunks_of_a_learning_sweep_and_of_several_points() {
     )
     .unwrap();
     for (a, b) in whole.iter().zip(&chunked) {
-        assert_same(a.as_ref().unwrap(), b.as_ref().unwrap(), "two points, chunks of 6");
+        assert_same(
+            a.as_ref().unwrap(),
+            b.as_ref().unwrap(),
+            "two points, chunks of 6",
+        );
     }
     assert_ne!(
         whole[0].as_ref().unwrap().terminals,
@@ -466,11 +485,17 @@ fn series_options_are_checked() {
         learn: true,
         ..case.options(&cache)
     };
-    let refused = |options: SweepOptions, demands: &[Demand], what: &str| {
-        match sweep(&case.family, &point, demands, &options) {
-            Err(SolverError::InvalidInput(message)) => eprintln!("{what}: {message}"),
-            other => panic!("{what}: not refused: {:?}", other.map(|r| r.terminals.len())),
-        }
+    let refused = |options: SweepOptions, demands: &[Demand], what: &str| match sweep(
+        &case.family,
+        &point,
+        demands,
+        &options,
+    ) {
+        Err(SolverError::InvalidInput(message)) => eprintln!("{what}: {message}"),
+        other => panic!(
+            "{what}: not refused: {:?}",
+            other.map(|r| r.terminals.len())
+        ),
     };
     let with = |orders: usize, width: usize, chunk: Option<usize>| SweepOptions {
         series: Some(SeriesOptions {
@@ -503,13 +528,16 @@ fn series_options_are_checked() {
         &demands,
         "null rows in chunks",
     );
-    refused(with(orders, 64, None), &demands[..orders - 1], "not whole series");
+    refused(
+        with(orders, 64, None),
+        &demands[..orders - 1],
+        "not whole series",
+    );
     refused(
         SweepOptions {
-            checkpoints: Some(std::env::temp_dir().join(format!(
-                "tangent-sweep-series-{}",
-                std::process::id()
-            ))),
+            checkpoints: Some(
+                std::env::temp_dir().join(format!("tangent-sweep-series-{}", std::process::id())),
+            ),
             ..with(orders, 64, Some(2))
         },
         &demands,
@@ -549,7 +577,15 @@ fn digest(result: &SweepResult) -> u64 {
     let mut boxes: Vec<(Vec<usize>, usize, usize, usize, usize)> = result
         .sectors
         .iter()
-        .map(|s| (s.lines.clone(), s.rank, s.columns, s.masters, s.field_degree))
+        .map(|s| {
+            (
+                s.lines.clone(),
+                s.rank,
+                s.columns,
+                s.masters,
+                s.field_degree,
+            )
+        })
         .collect();
     boxes.sort();
     for (lines, rank, columns, masters, degree) in boxes {

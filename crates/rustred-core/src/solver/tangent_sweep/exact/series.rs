@@ -36,7 +36,7 @@ use symbolica::domains::{Field, RingOps};
 use symbolica::prelude::Ring;
 
 use crate::algebra::reconstruct::poly::{from_u64, horner, normalise};
-use crate::algebra::reconstruct::{Lift, LiftStatus, PrimeBlackBox, RationalFunction};
+use crate::algebra::reconstruct::{Lift, LiftStatus, PrimeBlackBox, RationalFunction, Zp};
 use crate::algebra::{Coefficient, CoefficientPolynomial};
 
 use super::super::super::SolverError;
@@ -182,6 +182,34 @@ fn inverse(value: u64, prime: u64) -> u64 {
     result
 }
 
+/// The check of one coefficient's image (in `d`, normalised) at the prime's scalar
+/// point `d1`, whose scalar value `value` is finite. `normalise` has cancelled the
+/// common factors, so a denominator that vanishes at `d1` is a pole that the
+/// coefficient does not have: refused like a wrong value, never skipped.
+fn check_image_at(
+    field: &Zp64,
+    numerator: &[Zp],
+    denominator: &[Zp],
+    d1: u64,
+    value: u64,
+    index: usize,
+    prime: u64,
+) -> Result<(), SolverError> {
+    let x = field.to_element(d1);
+    let Some(inverse) = field.try_inv(&horner(field, denominator, &x)) else {
+        return Err(SolverError::Certification(format!(
+            "the series of coefficient {index} has a pole at the scalar point d1 = {d1} of the prime {prime}, where its scalar value is finite (d0-series check)"
+        )));
+    };
+    let predicted = field.mul(&horner(field, numerator, &x), &inverse);
+    if field.from_element(&predicted) != value {
+        return Err(SolverError::Certification(format!(
+            "the series of coefficient {index} does not give the scalar value at a second point of the prime {prime} (d0-series check)"
+        )));
+    }
+    Ok(())
+}
+
 fn trim(polynomial: &mut Vec<u64>) {
     while polynomial.len() > 1 && polynomial.last() == Some(&0) {
         polynomial.pop();
@@ -223,7 +251,8 @@ fn div_rem(a: &[u64], b: &[u64], prime: u64) -> (Vec<u64>, Vec<u64>) {
         quotient[position] = factor;
         if factor != 0 {
             for (j, &y) in b.iter().enumerate() {
-                remainder[position + j] = sub(remainder[position + j], mul(factor, y, prime), prime);
+                remainder[position + j] =
+                    sub(remainder[position + j], mul(factor, y, prime), prime);
             }
         }
     }
@@ -381,8 +410,18 @@ pub(super) fn coefficient_series(
     orders: usize,
 ) -> Result<Option<Vec<u64>>, SolverError> {
     let field = Zp64::new(prime);
-    let numerator = at_shift(&univariate(&coefficient.numerator, &field)?, d0, orders, prime);
-    let denominator = at_shift(&univariate(&coefficient.denominator, &field)?, d0, orders, prime);
+    let numerator = at_shift(
+        &univariate(&coefficient.numerator, &field)?,
+        d0,
+        orders,
+        prime,
+    );
+    let denominator = at_shift(
+        &univariate(&coefficient.denominator, &field)?,
+        d0,
+        orders,
+        prime,
+    );
     if denominator[0] == 0 {
         return Ok(None);
     }
@@ -603,9 +642,8 @@ fn run(
         };
         used += 1;
         let field = Zp64::new(prime);
-        let mut random = rand::rngs::StdRng::seed_from_u64(
-            plan.seed ^ prime.rotate_left(17) ^ 0x7365_7269_6573,
-        );
+        let mut random =
+            rand::rngs::StdRng::seed_from_u64(plan.seed ^ prime.rotate_left(17) ^ 0x7365_7269_6573);
         let mut record = SeriesPrimeReport {
             prime,
             open,
@@ -718,22 +756,20 @@ fn run(
             needed = needed.max(pade.needed());
             let numerator = from_u64(&field, &to_dimension(&pade.numerator, d0, prime));
             let denominator = from_u64(&field, &to_dimension(&pade.denominator, d0, prime));
-            let Some((numerator, denominator)) = normalise(&field, &numerator, &denominator)
-            else {
+            let Some((numerator, denominator)) = normalise(&field, &numerator, &denominator) else {
                 return Err(SolverError::Certification(format!(
                     "a zero denominator of coefficient {index} at the prime {prime}"
                 )));
             };
-            let x = field.to_element(d1);
-            let value = horner(&field, &denominator, &x);
-            if !field.is_zero(&value) {
-                let predicted = field.mul(&horner(&field, &numerator, &x), &field.inv(&value));
-                if field.from_element(&predicted) != check[index] {
-                    return Err(SolverError::Certification(format!(
-                        "the series of coefficient {index} does not give the scalar value at a second point of the prime {prime} (d0-series check)"
-                    )));
-                }
-            }
+            check_image_at(
+                &field,
+                &numerator,
+                &denominator,
+                d1,
+                check[index],
+                index,
+                prime,
+            )?;
             match lifts[index].add(&field, &numerator, &denominator) {
                 LiftStatus::Stable => {
                     done[index] = true;
@@ -762,7 +798,10 @@ fn run(
     let mut chosen = None;
     for prime in primes.by_ref() {
         let field = Zp64::new(prime);
-        if functions.iter().any(|function| function.image(&field).is_none()) {
+        if functions
+            .iter()
+            .any(|function| function.image(&field).is_none())
+        {
             continue;
         }
         if let Some(at) = function.at_prime(prime) {
@@ -884,7 +923,10 @@ mod tests {
                     // One order fewer than the degrees need: no approximant that
                     // leaves an order unused.
                     let short = &series[..n + m];
-                    assert!(pade(short, PRIME).is_none_or(|p| p.surplus == 0), "({n}, {m})");
+                    assert!(
+                        pade(short, PRIME).is_none_or(|p| p.surplus == 0),
+                        "({n}, {m})"
+                    );
                 }
             }
         }
@@ -897,5 +939,49 @@ mod tests {
         let d0 = 123_456_789;
         let there = at_shift(&polynomial, d0, 10, PRIME);
         assert_eq!(to_dimension(&there[..5], d0, PRIME), polynomial);
+    }
+
+    /// The `d1` check of an image: the scalar value passes; another value is refused,
+    /// and so is an image with a zero denominator at `d1` (a pole where the scalar value
+    /// is finite), which is never skipped into the lift.
+    #[test]
+    fn images_with_a_pole_at_the_check_point_are_refused() {
+        let field = Zp64::new(PRIME);
+        let d1 = 12_345u64;
+        // f(d) = (d + 2) / (d - 5), finite at d1.
+        let numerator = from_u64(&field, &[2, 1]);
+        let denominator = from_u64(&field, &[PRIME - 5, 1]);
+        let value = mul(d1 + 2, inverse(d1 - 5, PRIME), PRIME);
+        check_image_at(&field, &numerator, &denominator, d1, value, 0, PRIME).unwrap();
+        let wrong = check_image_at(
+            &field,
+            &numerator,
+            &denominator,
+            d1,
+            (value + 1) % PRIME,
+            0,
+            PRIME,
+        )
+        .unwrap_err();
+        assert!(matches!(wrong, SolverError::Certification(_)), "{wrong}");
+        assert!(
+            wrong.to_string().contains("does not give the scalar value"),
+            "{wrong}"
+        );
+        // The image (d + 2) / (d - d1): its denominator vanishes at d1.
+        let pole = from_u64(&field, &[PRIME - d1, 1]);
+        let refused = check_image_at(&field, &numerator, &pole, d1, value, 3, PRIME).unwrap_err();
+        assert!(
+            matches!(refused, SolverError::Certification(_)),
+            "{refused}"
+        );
+        let text = refused.to_string();
+        assert!(
+            text.contains("coefficient 3")
+                && text.contains(&format!("d1 = {d1}"))
+                && text.contains(&format!("prime {PRIME}"))
+                && text.contains("pole"),
+            "{text}"
+        );
     }
 }

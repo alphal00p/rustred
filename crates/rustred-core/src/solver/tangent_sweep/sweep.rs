@@ -712,7 +712,14 @@ fn sweep_in_chunks(
             more: first + count < orders,
             carry: Mutex::new(std::mem::take(&mut carry)),
         };
-        let parts = sweep_runs(family, &own_points, &own_demands, &ids, &options, Some(&chunks))?;
+        let parts = sweep_runs(
+            family,
+            &own_points,
+            &own_demands,
+            &ids,
+            &options,
+            Some(&chunks),
+        )?;
         carry = chunks.carry.into_inner().expect("carry");
         for (&id, part) in ids.iter().zip(parts) {
             let entry = &mut results[id];
@@ -958,7 +965,9 @@ impl<'a> Shared<'a> {
                 None
             };
             if let Some(refusal) = refusal {
-                return Err(SolverError::InvalidInput(format!("a series sweep {refusal}")));
+                return Err(SolverError::InvalidInput(format!(
+                    "a series sweep {refusal}"
+                )));
             }
         }
         Ok(())
@@ -1427,7 +1436,9 @@ impl<'a> Run<'a> {
         }
         // A later chunk of a series sweep in chunks: the box and the structure of
         // the sector's first chunk, which must hold this chunk's demand.
-        let pinned = shared.chunks.and_then(|chunks| chunks.pinned(self.id, mask));
+        let pinned = shared
+            .chunks
+            .and_then(|chunks| chunks.pinned(self.id, mask));
         if let Some((pinned_degree, pinned_maxima, _)) = &pinned {
             if degree > *pinned_degree
                 || maxima
@@ -2363,7 +2374,8 @@ fn process(
             last.push(if zero { Vec::new() } else { lam });
         }
         if let Some(chunks) = shared.chunks.filter(|chunks| chunks.more) {
-            let structure = solved_with.ok_or_else(|| internal("a sector solved without a structure"))?;
+            let structure =
+                solved_with.ok_or_else(|| internal("a sector solved without a structure"))?;
             chunks.carry.lock().expect("carry").insert(
                 (run.id, mask),
                 Carry {

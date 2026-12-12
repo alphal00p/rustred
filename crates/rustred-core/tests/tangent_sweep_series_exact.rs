@@ -219,7 +219,10 @@ fn series_reductions_give_the_scalar_coefficients() {
     let first = &found.primes[0];
     assert!(first.sweeps >= 2 && first.orders >= first.needed + found.surplus);
     assert!(found.primes[1..].iter().all(|prime| prime.sweeps == 1));
-    assert_eq!(found.sweeps, found.primes.iter().map(|p| p.sweeps).sum::<usize>());
+    assert_eq!(
+        found.sweeps,
+        found.primes.iter().map(|p| p.sweeps).sum::<usize>()
+    );
     // The series sweeps are values without a certificate; the scalar values (the check
     // of every prime and the verification) have one.
     assert_eq!(series.report.values - series.report.certified, found.sweeps);
@@ -255,9 +258,7 @@ fn series_take_raised_sets_and_their_relations() {
     // A coefficient that depends on the dimension.
     let weight = context
         .try_div(
-            &context
-                .try_add(&d, &context.integer(3), limits)
-                .unwrap(),
+            &context.try_add(&d, &context.integer(3), limits).unwrap(),
             &context.try_mul(&context.integer(2), &d, limits).unwrap(),
             limits,
         )
@@ -273,7 +274,11 @@ fn series_take_raised_sets_and_their_relations() {
     plan_counts(&dir.join("plain"));
     same(
         &plain,
-        &reduce_exact(&request, &with_series(&options, ExactSeriesOptions::default())).unwrap(),
+        &reduce_exact(
+            &request,
+            &with_series(&options, ExactSeriesOptions::default()),
+        )
+        .unwrap(),
     );
     let old = plain.terminals[0].clone();
     let mut powers = old.powers().to_vec();
@@ -296,7 +301,12 @@ fn series_take_raised_sets_and_their_relations() {
     let series = reduce_exact(&raised, &with_series(&kept, ExactSeriesOptions::default())).unwrap();
     println!("series: {:?}", series.report);
     same(&scalar, &series);
-    assert!(report(&series).primes.iter().all(|prime| prime.relations == counts_relations(&dir.join("raised"))));
+    assert!(
+        report(&series)
+            .primes
+            .iter()
+            .all(|prime| prime.relations == counts_relations(&dir.join("raised")))
+    );
     // A changed relation (here the one that eliminates the avoided terminal) is seen.
     let error = reduce_exact(
         &raised,
@@ -422,6 +432,9 @@ fn series_points_at_poles_and_special_points_are_refused() {
     }
     println!("refused integer points: {refused:?}");
     assert!(refused.contains(&5));
-    println!("why: {:?}", report(&series_at(&request, &options, 4)).primes[0].reasons);
+    println!(
+        "why: {:?}",
+        report(&series_at(&request, &options, 4)).primes[0].reasons
+    );
     std::fs::remove_dir_all(&dir).unwrap();
 }

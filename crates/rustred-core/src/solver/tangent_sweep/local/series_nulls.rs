@@ -13,7 +13,10 @@ use std::collections::BTreeMap;
 use rand::Rng;
 
 use super::super::rows::Rows;
-use super::{LearnedSector, Multiplier, Seed, WeightedIntegral, bx_powers, internal, pack, powers_i16, unpack};
+use super::{
+    LearnedSector, Multiplier, Seed, WeightedIntegral, bx_powers, internal, pack, powers_i16,
+    unpack,
+};
 use crate::solver::SolverError;
 
 impl LearnedSector {
