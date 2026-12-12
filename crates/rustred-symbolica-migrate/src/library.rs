@@ -344,6 +344,7 @@ fn convert_one(src: &Path, dst: &Path, expect_gzip: Option<bool>, expect_family:
     let in_sha256 = sha256_hex(&bytes);
     let mut stats = Stats::default();
     let (out, kind, gzip) = rustred::convert_file(&bytes, &mut stats)?;
+    rustred::check_standalone(kind)?;
     if let Some(g) = expect_gzip
         && g != gzip
     {

@@ -9,6 +9,8 @@
 //!   1 state, 2 coefficient table, 3 family record and 4 program (RustRed
 //!   encodings, copied), 7 value table (kind 3). Kinds 1, 2, 3, 4 and 6 are
 //!   handled; any other kind, and sections 5, 6 or unknown tags, are refused.
+//!   Kind 6 (domain-rule overlays) names its base owner by blake3 and is
+//!   converted only within its saved application ([`overlay_base_digest_at`]).
 //! - Coefficient tables: native (u64 count, then u64 length + atom record
 //!   each) or factored (`RRFCTAB\xff`, u32 version 1, varint template count,
 //!   varint length + atom record each, then RustRed's own polynomial
@@ -279,6 +281,70 @@ pub fn convert_program(src: &[u8], stats: &mut Stats) -> Result<Vec<u8>> {
         });
     }
     Ok(out)
+}
+
+/// `RRPBIN` kind of domain-rule overlays (RustRed `BinaryProgramKind::DomainRules`).
+pub const DOMAIN_RULES_KIND: u8 = 6;
+/// Schema of an overlay's program record (RustRed `domain_overlay/model.rs`).
+pub const DOMAIN_RULES_SCHEMA: &str = "rustred.partial-domain-rules.binary.v1";
+
+/// A domain-rule overlay names its base owner by the blake3 of the owner's
+/// native payload: its program section (tag 4) is a bincode `DomainRecord`
+/// that starts with the schema string, then those 32 bytes. Conversion
+/// changes the owner's bytes, so an overlay is converted only together with
+/// its owner ([`crate::saved_app`]), which rebinds the digest; converted on
+/// its own it would name a payload that no longer exists. Returns the offset
+/// of the 32 digest bytes in `program` (an uncompressed binary program).
+pub fn overlay_base_digest_at(program: &[u8]) -> Result<usize> {
+    let mut c = Cursor::new(program, "domain-rule overlay");
+    if c.take(8).ok() != Some(&PROGRAM_MAGIC[..]) {
+        return Err(Error::BadMagic { what: "RustRed binary program" });
+    }
+    c.take(4)?;
+    let kind = c.u8()?;
+    if kind != DOMAIN_RULES_KIND {
+        return Err(Error::UnsupportedContainer {
+            what: format!("binary program kind {kind} is no domain-rule overlay"),
+        });
+    }
+    c.take(3)?;
+    let count = c.u32()? as u64;
+    for _ in 0..c.count(count, 12)? {
+        let tag = c.u16()?;
+        c.u16()?;
+        let start = c.pos() + 8;
+        let bytes = c.take_u64_len()?;
+        if tag == 4 {
+            let mut r = Cursor::new(bytes, "domain-rule overlay record");
+            let n = crate::maps::len(&mut r, 1)?;
+            let schema = r.take(n)?;
+            if schema != DOMAIN_RULES_SCHEMA.as_bytes() {
+                return Err(Error::UnsupportedContainer {
+                    what: format!(
+                        "domain-rule overlay record schema {:?}",
+                        String::from_utf8_lossy(&schema[..schema.len().min(80)])
+                    ),
+                });
+            }
+            let at = r.pos();
+            r.take(32)?;
+            return Ok(start + at);
+        }
+    }
+    Err(Error::malformed("domain-rule overlay without a program section", 0))
+}
+
+/// Refuse what must not be converted on its own: a domain-rule overlay
+/// (see [`overlay_base_digest_at`]). Used by the `file` and `library` modes.
+pub fn check_standalone(kind: FileKind) -> Result<()> {
+    if kind == FileKind::Program(DOMAIN_RULES_KIND) {
+        return Err(Error::UnsupportedContainer {
+            what: "domain-rule overlay (binary program kind 6): it names its base owner by the owner's blake3; \
+                   convert it with its saved application (saved-application mode)"
+                .into(),
+        });
+    }
+    Ok(())
 }
 
 /// Recognize and convert one RustRed or Symbolica file (gzip handled).

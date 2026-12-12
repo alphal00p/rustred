@@ -107,6 +107,7 @@ fn run(cmd: &str, args: &HashMap<String, String>) -> Result<(), Error> {
             })?;
             let mut stats = Stats::default();
             let (out, kind, gzip) = rustred::convert_file(&src, &mut stats).map_err(|e| e.in_file(input.display().to_string()))?;
+            rustred::check_standalone(kind).map_err(|e| e.in_file(input.display().to_string()))?;
             write_atomic(&output, &out)?;
             println!(
                 "converted {} ({}{}): {} -> {} bytes; {}",

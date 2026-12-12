@@ -23,6 +23,12 @@
 //!   does (flate2 fast, 32 MiB parts named by the new native blake3); the
 //!   part count must stay the same (else refused: the descriptors are edited
 //!   in place);
+//! - converts the domain-rule overlays (`selection.json`
+//!   `domain_rule_overlays`, binary program kind 6) after all other payloads
+//!   and rebinds the base-owner blake3 inside each overlay's program record
+//!   to the converted owner (RustRed checks it against the owner's bytes when
+//!   it loads the overlay); an overlay whose base owner is no converted
+//!   payload, or a kind-6 payload not listed as an overlay, is refused;
 //! - rewrites `selection.json` and `application.json` in place: every old
 //!   digest of a converted object (native blake3 and sha256, part blake3 and
 //!   sha256, the selection's blake3) is replaced by the new one wherever it
@@ -271,6 +277,8 @@ struct Converted {
     new: Side,
     stats: Stats,
     seconds: f64,
+    /// Domain-rule overlays: the base owner's native blake3, old and new.
+    overlay_base: Option<(String, String)>,
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
@@ -278,7 +286,16 @@ fn read(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// Decode, convert and pack one payload; parts are written below `tmp`.
-fn convert_payload(input: &Path, tmp: &Path, d: &Descriptor, maps_role: bool) -> Result<Converted> {
+/// `bases` is given exactly for the payloads `selection.json` lists as
+/// domain-rule overlays: the old -> new native blake3 of every converted
+/// owner, to rebind the overlay's base owner digest.
+fn convert_payload(
+    input: &Path,
+    tmp: &Path,
+    d: &Descriptor,
+    maps_role: bool,
+    bases: Option<&BTreeMap<String, String>>,
+) -> Result<Converted> {
     let started = Instant::now();
     let mut old = Side {
         path: d.path.clone(),
@@ -314,12 +331,31 @@ fn convert_payload(input: &Path, tmp: &Path, d: &Descriptor, maps_role: bool) ->
         return Err(bad(format!("{}: a native payload is gzip data", d.path)));
     }
     let mut stats = Stats::default();
-    let (out, kind, _) = rustred::convert_file(&native, &mut stats).map_err(|e| e.in_file(d.path.clone()))?;
+    let (mut out, kind, _) = rustred::convert_file(&native, &mut stats).map_err(|e| e.in_file(d.path.clone()))?;
     drop(native);
-    match (maps_role, kind) {
-        (true, FileKind::Maps) | (false, FileKind::Program(_)) => {}
+    let mut overlay_base = None;
+    match (maps_role, kind, bases) {
+        (true, FileKind::Maps, None) => {}
+        (false, FileKind::Program(k), None) if k != rustred::DOMAIN_RULES_KIND => {}
+        (false, FileKind::Program(rustred::DOMAIN_RULES_KIND), Some(bases)) => {
+            let at = rustred::overlay_base_digest_at(&out).map_err(|e| e.in_file(d.path.clone()))?;
+            let mut old = [0u8; 32];
+            old.copy_from_slice(&out[at..at + 32]);
+            let old = blake3::Hash::from_bytes(old).to_hex().to_string();
+            let new = bases.get(&old).ok_or_else(|| {
+                bad(format!("{}: the overlay's base owner {old} is no converted owner of this application", d.path))
+            })?;
+            let new_bytes = blake3::Hash::from_hex(new.as_str()).map_err(|e| Error::SelfCheck { what: e.to_string() })?;
+            out[at..at + 32].copy_from_slice(new_bytes.as_bytes());
+            overlay_base = Some((old, new.clone()));
+        }
         _ => {
-            return Err(bad(format!("{}: unexpected content {} for its descriptor", d.path, kind.name())));
+            return Err(bad(format!(
+                "{}: unexpected content {} for its descriptor{}",
+                d.path,
+                kind.name(),
+                if bases.is_some() { " (listed as a domain-rule overlay)" } else { "" }
+            )));
         }
     }
     let digest = blake3_hex(&out);
@@ -363,7 +399,61 @@ fn convert_payload(input: &Path, tmp: &Path, d: &Descriptor, maps_role: bool) ->
         new,
         stats,
         seconds: started.elapsed().as_secs_f64(),
+        overlay_base,
     })
+}
+
+/// Convert `jobs` (native blake3, maps role, descriptor) with `workers`
+/// threads under the memory budget; the first error aborts.
+fn convert_jobs(
+    input: &Path,
+    tmp: &Path,
+    jobs: &[(String, bool, Descriptor)],
+    opts: &Options,
+    bases: Option<&BTreeMap<String, String>>,
+) -> Result<BTreeMap<String, Converted>> {
+    let budget = Budget {
+        used: Mutex::new(0),
+        cv: Condvar::new(),
+        limit: opts.memory_budget.max(64 << 20),
+    };
+    let next = AtomicUsize::new(0);
+    let abort = AtomicBool::new(false);
+    let done: Mutex<BTreeMap<String, Converted>> = Mutex::new(BTreeMap::new());
+    let first_error: Mutex<Option<Error>> = Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..opts.workers.max(1) {
+            std::thread::Builder::new()
+                .stack_size(32 << 20)
+                .spawn_scoped(s, || {
+                    loop {
+                        if abort.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some((digest, m, d)) = jobs.get(i) else { break };
+                        let held = budget.acquire(3 * d.bytes + (64 << 20));
+                        let r = convert_payload(input, tmp, d, *m, bases);
+                        budget.release(held);
+                        match r {
+                            Ok(c) => {
+                                done.lock().unwrap().insert(digest.clone(), c);
+                            }
+                            Err(e) => {
+                                abort.store(true, Ordering::Relaxed);
+                                first_error.lock().unwrap().get_or_insert(e);
+                                break;
+                            }
+                        }
+                    }
+                })
+                .expect("spawn worker");
+        }
+    });
+    if let Some(e) = first_error.into_inner().unwrap() {
+        return Err(e);
+    }
+    Ok(done.into_inner().unwrap())
 }
 
 /// Rewrite a route-preparation add-on for a new selection blake3.
@@ -516,51 +606,48 @@ pub fn convert_application(input: &Path, output: &Path, opts: &Options) -> Resul
             fs::create_dir(&p).map_err(|e| Error::io(p.display().to_string(), e))?;
             library::set_mode(&p, 0o755)?;
         }
-        // Convert the payloads, largest first.
-        let mut jobs: Vec<(&String, &(bool, Descriptor))> = unique.iter().collect();
-        jobs.sort_by(|a, b| b.1.1.bytes.cmp(&a.1.1.bytes).then(a.0.cmp(b.0)));
-        let budget = Budget {
-            used: Mutex::new(0),
-            cv: Condvar::new(),
-            limit: opts.memory_budget.max(64 << 20),
-        };
-        let next = AtomicUsize::new(0);
-        let abort = AtomicBool::new(false);
-        let done: Mutex<BTreeMap<String, Converted>> = Mutex::new(BTreeMap::new());
-        let first_error: Mutex<Option<Error>> = Mutex::new(None);
-        std::thread::scope(|s| {
-            for _ in 0..opts.workers.max(1) {
-                std::thread::Builder::new()
-                    .stack_size(32 << 20)
-                    .spawn_scoped(s, || {
-                        loop {
-                            if abort.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let i = next.fetch_add(1, Ordering::Relaxed);
-                            let Some((digest, (m, d))) = jobs.get(i) else { break };
-                            let held = budget.acquire(3 * d.bytes + (64 << 20));
-                            let r = convert_payload(input, &tmp, d, *m);
-                            budget.release(held);
-                            match r {
-                                Ok(c) => {
-                                    done.lock().unwrap().insert((*digest).clone(), c);
-                                }
-                                Err(e) => {
-                                    abort.store(true, Ordering::Relaxed);
-                                    first_error.lock().unwrap().get_or_insert(e);
-                                    break;
-                                }
-                            }
-                        }
-                    })
-                    .expect("spawn worker");
-            }
-        });
-        if let Some(e) = first_error.into_inner().unwrap() {
-            return Err(e);
+        // selection.json names the domain-rule overlays; an overlay names its
+        // base owner by the owner's native blake3. Convert every other payload
+        // first, then the overlays with the old -> new owner digests.
+        let sel_text = read(&input.join(&selection.path))?;
+        if sel_text.len() as u64 != selection.bytes || blake3_hex(&sel_text) != selection.blake3 {
+            return Err(bad(format!("{}: size or blake3 differs from application.json", selection.path)));
         }
-        let done = done.into_inner().unwrap();
+        let sel: Value = serde_json::from_slice(&sel_text).map_err(|e| bad(format!("{}: {e}", selection.path)))?;
+        let overlay_paths: BTreeSet<&str> = sel
+            .get("domain_rule_overlays")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|e| e["path"].as_str().ok_or_else(|| bad("selection domain_rule_overlays entry without a path")))
+            .collect::<Result<_>>()?;
+        let mut first: Vec<(String, bool, Descriptor)> = Vec::new();
+        let mut second: Vec<(String, bool, Descriptor)> = Vec::new();
+        for (digest, (m, d)) in &unique {
+            let job = (digest.clone(), *m, d.clone());
+            if overlay_paths.contains(d.path.as_str()) {
+                if *m {
+                    return Err(bad(format!("{}: terminal maps listed as a domain-rule overlay", d.path)));
+                }
+                second.push(job);
+            } else {
+                first.push(job);
+            }
+        }
+        if second.len() != overlay_paths.len() {
+            return Err(bad("a selection domain_rule_overlays path names no payload"));
+        }
+        // Largest first.
+        for jobs in [&mut first, &mut second] {
+            jobs.sort_by(|a, b| b.2.bytes.cmp(&a.2.bytes).then(a.0.cmp(&b.0)));
+        }
+        let mut done = convert_jobs(input, &tmp, &first, opts, None)?;
+        let bases: BTreeMap<String, String> = done
+            .values()
+            .filter(|c| c.kind.starts_with("program-kind-"))
+            .map(|c| (c.old.blake3.clone(), c.new.blake3.clone()))
+            .collect();
+        done.extend(convert_jobs(input, &tmp, &second, opts, Some(&bases))?);
 
         // Old -> new digests (with their roles, for the report).
         let mut map: BTreeMap<String, String> = BTreeMap::new();
@@ -590,12 +677,7 @@ pub fn convert_application(input: &Path, output: &Path, opts: &Options) -> Resul
         let by_new_path: BTreeMap<String, &Converted> = done.values().map(|c| (c.new.path.clone(), c)).collect();
         let by_old_path: BTreeMap<&str, &Converted> = done.values().map(|c| (c.old.path.as_str(), c)).collect();
 
-        // selection.json.
-        let sel_text = read(&input.join(&selection.path))?;
-        if sel_text.len() as u64 != selection.bytes || blake3_hex(&sel_text) != selection.blake3 {
-            return Err(bad(format!("{}: size or blake3 differs from application.json", selection.path)));
-        }
-        let sel: Value = serde_json::from_slice(&sel_text).map_err(|e| bad(format!("{}: {e}", selection.path)))?;
+        // selection.json (read and checked above).
         let mut entries = 0usize;
         for g in SELECTION_GROUPS {
             for (i, e) in sel.get(g).and_then(Value::as_array).into_iter().flatten().enumerate() {
@@ -749,7 +831,8 @@ pub fn convert_application(input: &Path, output: &Path, opts: &Options) -> Resul
             out_total += stored_bytes(&c.new);
             rows.push(json!({"kind": c.kind, "old": side_json(&c.old), "new": side_json(&c.new),
                 "seconds": (c.seconds * 1000.0).round() / 1000.0,
-                "states": c.stats.states, "atoms": c.stats.atoms, "rat_polys": c.stats.rat_polys}));
+                "states": c.stats.states, "atoms": c.stats.atoms, "rat_polys": c.stats.rat_polys,
+                "overlay_base_owner": c.overlay_base.as_ref().map(|(o, n)| json!({"old": o, "new": n}))}));
         }
         let json = json!({
             "schema": REPORT_SCHEMA,
@@ -873,5 +956,40 @@ mod tests {
         let mut corrupt = file.clone();
         corrupt[20] ^= 1;
         assert!(rewrite_route_addon(&corrupt, "fp", &old, &new).is_err());
+    }
+
+    /// A kind-6 envelope with a family section (tag 3) and the program
+    /// record (tag 4): schema, base owner digest, then the rest.
+    fn overlay(kind: u8, schema: &str, digest: [u8; 32]) -> Vec<u8> {
+        let mut record = vec![schema.len() as u8];
+        record.extend_from_slice(schema.as_bytes());
+        record.extend_from_slice(&digest);
+        record.extend_from_slice(b"rest of the record");
+        let mut out = rustred::PROGRAM_MAGIC.to_vec();
+        out.extend_from_slice(&1u32.to_le_bytes());
+        out.extend_from_slice(&[kind, 8, 0, 0]);
+        out.extend_from_slice(&2u32.to_le_bytes());
+        for (tag, bytes) in [(3u16, &b"family"[..]), (4u16, &record[..])] {
+            out.extend_from_slice(&tag.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+            out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        out
+    }
+
+    #[test]
+    fn overlay_base_owner_digest_is_located_exactly() {
+        let digest = [7u8; 32];
+        let bytes = overlay(rustred::DOMAIN_RULES_KIND, rustred::DOMAIN_RULES_SCHEMA, digest);
+        let at = rustred::overlay_base_digest_at(&bytes).unwrap();
+        assert_eq!(&bytes[at..at + 32], &digest);
+        assert_eq!(at, 20 + (12 + 6) + 12 + 1 + rustred::DOMAIN_RULES_SCHEMA.len());
+        assert!(rustred::overlay_base_digest_at(&overlay(1, rustred::DOMAIN_RULES_SCHEMA, digest)).is_err());
+        assert!(rustred::overlay_base_digest_at(&overlay(6, "rustred.partial-domain-rules.binary.v2", digest)).is_err());
+        let truncated = &bytes[..bytes.len() - 40];
+        assert!(rustred::overlay_base_digest_at(truncated).is_err());
+        assert!(rustred::check_standalone(FileKind::Program(rustred::DOMAIN_RULES_KIND)).is_err());
+        assert!(rustred::check_standalone(FileKind::Program(1)).is_ok());
     }
 }
