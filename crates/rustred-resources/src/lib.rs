@@ -27,6 +27,8 @@ use std::{
 
 /// Explicit resource ceilings; an absent ceiling imposes no restriction.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+#[cfg_attr(feature = "bincode", derive(bincode::Encode, bincode::Decode))]
 pub struct ResourceLimits {
     pub max_process_rss_bytes: Option<u64>,
     pub max_elapsed: Option<Duration>,

@@ -10,3 +10,12 @@ license = "MIT"
 [lib]
 name = "rustred_resources"
 path = "src/lib.rs"
+
+[features]
+# Derives on ResourceLimits, as Symbolica's `serde` / `bincode` features did.
+serde = ["dep:serde"]
+bincode = ["dep:bincode"]
+
+[dependencies]
+bincode = { workspace = true, optional = true }
+serde = { version = "1", features = ["derive"], optional = true }
