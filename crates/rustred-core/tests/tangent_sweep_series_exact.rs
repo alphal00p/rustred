@@ -558,3 +558,123 @@ fn an_image_with_a_pole_at_the_check_point_is_checked_at_another() {
         "{error}"
     );
 }
+
+/// Later primes fit every coefficient whose first image has linear factors with small
+/// rational roots in its denominator as its series times their product: the same
+/// coefficients with fewer orders than full approximants need. A factor that the
+/// coefficients lack and a wrong image of such a fit fall back to the full
+/// approximant (one order short of it: more orders at the same point; another value at
+/// `d1`: fitted in full again), with the same coefficients.
+#[test]
+fn later_primes_fit_with_known_denominator_factors_and_fall_back() {
+    let request = la_request(false);
+    let scalar = reduce_exact(&request, &options(None)).unwrap();
+    let run = |series: ExactSeriesOptions| {
+        reduce_exact(&request, &with_series(&options(None), series)).unwrap()
+    };
+    let known = run(ExactSeriesOptions::default());
+    same(&scalar, &known);
+    let found = report(&known);
+    println!("known factors: {found:?}");
+    assert!(found.primes.len() >= 2, "{found:?}");
+    assert_eq!(found.primes[0].known, 0);
+    for prime in &found.primes[1..] {
+        assert!(prime.known > 0 && prime.fallbacks == 0, "{prime:?}");
+        assert!(prime.reduced < prime.needed, "{prime:?}");
+        assert!(prime.orders < prime.needed + found.surplus, "{prime:?}");
+        assert_eq!(prime.sweeps, 1, "{prime:?}");
+    }
+    assert_eq!(
+        found.known,
+        found.primes.iter().map(|prime| prime.known).sum::<usize>()
+    );
+    // Without them every prime takes the full orders.
+    let full = run(ExactSeriesOptions {
+        known_denominators: false,
+        ..ExactSeriesOptions::default()
+    });
+    same(&scalar, &full);
+    let in_full = report(&full);
+    println!("full approximants: {in_full:?}");
+    for prime in &in_full.primes[1..] {
+        assert_eq!((prime.known, prime.reduced), (0, 0), "{prime:?}");
+        assert!(prime.orders >= prime.needed + in_full.surplus, "{prime:?}");
+    }
+    assert!(
+        found.orders < in_full.orders,
+        "{} vs {}",
+        found.orders,
+        in_full.orders
+    );
+    // A factor that no coefficient has.
+    let wrong = run(ExactSeriesOptions {
+        fault: Some(SeriesFault::WrongDenominator),
+        ..ExactSeriesOptions::default()
+    });
+    same(&scalar, &wrong);
+    println!("wrong factor: {:?}", report(&wrong));
+    for prime in &report(&wrong).primes[1..] {
+        assert!(prime.fallbacks > 0 && prime.sweeps == 2, "{prime:?}");
+    }
+    // A wrong image of a fit with the known factors.
+    let changed = run(ExactSeriesOptions {
+        fault: Some(SeriesFault::ChangedKnownImage),
+        ..ExactSeriesOptions::default()
+    });
+    same(&scalar, &changed);
+    println!("changed known image: {:?}", report(&changed));
+    for prime in &report(&changed).primes[1..] {
+        assert!(prime.fallbacks >= 1, "{prime:?}");
+        assert!(
+            prime
+                .reasons
+                .iter()
+                .any(|reason| reason.contains("known denominator factors")),
+            "{prime:?}"
+        );
+    }
+}
+
+/// The first prime doubles its orders at one point, every series sweep extending the
+/// one before (`ExactSeriesOptions::extend`): the same coefficients, the same sweeps
+/// and final orders as sweeps from order 0, but only the new orders swept.
+#[test]
+fn doubled_orders_extend_the_series_at_one_point() {
+    let request = la_request(false);
+    let scalar = reduce_exact(&request, &options(None)).unwrap();
+    let run = |extend: bool| {
+        reduce_exact(
+            &request,
+            &with_series(
+                &options(None),
+                ExactSeriesOptions {
+                    first_orders: 4,
+                    extend,
+                    ..ExactSeriesOptions::default()
+                },
+            ),
+        )
+        .unwrap()
+    };
+    let extended = run(true);
+    same(&scalar, &extended);
+    let restarted = run(false);
+    same(&scalar, &restarted);
+    let (on, off) = (report(&extended), report(&restarted));
+    println!("extended: {on:?}");
+    println!("restarted: {off:?}");
+    let (first, again) = (&on.primes[0], &off.primes[0]);
+    let doublings = first.sweeps - 1;
+    assert!(doublings >= 2, "{first:?}");
+    assert_eq!(first.orders, 4 << doublings, "{first:?}");
+    assert_eq!((first.sweeps, first.orders), (again.sweeps, again.orders));
+    // Every sweep of a doubling (demands and relations) extended the one before.
+    assert!(
+        first.extended >= doublings && again.extended == 0,
+        "{first:?} {again:?}"
+    );
+    assert_eq!(on.extended, first.extended);
+    // Swept orders: the first prime's final orders once (4, then 4, 8, ... more),
+    // against 4 + 8 + ... + its final orders from order 0; the later primes alike.
+    assert_eq!(off.orders - on.orders, first.orders - 4);
+}

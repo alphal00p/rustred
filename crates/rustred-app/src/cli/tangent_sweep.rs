@@ -5,7 +5,10 @@
 //! series sweep at a point `d0` instead of a value per point, with `--series-orders N`
 //! (first orders, default 64), `--series-surplus N` (unused orders of an accepted
 //! Padé approximant, default 8, at least 1), `--series-block N` (push block width,
-//! default 64), `--series-max-orders N` (default 16384). Every `--series-*` option
+//! default 64), `--series-max-orders N` (default 16384); `--series-full-pade` (later
+//! primes fit every coefficient in full, not with the known factors of its
+//! denominator) and `--series-restart` (more orders at a point sweep from order 0,
+//! not on from the shorter series), both for measurements. Every `--series-*` option
 //! implies `--series`; options the reduction refuses (a surplus of 0, no orders) are
 //! an invalid request. The plan, its files and the result file are those of the
 //! scalar mode.
@@ -66,6 +69,13 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
             "--points-file" if file.is_none() => file = Some(PathBuf::from(value()?)),
             "--points" => files.push(PathBuf::from(value()?)),
             "--series" if !series => series = true,
+            "--series-full-pade" | "--series-restart" if !series_given.contains(&option) => {
+                match option.as_str() {
+                    "--series-full-pade" => series_options.known_denominators = false,
+                    _ => series_options.extend = false,
+                }
+                series_given.push(option);
+            }
             "--series-orders" | "--series-surplus" | "--series-block" | "--series-max-orders"
                 if !series_given.contains(&option) =>
             {

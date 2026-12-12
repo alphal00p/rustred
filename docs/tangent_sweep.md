@@ -237,7 +237,16 @@ difference. It is also of one version of the sweep (`SWEEP_VERSION`, 5 since its
 sector reports are JSON, which leaves out the series a sweep of values does not
 have; 4 since the fields of the next degree): a checkpoint of another version, as
 of the first releases of this sweep (3), is refused, and that sweep starts again. A
-series sweep has no checkpoints.
+series sweep has no checkpoints. Instead, a series sweep of one point can extend an
+earlier one of fewer orders at the same point (`SweepOptions::resume`,
+`SeriesResume`): its sectors keep their boxes, structures and the multipliers of
+the last order, as between the chunks of `SeriesOptions::chunk_orders`, and only
+the new orders are swept; the terminals are those of a sweep from order 0. Null
+rows (orders 0 and 1) are seeded in the first part, so with null rows chunks have
+at least two orders. The exact reduction from series doubles its orders this way,
+and fits the coefficients at later primes with the known linear factors of their
+first images' denominators (`ExactSeriesOptions::known_denominators`, falling
+back to full Padé approximants on any disagreement).
 
 `sweep_points` runs several points of one prime side by side, each with its own
 demands: the fields and the rows of a sector are made once for all of them and

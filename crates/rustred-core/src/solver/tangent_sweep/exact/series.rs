@@ -15,8 +15,18 @@
 //! 3. every coefficient's Padé approximant ([`unique_pade`]: extended Euclid on `t^N`
 //!    and the series, the step with the largest quotient) is its image modulo `p`; it
 //!    is accepted when it leaves at least `surplus` orders unused. The first prime
-//!    doubles `N` until every coefficient is accepted; later primes take the largest
-//!    degree of the open coefficients plus the surplus (at most `max_orders`);
+//!    doubles `N` until every coefficient is accepted, every series sweep at the same
+//!    `d0` extending the one before ([`ExactSeriesOptions::extend`],
+//!    [`SeriesResume`]: only the new orders are swept). Later primes take what the
+//!    open coefficients need plus the surplus (at most `max_orders`): with
+//!    [`ExactSeriesOptions::known_denominators`] a coefficient whose first image has
+//!    linear factors with small rational roots in its denominator
+//!    ([`factors::small_roots`]) is fitted as its series times their product, whose
+//!    approximant is the numerator over the rest of the denominator (`deg numerator +
+//!    deg rest + 1` orders instead of `deg numerator + deg denominator + 1`). Such a
+//!    fit that disagrees (no approximant with the surplus, other degrees than the
+//!    first image, another value at `d1`) falls back to the full approximant, with
+//!    more orders swept at the same `d0` when needed;
 //! 4. the images, shifted back to `d`, must give the scalar value at `d1`. An image
 //!    whose denominator vanishes at `d1` cannot be checked there: another scalar value
 //!    at a fresh `d1` checks all images again (at most `attempts` points `d1`), and
@@ -44,9 +54,10 @@ use symbolica::domains::RingOps;
 use symbolica::domains::finite_field::{FiniteFieldCore, ToFiniteField, Zp64};
 use symbolica::prelude::Ring;
 
-use crate::algebra::reconstruct::poly::{from_u64, horner, normalise};
+use crate::algebra::reconstruct::factors::{self, SmallRoot};
+use crate::algebra::reconstruct::poly::{from_u64, horner, normalise, to_u64};
 use crate::algebra::reconstruct::{
-    Lift, LiftStatus, Pade, PrimeBlackBox, RationalFunction, Zp, series_quotient, taylor_shift,
+    Lift, LiftStatus, PrimeBlackBox, RationalFunction, Zp, series_quotient, taylor_shift,
     unique_pade,
 };
 use crate::algebra::{Coefficient, CoefficientPolynomial};
@@ -54,7 +65,7 @@ use crate::algebra::{Coefficient, CoefficientPolynomial};
 use super::super::super::SolverError;
 use super::super::point::SweepPoint;
 use super::super::structure::REFUSED;
-use super::super::sweep::{Demand, SeriesOptions, SweepFault};
+use super::super::sweep::{Demand, SeriesOptions, SeriesResume, SweepFault};
 use super::super::value::{SeriesValueFault, SweepFunction, SweepFunctionAtPrime};
 use super::{
     Directory, ExactOptions, ExactPlan, ExactReduction, ExactReport, ExactRequest, Tally,
@@ -78,6 +89,14 @@ pub struct ExactSeriesOptions {
     /// Points `d0` tried per prime before the prime is given up; also the points
     /// `d1` of its check (another `d1` when an image has a pole at it).
     pub attempts: usize,
+    /// Later primes fit a coefficient whose first image has linear factors with small
+    /// rational roots in its denominator as its series times their product: fewer
+    /// orders, the same images (a fit that disagrees is redone in full).
+    pub known_denominators: bool,
+    /// A series sweep of more orders at the same `d0` extends the one before instead
+    /// of starting at order 0 (what its sectors carry is held until the point is
+    /// done).
+    pub extend: bool,
     /// Test hook: a fault that a check must see.
     #[doc(hidden)]
     pub fault: Option<SeriesFault>,
@@ -119,6 +138,8 @@ impl Default for ExactSeriesOptions {
             max_orders: 1 << 14,
             block: SeriesOptions::DEFAULT_PUSH_BLOCK_WIDTH,
             attempts: 8,
+            known_denominators: true,
+            extend: true,
             fault: None,
             forced_points: Vec::new(),
         }
@@ -142,6 +163,14 @@ pub enum SeriesFault {
     /// The first open image of every prime counts as having a pole at the first
     /// point `d1` of the prime's check.
     PoleAtCheck,
+    /// The known denominator factors of every coefficient get the factor `d - 7919`,
+    /// which no coefficient has: a fit with them needs one order more than the
+    /// coefficient alone, and the fits short of it fall back to full approximants.
+    WrongDenominator,
+    /// The first image of every prime fitted with known denominator factors is wrong
+    /// by one in the constant term of its numerator: the check at `d1` sees it, and
+    /// the coefficient falls back to its full approximant.
+    ChangedKnownImage,
 }
 
 /// What the series of one prime did.
@@ -169,6 +198,20 @@ pub struct SeriesPrimeReport {
     /// one.
     #[serde(default)]
     pub check_points: usize,
+    /// Largest orders that the open coefficients fitted with known denominator
+    /// factors need (numerator degree + degree of the rest of the denominator + 1).
+    #[serde(default)]
+    pub reduced: usize,
+    /// Open coefficients whose image is a fit with known denominator factors, and
+    /// those whose fit with them disagreed and that were fitted in full.
+    #[serde(default)]
+    pub known: usize,
+    #[serde(default)]
+    pub fallbacks: usize,
+    /// Sweeps (of the demands or of relations) that extended a shorter one at the
+    /// same point.
+    #[serde(default)]
+    pub extended: usize,
     /// Sector seconds of the series sweeps (demands and relations) and of the check value.
     pub series_seconds: f64,
     pub check_seconds: f64,
@@ -180,13 +223,22 @@ pub struct SeriesPrimeReport {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 pub struct SeriesExactReport {
     pub primes: Vec<SeriesPrimeReport>,
-    /// Series sweeps and the orders of all of them.
+    /// Series sweeps and the orders swept by all of them (a sweep that extends one
+    /// at the same point counts the orders it adds).
     pub sweeps: usize,
     pub orders: usize,
     pub surplus: usize,
     /// Scalar values: the checks of the primes and the verification.
     pub check_values: usize,
     pub verification_values: usize,
+    /// Over the primes: images fitted with known denominator factors, fits with them
+    /// redone in full, sweeps that extended a shorter one.
+    #[serde(default)]
+    pub known: usize,
+    #[serde(default)]
+    pub fallbacks: usize,
+    #[serde(default)]
+    pub extended: usize,
 }
 
 /// What an image (in `d`, normalised) gives at a scalar point: `None` where its
@@ -230,19 +282,36 @@ fn check_image_at(
     }
 }
 
+/// What the check of the images at one scalar point found.
+#[derive(Debug, PartialEq, Eq)]
+enum Checked {
+    /// Every image gives the value.
+    Pass,
+    /// Images fitted with known denominator factors that give another value: they
+    /// are fitted again in full.
+    Disagree(Vec<usize>),
+    /// The first image whose denominator vanishes at the point: all of them are
+    /// checked at another point.
+    Pole(usize),
+}
+
 /// The check of all images at one scalar point `d1` with the values `check`: an
-/// error for an image that gives another value, else the first image (if any) whose
-/// denominator vanishes at `d1`, which must be checked at another point. `pole` (a
-/// test hook) makes the first image count as one with a pole.
+/// error for an image fitted in full that gives another value; the images fitted
+/// with known denominator factors (`known`) that give another value; else the first
+/// image (if any) whose denominator vanishes at `d1`, which must be checked at
+/// another point. `pole` (a test hook) makes the first image count as one with a
+/// pole.
 fn check_images(
     field: &Zp64,
     images: &[Option<(Vec<Zp>, Vec<Zp>)>],
+    known: &[bool],
     d1: u64,
     check: &[u64],
     prime: u64,
     pole: bool,
-) -> Result<Option<usize>, SolverError> {
+) -> Result<Checked, SolverError> {
     let mut first_pole = None;
+    let mut disagree = Vec::new();
     for (index, image) in images.iter().enumerate() {
         let Some((numerator, denominator)) = image else {
             continue;
@@ -254,6 +323,7 @@ fn check_images(
         };
         match at {
             Some(true) => {}
+            Some(false) if known[index] => disagree.push(index),
             Some(false) => {
                 return Err(check_image_at(
                     field,
@@ -271,7 +341,113 @@ fn check_images(
             }
         }
     }
-    Ok(first_pole)
+    Ok(if disagree.is_empty() {
+        first_pole.map_or(Checked::Pass, Checked::Pole)
+    } else {
+        Checked::Disagree(disagree)
+    })
+}
+
+/// The degree of a polynomial (zero for zero).
+fn degree_of(field: &Zp64, polynomial: &[Zp]) -> usize {
+    polynomial
+        .iter()
+        .rposition(|coefficient| !field.is_zero(coefficient))
+        .unwrap_or(0)
+}
+
+/// What the first full image of a coefficient tells the later primes: its degrees
+/// and the linear factors with small rational roots of its denominator.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Shape {
+    numerator: usize,
+    denominator: usize,
+    roots: Vec<SmallRoot>,
+}
+
+impl Shape {
+    /// Orders of a full approximant, without the surplus.
+    fn full(&self) -> usize {
+        self.numerator + self.denominator + 1
+    }
+
+    /// Orders of an approximant of the series times the known factors.
+    fn reduced(&self) -> usize {
+        self.numerator
+            + self
+                .denominator
+                .saturating_sub(factors::degree(&self.roots))
+            + 1
+    }
+
+    /// The orders that a fit needs, with the known factors or in full, plus the
+    /// surplus.
+    fn wanted(&self, known: bool, surplus: usize) -> usize {
+        surplus + if known { self.reduced() } else { self.full() }
+    }
+}
+
+/// The image of a coefficient (in `d`, normalised) from the Padé approximant of its
+/// series at `d0`: `None` without one that leaves `surplus` orders unused.
+fn full_image(
+    field: &Zp64,
+    series: &[Zp],
+    d0: u64,
+    surplus: usize,
+    index: usize,
+    prime: u64,
+) -> Result<Option<(Vec<Zp>, Vec<Zp>)>, SolverError> {
+    let Some(pade) = unique_pade(field, series).filter(|pade| pade.surplus >= surplus) else {
+        return Ok(None);
+    };
+    let numerator = to_dimension(field, &pade.numerator, d0);
+    let denominator = to_dimension(field, &pade.denominator, d0);
+    normalise(field, &numerator, &denominator)
+        .map(Some)
+        .ok_or_else(|| {
+            SolverError::Certification(format!(
+                "a zero denominator of coefficient {index} at the prime {prime}"
+            ))
+        })
+}
+
+/// The image of a coefficient (in `d`, normalised) from its series at `d0` and
+/// linear factors `roots` of its denominator: the approximant of the series times
+/// their product (in `t`) is the numerator over the rest of the denominator (a factor
+/// that the coefficient lacks cancels, at the cost of its orders). `None` without one
+/// that leaves `surplus` orders unused, or with other degrees than `shape`'s (an
+/// unlucky prime, this one or the first image's).
+fn known_image(
+    field: &Zp64,
+    series: &[Zp],
+    d0: u64,
+    shape: &Shape,
+    roots: &[SmallRoot],
+    surplus: usize,
+) -> Option<(Vec<Zp>, Vec<Zp>)> {
+    let x0 = field.to_element(d0 % field.get_prime());
+    let product = taylor_shift(
+        field,
+        &factors::times_factors(field, &[field.one()], roots),
+        &x0,
+    );
+    let mut times = vec![field.zero(); series.len()];
+    for (i, a) in series.iter().enumerate() {
+        if field.is_zero(a) {
+            continue;
+        }
+        for (j, b) in product.iter().enumerate().take(series.len() - i) {
+            field.add_assign(&mut times[i + j], &field.mul(a, b));
+        }
+    }
+    let pade = unique_pade(field, &times).filter(|pade| pade.surplus >= surplus)?;
+    let numerator = to_dimension(field, &pade.numerator, d0);
+    let denominator =
+        factors::times_factors(field, &to_dimension(field, &pade.denominator, d0), roots);
+    let (numerator, denominator) = normalise(field, &numerator, &denominator)?;
+    (degree_of(field, &numerator) == shape.numerator
+        && degree_of(field, &denominator) == shape.denominator)
+        .then_some((numerator, denominator))
 }
 
 /// A polynomial in `t = d - d0` as a polynomial in `d`: `p(d - d0)`.
@@ -499,7 +675,8 @@ fn run(
     let outputs = plan.outputs();
     let mut lifts = vec![Lift::carrying(); outputs];
     let mut done = vec![false; outputs];
-    let mut known: Option<usize> = None;
+    // Per output: the degrees and denominator roots of its last full image.
+    let mut shapes: Vec<Option<Shape>> = vec![None; outputs];
     let mut seen = std::collections::HashSet::new();
     let mut primes = plan.primes.iter().copied().filter(move |&p| seen.insert(p));
     let mut used = 0usize;
@@ -562,12 +739,47 @@ fn run(
         record.check_seconds = check_seconds;
         record.check_points = 1;
         report.check_values += 1;
-        let mut orders = known.map_or(series.first_orders, |needed| {
-            (needed + series.surplus).min(series.max_orders)
-        });
+        // The open coefficients, and how each is fitted at this prime: with the known
+        // factors of its denominator (with a shape that has some) or in full.
+        let open_list: Vec<usize> = (0..outputs).filter(|&index| !done[index]).collect();
+        let mut known_fit: Vec<bool> = (0..outputs)
+            .map(|index| {
+                !done[index]
+                    && series.known_denominators
+                    && shapes[index]
+                        .as_ref()
+                        .is_some_and(|shape| !shape.roots.is_empty())
+            })
+            .collect();
+        // The first orders: what the open coefficients need (the first prime's
+        // orders for one without a shape).
+        let mut orders = open_list
+            .iter()
+            .map(|&index| {
+                shapes[index].as_ref().map_or(series.first_orders, |shape| {
+                    shape.wanted(known_fit[index], series.surplus)
+                })
+            })
+            .max()
+            .unwrap_or(series.first_orders)
+            .min(series.max_orders);
+        record.reduced = open_list
+            .iter()
+            .filter(|&&index| known_fit[index])
+            .filter_map(|&index| shapes[index].as_ref().map(Shape::reduced))
+            .max()
+            .unwrap_or(0);
         let mut forced = series.forced_points.iter().copied();
         let mut attempts = 0usize;
-        let (d0, approximants) = loop {
+        let (mut d1, mut check) = (d1, check);
+        let mut avoid = vec![d1];
+        // Points d1 drawn after the first that gave no value of the prime's kind.
+        let mut check_refused = 0usize;
+        let mut images: Vec<Option<(Vec<Zp>, Vec<Zp>)>> = vec![None; outputs];
+        let mut changed_known = false;
+        let mut resume: Option<Arc<SeriesResume>> = None;
+        let mut extended = 0usize;
+        'points: loop {
             if attempts >= series.attempts {
                 return Err(SolverError::Certification(format!(
                     "no series at {attempts} points of the prime {prime}"
@@ -576,155 +788,227 @@ fn run(
             let d0 = forced
                 .next()
                 .unwrap_or_else(|| random.random_range(1 << 20..prime));
-            if d0 % prime == d1 {
+            if avoid.contains(&(d0 % prime)) {
                 attempts += 1;
                 record.refused += 1;
                 continue;
             }
-            let mut refuse = |record: &mut SeriesPrimeReport, reason: String| {
-                attempts += 1;
-                record.refused += 1;
-                if record.reasons.len() < 8 {
-                    record.reasons.push(reason);
-                }
-            };
-            let value = match at.series(d0, orders, series.block, Some(expected), fault) {
-                Ok(Some(value)) => value,
-                Ok(None) => {
-                    refuse(&mut record, format!("d0 = {d0}: a pole of the demands"));
-                    continue;
-                }
-                Err(error) if refused(&error) => {
-                    refuse(&mut record, format!("d0 = {d0}: {error}"));
-                    continue;
-                }
-                Err(error) => return Err(error),
-            };
-            record.sweeps += 1;
-            report.sweeps += 1;
-            report.orders += orders;
-            let seconds = value.sweep.processor_seconds + value.relations.processor_seconds;
-            record.series_seconds += seconds;
-            series_seconds += seconds;
-            record.relations = value.expressed.relations;
-            record.checks = value.expressed.checks;
-            let mut flat: Vec<Vec<u64>> = value.expressed.coefficients.concat();
-            if series.fault == Some(SeriesFault::ChangedSeries)
-                && let Some(first) = flat.first_mut()
-                && first.len() > 1
-            {
-                first[1] = (first[1] + 1) % prime;
-            }
-            let approximants: Vec<Option<Pade>> = flat
-                .iter()
-                .zip(&done)
-                .map(|(coefficient, &done)| {
-                    if done {
-                        return None;
+            avoid.push(d0 % prime);
+            // Every series sweep at this point extends the one before.
+            extended += resume.take().map_or(0, |resume| resume.extended());
+            resume = series.extend.then(|| Arc::new(SeriesResume::new()));
+            images.iter_mut().for_each(|image| *image = None);
+            // The coefficient series of the last sweep at this point, and its orders.
+            let mut have: Option<Vec<Vec<u64>>> = None;
+            let mut swept = 0usize;
+            loop {
+                if let Some(flat) = &have {
+                    for &index in &open_list {
+                        if images[index].is_some() {
+                            continue;
+                        }
+                        let coefficient = from_u64(&field, &flat[index]);
+                        if known_fit[index] {
+                            let shape = shapes[index].as_ref().expect("a known fit has a shape");
+                            let mut roots = shape.roots.clone();
+                            if series.fault == Some(SeriesFault::WrongDenominator) {
+                                roots.push(SmallRoot {
+                                    numerator: 7919,
+                                    denominator: 1,
+                                    multiplicity: 1,
+                                });
+                            }
+                            if let Some(mut image) =
+                                known_image(&field, &coefficient, d0, shape, &roots, series.surplus)
+                            {
+                                if series.fault == Some(SeriesFault::ChangedKnownImage)
+                                    && !changed_known
+                                {
+                                    changed_known = true;
+                                    field.add_assign(&mut image.0[0], &field.one());
+                                }
+                                images[index] = Some(image);
+                                continue;
+                            }
+                            known_fit[index] = false;
+                            record.fallbacks += 1;
+                        }
+                        images[index] =
+                            full_image(&field, &coefficient, d0, series.surplus, index, prime)?;
                     }
-                    unique_pade(&field, &from_u64(&field, coefficient))
-                        .filter(|pade| pade.surplus >= series.surplus)
-                })
-                .collect();
-            let complete = approximants
-                .iter()
-                .zip(&done)
-                .all(|(pade, &done)| done || pade.is_some());
-            if complete {
-                record.orders = orders;
-                break (d0, approximants);
-            }
-            if orders >= series.max_orders {
-                return Err(SolverError::Certification(format!(
-                    "{} coefficients have no Padé approximant with {} unused orders at {orders} orders (prime {prime})",
-                    approximants
+                    let missing = open_list
                         .iter()
-                        .zip(&done)
-                        .filter(|(pade, done)| !**done && pade.is_none())
-                        .count(),
-                    series.surplus
-                )));
+                        .filter(|&&index| images[index].is_none())
+                        .count();
+                    if missing == 0 {
+                        // The check at d1: a fit with known factors that gives another
+                        // value is fitted in full; with an image that has a pole at d1,
+                        // all of them are checked at a fresh d1.
+                        let pole = series.fault == Some(SeriesFault::PoleAtCheck)
+                            && record.check_points == 1;
+                        match check_images(&field, &images, &known_fit, d1, &check, prime, pole)? {
+                            Checked::Pass => break 'points,
+                            Checked::Disagree(list) => {
+                                for index in list {
+                                    images[index] = None;
+                                    known_fit[index] = false;
+                                    record.fallbacks += 1;
+                                    if record.reasons.len() < 8 {
+                                        record.reasons.push(format!(
+                                            "d1 = {d1}: the fit of coefficient {index} with known denominator factors gives another value; fitted in full"
+                                        ));
+                                    }
+                                }
+                                continue;
+                            }
+                            Checked::Pole(index) => {
+                                if record.reasons.len() < 8 {
+                                    record.reasons.push(format!(
+                                        "d1 = {d1}: the image of coefficient {index} has a pole"
+                                    ));
+                                }
+                                let mut fresh = None;
+                                while fresh.is_none() {
+                                    if record.check_points + check_refused >= series.attempts {
+                                        return Err(SolverError::Certification(format!(
+                                            "the series of coefficient {index} has a pole at the scalar point d1 = {d1} of the prime {prime}, and no other of {} points d1 checks the images (d0-series check)",
+                                            series.attempts
+                                        )));
+                                    }
+                                    fresh = check_value(
+                                        &at,
+                                        &mut random,
+                                        1,
+                                        &avoid,
+                                        tally,
+                                        certified,
+                                        &mut record.refused,
+                                    )?
+                                    .filter(|(_, _, relations, _)| *relations == expected);
+                                    if fresh.is_none() {
+                                        check_refused += 1;
+                                    }
+                                }
+                                let (x, values, _, seconds) = fresh.expect("a value");
+                                record.check_seconds += seconds;
+                                record.check_points += 1;
+                                report.check_values += 1;
+                                avoid.push(x);
+                                (d1, check) = (x, values);
+                                continue;
+                            }
+                        }
+                    }
+                    // More orders for the coefficients without an image: what a shape
+                    // says they need, else twice as many.
+                    if orders >= series.max_orders {
+                        return Err(SolverError::Certification(format!(
+                            "{missing} coefficients have no Padé approximant with {} unused orders at {orders} orders (prime {prime})",
+                            series.surplus
+                        )));
+                    }
+                    orders = open_list
+                        .iter()
+                        .filter(|&&index| images[index].is_none())
+                        .map(|&index| {
+                            shapes[index]
+                                .as_ref()
+                                .map(|shape| shape.wanted(known_fit[index], series.surplus))
+                                .filter(|&wanted| wanted > orders)
+                                .unwrap_or(2 * orders)
+                        })
+                        .max()
+                        .unwrap_or(2 * orders)
+                        .min(series.max_orders);
+                }
+                let mut refuse = |record: &mut SeriesPrimeReport, reason: String| {
+                    attempts += 1;
+                    record.refused += 1;
+                    if record.reasons.len() < 8 {
+                        record.reasons.push(reason);
+                    }
+                };
+                let value = match at.series_extending(
+                    d0,
+                    orders,
+                    series.block,
+                    Some(expected),
+                    fault,
+                    resume.as_ref(),
+                ) {
+                    Ok(Some(value)) => value,
+                    Ok(None) => {
+                        refuse(&mut record, format!("d0 = {d0}: a pole of the demands"));
+                        continue 'points;
+                    }
+                    Err(error) if refused(&error) => {
+                        refuse(&mut record, format!("d0 = {d0}: {error}"));
+                        continue 'points;
+                    }
+                    Err(error) => return Err(error),
+                };
+                record.sweeps += 1;
+                report.sweeps += 1;
+                report.orders += if resume.is_some() {
+                    orders - swept
+                } else {
+                    orders
+                };
+                swept = orders;
+                record.orders = orders;
+                let seconds = value.sweep.processor_seconds + value.relations.processor_seconds;
+                record.series_seconds += seconds;
+                series_seconds += seconds;
+                record.relations = value.expressed.relations;
+                record.checks = value.expressed.checks;
+                let mut flat: Vec<Vec<u64>> = value.expressed.coefficients.concat();
+                if series.fault == Some(SeriesFault::ChangedSeries)
+                    && let Some(first) = flat.first_mut()
+                    && first.len() > 1
+                {
+                    first[1] = (first[1] + 1) % prime;
+                }
+                have = Some(flat);
             }
-            orders = (2 * orders).min(series.max_orders);
-        };
-        // Images in d, checked at d1 (all of them again at a fresh d1 while one has a
-        // pole there), lifted.
+        }
+        // What the sectors carried for the extensions is not needed any more.
+        record.extended = extended + resume.take().map_or(0, |resume| resume.extended());
+        // The shapes of the full images (degrees, small roots of the denominator) for
+        // the later primes, and the images lifted.
+        let mut roots_of: std::collections::HashMap<Vec<u64>, Vec<SmallRoot>> =
+            std::collections::HashMap::new();
         let mut needed = 0usize;
-        let mut images: Vec<Option<(Vec<Zp>, Vec<Zp>)>> = Vec::with_capacity(outputs);
-        for (index, pade) in approximants.into_iter().enumerate() {
-            let Some(pade) = pade else {
-                images.push(None);
-                continue;
+        for &index in &open_list {
+            let (numerator, denominator) = images[index].take().expect("a checked image");
+            let shape = Shape {
+                numerator: degree_of(&field, &numerator),
+                denominator: degree_of(&field, &denominator),
+                roots: Vec::new(),
             };
-            needed = needed.max(pade.orders_used());
-            let numerator = to_dimension(&field, &pade.numerator, d0);
-            let denominator = to_dimension(&field, &pade.denominator, d0);
-            let Some(image) = normalise(&field, &numerator, &denominator) else {
-                return Err(SolverError::Certification(format!(
-                    "a zero denominator of coefficient {index} at the prime {prime}"
-                )));
-            };
-            images.push(Some(image));
-        }
-        let (mut d1, mut check) = (d1, check);
-        let mut avoid = vec![d0 % prime, d1];
-        // Points d1 drawn after the first that gave no value of the prime's kind.
-        let mut check_refused = 0usize;
-        loop {
-            let pole = series.fault == Some(SeriesFault::PoleAtCheck) && record.check_points == 1;
-            let Some(index) = check_images(&field, &images, d1, &check, prime, pole)? else {
-                break;
-            };
-            if record.reasons.len() < 8 {
-                record.reasons.push(format!(
-                    "d1 = {d1}: the image of coefficient {index} has a pole"
-                ));
+            needed = needed.max(shape.full());
+            if known_fit[index] {
+                record.known += 1;
+            } else {
+                let roots = if series.known_denominators {
+                    roots_of
+                        .entry(to_u64(&field, &denominator))
+                        .or_insert_with(|| factors::small_roots(&field, &denominator))
+                        .clone()
+                } else {
+                    Vec::new()
+                };
+                shapes[index] = Some(Shape { roots, ..shape });
             }
-            let mut fresh = None;
-            while fresh.is_none() {
-                if record.check_points + check_refused >= series.attempts {
-                    return Err(SolverError::Certification(format!(
-                        "the series of coefficient {index} has a pole at the scalar point d1 = {d1} of the prime {prime}, and no other of {} points d1 checks the images (d0-series check)",
-                        series.attempts
-                    )));
-                }
-                fresh = check_value(
-                    &at,
-                    &mut random,
-                    1,
-                    &avoid,
-                    tally,
-                    certified,
-                    &mut record.refused,
-                )?
-                .filter(|(_, _, relations, _)| *relations == expected);
-                if fresh.is_none() {
-                    check_refused += 1;
-                }
-            }
-            let (x, values, _, seconds) = fresh.expect("a value");
-            record.check_seconds += seconds;
-            record.check_points += 1;
-            report.check_values += 1;
-            avoid.push(x);
-            (d1, check) = (x, values);
-        }
-        let mut still_open = 0usize;
-        for (index, image) in images.into_iter().enumerate() {
-            let Some((numerator, denominator)) = image else {
-                continue;
-            };
-            match lifts[index].add(&field, &numerator, &denominator) {
-                LiftStatus::Stable => {
-                    done[index] = true;
-                    record.accepted += 1;
-                }
-                _ => still_open += 1,
+            if lifts[index].add(&field, &numerator, &denominator) == LiftStatus::Stable {
+                done[index] = true;
+                record.accepted += 1;
             }
         }
         record.needed = needed;
-        known = (still_open > 0).then_some(needed);
         record.wall_seconds = prime_started.elapsed().as_secs_f64();
+        report.known += record.known;
+        report.fallbacks += record.fallbacks;
+        report.extended += record.extended;
         report.primes.push(record);
     }
     let mut functions: Vec<RationalFunction> = lifts
@@ -965,21 +1249,37 @@ mod tests {
         let good = Some((numerator.clone(), denominator.clone()));
         let images = vec![good.clone(), None, Some((numerator.clone(), pole.clone()))];
         let check = vec![value, 0, value];
+        let full = [false; 3];
         assert_eq!(
-            check_images(&field, &images, d1, &check, PRIME, false).unwrap(),
-            Some(2)
+            check_images(&field, &images, &full, d1, &check, PRIME, false).unwrap(),
+            Checked::Pole(2)
         );
         assert_eq!(
-            check_images(&field, &images[..2], d1, &check, PRIME, false).unwrap(),
-            None
+            check_images(&field, &images[..2], &full, d1, &check, PRIME, false).unwrap(),
+            Checked::Pass
         );
         assert_eq!(
-            check_images(&field, &images[..2], d1, &check, PRIME, true).unwrap(),
-            Some(0)
+            check_images(&field, &images[..2], &full, d1, &check, PRIME, true).unwrap(),
+            Checked::Pole(0)
         );
         let mut differs = check.clone();
         differs[0] = (value + 1) % PRIME;
-        assert!(check_images(&field, &images, d1, &differs, PRIME, false).is_err());
+        assert!(check_images(&field, &images, &full, d1, &differs, PRIME, false).is_err());
+        // A fit with known denominator factors that gives another value is fitted in
+        // full again (before any pole is looked at).
+        assert_eq!(
+            check_images(
+                &field,
+                &images,
+                &[true, false, false],
+                d1,
+                &differs,
+                PRIME,
+                false
+            )
+            .unwrap(),
+            Checked::Disagree(vec![0])
+        );
         // At another point the image with the pole at d1 is checked like any other.
         let other = 777u64;
         let at_other: Vec<u64> = [&good, &None, &Some((numerator.clone(), pole.clone()))]
@@ -991,8 +1291,119 @@ mod tests {
             })
             .collect();
         assert_eq!(
-            check_images(&field, &images, other, &at_other, PRIME, false).unwrap(),
+            check_images(&field, &images, &full, other, &at_other, PRIME, false).unwrap(),
+            Checked::Pass
+        );
+    }
+
+    /// A coefficient fitted with the linear factors of its denominator needs only the
+    /// numerator's and the rest's orders, and gives the full image; a factor that it
+    /// lacks or a root that is not one needs more orders (at the orders of the fit no
+    /// approximant has the surplus: the fit disagrees and falls back), and with them
+    /// cancels.
+    #[test]
+    fn known_denominator_factors_fit_with_fewer_orders() {
+        let field = Zp64::new(PRIME);
+        let element = |v: i64| {
+            let e = field.to_element(v.unsigned_abs());
+            if v < 0 { field.neg(&e) } else { e }
+        };
+        // f(d) = (3 d^3 - d + 7) / ((2 d - 7)^2 (d + 4) (d^2 + 5)): numerator degree 3,
+        // denominator degree 5 with linear factors of degree 3.
+        let numerator: Vec<Zp> = [7, -1, 0, 3].iter().map(|&v| element(v)).collect();
+        let rest: Vec<Zp> = [5, 0, 1].iter().map(|&v| element(v)).collect();
+        let roots = vec![
+            SmallRoot {
+                numerator: 7,
+                denominator: 2,
+                multiplicity: 2,
+            },
+            SmallRoot {
+                numerator: -4,
+                denominator: 1,
+                multiplicity: 1,
+            },
+        ];
+        let denominator = factors::times_factors(&field, &rest, &roots);
+        let (want_numerator, want_denominator) =
+            normalise(&field, &numerator, &denominator).unwrap();
+        let found = factors::small_roots(&field, &want_denominator);
+        assert_eq!(factors::degree(&found), 3);
+        let shape = Shape {
+            numerator: 3,
+            denominator: 5,
+            roots: found.clone(),
+        };
+        assert_eq!((shape.full(), shape.reduced()), (9, 6));
+        let d0 = 987_654_321u64;
+        let x0 = field.to_element(d0);
+        let series_of = |orders: usize| {
+            series_quotient(
+                &field,
+                &taylor_shift(&field, &numerator, &x0),
+                &taylor_shift(&field, &denominator, &x0),
+                orders,
+            )
+            .unwrap()
+        };
+        let surplus = 2;
+        // With the factors: reduced + surplus orders are enough, one fewer is not.
+        let short = series_of(shape.wanted(true, surplus));
+        assert_eq!(
+            known_image(&field, &short, d0, &shape, &found, surplus),
+            Some((want_numerator.clone(), want_denominator.clone()))
+        );
+        assert_eq!(
+            known_image(
+                &field,
+                &short[..short.len() - 1],
+                d0,
+                &shape,
+                &found,
+                surplus
+            ),
             None
+        );
+        // In full the same orders are too few.
+        assert_eq!(
+            full_image(&field, &short, d0, surplus, 0, PRIME).unwrap(),
+            None
+        );
+        let long = series_of(shape.wanted(false, surplus));
+        assert_eq!(
+            full_image(&field, &long, d0, surplus, 0, PRIME).unwrap(),
+            Some((want_numerator.clone(), want_denominator.clone()))
+        );
+        // A factor that the coefficient lacks: one order more is needed (and with it
+        // the factor cancels); a root that is not one (here 9 for -4): two more.
+        let mut extra = found.clone();
+        extra.push(SmallRoot {
+            numerator: 7919,
+            denominator: 1,
+            multiplicity: 1,
+        });
+        assert_eq!(
+            known_image(&field, &short, d0, &shape, &extra, surplus),
+            None
+        );
+        let more = series_of(shape.wanted(true, surplus) + 1);
+        assert_eq!(
+            known_image(&field, &more, d0, &shape, &extra, surplus),
+            Some((want_numerator.clone(), want_denominator.clone()))
+        );
+        let mut false_root = found.clone();
+        assert_eq!(
+            (false_root[0].numerator, false_root[0].denominator),
+            (-4, 1)
+        );
+        false_root[0].numerator = 9;
+        assert_eq!(
+            known_image(&field, &short, d0, &shape, &false_root, surplus),
+            None
+        );
+        assert_eq!(
+            known_image(&field, &long, d0, &shape, &false_root, surplus),
+            Some((want_numerator.clone(), want_denominator.clone()))
         );
     }
 }

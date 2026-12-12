@@ -416,7 +416,8 @@ USAGE:
     rustred tangent-sweep --spec SPEC_JSON [--mode exact|plan|points|finish|estimate]
         [--prime-index I --first N --count M --points-file FILE] [--points FILE]...
         [--series [--series-orders N] [--series-surplus N] [--series-block N]
-        [--series-max-orders N]] [--workers N] [--output FILE] [--force]
+        [--series-max-orders N] [--series-full-pade] [--series-restart]] [--workers N]
+        [--output FILE] [--force]
     rustred tangent-sweep-data seal|masters|add-result|index|verify [OPTIONS]
     rustred candidate-inspect --input BUNDLE [--options OPTIONS_JSON] [--output FILE]
     rustred preparation-monitor --snapshot PATH [--once | --json]

@@ -111,6 +111,61 @@ pub struct SweepOptions {
     /// result is the same. On by default ([`PREFETCH_VARIABLE`] `=0` switches the
     /// default off, for measurements).
     pub prefetch_fields: bool,
+    /// A series sweep of a single point in one chunk that may extend an earlier one
+    /// of fewer orders at the same point ([`SeriesResume`]); `None` (the default)
+    /// starts at order 0.
+    pub resume: Option<Arc<SeriesResume>>,
+}
+
+/// T6 v2: what series sweeps keep to be extended to more orders at the same point
+/// ([`SweepOptions::resume`]). Per sweep (its options, point and the order 0 of its
+/// demands) it keeps the terminals so far and what its sectors carry into the next
+/// order (their boxes, structures and the multipliers of the last order, as between
+/// the chunks of [`SeriesOptions::chunk_orders`]); a sweep of `N` orders after one
+/// of `M < N` with the same first `M` orders of the demands sweeps only the orders
+/// `M..N`. The terminals are those of a sweep of `N` orders from the start; the
+/// sectors and costs of the result are those of the orders swept. A sweep that
+/// cannot be extended (another demand, `M < 2` with null rows, a sector whose new
+/// orders need a larger box) starts at order 0.
+///
+/// One handle serves the sweeps of one prime and point; drop it (or
+/// [`SeriesResume::clear`]) when the point is done: what the sectors carry is held
+/// in memory until then.
+#[derive(Default)]
+pub struct SeriesResume {
+    sweeps: Mutex<HashMap<u64, Resumed>>,
+    extended: AtomicUsize,
+    started: AtomicUsize,
+}
+
+/// One sweep kept by a [`SeriesResume`].
+struct Resumed {
+    orders: usize,
+    /// The digest of the demands' orders below `orders`.
+    prefix: u64,
+    terminals: Vec<Terminals>,
+    carry: HashMap<(usize, u64), Carry>,
+}
+
+impl SeriesResume {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sweeps that extended an earlier one.
+    pub fn extended(&self) -> usize {
+        self.extended.load(Ordering::Relaxed)
+    }
+
+    /// Sweeps that started at order 0.
+    pub fn started(&self) -> usize {
+        self.started.load(Ordering::Relaxed)
+    }
+
+    /// Forget every sweep (and what its sectors carry).
+    pub fn clear(&self) {
+        self.sweeps.lock().expect("resume").clear();
+    }
 }
 
 /// The variable that switches the default of [`SweepOptions::prefetch_fields`] off
@@ -128,8 +183,8 @@ pub const PREFETCH_VARIABLE: &str = "RUSTRED_SWEEP_PREFETCH";
 /// functions of `d` follow from the series by a Pade approximant
 /// ([`crate::algebra::reconstruct::series::pade`]).
 ///
-/// A series sweep has no certificate and no null rows (the certificate is of a
-/// point, not of a series). Its boxes are chosen as in a sweep of values at
+/// A series sweep has no certificate (it is of a point, not of a series); its null
+/// rows have orders 0 and 1 only. Its boxes are chosen as in a sweep of values at
 /// `d0` (on order zero of the demand, the demand at `d0`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SeriesOptions {
@@ -147,7 +202,8 @@ pub struct SeriesOptions {
     /// rows and the push tables are those of the sweep's cache (with
     /// [`super::SweepCacheOptions::keep_fields`] in memory), and every chunk
     /// replays the sector at `d0` again. The terminals are the same as in one
-    /// chunk. `None`, or `K >= N`: one chunk.
+    /// chunk. `None`, or `K >= N`: one chunk. With null rows `K >= 2`: their orders
+    /// 0 and 1 are in the first chunk.
     pub chunk_orders: Option<usize>,
 }
 
@@ -263,6 +319,7 @@ impl Default for SweepOptions {
             series: None,
             prefetch_fields: std::env::var(PREFETCH_VARIABLE)
                 .map_or(true, |value| value.trim() != "0"),
+            resume: None,
         }
     }
 }
@@ -695,6 +752,14 @@ pub fn sweep_points(
         Shared::check_series(options)?;
         return sweep_in_chunks(family, points, demands, options, series, chunk);
     }
+    if let (Some(series), Some(resume), [point], [demands]) =
+        (&options.series, &options.resume, points, demands)
+    {
+        Shared::check_series(options)?;
+        return Ok(vec![sweep_resumed(
+            family, point, demands, options, series, resume,
+        )?]);
+    }
     let points: Vec<&SweepPoint> = points.iter().collect();
     let demands: Vec<&[Demand]> = demands.iter().map(Vec::as_slice).collect();
     let ids: Vec<usize> = (0..points.len()).collect();
@@ -774,8 +839,9 @@ fn sweep_in_chunks(
                 (Err(error), _) => *entry = Some(Err(error)),
                 (Ok(part), Some(Ok(total))) => total.join_chunk(part, first, count, orders),
                 (Ok(part), _) => {
+                    let rows = demands[id].len() + options.nulls.count * orders;
                     let mut total = SweepResult {
-                        terminals: vec![Terminals::new(); demands[id].len()],
+                        terminals: vec![Terminals::new(); rows],
                         sectors: Vec::new(),
                         seconds: 0.0,
                         processor_seconds: 0.0,
@@ -793,6 +859,149 @@ fn sweep_in_chunks(
         .into_iter()
         .map(|result| result.unwrap_or_else(|| Err(internal("a point without a result"))))
         .collect())
+}
+
+/// A series sweep of one point that extends the sweep that `resume` keeps for it, or
+/// starts at order 0 ([`SweepOptions::resume`]).
+fn sweep_resumed(
+    family: &IntegralFamily,
+    point: &SweepPoint,
+    demands: &[Demand],
+    options: &SweepOptions,
+    series: &SeriesOptions,
+    resume: &SeriesResume,
+) -> Result<Result<SweepResult, SolverError>, SolverError> {
+    let orders = series.orders;
+    let key = resume_key(point, demands, options);
+    let kept = resume.sweeps.lock().expect("resume").remove(&key);
+    let mut options = options.clone();
+    options.resume = None;
+    // The sectors' orders 0 and 1 of the null rows are seeded in the first part.
+    let least = if options.nulls.count > 0 { 2 } else { 1 };
+    let start = kept.filter(|kept| {
+        kept.orders < orders
+            && kept.orders >= least
+            && kept.prefix == prefix_digest(demands, orders, kept.orders)
+    });
+    let mut attempt = start.map(|kept| (kept.orders, kept.carry, kept.terminals));
+    loop {
+        let (first, carry, before) = attempt
+            .take()
+            .unwrap_or_else(|| (0, HashMap::new(), Vec::new()));
+        let own: Vec<Demand> = demands
+            .chunks(orders)
+            .flat_map(|series| series[first..].iter().cloned())
+            .collect();
+        options.series = Some(SeriesOptions {
+            orders: orders - first,
+            push_block_width: series.push_block_width,
+            chunk_orders: None,
+        });
+        let chunks = Chunks {
+            first,
+            more: true,
+            carry: Mutex::new(carry),
+        };
+        let part = sweep_runs(
+            family,
+            &[point],
+            &[own.as_slice()],
+            &[0],
+            &options,
+            Some(&chunks),
+        )?
+        .pop()
+        .unwrap_or_else(|| Err(internal("no result of a sweep")));
+        let part = match part {
+            // An extension that failed (a sector whose new orders need a larger box)
+            // starts again at order 0; one that started there fails.
+            Err(_) if first > 0 => continue,
+            Err(error) => return Ok(Err(error)),
+            Ok(part) => part,
+        };
+        let counter = if first > 0 {
+            &resume.extended
+        } else {
+            &resume.started
+        };
+        counter.fetch_add(1, Ordering::Relaxed);
+        // The terminals of all orders: those kept (`first` orders per series) and
+        // those of this part.
+        let count = orders - first;
+        let mut terminals = vec![Terminals::new(); part.terminals.len() / count * orders];
+        for (index, kept) in before.into_iter().enumerate() {
+            terminals[index / first * orders + index % first] = kept;
+        }
+        let mut result = SweepResult {
+            terminals,
+            sectors: Vec::new(),
+            seconds: 0.0,
+            processor_seconds: 0.0,
+            dropped: 0,
+            telescoped: false,
+        };
+        result.join_chunk(part, first, count, orders);
+        resume.sweeps.lock().expect("resume").insert(
+            key,
+            Resumed {
+                orders,
+                prefix: prefix_digest(demands, orders, orders),
+                terminals: result.terminals.clone(),
+                carry: chunks.carry.into_inner().expect("carry"),
+            },
+        );
+        return Ok(Ok(result));
+    }
+}
+
+/// What tells the sweeps of a [`SeriesResume`] apart: the point, the options that
+/// change a terminal, and the order 0 of every series of the demands.
+fn resume_key(point: &SweepPoint, demands: &[Demand], options: &SweepOptions) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let orders = options.series.as_ref().map_or(1, |series| series.orders);
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    point.prime().hash(&mut hasher);
+    point.arith().to_u64(point.dimension()).hash(&mut hasher);
+    point.kinematics().hash(&mut hasher);
+    (demands.len() / orders.max(1)).hash(&mut hasher);
+    for series in demands.chunks(orders.max(1)) {
+        series[0].hash(&mut hasher);
+    }
+    let nulls = &options.nulls;
+    format!(
+        "{:?}",
+        (
+            (&options.top, options.min_lines, &options.rules),
+            (&options.box_dots, &options.cut),
+            (&options.class, &options.base_class),
+            (options.learn, options.replay_relations, options.seed),
+            (
+                nulls.count,
+                nulls.rows,
+                nulls.seed_degree,
+                nulls.everywhere,
+                &nulls.dots
+            ),
+            options.fault,
+            options
+                .series
+                .as_ref()
+                .map(|series| series.push_block_width),
+        )
+    )
+    .hash(&mut hasher);
+    hasher.finish()
+}
+
+/// The digest of the orders below `first` of every series of `orders` orders.
+fn prefix_digest(demands: &[Demand], orders: usize, first: usize) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    first.hash(&mut hasher);
+    for series in demands.chunks(orders.max(1)) {
+        series[..first.min(series.len())].hash(&mut hasher);
+    }
+    hasher.finish()
 }
 
 /// The sweep of points with their demands; `ids` number the points for what a
@@ -1128,10 +1337,9 @@ impl<'a> Shared<'a> {
                 Some("needs chunks of at least one order")
             } else if options.certificate.is_some() {
                 Some("has no certificate (it is of a point, not of a series)")
-            } else if options.nulls.count > 0 && series.chunk().is_some() {
-                // T6 batch 2: null rows (orders 0 and 1) in one chunk only; the chunks
-                // join the terminals of the demands.
-                Some("in chunks of orders has no null rows")
+            } else if options.nulls.count > 0 && series.chunk().is_some_and(|chunk| chunk < 2) {
+                // The null rows' orders 0 and 1 are seeded in the first chunk.
+                Some("with null rows needs chunks of at least two orders")
             } else if options.checkpoints.is_some() {
                 // Gate P1: a checkpoint holds the pending terms of values (one per
                 // right-hand side), not of series; in chunks or in one, a series sweep
@@ -2430,6 +2638,7 @@ fn process(
             rows1: &rows1,
             base,
             orders: series.orders,
+            first: shared.chunks.map_or(0, |chunks| chunks.first),
         };
         rows.seed(options, point, shape, layout, &mut own, &mut extra)?;
     } else if let Some(seed_degree) = seeds {
@@ -2673,6 +2882,9 @@ struct SeriesNulls<'a> {
     rows1: &'a super::rows::Rows,
     base: usize,
     orders: usize,
+    /// The first order of the chunk: the rows are seeded in the first chunk only
+    /// (which holds orders 0 and 1, [`SeriesOptions::chunk_orders`]).
+    first: usize,
 }
 
 impl SeriesNulls<'_> {
@@ -2685,6 +2897,9 @@ impl SeriesNulls<'_> {
         own: &mut [Cow<'_, [Fe]>],
         extra: &mut Vec<(usize, Vec<i16>, u64)>,
     ) -> Result<(), SolverError> {
+        if self.first > 0 {
+            return Ok(());
+        }
         let arith = point.arith();
         let nulls = &options.nulls;
         let mut random =

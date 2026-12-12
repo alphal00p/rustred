@@ -19,8 +19,8 @@ use rustred::algebra::reconstruct::{Zp, pade, series_quotient, taylor_shift};
 use rustred::family::IntegralFamily;
 use rustred::solver::SolverError;
 use rustred::solver::tangent_sweep::{
-    BoxRules, CertificateOptions, Demand, NullRows, SeriesOptions, SweepCache, SweepCacheOptions,
-    SweepOptions, SweepPoint, SweepResult, Terminals, sweep, sweep_points,
+    BoxRules, CertificateOptions, Demand, NullRows, SeriesOptions, SeriesResume, SweepCache,
+    SweepCacheOptions, SweepOptions, SweepPoint, SweepResult, Terminals, sweep, sweep_points,
 };
 use symbolica::domains::finite_field::{FiniteFieldCore, Zp64};
 use symbolica::domains::{Field, RingOps};
@@ -516,17 +516,17 @@ fn series_options_are_checked() {
         &demands,
         "a certificate",
     );
-    // T6 batch 2: null rows are taken in one chunk (orders 0 and 1), refused in chunks.
+    // Null rows have orders 0 and 1, which the first chunk must hold.
     refused(
         SweepOptions {
             nulls: NullRows {
                 count: 1,
                 ..NullRows::default()
             },
-            ..with(orders, 64, Some(2))
+            ..with(orders, 64, Some(1))
         },
         &demands,
-        "null rows in chunks",
+        "null rows in chunks of one order",
     );
     refused(
         with(orders, 64, None),
@@ -555,6 +555,100 @@ fn series_options_are_checked() {
     // A series sweep that is accepted: the defaults with a width above the orders.
     let accepted = sweep(&case.family, &point, &demands, &with(orders, 1000, None)).unwrap();
     assert_eq!(accepted.terminals.len(), demands.len());
+}
+
+/// A series sweep of more orders at the same point extends the one before
+/// (`SweepOptions::resume`): the terminals of a sweep of all orders from the start,
+/// with only the new orders swept; also with null rows (of the demands, and in every
+/// sector), which series sweeps in chunks of at least two orders take as well.
+/// Other demands at the same point start at order 0.
+#[test]
+fn series_sweeps_extend_the_shorter_one_at_the_same_point() {
+    let case = Case::new(&LA, &[(14, 2, 0xABCD), (6, 1, 0x77)]);
+    let point = case.point(D0);
+    let cache = case.cache();
+    let variants = [
+        ("no null rows", NullRows::default()),
+        ("null rows of the demands", NullRows::of_demands(2)),
+        (
+            "null rows everywhere",
+            NullRows {
+                count: 2,
+                everywhere: true,
+                ..NullRows::default()
+            },
+        ),
+    ];
+    for (number, (what, nulls)) in variants.into_iter().enumerate() {
+        // The structures of this kind of null rows, learned at d0.
+        let options = SweepOptions {
+            nulls,
+            class: format!("resume-{number}-"),
+            ..case.options(&cache)
+        };
+        sweep(&case.family, &point, &case.values(D0), &options).unwrap();
+        let fresh = |orders: usize, perturb: bool| {
+            sweep(
+                &case.family,
+                &point,
+                &case.series(orders, perturb),
+                &series_options(&options, orders, 64, None),
+            )
+            .unwrap()
+        };
+        let resume = Arc::new(SeriesResume::new());
+        let extending = |orders: usize, perturb: bool| {
+            sweep(
+                &case.family,
+                &point,
+                &case.series(orders, perturb),
+                &SweepOptions {
+                    resume: Some(resume.clone()),
+                    ..series_options(&options, orders, 64, None)
+                },
+            )
+            .unwrap()
+        };
+        let first = extending(8, false);
+        assert_same(&fresh(8, false), &first, &format!("{what}: 8 orders"));
+        assert_eq!((resume.started(), resume.extended()), (1, 0), "{what}");
+        let mut before = 8;
+        for orders in [16, 40] {
+            let more = extending(orders, false);
+            assert_same(
+                &fresh(orders, false),
+                &more,
+                &format!("{what}: {orders} orders extended"),
+            );
+            // Only the new orders were swept.
+            assert!(!more.sectors.is_empty());
+            assert!(
+                more.sectors.iter().all(|sector| {
+                    let series = sector.series.as_ref().unwrap();
+                    series.first_order == before && series.orders == orders - before
+                }),
+                "{what}"
+            );
+            before = orders;
+        }
+        assert_eq!((resume.started(), resume.extended()), (1, 2), "{what}");
+        // Another demand at the same point (order 1 changed): from order 0.
+        let other = extending(48, true);
+        assert_same(&fresh(48, true), &other, &format!("{what}: other demands"));
+        assert_eq!((resume.started(), resume.extended()), (2, 2), "{what}");
+        // In chunks of at least two orders, null rows give the terminals of one chunk.
+        let whole = fresh(24, false);
+        for chunk in [2, 5, 16] {
+            let chunked = sweep(
+                &case.family,
+                &point,
+                &case.series(24, false),
+                &series_options(&options, 24, 64, Some(chunk)),
+            )
+            .unwrap();
+            assert_same(&whole, &chunked, &format!("{what}: chunks of {chunk}"));
+        }
+    }
 }
 
 /// Fields made ahead of their level (`SweepOptions::prefetch_fields`) change no

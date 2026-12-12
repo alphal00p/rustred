@@ -18,8 +18,8 @@ use super::groups::{DotGroup, add_results, dot_groups, split};
 use super::point::SweepPoint;
 use super::structure::REFUSED;
 use super::sweep::{
-    Demand, FIELD_DEGREES, NullRows, SeriesOptions, SweepFault, SweepOptions, SweepResult,
-    Terminals, sectors, sweep_points,
+    Demand, FIELD_DEGREES, NullRows, SeriesOptions, SeriesResume, SweepFault, SweepOptions,
+    SweepResult, Terminals, sectors, sweep_points,
 };
 use super::threads::with_threads;
 
@@ -183,6 +183,7 @@ fn relation_sweep(options: &SweepOptions, relations: &RelationOptions) -> SweepO
         fault: None,
         series: options.series.clone(),
         prefetch_fields: options.prefetch_fields,
+        resume: options.resume.clone(),
     }
 }
 
@@ -609,6 +610,22 @@ impl SweepFunctionAtPrime {
         expected: Option<usize>,
         fault: Option<SeriesValueFault>,
     ) -> Result<Option<SeriesValue>, SolverError> {
+        self.series_extending(x, orders, block, expected, fault, None)
+    }
+
+    /// [`Self::series`], whose sweeps extend those of an earlier call at the same `x`
+    /// with fewer orders that `resume` keeps ([`super::sweep::SeriesResume`]): the
+    /// same coefficients, only the new orders swept. The sweeps' costs are those of
+    /// the orders swept.
+    pub fn series_extending(
+        &self,
+        x: u64,
+        orders: usize,
+        block: usize,
+        expected: Option<usize>,
+        fault: Option<SeriesValueFault>,
+        resume: Option<&Arc<SeriesResume>>,
+    ) -> Result<Option<SeriesValue>, SolverError> {
         let demands = self.series.as_ref().ok_or_else(|| {
             SolverError::InvalidInput("a series value needs the demands as series".into())
         })?;
@@ -634,6 +651,7 @@ impl SweepFunctionAtPrime {
                 Some(SeriesValueFault::Sweep(fault)) => Some(fault),
                 _ => self.options.fault,
             },
+            resume: resume.cloned(),
             ..self.options.clone()
         };
         let relations = RelationOptions {
