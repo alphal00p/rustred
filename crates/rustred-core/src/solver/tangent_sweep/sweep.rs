@@ -1058,7 +1058,7 @@ fn prefetched_levels(
                     jobs.spawn(move |_| {
                         let mut kept = false;
                         let made = prefetch.run(mask, || {
-                            if shared.cache.can_keep_fields() {
+                            if shared.cache.prefetch_keeps(point, mask) {
                                 let lines = lines_of(mask, shared.slots);
                                 kept =
                                     fields_of(&shared.cache, shared.family, point, &lines).is_ok();

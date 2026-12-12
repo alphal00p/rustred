@@ -276,8 +276,9 @@ switches the default off): one job per sector, most lines first, which a worker
 takes only when it has nothing else to do, for example while a level waits for its
 largest sector. A sector whose job is running waits for it; one whose job has not
 started makes its own fields. The jobs put the fields into the cache (in memory, in
-the encoded store or in a file), so a cache that keeps none of them gets no jobs.
-The terminals are the same with and without.
+the encoded store or in a new file); a job whose work nothing would keep (fields
+that are a file already, with no room in memory) is skipped, and its sector reads
+them itself. The terminals are the same with and without.
 
 The demands that the sectors hand down are flat arrays: the relations never raise
 a denominator power, so the powers of the lines are bounded by the demand's and

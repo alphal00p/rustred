@@ -188,12 +188,17 @@ impl SweepCache {
         self
     }
 
-    /// Whether fields made now are kept somewhere: in memory, in the encoded store
-    /// or in a file (a prefetch job that could keep nothing is not run).
-    pub(super) fn can_keep_fields(&self) -> bool {
+    /// Whether a prefetch job for the fields of a sector keeps its work
+    /// (`super::prefetch`): with fields kept in memory, room in the encoded store, or
+    /// no file of them yet (the job writes it). Fields that are a file already and
+    /// that nothing would keep in memory are left to their sector: reading them twice
+    /// is no gain.
+    pub(super) fn prefetch_keeps(&self, point: &SweepPoint, mask: u64) -> bool {
         self.options.keep_fields
-            || self.options.fields.is_some()
             || self.encoded.lock().expect("encoded fields").has_room()
+            || self
+                .field_file(point.prime(), mask, *FIELD_DEGREES.start())
+                .is_some_and(|path| !path.exists())
     }
 
     /// Count a sector whose fields a prefetch job made, or one that waited for it.

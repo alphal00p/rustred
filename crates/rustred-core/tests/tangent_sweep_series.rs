@@ -722,6 +722,12 @@ fn prefetched_fields_give_the_same_sweeps() {
             }
         }
     }
+    // Fields that are files already, with nothing kept in memory: no job reads a file
+    // that its sector reads again.
+    let (again, statistics) = run(false, 0, true, true);
+    assert_eq!(again, reference);
+    assert_eq!(statistics.fields_prefetched, 0, "{statistics:?}");
+    assert!(statistics.fields_from_files > 0, "{statistics:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
 
