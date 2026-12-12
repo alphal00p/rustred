@@ -1,0 +1,17 @@
+[package]
+name = "fmt6-fixturegen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Writes Symbolica save-format-6 fixtures with the 394f6e16d fork (scratch tool of the fmt6->11 converter proof)"
+
+[dependencies]
+symbolica = { path = "../rr-base/vendor/symbolica", default-features = false, features = ["integer-gmp", "float-mpfr", "bincode"] }
+bincode = { version = "2.0.1", features = ["serde"] }
+serde_json = "1"
+
+[workspace]
+
+[patch.crates-io]
+numerica = { path = "../rr-base/vendor/symbolica/lib/numerica" }
+graphica = { path = "../rr-base/vendor/symbolica/lib/graphica" }

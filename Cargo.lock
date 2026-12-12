@@ -1722,6 +1722,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "rustred-symbolica-migrate"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "serde_json",
+ "symbolica",
+]
+
+[[package]]
 name = "rustred-topology"
 version = "0.1.0"
 dependencies = [

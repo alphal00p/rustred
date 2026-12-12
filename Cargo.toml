@@ -12,6 +12,7 @@ members = [
     "crates/rustred-campaign",
     "crates/rustred-campaign-algebra",
     "crates/rustred-proof",
+    "crates/rustred-symbolica-migrate",
 ]
 default-members = [
     "crates/rustred-order",

@@ -1,0 +1,26 @@
+[package]
+name = "rustred-symbolica-migrate"
+version.workspace = true
+authors.workspace = true
+edition = "2024"
+rust-version = "1.89"
+description = "Converts Symbolica save format 6 artifacts (atom storage 1) to save format 11 (atom storage 6) without linking any Symbolica"
+license = "MIT"
+
+[lib]
+name = "symbolica_migrate"
+path = "src/lib.rs"
+
+[[bin]]
+name = "symbolica-migrate"
+path = "src/main.rs"
+
+[dependencies]
+# The converter reads and writes bytes only: no Symbolica (old or new) is linked.
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+serde_json = "1"
+
+[dev-dependencies]
+# Cross-version checks import the converted fixtures with the Symbolica RustRed links
+# (community b79ed1e55); the fixtures themselves were exported by the 394f6e16d fork.
+symbolica = { workspace = true, features = ["integer-gmp", "float-mpfr"] }
