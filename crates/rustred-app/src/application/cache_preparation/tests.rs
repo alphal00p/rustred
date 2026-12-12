@@ -630,11 +630,11 @@ fn uncapped_workload_keeps_every_namespace_and_exact_duplicate_provenance() {
 
 #[test]
 fn uncapped_workload_preflights_owned_targets_after_the_input_iterator_finishes() {
+    use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     use std::sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
     };
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     let limit_bytes = 10_000_000;
     let observed_rss = Arc::new(AtomicU64::new(0));
     let monitor_rss = Arc::clone(&observed_rss);

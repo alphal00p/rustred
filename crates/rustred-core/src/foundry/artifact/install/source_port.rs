@@ -220,7 +220,7 @@ fn install_source_port_impl(
     observe: &mut dyn FnMut(Option<&[bool]>, &SourcePortSuccessorSnapshot),
 ) -> Result<ClosedArtifact, ArtifactError> {
     let check = |resource: &'static str, requested: usize, limit: usize| {
-        symbolica::utils::resources::checkpoint().map_err(ArtifactError::Resources)?;
+        crate::resources::checkpoint().map_err(ArtifactError::Resources)?;
         if geometry.diagnostics_enabled && requested > limit {
             Err(ArtifactError::ResourceLimit {
                 resource,

@@ -712,9 +712,7 @@ fn diagnostic_mask_is_distinct_from_the_manifest_ordinal() {
 
 #[test]
 fn preparation_install_inherits_each_call_even_on_one_private_worker() {
-    use symbolica::utils::resources::{
-        ResourceBudget, ResourceLimitError, ResourceLimits, checkpoint,
-    };
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits, checkpoint};
     let coordinator = std::thread::current().id();
     for private in [false, true] {
         let executor = SectorExecutor::new(1).unwrap();
@@ -759,9 +757,7 @@ fn preparation_install_inherits_each_call_even_on_one_private_worker() {
 
 #[test]
 fn stolen_preparation_call_uses_its_own_context_and_restores_the_suspended_call() {
-    use symbolica::utils::resources::{
-        ResourceBudget, ResourceLimitError, ResourceLimits, checkpoint,
-    };
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits, checkpoint};
     let executor = SectorExecutor::new(1)
         .unwrap()
         .with_shared_scheduling(None)

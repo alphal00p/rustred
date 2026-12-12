@@ -352,7 +352,7 @@ fn needed_zero_masks<const N: usize>(
     let mut visits = 0;
     let mut masks = BTreeSet::new();
     for root in roots {
-        symbolica::utils::resources::checkpoint().map_err(AppError::resource)?;
+        rustred::resources::checkpoint().map_err(AppError::resource)?;
         if let Some(maximum_visits) = maximum_visits {
             let root_visits = 1usize
                 .checked_shl(root.iter().filter(|&&active| active).count() as u32)
@@ -371,7 +371,7 @@ fn needed_zero_masks<const N: usize>(
         });
         let mut subset = bits;
         loop {
-            symbolica::utils::resources::checkpoint().map_err(AppError::resource)?;
+            rustred::resources::checkpoint().map_err(AppError::resource)?;
             masks.insert(subset);
             if subset == 0 {
                 break;

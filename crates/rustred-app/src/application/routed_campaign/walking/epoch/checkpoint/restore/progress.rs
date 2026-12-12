@@ -1,10 +1,10 @@
 //! Invocation-local restore progress and bounded immutable validation work.
 //! The observer stays on the caller thread; workers only borrow proof inputs.
+use rustred::resources::ResourceBudget;
 use std::io;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
-use symbolica::utils::resources::ResourceBudget;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Update {

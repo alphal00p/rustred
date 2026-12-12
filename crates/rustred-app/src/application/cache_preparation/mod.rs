@@ -27,7 +27,7 @@ pub use workload::{
     CachePreparationPrimerBudget, CachePreparationTarget, CachePreparationWorkload,
 };
 
-fn resource_error(error: symbolica::utils::resources::ResourceLimitError) -> crate::AppError {
+fn resource_error(error: rustred::resources::ResourceLimitError) -> crate::AppError {
     crate::AppError::resource(error)
 }
 

@@ -117,7 +117,7 @@ fn run_inner<K: DepthFirstKernel>(
         let mut next = Some(root);
         let mut returned: Option<Value> = None;
         loop {
-            symbolica::utils::resources::checkpoint().map_err(ReductionError::from)?;
+            crate::resources::checkpoint().map_err(ReductionError::from)?;
             kernel.check_cancel()?;
             if let Some(key) = next.take() {
                 if !active.insert(key.clone()) {
@@ -212,7 +212,7 @@ fn run_inner<K: DepthFirstKernel>(
             returned = Some(frame.value);
         }
     }
-    symbolica::utils::resources::checkpoint().map_err(ReductionError::from)?;
+    crate::resources::checkpoint().map_err(ReductionError::from)?;
     kernel.check_cancel()?;
     Ok(DepthFirstOutput {
         terms: output,

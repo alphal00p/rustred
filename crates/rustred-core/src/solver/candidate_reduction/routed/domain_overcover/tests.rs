@@ -650,12 +650,10 @@ fn route_metadata_count_limits_require_explicit_diagnostics() {
             ..
         })
     ));
-    let budget = symbolica::utils::resources::ResourceBudget::new(
-        symbolica::utils::resources::ResourceLimits {
-            max_elapsed: Some(std::time::Duration::ZERO),
-            ..Default::default()
-        },
-    );
+    let budget = crate::resources::ResourceBudget::new(crate::resources::ResourceLimits {
+        max_elapsed: Some(std::time::Duration::ZERO),
+        ..Default::default()
+    });
     assert!(matches!(
         budget.run(|| reducer.visit_domain_route_overcover(
             TARGET,

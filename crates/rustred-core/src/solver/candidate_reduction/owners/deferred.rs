@@ -187,8 +187,7 @@ impl<const N: usize> DeferredCandidateOwnerPrograms<N> {
         &self,
         sector: &[bool; N],
     ) -> Result<Option<Arc<PreparedOwner<N>>>, CandidateReductionError> {
-        symbolica::utils::resources::checkpoint()
-            .map_err(crate::reduction::ReductionError::from)?;
+        crate::resources::checkpoint().map_err(crate::reduction::ReductionError::from)?;
         let Some(slot) = self.owners.get(sector) else {
             return Ok(None);
         };
@@ -217,8 +216,7 @@ impl<const N: usize> DeferredCandidateOwnerPrograms<N> {
             }
             Ok(result)
         })?;
-        symbolica::utils::resources::checkpoint()
-            .map_err(crate::reduction::ReductionError::from)?;
+        crate::resources::checkpoint().map_err(crate::reduction::ReductionError::from)?;
         result
             .as_ref()
             .map(|owner| Some(owner.clone()))
@@ -252,8 +250,7 @@ mod tests {
             shared: Arc<CandidateOwnerContext<3>>,
         ) -> Result<CandidateOwnerPrograms<3>, CandidateReductionError> {
             self.calls.fetch_add(1, Ordering::Relaxed);
-            symbolica::utils::resources::checkpoint()
-                .map_err(crate::reduction::ReductionError::from)?;
+            crate::resources::checkpoint().map_err(crate::reduction::ReductionError::from)?;
             if self.fail {
                 return Err(invalid("fixture native admission failed"));
             }
@@ -319,7 +316,7 @@ mod tests {
 
     #[test]
     fn failed_request_budget_does_not_poison_later_concurrent_owner_preparation() {
-        use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+        use crate::resources::{ResourceBudget, ResourceLimits};
         for unavailable in [false, true] {
             let (catalogue, calls) = fixture(false, false);
             let reads = Arc::new(AtomicUsize::new(0));

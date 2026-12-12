@@ -1897,7 +1897,7 @@ pub fn advisory_saved_coverage_is_independent_of_strict_complete_application() {
 
 #[cfg_attr(test, test)]
 pub fn public_saved_application_keeps_resource_causes_and_can_retry() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     let scratch = Scratch::new();
     let mut prepared = prepared_fixture(&scratch.0.join("resource-native-source"));
     let context = prepared.family().coefficient_context().clone();

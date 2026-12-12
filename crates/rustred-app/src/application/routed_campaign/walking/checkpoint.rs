@@ -45,6 +45,7 @@ pub use manifest::{
     FORMAT as OWNER_DOMAIN_WALK_CHECKPOINT_FORMAT, SCHEMA as OWNER_DOMAIN_WALK_CHECKPOINT_SCHEMA,
 };
 pub(super) use restore::Restored;
+use rustred::resources::ResourceBudget;
 use sections::{HashingWriter, Identity};
 use serde_json::{Value, json};
 use std::{
@@ -55,7 +56,6 @@ use std::{
     sync::atomic::{AtomicBool, Ordering},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
-use symbolica::utils::resources::ResourceBudget;
 
 /// The role of one save. `Periodic` waits for the interval; `Forced` and
 /// `Final` write unless nothing changed. Only a save after which the walk

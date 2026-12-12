@@ -1,6 +1,6 @@
 //! Sparse translation of explicitly selected completed source rows.
 
-use symbolica::utils::resources;
+use crate::resources;
 
 use super::super::model::{CompletedIbpSourceRows, ParametricIbpGenerator};
 use super::construction::{

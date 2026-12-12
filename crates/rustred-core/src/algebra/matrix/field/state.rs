@@ -160,7 +160,7 @@ impl<'context> CheckedCoefficientField<'context> {
     }
 
     fn checkpoint(&self) {
-        if let Err(error) = symbolica::utils::resources::checkpoint() {
+        if let Err(error) = crate::resources::checkpoint() {
             abort_checked_field(ExactAlgebraError::Resource(error));
         }
     }

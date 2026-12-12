@@ -107,7 +107,7 @@ pub struct CandidateDomainRouteStats {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CandidateDomainRouteFailure {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     Cancelled,
     StoppedByConsumer,
     ResourceLimit {

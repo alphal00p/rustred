@@ -377,9 +377,9 @@ fn ordinary_zero_translation_templates_preserve_sources_guards_and_selected_pari
 
 #[test]
 fn translated_source_resource_refusal_preserves_original_cause_and_healthy_reuse() {
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
     const LIMIT: u64 = 1024 * 1024 * 1024;
     let family = guarded_tadpole("translated-source-resource-reuse");

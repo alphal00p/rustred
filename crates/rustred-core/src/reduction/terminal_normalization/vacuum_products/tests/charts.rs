@@ -75,8 +75,8 @@ fn rows(result: &VacuumProductProjection) -> BTreeMap<Vec<Vec<i64>>, Coefficient
 
 #[test]
 fn chart_scalar_resource_refusal_keeps_its_cause_and_allows_a_healthy_request() {
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     use std::time::Duration;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
     let source = family(4);
     let target = key([2, 3, 4, 5, 1, -1, 0, 1, 0, 0]);

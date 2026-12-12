@@ -17,8 +17,8 @@
 //! No sampling or new CAS implementation is involved. Other feasibility may
 //! remain unresolved and cause conservative incompleteness.
 
+use crate::resources::{self, ResourceLimitError};
 use std::{fmt, sync::Arc};
-use symbolica::utils::resources::{self, ResourceLimitError};
 
 use crate::algebra::CoefficientPolynomial;
 use crate::foundry::completion::{

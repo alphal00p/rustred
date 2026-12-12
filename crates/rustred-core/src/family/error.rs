@@ -230,7 +230,7 @@ pub(super) fn check_family_limit(
     limit: usize,
     diagnostics_enabled: bool,
 ) -> Result<(), IntegralFamilyError> {
-    symbolica::utils::resources::checkpoint()
+    crate::resources::checkpoint()
         .map_err(|error| IntegralFamilyError::ExactAlgebra(ExactAlgebraError::Resource(error)))?;
     if diagnostics_enabled && requested > limit {
         Err(IntegralFamilyError::ResourceLimit {

@@ -17,7 +17,7 @@ pub(crate) struct RightKernelLimits {
 /// Typed failures at the private Symbolica right-kernel boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum RightKernelError {
-    Resource(symbolica::utils::resources::ResourceLimitError),
+    Resource(crate::resources::ResourceLimitError),
     ZeroColumns,
     Shape {
         rows: usize,
@@ -182,7 +182,7 @@ pub(super) fn check_limit(
 }
 
 pub(super) fn checkpoint() -> Result<(), RightKernelError> {
-    symbolica::utils::resources::checkpoint().map_err(RightKernelError::Resource)
+    crate::resources::checkpoint().map_err(RightKernelError::Resource)
 }
 
 fn checked_add(

@@ -6,9 +6,9 @@ use std::{borrow::Borrow, sync::Arc};
 
 use rayon::prelude::*;
 use rustred::family::IntegralFamily;
+use rustred::resources::{ResourceBudget, checkpoint};
 use rustred::sector::{Mask, zero};
 use rustred::solver::SourceSystem;
-use symbolica::utils::resources::{ResourceBudget, checkpoint};
 
 use crate::application::input::prepare_input;
 use crate::application::lowering::lower_project;

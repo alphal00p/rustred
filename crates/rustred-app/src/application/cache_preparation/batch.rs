@@ -9,7 +9,7 @@ use rustred::{
 };
 
 use crate::{AppError, AppErrorKind, SavedApplicationCacheBundleWriter};
-use symbolica::utils::resources::{check_allocation, checkpoint};
+use rustred::resources::{check_allocation, checkpoint};
 
 use super::{binary_error, resource_error};
 

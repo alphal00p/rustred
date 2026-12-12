@@ -136,7 +136,7 @@ pub(super) fn run<const N: usize>(
     let failed = AtomicBool::new(false);
     let resource_error = Mutex::new(None::<(usize, AppError)>);
     let workers = options.threads.max(1).min(jobs.len().max(1));
-    let resources = symbolica::utils::resources::ResourceBudget::capture_current();
+    let resources = rustred::resources::ResourceBudget::capture_current();
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| {

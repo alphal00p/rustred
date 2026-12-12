@@ -48,7 +48,7 @@ use super::sector_box::{BoxPhase, LimitKind};
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum SolverError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     InvalidInput(String),
     Power(PowerError),
     SearchExhausted {
@@ -139,8 +139,8 @@ impl SolverError {
     }
 }
 
-impl From<symbolica::utils::resources::ResourceLimitError> for SolverError {
-    fn from(error: symbolica::utils::resources::ResourceLimitError) -> Self {
+impl From<crate::resources::ResourceLimitError> for SolverError {
+    fn from(error: crate::resources::ResourceLimitError) -> Self {
         Self::Resources(error)
     }
 }

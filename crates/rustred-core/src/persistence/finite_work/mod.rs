@@ -40,7 +40,7 @@ pub enum GeneratedWorkErrorKind {
 pub struct GeneratedWorkError {
     pub kind: GeneratedWorkErrorKind,
     detail: String,
-    resource_limit: Option<symbolica::utils::resources::ResourceLimitError>,
+    resource_limit: Option<crate::resources::ResourceLimitError>,
 }
 impl GeneratedWorkError {
     pub fn new(kind: GeneratedWorkErrorKind, detail: impl ToString) -> Self {
@@ -50,7 +50,7 @@ impl GeneratedWorkError {
             resource_limit: None,
         }
     }
-    pub fn resource_limit(&self) -> Option<&symbolica::utils::resources::ResourceLimitError> {
+    pub fn resource_limit(&self) -> Option<&crate::resources::ResourceLimitError> {
         self.resource_limit.as_ref()
     }
 }
@@ -64,8 +64,8 @@ impl std::error::Error for GeneratedWorkError {
         self.resource_limit.as_ref().map(|error| error as _)
     }
 }
-impl From<symbolica::utils::resources::ResourceLimitError> for GeneratedWorkError {
-    fn from(error: symbolica::utils::resources::ResourceLimitError) -> Self {
+impl From<crate::resources::ResourceLimitError> for GeneratedWorkError {
+    fn from(error: crate::resources::ResourceLimitError) -> Self {
         Self {
             kind: GeneratedWorkErrorKind::Resource,
             detail: error.to_string(),
@@ -74,11 +74,11 @@ impl From<symbolica::utils::resources::ResourceLimitError> for GeneratedWorkErro
     }
 }
 fn checkpoint() -> GeneratedWorkResult<()> {
-    symbolica::utils::resources::checkpoint().map_err(GeneratedWorkError::from)
+    crate::resources::checkpoint().map_err(GeneratedWorkError::from)
 }
 fn allocation(bytes: usize) -> GeneratedWorkResult<()> {
     let bytes = u64::try_from(bytes).map_err(|_| resource("allocation bytes exceed u64"))?;
-    symbolica::utils::resources::check_allocation(bytes).map_err(GeneratedWorkError::from)
+    crate::resources::check_allocation(bytes).map_err(GeneratedWorkError::from)
 }
 fn binary_resource(error: super::BinaryIoError) -> GeneratedWorkError {
     match error {

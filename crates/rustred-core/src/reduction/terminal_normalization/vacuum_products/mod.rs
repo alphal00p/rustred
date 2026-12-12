@@ -109,7 +109,7 @@ impl VacuumProductPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VacuumProductError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     InvalidInput(String),
     ExactAlgebra(String),
     ResourceLimit {
@@ -155,7 +155,7 @@ fn charge(
     limit: Option<usize>,
     resource: &'static str,
 ) -> Result<(), VacuumProductError> {
-    symbolica::utils::resources::checkpoint().map_err(VacuumProductError::Resources)?;
+    crate::resources::checkpoint().map_err(VacuumProductError::Resources)?;
     let requested = count.saturating_add(1);
     if let Some(limit) = limit {
         if requested > limit {

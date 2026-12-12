@@ -481,10 +481,10 @@ fn call_native<T>(
     operation: &'static str,
     callback: impl FnOnce() -> T,
 ) -> Result<T, ParametricRuleError> {
-    symbolica::utils::resources::checkpoint()?;
+    crate::resources::checkpoint()?;
     let value = catch_unwind(AssertUnwindSafe(callback))
         .map_err(|_| ParametricRuleError::NativePanic { operation })?;
-    symbolica::utils::resources::checkpoint()?;
+    crate::resources::checkpoint()?;
     Ok(value)
 }
 

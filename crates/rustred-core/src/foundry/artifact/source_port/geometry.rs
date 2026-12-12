@@ -610,7 +610,7 @@ fn coefficient_vanishes_in_affine_domain(
     let mut numerator = coefficient.numerator.clone();
     let mut denominator = coefficient.denominator.clone();
     for axis in 0..sector.len() {
-        symbolica::utils::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
+        crate::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
         if cell.upper()[axis] == Some(cell.lower()[axis]) {
             let local = Integer::from(cell.lower()[axis]);
             let value = if sector[axis] {
@@ -625,7 +625,7 @@ fn coefficient_vanishes_in_affine_domain(
     let mut finite_axes = Vec::new();
     let mut leaves = 1_u64;
     for axis in 0..sector.len() {
-        symbolica::utils::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
+        crate::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
         let Some(upper) = cell.upper()[axis] else {
             continue;
         };
@@ -683,7 +683,7 @@ fn coefficient_vanishes_in_affine_domain(
             return Ok(!denominator.is_zero() && numerator.is_zero());
         };
         for local in lower..=upper {
-            symbolica::utils::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
+            crate::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
             if affine.is_some() {
                 assignments.push((axis, local));
             }
@@ -808,7 +808,7 @@ pub(super) fn validate_sign_partition_shape(
     if cell.arity() != sector.len() || shifts.len() != sector.len() {
         return Err(error("sign partition has incompatible index arity"));
     }
-    symbolica::utils::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
+    crate::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
     if limits.diagnostics_enabled && sector.len() > limits.max_arity {
         return Err(error("sign partition exceeds its geometry resource policy"));
     }
@@ -824,7 +824,7 @@ fn sign_partition_admitted(
     let mut pieces = vec![copy_box(cell)?];
     let mut splits = 0usize;
     for axis in 0..sector.len() {
-        symbolica::utils::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
+        crate::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
         let threshold = if sector[axis] && shifts[axis] < 0 {
             shifts[axis].unsigned_abs()
         } else if !sector[axis] && shifts[axis] > 0 {

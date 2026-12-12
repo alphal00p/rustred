@@ -4,7 +4,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
 /// Message of the refusal.
 pub(crate) const MESSAGE: &str = "request cancelled";

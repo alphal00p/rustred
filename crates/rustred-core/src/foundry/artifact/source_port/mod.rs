@@ -77,7 +77,7 @@ pub enum AffineOwnershipRole {
 /// Fail-closed cold-audit failure, with no partially installed state.
 #[derive(Clone, Debug)]
 pub enum SourcePortAuditError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     /// Ordinary bridge/validation failure.
     Message(String),
     /// An exact proof exhausted a caller-owned resource allowance.
@@ -217,7 +217,7 @@ impl SourcePortAuditError {
 /// callers treat as retryable: nothing derived from the partial replay is
 /// kept.
 fn checkpoint() -> Result<(), SourcePortAuditError> {
-    symbolica::utils::resources::checkpoint().map_err(SourcePortAuditError::Resources)
+    crate::resources::checkpoint().map_err(SourcePortAuditError::Resources)
 }
 
 fn error(value: impl fmt::Display + 'static) -> SourcePortAuditError {

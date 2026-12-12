@@ -197,7 +197,7 @@ pub enum OwnerAppliedEvent<'a, const N: usize> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnerAppliedFailure {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     Matching(super::super::OwnerDomainMatchFailure),
     Cancelled,
     StoppedByConsumer,

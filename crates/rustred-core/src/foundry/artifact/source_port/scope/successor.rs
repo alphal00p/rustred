@@ -314,7 +314,7 @@ impl SuccessorScopeBudget {
     }
 
     fn remaining(&self) -> Result<CompletionGeometryLimits, ArtifactError> {
-        symbolica::utils::resources::checkpoint().map_err(ArtifactError::Resources)?;
+        crate::resources::checkpoint().map_err(ArtifactError::Resources)?;
         if !self.limits.diagnostics_enabled {
             return Ok(self.limits);
         }
@@ -449,7 +449,7 @@ fn check(
     requested: usize,
     limit: usize,
 ) -> Result<(), ArtifactError> {
-    symbolica::utils::resources::checkpoint().map_err(ArtifactError::Resources)?;
+    crate::resources::checkpoint().map_err(ArtifactError::Resources)?;
     if diagnostics_enabled && requested > limit {
         return Err(ArtifactError::ResourceLimit {
             resource,

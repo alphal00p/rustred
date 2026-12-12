@@ -271,7 +271,7 @@ fn check_source_limit(
     requested: usize,
     limits: IdentityConditionLimits,
 ) -> Result<(), IdentityConditionError> {
-    symbolica::utils::resources::checkpoint()?;
+    crate::resources::checkpoint()?;
     if limits.diagnostics_enabled && requested > limits.max_sources {
         Err(IdentityConditionError::ResourceLimit {
             resource: "identity condition sources",

@@ -351,7 +351,7 @@ pub struct CaseResolution<const N: usize> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CaseIntersectionFailure {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     InvalidInput(&'static str),
     Admission(AffineGeometryError),
     NativeAlgebra,

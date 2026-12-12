@@ -293,7 +293,7 @@ fn admit(
     limit: usize,
     diagnostics_enabled: bool,
 ) -> Result<(), Error> {
-    symbolica::utils::resources::checkpoint().map_err(Error::Resource)?;
+    crate::resources::checkpoint().map_err(Error::Resource)?;
     if diagnostics_enabled && requested > limit {
         Err(Error::ResourceLimit {
             resource,

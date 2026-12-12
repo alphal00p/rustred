@@ -1789,8 +1789,8 @@ fn reference_error_matches(
 mod reference_resource_tests {
     use super::*;
     use rustred::algebra::{ExactAlgebraError, IndexedAlgebraError};
+    use rustred::resources::ResourceLimitError;
     use rustred::solver::{OwnerAppliedError, OwnerAppliedFailure};
-    use symbolica::utils::resources::ResourceLimitError;
 
     #[test]
     fn original_resource_refusal_cannot_match_a_historical_error() {
@@ -2094,7 +2094,7 @@ fn run_reinspection<const N: usize>(
     let shared = Mutex::new((Tally::default(), Violations::new(options.max_violations)));
     let failed = AtomicBool::new(false);
     let resource_error = Mutex::new(None::<(usize, AppError)>);
-    let resources = symbolica::utils::resources::ResourceBudget::capture_current();
+    let resources = rustred::resources::ResourceBudget::capture_current();
     std::thread::scope(|scope| {
         for _ in 0..options.threads.max(1) {
             scope.spawn(|| {

@@ -112,7 +112,7 @@ impl SymbolicaAffineDenominatorCompiler {
         combined_names.extend(loop_momenta.iter().cloned());
         combined_names.extend(external_momenta.iter().cloned());
         let combined = CoefficientContext::try_new(combined_names.clone())?;
-        symbolica::utils::resources::checkpoint().map_err(|error| {
+        crate::resources::checkpoint().map_err(|error| {
             SymbolicaAffineDenominatorError::ExactAlgebra(
                 crate::algebra::ExactAlgebraError::Resource(error),
             )

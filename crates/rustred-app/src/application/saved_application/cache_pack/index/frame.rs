@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     fn directory_decode_preserves_real_allocation_resource_failures() {
-        use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+        use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
         let manifest = fixture();
         let limits = SavedApplicationCachePackLimits::default();
         let bytes = super::super::encode(&manifest, limits).unwrap();

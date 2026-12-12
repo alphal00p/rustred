@@ -514,18 +514,14 @@ fn ordinary_affine_lowering_ignores_count_templates_and_propagates_ambient_time(
         diagnostic.compile_expression("(a+1)*k^2"),
         Err(SymbolicaAffineDenominatorError::ResourceLimit { .. })
     ));
-    let budget = symbolica::utils::resources::ResourceBudget::new(
-        symbolica::utils::resources::ResourceLimits {
-            max_elapsed: Some(std::time::Duration::ZERO),
-            ..Default::default()
-        },
-    );
+    let budget = crate::resources::ResourceBudget::new(crate::resources::ResourceLimits {
+        max_elapsed: Some(std::time::Duration::ZERO),
+        ..Default::default()
+    });
     assert!(matches!(
         budget.run(|| ordinary.compile_expression("(a+1)*k^2")),
         Err(SymbolicaAffineDenominatorError::ExactAlgebra(
-            ExactAlgebraError::Resource(
-                symbolica::utils::resources::ResourceLimitError::Elapsed { .. }
-            )
+            ExactAlgebraError::Resource(crate::resources::ResourceLimitError::Elapsed { .. })
         ))
     ));
 }

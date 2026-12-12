@@ -7,7 +7,7 @@ use super::super::queue::PreparedAdmission;
 use super::super::worker_budget::WorkerBudget;
 use super::*;
 use rayon::prelude::*;
-use symbolica::utils::resources::ResourceBudget;
+use rustred::resources::ResourceBudget;
 
 const BATCH_RECORDS: usize = 256;
 const MIN_ADMISSIONS: usize = 16;

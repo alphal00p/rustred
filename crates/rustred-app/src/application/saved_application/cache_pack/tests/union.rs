@@ -271,8 +271,8 @@ fn opaque_union_rejects_conflicting_descriptors_across_legacy_filter_omissions()
 
 #[test]
 fn opaque_union_exact_bindings_and_combined_metadata_and_disk_grants_precede_output() {
+    use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     use std::time::Duration;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
     let scratch = scratch();
     let limits = SavedApplicationCachePackLimits::default();

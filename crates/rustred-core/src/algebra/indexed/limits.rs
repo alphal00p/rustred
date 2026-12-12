@@ -137,7 +137,7 @@ pub(super) fn check_limit(
     limit: usize,
     diagnostics_enabled: bool,
 ) -> Result<(), IndexedAlgebraError> {
-    symbolica::utils::resources::checkpoint().map_err(ExactAlgebraError::Resource)?;
+    crate::resources::checkpoint().map_err(ExactAlgebraError::Resource)?;
     if diagnostics_enabled && requested > limit {
         Err(IndexedAlgebraError::ResourceLimit {
             resource,

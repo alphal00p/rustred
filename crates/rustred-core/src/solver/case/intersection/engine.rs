@@ -1099,7 +1099,7 @@ pub(super) fn spend(
 }
 
 pub(super) fn checkpoint() -> Result<(), CaseIntersectionFailure> {
-    symbolica::utils::resources::checkpoint().map_err(CaseIntersectionFailure::Resources)
+    crate::resources::checkpoint().map_err(CaseIntersectionFailure::Resources)
 }
 
 /// Conservative equality-domain implication is sufficient for pruning a

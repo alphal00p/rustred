@@ -59,7 +59,7 @@ impl SymbolicaAffineDenominatorCompiler {
                     },
                 )?;
             } else {
-                symbolica::utils::resources::checkpoint().map_err(|error| {
+                crate::resources::checkpoint().map_err(|error| {
                     SymbolicaAffineDenominatorError::ExactAlgebra(
                         crate::algebra::ExactAlgebraError::Resource(error),
                     )
@@ -322,7 +322,7 @@ impl SymbolicaAffineDenominatorCompiler {
             self.coefficients
                 .validate_with_limits(value, self.limits.exact_algebra)?;
         }
-        symbolica::utils::resources::checkpoint().map_err(|error| {
+        crate::resources::checkpoint().map_err(|error| {
             SymbolicaAffineDenominatorError::ExactAlgebra(
                 crate::algebra::ExactAlgebraError::Resource(error),
             )

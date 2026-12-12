@@ -50,7 +50,7 @@ pub(super) fn limit(
     maximum: Option<usize>,
     resource: &'static str,
 ) -> Result<usize, Failure> {
-    symbolica::utils::resources::checkpoint()
+    crate::resources::checkpoint()
         .map_err(crate::reduction::ReductionError::from)
         .map_err(CandidateRoutedError::from)?;
     let requested = value.saturating_add(addition);
@@ -104,7 +104,7 @@ pub(super) struct Shared<'a, const N: usize> {
     reservation_changed: Condvar,
     progress: Condvar,
     start: Instant,
-    pub(super) resources: symbolica::utils::resources::ResourceBudget,
+    pub(super) resources: crate::resources::ResourceBudget,
     workers: usize,
     cancellation: &'a AtomicBool,
     pub(super) limits: super::super::RoutedCandidateLimits,
@@ -148,7 +148,7 @@ impl<'a, const N: usize> Shared<'a, N> {
             reservation_changed: Condvar::new(),
             progress: Condvar::new(),
             start: Instant::now(),
-            resources: symbolica::utils::resources::ResourceBudget::capture_current(),
+            resources: crate::resources::ResourceBudget::capture_current(),
             workers,
             cancellation,
             limits: reducer.limits,

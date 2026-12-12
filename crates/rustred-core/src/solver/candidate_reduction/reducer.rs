@@ -382,7 +382,7 @@ impl<const N: usize> CandidateReducer<N> {
         mut lookup: Option<&mut CandidateGuardedLookup<'_, E>>,
         mut capture: Option<&mut dyn CaptureObserver<N, E>>,
     ) -> Result<CandidateDecomposition, E> {
-        symbolica::utils::resources::checkpoint()
+        crate::resources::checkpoint()
             .map_err(ReductionError::from)
             .map_err(CandidateReductionError::from)?;
         if self.unresolved_policy == UnresolvedPolicy::Preserve
@@ -864,7 +864,7 @@ impl<const N: usize> CandidateReducer<N> {
         &self,
         target: &IntegralKey,
     ) -> Result<CandidateDecomposition, CandidateReductionError> {
-        symbolica::utils::resources::checkpoint().map_err(ReductionError::from)?;
+        crate::resources::checkpoint().map_err(ReductionError::from)?;
         let entry = self
             .cache
             .get(target)
@@ -879,7 +879,7 @@ impl<const N: usize> CandidateReducer<N> {
             .filter(|key| !self.canonical_terminals().contains(*key))
             .cloned()
             .collect();
-        symbolica::utils::resources::checkpoint().map_err(ReductionError::from)?;
+        crate::resources::checkpoint().map_err(ReductionError::from)?;
         Ok(CandidateDecomposition {
             family_fingerprint: self.program.family_fingerprint.clone(),
             target: target.clone(),
@@ -1014,7 +1014,7 @@ mod guarded_tests {
 
     #[test]
     fn cached_plain_candidate_still_obeys_the_current_elapsed_budget() {
-        use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+        use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
         let family = crate::solver::tests::tadpole();
         let record = input([true], None, vec![], &[[1]]);
         let mut reducer = CandidateReducer::try_new(

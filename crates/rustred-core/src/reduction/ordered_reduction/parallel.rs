@@ -66,7 +66,7 @@ use std::sync::{Mutex, OnceLock};
 
 use rayon::prelude::*;
 use symbolica::license::LicenseManager;
-use symbolica::utils::resources::ResourceBudget;
+use crate::resources::ResourceBudget;
 
 use super::{
     Admitted, Frontier, FrontierLayout, FrontierMode, OrderedKernel, OrderedPhaseBoundary,

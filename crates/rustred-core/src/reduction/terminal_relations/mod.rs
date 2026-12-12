@@ -124,7 +124,7 @@ pub struct TerminalRelationStats {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TerminalRelationError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     InvalidInput(String),
     Algebra(String),
     Binary(String),
@@ -159,7 +159,7 @@ fn check(
     limit: usize,
     diagnostics_enabled: bool,
 ) -> Result<(), TerminalRelationError> {
-    symbolica::utils::resources::checkpoint().map_err(TerminalRelationError::Resources)?;
+    crate::resources::checkpoint().map_err(TerminalRelationError::Resources)?;
     if diagnostics_enabled && requested > limit {
         Err(TerminalRelationError::Limit {
             resource,

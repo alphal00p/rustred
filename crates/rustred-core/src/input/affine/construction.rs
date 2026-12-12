@@ -16,7 +16,7 @@ pub(super) fn check_limit(
     limit: usize,
     diagnostics_enabled: bool,
 ) -> Result<(), SymbolicaAffineDenominatorError> {
-    symbolica::utils::resources::checkpoint().map_err(|error| {
+    crate::resources::checkpoint().map_err(|error| {
         SymbolicaAffineDenominatorError::ExactAlgebra(crate::algebra::ExactAlgebraError::Resource(
             error,
         ))

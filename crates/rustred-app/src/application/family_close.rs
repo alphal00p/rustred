@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn source_port_resource_refusal_keeps_the_original_cause() {
-        let cause = symbolica::utils::resources::ResourceLimitError::Memory {
+        let cause = rustred::resources::ResourceLimitError::Memory {
             rss_bytes: 100,
             additional_bytes: 20,
             limit_bytes: 110,
@@ -419,11 +419,11 @@ numerator = "1"
 
     #[test]
     fn public_family_close_keeps_worker_resource_refusal_and_can_retry() {
+        use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
         use std::sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
         };
-        use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
         let prepared = Arc::new(AtomicBool::new(false));
         let monitor = prepared.clone();

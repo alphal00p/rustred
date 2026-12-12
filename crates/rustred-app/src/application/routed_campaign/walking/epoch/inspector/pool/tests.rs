@@ -429,9 +429,7 @@ mod snapshot;
 
 #[test]
 fn queued_jobs_keep_the_submitting_scope_across_reused_single_worker() {
-    use symbolica::utils::resources::{
-        ResourceBudget, ResourceLimitError, ResourceLimits, checkpoint,
-    };
+    use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits, checkpoint};
     let coordinator = std::thread::current().id();
     let job = |bytes: &[u8], _: &AtomicBool| {
         assert_ne!(std::thread::current().id(), coordinator);

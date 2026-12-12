@@ -12,7 +12,7 @@ fn charge(
     limit: Option<usize>,
     resource: &'static str,
 ) -> Result<(), OwnerGuardedFailure> {
-    symbolica::utils::resources::checkpoint().map_err(OwnerGuardedFailure::Resources)?;
+    crate::resources::checkpoint().map_err(OwnerGuardedFailure::Resources)?;
     let requested = value.saturating_add(count);
     if let Some(limit) = limit
         && requested > limit
@@ -27,7 +27,7 @@ fn charge(
     Ok(())
 }
 fn cancelled(cancel: &AtomicBool) -> Result<(), OwnerGuardedFailure> {
-    symbolica::utils::resources::checkpoint().map_err(OwnerGuardedFailure::Resources)?;
+    crate::resources::checkpoint().map_err(OwnerGuardedFailure::Resources)?;
     if cancel.load(Ordering::Acquire) {
         Err(OwnerGuardedFailure::Cancelled)
     } else {

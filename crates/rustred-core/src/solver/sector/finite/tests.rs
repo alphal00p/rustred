@@ -106,12 +106,12 @@ fn ordinary_finite_retention_ignores_zero_count_templates_without_changing_rank_
 
 #[test]
 fn finite_resource_refusal_preserves_the_original_cause_and_uncommitted_query() {
+    use crate::resources::{ResourceBudget, ResourceLimits};
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
     use std::time::Duration;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
 
     const LIMIT: u64 = 1024 * 1024 * 1024;
     let case = face([Some(1), None, None]);

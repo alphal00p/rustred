@@ -8,9 +8,10 @@
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use symbolica::domains::finite_field::{FiniteFieldCore, PrimeIteratorU64, Zp64};
 use symbolica::poly::reconstruction::{
-    RationalReconstructionStats, ReconstructionError, ReconstructionMethod, ReconstructionOptions,
-    reconstruct_rational_function_over_q_fallible,
+    ReconstructionError, ReconstructionMethod, ReconstructionStats,
 };
+
+use super::native::{self, ReconstructionOptions};
 
 use crate::algebra::Coefficient;
 
@@ -225,36 +226,27 @@ fn reconstruct_pass(
     max_primes: usize,
     observed_probes: &mut Option<usize>,
 ) -> Result<
-    Result<(Coefficient, RationalReconstructionStats), ReconstructionError>,
+    Result<(Coefficient, ReconstructionStats), ReconstructionError<MaterializationError>>,
     MaterializationError,
 > {
-    let mut oracle_failure = None;
-    let result = reconstruct_rational_function_over_q_fallible(
+    // The oracle returns the original typed failure (resource or native);
+    // Symbolica ends the call with it as `ReconstructionError::Oracle`.
+    let result = native::reconstruct(
         variables.active_variables(),
-        |field, point| {
+        |field: &Zp64, point: &[symbolica::domains::finite_field::FiniteFieldElement<u64>]| {
             *observed_probes = observed_probes.and_then(|count| count.checked_add(1));
             let value = cache.coefficient(field, point, slot);
-            if let Err(error) = cache.check_failure() {
-                let signal = match crate::reduction::resource_limit_error(&error) {
-                    Some(resource) => ReconstructionError::ResourceLimit(resource.clone()),
-                    None => ReconstructionError::OracleFailure(error.to_string()),
-                };
-                oracle_failure = Some(error);
-                return Err(signal);
-            }
-            Ok(value)
+            cache.check_failure()?;
+            Ok::<_, MaterializationError>(value)
         },
         ReconstructionMethod::Automatic,
         options,
         max_primes,
     );
-    if let Some(error) = oracle_failure {
-        return Err(error);
+    match result {
+        Err(ReconstructionError::Oracle(error)) => Err(error),
+        result => Ok(result),
     }
-    if let Err(ReconstructionError::ResourceLimit(error)) = result {
-        return Err(MaterializationError::Resources(error));
-    }
-    Ok(result)
 }
 
 struct ScalarWork {
@@ -342,7 +334,8 @@ fn reconstruct_scalar(
                     error,
                     ReconstructionError::PrimeLimit
                         | ReconstructionError::ProbeLimit
-                        | ReconstructionError::AttemptsExhausted
+                        | ReconstructionError::AttemptLimit
+                        | ReconstructionError::DegreeLimit
                 );
                 let can_grow = window.max_probes < options.max_probes
                     || window.max_attempts < options.max_attempts
@@ -386,7 +379,7 @@ fn reconstruct_frame(
     let mut primes_exhausted = false;
     let mut active_primes = Vec::new();
     loop {
-        symbolica::utils::resources::checkpoint().map_err(MaterializationError::Resources)?;
+        crate::resources::checkpoint().map_err(MaterializationError::Resources)?;
         if !primes_exhausted && (!limits.diagnostics_enabled || primes_started < limits.max_primes)
         {
             if let Some(prime) = primes.next() {

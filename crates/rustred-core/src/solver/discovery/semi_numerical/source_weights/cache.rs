@@ -66,7 +66,7 @@ impl<'a> ImageCache<'a> {
         field: &Zp64,
         point: &[Fp],
     ) -> Result<Option<&WeightImage>, MaterializationError> {
-        symbolica::utils::resources::checkpoint().map_err(MaterializationError::Resources)?;
+        crate::resources::checkpoint().map_err(MaterializationError::Resources)?;
         if self.limits.diagnostics_enabled
             && (self.limits.max_cached_images == 0 || self.limits.max_cached_values == 0)
         {

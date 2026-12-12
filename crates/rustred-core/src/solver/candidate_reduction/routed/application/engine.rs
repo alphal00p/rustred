@@ -529,7 +529,7 @@ impl<'a, 'storage, const N: usize> Request<'a, 'storage, N> {
         }
     }
     fn check_cancel(&self) -> Result<(), CandidateRoutedError> {
-        symbolica::utils::resources::checkpoint().map_err(ReductionError::from)?;
+        crate::resources::checkpoint().map_err(ReductionError::from)?;
         if self
             .cancel
             .is_some_and(|cancel| cancel.load(Ordering::Relaxed))
@@ -766,7 +766,7 @@ impl<'a, 'storage, const N: usize> Request<'a, 'storage, N> {
 
     fn push(&mut self, frame: Frame<N>, limit: Option<usize>) -> Result<(), CandidateRoutedError> {
         self.algebra.retain_pending_frame(limit)?;
-        symbolica::utils::resources::check_allocation(std::mem::size_of::<Frame<N>>() as u64)
+        crate::resources::check_allocation(std::mem::size_of::<Frame<N>>() as u64)
             .map_err(ReductionError::from)?;
         self.stack
             .try_reserve(1)
@@ -988,7 +988,7 @@ impl<const N: usize> RoutedCandidateApplication<N> {
                 self.reduce_request(terms, admission, &mut request, true)
             }
             .and_then(|result| {
-                symbolica::utils::resources::checkpoint().map_err(ReductionError::from)?;
+                crate::resources::checkpoint().map_err(ReductionError::from)?;
                 Ok(result)
             });
             if result.is_err()

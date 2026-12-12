@@ -1,7 +1,7 @@
 //! Numeric replay of a recorded trace at one batch of points modulo one prime.
+use crate::resources::{self, ResourceLimitError};
 use symbolica::domains::finite_field::Zp64;
 use symbolica::domains::{Ring, RingOps};
-use symbolica::utils::resources::{self, ResourceLimitError};
 
 use super::field::{Fe, batch_invert, batch_invert_with, horner, reduce};
 use super::simd::{Coefficient, Kernel};

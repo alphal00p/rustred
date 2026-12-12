@@ -431,7 +431,7 @@ fn check(
     limit: usize,
     resource: &'static str,
 ) -> Result<(), SourcePortAuditError> {
-    symbolica::utils::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
+    crate::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
     if diagnostics_enabled && requested > limit {
         Err(SourcePortAuditError::ResourceBudgetExhausted { resource })
     } else {

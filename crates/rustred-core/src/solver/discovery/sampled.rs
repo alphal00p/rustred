@@ -281,7 +281,7 @@ pub(super) fn materialize<const N: usize>(
     let mut norm = None;
     let mut confirmed = false;
     for (k, &p) in primes.iter().take(12).enumerate() {
-        symbolica::utils::resources::checkpoint().map_err(MaterializationError::Resources)?;
+        crate::resources::checkpoint().map_err(MaterializationError::Resources)?;
         let f = Fp { p };
         let weights: Vec<u64> = info.weights.iter().map(|&w| w % p).collect();
         match recon::prime_image(

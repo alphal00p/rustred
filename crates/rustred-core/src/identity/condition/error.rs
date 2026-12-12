@@ -4,7 +4,7 @@ use crate::algebra::IndexedAlgebraError;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum IdentityConditionError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     MissingSource,
     ResourceLimit {
         resource: &'static str,
@@ -56,8 +56,8 @@ impl From<IndexedAlgebraError> for IdentityConditionError {
     }
 }
 
-impl From<symbolica::utils::resources::ResourceLimitError> for IdentityConditionError {
-    fn from(error: symbolica::utils::resources::ResourceLimitError) -> Self {
+impl From<crate::resources::ResourceLimitError> for IdentityConditionError {
+    fn from(error: crate::resources::ResourceLimitError) -> Self {
         Self::Resources(error)
     }
 }

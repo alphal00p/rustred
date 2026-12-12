@@ -9,7 +9,7 @@ use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 fn cancelled(cancel: &AtomicBool) -> Result<(), CandidateDomainRouteFailure> {
-    symbolica::utils::resources::checkpoint().map_err(CandidateDomainRouteFailure::Resources)?;
+    crate::resources::checkpoint().map_err(CandidateDomainRouteFailure::Resources)?;
     if cancel.load(Ordering::Acquire) {
         Err(CandidateDomainRouteFailure::Cancelled)
     } else {
@@ -22,7 +22,7 @@ fn admit(
     limit: Option<usize>,
     resource: &'static str,
 ) -> Result<usize, CandidateDomainRouteFailure> {
-    symbolica::utils::resources::checkpoint().map_err(CandidateDomainRouteFailure::Resources)?;
+    crate::resources::checkpoint().map_err(CandidateDomainRouteFailure::Resources)?;
     let requested = current.saturating_add(addition);
     if let Some(limit) = limit
         && requested > limit

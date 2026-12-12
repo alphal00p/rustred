@@ -27,7 +27,7 @@ mod resource_tests {
     use crate::algebra::CoefficientContext;
     use crate::family::AffineDenominator;
     use std::time::Duration;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
     #[test]
     fn owner_source_preparation_preserves_transient_resource_failures() {

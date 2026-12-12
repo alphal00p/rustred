@@ -10,8 +10,8 @@
 
 use std::time::{Duration, Instant};
 
+use crate::resources::{ResourceBudget, ResourceLimits};
 use symbolica::prelude::Integer;
-use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
 
 use crate::algebra::{CoefficientContext, CoefficientPolynomial};
 

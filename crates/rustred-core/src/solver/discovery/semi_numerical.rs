@@ -18,10 +18,7 @@ use symbolica::domains::finite_field::{
 };
 #[cfg(test)]
 use symbolica::domains::{Field, Ring};
-use symbolica::poly::reconstruction::{
-    ReconstructionError, ReconstructionMethod, ReconstructionOptions,
-    reconstruct_rational_function_over_q_fallible,
-};
+use symbolica::poly::reconstruction::{ReconstructionError, ReconstructionMethod};
 #[cfg(test)]
 use symbolica::tensors::sparse::{LuLMode, SparseRowReducer};
 
@@ -30,6 +27,8 @@ use super::{ExactRow, Integral, IntegralOrder, MaterializationError, Materializa
 
 mod frame;
 use frame::ProbeFrame;
+mod native;
+use native::ReconstructionOptions;
 mod source_weights;
 
 pub(super) use source_weights::materialize as materialize_source_weights;
@@ -176,9 +175,10 @@ fn materialize_with_support<const N: usize>(
     let mut exact_support: Option<ExactRow<N>> = None;
     for &column in &candidate_columns {
         let integral = &columns[column];
-        let mut black_box = |field: &Zp64, point: &[Fp]| {
-            symbolica::utils::resources::checkpoint()
-                .map_err(ReconstructionError::ResourceLimit)?;
+        let mut black_box = |field: &Zp64,
+                             point: &[Fp]|
+         -> Result<Option<Fp>, crate::resources::ResourceLimitError> {
+            crate::resources::checkpoint()?;
             let key = (
                 field.get_prime(),
                 point.iter().map(|value| *value.inner()).collect::<Vec<_>>(),
@@ -186,8 +186,7 @@ fn materialize_with_support<const N: usize>(
             let image = cache
                 .entry(key)
                 .or_insert_with(|| frame.target_row(target_column, field, point));
-            symbolica::utils::resources::checkpoint()
-                .map_err(ReconstructionError::ResourceLimit)?;
+            crate::resources::checkpoint()?;
             let Some(image) = image.as_ref() else {
                 return Ok(None);
             };
@@ -206,7 +205,7 @@ fn materialize_with_support<const N: usize>(
                     .map_or_else(|| field.to_element(0), |(_, value)| *value),
             ))
         };
-        let reconstruction = reconstruct_rational_function_over_q_fallible(
+        let reconstruction = native::reconstruct(
             reconstruction_variables.clone(),
             &mut black_box,
             ReconstructionMethod::Automatic,
@@ -215,18 +214,8 @@ fn materialize_with_support<const N: usize>(
         );
         let (reconstructed, stats) = match reconstruction {
             Ok(value) => value,
-            Err(ReconstructionError::ResourceLimit(error)) => {
+            Err(ReconstructionError::Oracle(error)) => {
                 return Err(MaterializationError::Resources(error));
-            }
-            Err(error @ ReconstructionError::OracleFailure(_)) => {
-                return Err(reconstruction_error(
-                    error,
-                    column,
-                    target_column,
-                    rows.len(),
-                    columns.len(),
-                    reconstruction_variables.len(),
-                ));
             }
             Err(error) => {
                 if exact_support.is_none() {
@@ -654,7 +643,8 @@ mod tests {
 
     #[test]
     fn failure_context_preserves_native_prime_budget_cause() {
-        let cause = symbolica::poly::reconstruction::ReconstructionError::PrimeLimit;
+        let cause =
+            symbolica::poly::reconstruction::ReconstructionError::<std::convert::Infallible>::PrimeLimit;
         let expected_cause = cause.to_string();
         let error = reconstruction_error(cause, 7, 3, 11, 19, 4);
         let MaterializationError::SemiNumericalReconstruction(detail) = error else {
@@ -703,7 +693,9 @@ mod tests {
             detail,
             format!(
                 "coefficient column 0 (zero-based; target column 0; frame rows=1, columns=1, active variables=1): {}",
-                symbolica::poly::reconstruction::ReconstructionError::InvalidOptions
+                symbolica::poly::reconstruction::ReconstructionError::<
+                    crate::resources::ResourceLimitError,
+                >::InvalidSettings("max_degree must be positive".into())
             )
         );
         assert_eq!(

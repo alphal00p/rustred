@@ -46,7 +46,7 @@ impl Default for VacuumDiagonalCollectionLimits {
 
 #[derive(Debug)]
 pub enum VacuumCollectionError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     Cancelled,
     Alias(VacuumFamilyAliasError),
     Source(TerminalRelationError),

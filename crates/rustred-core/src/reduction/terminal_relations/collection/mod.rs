@@ -38,7 +38,7 @@ fn check(
     limit: usize,
     diagnostics_enabled: bool,
 ) -> Result<()> {
-    symbolica::utils::resources::checkpoint().map_err(VacuumCollectionError::Resources)?;
+    crate::resources::checkpoint().map_err(VacuumCollectionError::Resources)?;
     if diagnostics_enabled && requested > limit {
         Err(VacuumCollectionError::Limit {
             resource,

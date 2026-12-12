@@ -2,7 +2,7 @@ use std::io::Cursor;
 
 use super::*;
 use crate::persistence::native::{LENGTH_BYTES, read_length};
-use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
 fn fixture() -> (
     ApplicationCacheBinding,

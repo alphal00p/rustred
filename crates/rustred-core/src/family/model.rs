@@ -381,7 +381,7 @@ impl IntegralFamily {
         ) {
             Err(error)
                 if crate::reduction::resource_limit_error(&error).is_some()
-                    || symbolica::utils::resources::checkpoint().is_err() =>
+                    || crate::resources::checkpoint().is_err() =>
             {
                 Err(error)
             }

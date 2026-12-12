@@ -6,7 +6,7 @@ use crate::sector;
 /// Typed failures while sealing or applying an exact symmetry action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    Resource(symbolica::utils::resources::ResourceLimitError),
+    Resource(crate::resources::ResourceLimitError),
     EmptyGenerators,
     WrongGeneratorArity {
         generator: usize,

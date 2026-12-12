@@ -59,7 +59,7 @@ pub(super) fn probe_prefix(
     let mut values = Vec::new();
     let mut ids = Vec::new();
     for (source, row) in frame.rows().iter().take(source_limit).enumerate() {
-        symbolica::utils::resources::checkpoint().map_err(MaterializationError::Resources)?;
+        crate::resources::checkpoint().map_err(MaterializationError::Resources)?;
         let prefix_len = source
             .checked_add(1)
             .ok_or_else(|| invalid("source prefix overflow"))?;

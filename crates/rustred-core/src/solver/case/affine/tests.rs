@@ -397,12 +397,10 @@ fn affine_intersection_preserves_the_typed_ambient_resource_failure() {
     let equation = context
         .coefficient_fixture("affine_budget_axis_a-affine_budget_axis_b")
         .numerator;
-    let budget = symbolica::utils::resources::ResourceBudget::new(
-        symbolica::utils::resources::ResourceLimits {
-            max_elapsed: Some(std::time::Duration::ZERO),
-            ..Default::default()
-        },
-    );
+    let budget = crate::resources::ResourceBudget::new(crate::resources::ResourceLimits {
+        max_elapsed: Some(std::time::Duration::ZERO),
+        ..Default::default()
+    });
     let error = budget
         .run(|| {
             AffineCase::from_coordinate(
@@ -415,8 +413,6 @@ fn affine_intersection_preserves_the_typed_ambient_resource_failure() {
         .unwrap_err();
     assert!(matches!(
         error,
-        AffineGeometryError::Resources(
-            symbolica::utils::resources::ResourceLimitError::Elapsed { .. }
-        )
+        AffineGeometryError::Resources(crate::resources::ResourceLimitError::Elapsed { .. })
     ));
 }

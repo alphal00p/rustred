@@ -3,12 +3,12 @@
 use super::inspection::Effect;
 use super::inspection::{Event, Finished};
 use super::queue::{Domain, Phase};
+use rustred::resources::ResourceBudget;
 use serde_json::{Value, json};
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
-use symbolica::utils::resources::ResourceBudget;
 
 mod escrow;
 mod owner_retention;

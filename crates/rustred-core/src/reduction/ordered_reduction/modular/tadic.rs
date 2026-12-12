@@ -39,12 +39,12 @@
 //! What is proved and what is probabilistic is stated in the design notes.
 use std::time::Instant;
 
+use crate::resources;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use symbolica::domains::finite_field::{FiniteFieldCore, PrimeIteratorU64, Zp64};
 #[allow(unused_imports)] // the same trait set as `field.rs` (method resolution of `Zp64`)
 use symbolica::domains::{Field, Ring, RingOps};
 use symbolica::prelude::Integer;
-use symbolica::utils::resources;
 
 use super::executor::Executor;
 use super::field::{DenseRational, Fe, reduce};

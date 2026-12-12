@@ -1036,7 +1036,7 @@ impl<const N: usize, O: ColumnComparator<N> + Sync> Discovery<N, O> {
 /// Exact replay failed to recover the numerical target pivot.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MaterializationError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     TooManyColumns,
     NonCanonicalRow {
         row: usize,

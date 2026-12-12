@@ -12,7 +12,7 @@ use super::error::PError;
 /// budget). Several preparations turn their cause into text on the way (the
 /// IBP rows of a scheme, for instance), which keeps no resource-limit error.
 pub(crate) fn cut_off(error: &PError) -> bool {
-    error.is_interruption() || symbolica::utils::resources::checkpoint().is_err()
+    error.is_interruption() || crate::resources::checkpoint().is_err()
 }
 
 /// The result of a pure, fallible preparation of the library (a route, an
@@ -101,7 +101,7 @@ impl<T: std::fmt::Debug> std::fmt::Debug for Memo<T> {
 mod tests {
     use super::*;
     use crate::reduction::ReductionError;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimits};
 
     /// The error of an exhausted Symbolica budget, as a preparation cut off
     /// by a cancellation or a deadline raises it.
@@ -113,7 +113,7 @@ mod tests {
         let limit = budget
             .run(|| {
                 std::thread::sleep(std::time::Duration::from_millis(2));
-                symbolica::utils::resources::checkpoint()
+                crate::resources::checkpoint()
             })
             .expect_err("an exhausted budget");
         PError::Engine(ReductionError::from(limit))

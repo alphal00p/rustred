@@ -39,7 +39,7 @@ pub(crate) fn write_file_atomically_with_resources(
         path,
         force,
         write,
-        || symbolica::utils::resources::checkpoint().map_err(crate::AppError::resource),
+        || rustred::resources::checkpoint().map_err(crate::AppError::resource),
         crate::AppError::input,
     )
 }
@@ -51,7 +51,7 @@ pub(crate) fn write_file_atomically_resource(
 ) -> Result<(), crate::AppError> {
     write_file_atomically_with_resources(path, force, |file| {
         for bytes in contents.chunks(64 * 1024) {
-            symbolica::utils::resources::checkpoint().map_err(crate::AppError::resource)?;
+            rustred::resources::checkpoint().map_err(crate::AppError::resource)?;
             file.write_all(bytes)
                 .map_err(|error| crate::AppError::input(error.to_string()))?;
         }
@@ -172,7 +172,7 @@ fn sync_parent_directory(parent: &Path, path: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
     #[test]
     fn resource_refusal_after_staging_preserves_the_previous_committed_file() {

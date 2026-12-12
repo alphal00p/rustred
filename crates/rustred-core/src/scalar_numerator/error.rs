@@ -304,8 +304,7 @@ pub(super) fn check_limit(
     limit: usize,
     diagnostics_enabled: bool,
 ) -> Result<(), ScalarNumeratorError> {
-    symbolica::utils::resources::checkpoint()
-        .map_err(crate::algebra::ExactAlgebraError::Resource)?;
+    crate::resources::checkpoint().map_err(crate::algebra::ExactAlgebraError::Resource)?;
     if diagnostics_enabled && requested > limit {
         Err(ScalarNumeratorError::ResourceLimit {
             resource,

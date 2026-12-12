@@ -539,7 +539,7 @@ fn native_symbol_name_size_is_independent_of_long_semantic_scope() {
 
 #[test]
 fn indexed_membership_is_a_pure_predicate_under_an_expired_budget() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimits};
     let base = CoefficientContext::new(["pure_index_membership_parameter"]);
     let context = IndexedCoefficientContext::try_new(&base, "pure-membership", 1).unwrap();
     let valid = context.index(0).unwrap();

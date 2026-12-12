@@ -713,7 +713,7 @@ impl<const N: usize> PreparedSavedApplication<N> {
     ) -> Result<Vec<(IntegralKey, Coefficient)>, AppError> {
         let mut inputs = Vec::new();
         for (key, coefficient) in terms {
-            symbolica::utils::resources::checkpoint().map_err(AppError::resource)?;
+            rustred::resources::checkpoint().map_err(AppError::resource)?;
             if self.options.trace_limits.diagnostics_enabled
                 && inputs.len() >= self.options.trace_limits.max_input_targets
             {

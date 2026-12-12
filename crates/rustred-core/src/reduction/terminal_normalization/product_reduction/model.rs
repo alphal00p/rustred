@@ -50,9 +50,7 @@ pub trait VacuumFactorProvider {
     type Error: fmt::Display;
     /// Preserve an original RAM/time refusal before coverage classification or
     /// formatting an otherwise opaque provider error.
-    fn resource_limit_error(
-        _error: &Self::Error,
-    ) -> Option<symbolica::utils::resources::ResourceLimitError>
+    fn resource_limit_error(_error: &Self::Error) -> Option<crate::resources::ResourceLimitError>
     where
         Self: Sized,
     {

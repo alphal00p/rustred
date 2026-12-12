@@ -171,7 +171,7 @@ pub struct FamilySolveSummary {
 /// Failure while preparing or executing a generic family solve.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FamilySolveError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     Source(String),
     Executor(String),
     Execution(String),
@@ -212,7 +212,7 @@ pub fn solve_family<const N: usize>(
     config: SectorConfig<N>,
     options: SectorSolveOptions,
 ) -> Result<FamilySolveSummary, FamilySolveError> {
-    symbolica::utils::resources::checkpoint().map_err(FamilySolveError::Resources)?;
+    crate::resources::checkpoint().map_err(FamilySolveError::Resources)?;
     if !crate::arity::fits_storage(family.denominator_count(), N)
         || sectors.iter().any(|sector| {
             sector[family.denominator_count()..]
@@ -259,7 +259,7 @@ pub fn solve_family<const N: usize>(
             )
         },
     );
-    symbolica::utils::resources::checkpoint().map_err(FamilySolveError::Resources)?;
+    crate::resources::checkpoint().map_err(FamilySolveError::Resources)?;
     Ok(FamilySolveSummary {
         sectors: sectors.len(),
         solved_sectors: sectors.len(),

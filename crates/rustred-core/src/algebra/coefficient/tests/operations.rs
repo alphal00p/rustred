@@ -390,7 +390,7 @@ fn diagnostic_exact_caps_require_explicit_opt_in() {
 
 #[test]
 fn checked_exact_arithmetic_preserves_shared_ram_budget_failure() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     let context = CoefficientContext::new(["runtime_budget_x"]);
     let value = context.parameter("runtime_budget_x").unwrap();
     let budget = ResourceBudget::with_memory_monitor(

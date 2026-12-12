@@ -2077,7 +2077,7 @@ impl ModularRecorder {
         let mut factor_seconds = 0.0;
         for (index, reference) in entry_refs.iter().enumerate() {
             if index % FINISH_CHECKPOINT_ENTRIES == 0 {
-                symbolica::utils::resources::checkpoint()?;
+                crate::resources::checkpoint()?;
             }
             let coefficient = entries.take(index)?;
             if reference.is_constant() {
@@ -2092,7 +2092,7 @@ impl ModularRecorder {
                     crate::prof!(FinFactor);
                     let factoring = Instant::now();
                     // Factoring a denominator is a CAS call: one checkpoint each.
-                    symbolica::utils::resources::checkpoint()?;
+                    crate::resources::checkpoint()?;
                     builder.push(&coefficient)?;
                     factored_denominators += 1;
                     factor_seconds += factoring.elapsed().as_secs_f64();

@@ -76,7 +76,7 @@ impl SymbolicaAffineDenominatorCompiler {
                             },
                         )?;
                     } else {
-                        symbolica::utils::resources::checkpoint().map_err(|error| {
+                        crate::resources::checkpoint().map_err(|error| {
                             SymbolicaAffineDenominatorError::ExactAlgebra(
                                 crate::algebra::ExactAlgebraError::Resource(error),
                             )

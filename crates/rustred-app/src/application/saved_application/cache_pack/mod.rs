@@ -109,18 +109,17 @@ fn fail(error: impl std::fmt::Display) -> crate::AppError {
 }
 
 pub(super) fn resource_checkpoint() -> Result<(), AppError> {
-    symbolica::utils::resources::checkpoint().map_err(AppError::resource)
+    rustred::resources::checkpoint().map_err(AppError::resource)
 }
 
 pub(super) fn resource_allocation(bytes: usize) -> Result<(), AppError> {
-    symbolica::utils::resources::check_allocation(u64::try_from(bytes).map_err(fail)?)
+    rustred::resources::check_allocation(u64::try_from(bytes).map_err(fail)?)
         .map_err(AppError::resource)
 }
 
 pub(super) fn io_error(error: std::io::Error) -> AppError {
     if let Some(inner) = error.get_ref() {
-        if let Some(error) = inner.downcast_ref::<symbolica::utils::resources::ResourceLimitError>()
-        {
+        if let Some(error) = inner.downcast_ref::<rustred::resources::ResourceLimitError>() {
             return AppError::resource(error.clone());
         }
         if let Some(error) = inner.downcast_ref::<AppError>() {

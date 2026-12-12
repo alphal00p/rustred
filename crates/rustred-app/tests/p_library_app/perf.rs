@@ -20,8 +20,8 @@ use rustred::reduction::{
     OrderedStepCacheOptions, OrderedWeightArithmetic, PolynomialOptions, ReductionLimits,
     SampledOptions,
 };
+use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 use symbolica::domains::rational::Rational;
-use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
 use super::package::{Scratch, assemble, scope_two};
 

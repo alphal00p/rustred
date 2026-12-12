@@ -787,7 +787,7 @@ fn generic_ordered_progress_forces_phase_boundaries_without_inventing_routed_wor
 
 #[test]
 fn typed_resource_failure_survives_a_panicking_failure_callback() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     let mut app = application(20);
     let one = app.family().coefficient_context().one();
     let mut sink = |envelope: &CandidateRoutedApplicationEnvelope<'_>| {

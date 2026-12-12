@@ -338,11 +338,11 @@ mod collection_budget_tests {
 
     #[test]
     fn mid_decode_resource_refusal_keeps_its_cause_and_can_retry() {
+        use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
         use std::sync::{
             Arc,
             atomic::{AtomicUsize, Ordering},
         };
-        use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
         let expected = vec![1u64, 2];
         let bytes = bincode::encode_to_vec(&expected, bincode::config::standard()).unwrap();
@@ -390,8 +390,8 @@ mod collection_budget_tests {
         assert_eq!(census.admitted_entries(), 32);
         assert!(CollectionBudget::new(limits.with_diagnostics(), 2).is_err());
         let bytes = bincode::encode_to_vec(vec![1u64, 2], bincode::config::standard()).unwrap();
-        let budget = symbolica::utils::resources::ResourceBudget::with_memory_monitor(
-            symbolica::utils::resources::ResourceLimits {
+        let budget = rustred::resources::ResourceBudget::with_memory_monitor(
+            rustred::resources::ResourceLimits {
                 max_process_rss_bytes: Some(1),
                 ..Default::default()
             },
@@ -402,7 +402,7 @@ mod collection_budget_tests {
             .unwrap_err();
         assert!(matches!(
             error.resource_limit_error(),
-            Some(symbolica::utils::resources::ResourceLimitError::Memory { .. })
+            Some(rustred::resources::ResourceLimitError::Memory { .. })
         ));
     }
 

@@ -49,7 +49,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
 use rustred::propagator::custom::{
     CustomChartSummary, build_custom_step_prepared, check_custom_owner, custom_owner_charts,

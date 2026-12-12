@@ -7,7 +7,7 @@ use crate::sector;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum RuleCellError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     UnsupportedReplayEvidence,
     EmptySourceSelection,
     SourceOrdinalOutOfRange {
@@ -275,8 +275,8 @@ impl From<sector::Error> for RuleCellError {
     }
 }
 
-impl From<symbolica::utils::resources::ResourceLimitError> for RuleCellError {
-    fn from(error: symbolica::utils::resources::ResourceLimitError) -> Self {
+impl From<crate::resources::ResourceLimitError> for RuleCellError {
+    fn from(error: crate::resources::ResourceLimitError) -> Self {
         Self::Resources(error)
     }
 }

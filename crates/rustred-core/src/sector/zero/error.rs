@@ -210,7 +210,7 @@ impl From<sector::Error> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use symbolica::utils::resources::ResourceLimitError;
+    use crate::resources::ResourceLimitError;
 
     #[test]
     fn source_chain_preserves_the_original_denied_allocation() {

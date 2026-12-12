@@ -91,8 +91,7 @@ impl<'a, const N: usize> Probe<'a, N> {
         system: &BaseCoefficientSystem,
     ) -> Result<bool, IndexedAlgebraError> {
         for equation in system.equations() {
-            symbolica::utils::resources::checkpoint()
-                .map_err(crate::algebra::ExactAlgebraError::Resource)?;
+            crate::resources::checkpoint().map_err(crate::algebra::ExactAlgebraError::Resource)?;
             if self.misses_polynomial(equation.index_polynomial().raw())? {
                 return Ok(true);
             }
@@ -109,8 +108,7 @@ impl<'a, const N: usize> Probe<'a, N> {
         &mut self,
         p: &CoefficientPolynomial,
     ) -> Result<bool, IndexedAlgebraError> {
-        symbolica::utils::resources::checkpoint()
-            .map_err(crate::algebra::ExactAlgebraError::Resource)?;
+        crate::resources::checkpoint().map_err(crate::algebra::ExactAlgebraError::Resource)?;
         if self.exhausted {
             return Ok(false);
         }
@@ -212,7 +210,7 @@ impl<'a, const N: usize> Probe<'a, N> {
             let mut lower = Some(Integer::zero());
             let mut upper = Some(Integer::zero());
             for (powers, coefficient) in p.exponents_iter().zip(&p.coefficients) {
-                symbolica::utils::resources::checkpoint()
+                crate::resources::checkpoint()
                     .map_err(crate::algebra::ExactAlgebraError::Resource)?;
                 let Some(axis) = powers[base_count..].iter().position(|&v| v != 0) else {
                     if let Some(bound) = &mut lower {
@@ -270,8 +268,7 @@ impl<'a, const N: usize> Probe<'a, N> {
                 "Symbolica panicked during affine guard box endpoint arithmetic".to_owned(),
             )
         })??;
-        symbolica::utils::resources::checkpoint()
-            .map_err(crate::algebra::ExactAlgebraError::Resource)?;
+        crate::resources::checkpoint().map_err(crate::algebra::ExactAlgebraError::Resource)?;
         Ok(excluded)
     }
 }

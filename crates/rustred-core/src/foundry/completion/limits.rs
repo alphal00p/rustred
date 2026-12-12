@@ -50,7 +50,7 @@ impl CompletionGeometryLimits {
         requested: usize,
         limit: usize,
     ) -> Result<(), CompletionGeometryError> {
-        symbolica::utils::resources::checkpoint()?;
+        crate::resources::checkpoint()?;
         if !self.diagnostics_enabled || requested <= limit {
             Ok(())
         } else {

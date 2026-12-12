@@ -1,5 +1,5 @@
+use rustred::resources::ResourceLimitError;
 use std::fmt;
-use symbolica::utils::resources::ResourceLimitError;
 
 /// Stable, transport-neutral classification of an application failure.
 ///

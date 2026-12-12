@@ -546,7 +546,7 @@ fn saved_terminal_cancellation_does_not_report_core_success_as_request_success()
 
 #[test]
 fn saved_observer_fault_preserves_resource_cause_and_retry() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     let scratch = Scratch::new();
     let mut application = prepared_fixture(&scratch.0.join("source"));
     let input = [(

@@ -2133,7 +2133,7 @@ impl<'a> SampledSource<'a> {
         let mut rest = &mine[..];
         let mut stopped = false;
         while !rest.is_empty() {
-            symbolica::utils::resources::checkpoint().map_err(ReductionError::from)?;
+            crate::resources::checkpoint().map_err(ReductionError::from)?;
             if shard.stop.as_deref().is_some_and(std::path::Path::exists) {
                 stopped = true;
                 break;

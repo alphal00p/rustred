@@ -587,7 +587,7 @@ fn changed_source_chronology_is_an_unusable_reconstruction_sample() {
 
 #[test]
 fn fallible_native_oracle_preserves_the_original_cache_failure_without_retry() {
-    use symbolica::poly::reconstruction::ReconstructionOptions;
+    use super::ReconstructionOptions;
     let context = CoefficientContext::new(["fallible_oracle_x"]);
     let rows = vec![row::<2>(&context, &[(2, "fallible_oracle_x"), (1, "1")])];
     let (frame, variables) = prepared(&rows, &[2, 1]);
@@ -609,8 +609,8 @@ fn fallible_native_oracle_preserves_the_original_cache_failure_without_retry() {
 
 #[test]
 fn ordinary_source_weight_reconstruction_ignores_count_templates_and_keeps_resources_typed() {
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     use std::time::Duration;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     let context = CoefficientContext::new(["ordinary_source_weight_x"]);
     let rows = vec![row::<2>(
         &context,

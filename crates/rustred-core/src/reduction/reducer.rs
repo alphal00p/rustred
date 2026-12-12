@@ -209,19 +209,19 @@ impl<'artifact> Reducer<'artifact> {
     /// artifact master terminals.
     pub fn clear_cache(&mut self) -> Result<(), ReductionError> {
         let staged = self.stage_cache_reset()?;
-        symbolica::utils::resources::checkpoint()?;
+        crate::resources::checkpoint()?;
         self.commit_cache_reset(staged)
     }
 
     // Prepare all fallible work before changing any resident cache. Cleanup
     // cannot turn an elapsed/RAM error into a half-seeded, invalid reducer.
     fn stage_cache_reset(&self) -> Result<StagedCacheReset, ReductionError> {
-        symbolica::utils::resources::checkpoint()?;
+        crate::resources::checkpoint()?;
         let mut cache = BTreeMap::new();
         let mut weight = CacheWeight::default();
         let admission = SharedCacheBudget::default();
         for master in self.artifact.masters() {
-            symbolica::utils::resources::checkpoint()?;
+            crate::resources::checkpoint()?;
             let value = MasterDecomposition::new(
                 self.family_fingerprint.clone(),
                 master.clone(),
@@ -518,7 +518,7 @@ impl<'artifact> Reducer<'artifact> {
         mut lookup: Option<&mut GuardedRootLookup<'_, E>>,
         mut capture: Option<&mut GuardedRootCapture<'_, E>>,
     ) -> Result<MasterDecomposition, E> {
-        symbolica::utils::resources::checkpoint().map_err(ReductionError::from)?;
+        crate::resources::checkpoint().map_err(ReductionError::from)?;
         if request.without_memoization {
             if lookup.is_some() || capture.is_some() || request.guard_provenance.is_some() {
                 return Err(ReductionError::ReducerInvariant {
@@ -748,11 +748,11 @@ impl<'artifact> Reducer<'artifact> {
         &self,
         cached: &MasterDecomposition,
     ) -> Result<MasterDecomposition, ReductionError> {
-        symbolica::utils::resources::checkpoint()?;
+        crate::resources::checkpoint()?;
         let bytes = decomposition_cache_weight(cached)?.coefficient_bytes;
-        symbolica::utils::resources::check_allocation(bytes as u64)?;
+        crate::resources::check_allocation(bytes as u64)?;
         let result = cached.clone();
-        symbolica::utils::resources::checkpoint()?;
+        crate::resources::checkpoint()?;
         Ok(result)
     }
 
@@ -1527,7 +1527,7 @@ impl ReductionRequest {
         count: usize,
         limit: Option<usize>,
     ) -> Result<(), ReductionError> {
-        symbolica::utils::resources::checkpoint()?;
+        crate::resources::checkpoint()?;
         self.rule_applications = self.rule_applications.saturating_add(count);
         if let Some(limit) = limit {
             if self.rule_applications > limit {
@@ -1576,7 +1576,7 @@ impl ReductionRequest {
         count: usize,
         limit: Option<usize>,
     ) -> Result<(), ReductionError> {
-        symbolica::utils::resources::checkpoint()?;
+        crate::resources::checkpoint()?;
         self.coalescing_additions = self.coalescing_additions.saturating_add(count);
         if let Some(limit) = limit {
             if self.coalescing_additions > limit {
@@ -1605,7 +1605,7 @@ impl ReductionRequest {
         &mut self,
         limit: Option<usize>,
     ) -> Result<(), ReductionError> {
-        symbolica::utils::resources::checkpoint()?;
+        crate::resources::checkpoint()?;
         self.pending_frames =
             self.pending_frames
                 .checked_add(1)
@@ -1847,7 +1847,7 @@ pub(crate) fn coefficient_cache_weight<'a>(
     coefficients
         .into_iter()
         .try_fold(CacheWeight::default(), |weight, coefficient| {
-            symbolica::utils::resources::checkpoint()?;
+            crate::resources::checkpoint()?;
             let coefficient_terms = coefficient
                 .numerator
                 .nterms()
@@ -2026,7 +2026,7 @@ mod guarded_provider_tests {
 
     #[test]
     fn failed_budget_during_clear_preserves_the_previous_valid_cache() {
-        use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+        use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
         let artifact = crate::foundry::artifact::derive_one_loop_unit_mass_tadpole().unwrap();
         let mut reducer = Reducer::new(&artifact).unwrap();
         let target = IntegralKey::try_new([2]).unwrap();
@@ -2054,8 +2054,8 @@ mod guarded_provider_tests {
 
     #[test]
     fn late_ram_refusal_before_clear_commit_keeps_every_resident_cache() {
+        use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
         use std::sync::atomic::{AtomicUsize, Ordering};
-        use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
         let artifact = crate::foundry::artifact::derive_one_loop_unit_mass_tadpole().unwrap();
         let mut reducer = Reducer::new(&artifact).unwrap();
         let target = IntegralKey::try_new([2]).unwrap();
@@ -2107,7 +2107,7 @@ mod guarded_provider_tests {
 
     #[test]
     fn cached_closed_master_still_obeys_the_current_elapsed_budget() {
-        use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+        use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
         let artifact = crate::foundry::artifact::derive_one_loop_unit_mass_tadpole().unwrap();
         let target = artifact.masters().iter().next().unwrap();
         let mut reducer = Reducer::new(&artifact).unwrap();

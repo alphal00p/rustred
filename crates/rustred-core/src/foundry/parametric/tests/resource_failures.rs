@@ -233,7 +233,7 @@ fn domain_ordering_and_replay_limits_are_exact_and_typed() {
 
 #[test]
 fn ordinary_zero_templates_keep_exact_replay_and_shared_resources() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     let (_, context, relations, _) = tadpole_sources();
     let limits = ParametricRuleLimits {
         max_source_rows: 0,

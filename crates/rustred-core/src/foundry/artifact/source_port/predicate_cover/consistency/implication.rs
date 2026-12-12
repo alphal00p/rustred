@@ -131,7 +131,7 @@ impl RestrictionCache<'_> {
             })
             .and_then(|bytes| u64::try_from(bytes).ok())
             .ok_or_else(|| self.local_exhaustion(LocalCap::Allocation, None, shape))?;
-        symbolica::utils::resources::check_allocation(allocation)?;
+        crate::resources::check_allocation(allocation)?;
         let singleton_count = (0..cell.arity())
             .filter(|&axis| cell.upper()[axis] == Some(cell.lower()[axis]))
             .count();

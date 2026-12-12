@@ -350,7 +350,7 @@ fn malformed_record_counts_fail_framing_before_index_allocation() {
 
 #[test]
 fn native_coefficient_census_resource_errors_remain_typed() {
-    let resource = symbolica::utils::resources::ResourceLimitError::Memory {
+    let resource = crate::resources::ResourceLimitError::Memory {
         rss_bytes: 40,
         additional_bytes: 3,
         limit_bytes: 42,
@@ -362,14 +362,14 @@ fn native_coefficient_census_resource_errors_remain_typed() {
     assert_eq!(
         std::error::Error::source(&error)
             .unwrap()
-            .downcast_ref::<symbolica::utils::resources::ResourceLimitError>(),
+            .downcast_ref::<crate::resources::ResourceLimitError>(),
         Some(&resource)
     );
 }
 
 #[test]
 fn resource_checked_transport_clone_preserves_payload_and_typed_memory_refusal() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
     let (_, records) = fixture();
     for record in &records {

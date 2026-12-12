@@ -131,7 +131,7 @@ fn external_derivative_contractions_include_gram_constants() {
 /// deadline, a cancelled request) is not kept: the next use builds it.
 #[test]
 fn a_derivative_contraction_cache_cut_off_by_a_budget_is_built_again() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimits};
     let context = CoefficientContext::new(["d", "m2", "c", "s", "nu"]);
     let m2 = context.parameter("m2").unwrap();
     let family = IntegralFamily::new(

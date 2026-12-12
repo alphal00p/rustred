@@ -52,7 +52,7 @@ impl TranslatedSourceLimits {
         requested: usize,
         limit: usize,
     ) -> Result<(), super::error::TranslatedSourceError> {
-        symbolica::utils::resources::checkpoint()?;
+        crate::resources::checkpoint()?;
         if self.diagnostics_enabled {
             super::construction::check_limit(resource, requested, limit)?;
         }

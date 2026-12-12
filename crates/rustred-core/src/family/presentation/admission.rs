@@ -87,7 +87,7 @@ pub(super) fn check_limit(
     limit: usize,
     diagnostics_enabled: bool,
 ) -> Result<(), FamilyPresentationError> {
-    symbolica::utils::resources::checkpoint().map_err(|error| {
+    crate::resources::checkpoint().map_err(|error| {
         FamilyPresentationError::ExactAlgebra(crate::algebra::ExactAlgebraError::Resource(error))
     })?;
     if diagnostics_enabled && requested > limit {

@@ -88,7 +88,7 @@ impl RestrictionCache<'_> {
         }
         add(&mut self.statistics.finite_axis_refinements, 1);
         for offset in 0..count {
-            symbolica::utils::resources::checkpoint()?;
+            crate::resources::checkpoint()?;
             // Cardinality was checked above. Offset never reaches count, so
             // an interval ending at u64::MAX has no overflowing final step.
             let value = cell.lower()[axis] + offset as u64;

@@ -8,7 +8,7 @@ use crate::sector;
 /// parametric recurrence.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ParametricRuleError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     EmptySourceRows,
     WrongAnchorArity {
         expected: usize,
@@ -223,8 +223,8 @@ impl std::error::Error for ParametricRuleError {
         }
     }
 }
-impl From<symbolica::utils::resources::ResourceLimitError> for ParametricRuleError {
-    fn from(error: symbolica::utils::resources::ResourceLimitError) -> Self {
+impl From<crate::resources::ResourceLimitError> for ParametricRuleError {
+    fn from(error: crate::resources::ResourceLimitError) -> Self {
         Self::Resources(error)
     }
 }

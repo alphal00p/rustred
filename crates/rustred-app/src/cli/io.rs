@@ -45,7 +45,7 @@ pub(super) fn read_bounded(
     let mut bytes = Vec::new();
     let mut buffer = [0_u8; 8 * 1024];
     loop {
-        symbolica::utils::resources::checkpoint().map_err(crate::AppError::resource)?;
+        rustred::resources::checkpoint().map_err(crate::AppError::resource)?;
         let read = reader
             .read(&mut buffer)
             .map_err(|error| CliError::InputIo(format!("cannot read {label}: {error}")))?;
@@ -62,8 +62,7 @@ pub(super) fn read_bounded(
                 "{label} exceeds the {max_bytes}-byte CLI limit"
             )));
         }
-        symbolica::utils::resources::check_allocation(read as u64)
-            .map_err(crate::AppError::resource)?;
+        rustred::resources::check_allocation(read as u64).map_err(crate::AppError::resource)?;
         bytes.try_reserve(read).map_err(|_| {
             CliError::InputIo(format!(
                 "cannot reserve {requested} bytes while reading {label}"

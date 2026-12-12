@@ -56,9 +56,7 @@ fn failure(error: impl std::fmt::Display) -> CandidateRoutedError {
 fn typed_failure(error: impl std::error::Error + 'static) -> CandidateRoutedError {
     let mut source: &(dyn std::error::Error + 'static) = &error;
     loop {
-        if let Some(resource) =
-            source.downcast_ref::<symbolica::utils::resources::ResourceLimitError>()
-        {
+        if let Some(resource) = source.downcast_ref::<crate::resources::ResourceLimitError>() {
             return crate::reduction::ReductionError::Resources(resource.clone()).into();
         }
         match source.source() {

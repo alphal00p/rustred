@@ -1327,7 +1327,7 @@ fn ordinary_routing_can_cross_the_previous_transport_count_ceiling() {
 
 #[test]
 fn scoped_elapsed_budget_stops_a_cached_request_and_releases_the_scope() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimits};
     let routed = tadpole(Default::default());
     let c = routed.programs.context.family().coefficient_context();
     let mut application = routed.application();
@@ -1343,12 +1343,10 @@ fn scoped_elapsed_budget_stops_a_cached_request_and_releases_the_scope() {
         .unwrap_err();
     let mut cause: &(dyn std::error::Error + 'static) = &error;
     loop {
-        if let Some(resource) =
-            cause.downcast_ref::<symbolica::utils::resources::ResourceLimitError>()
-        {
+        if let Some(resource) = cause.downcast_ref::<crate::resources::ResourceLimitError>() {
             assert!(matches!(
                 resource,
-                symbolica::utils::resources::ResourceLimitError::Elapsed { .. }
+                crate::resources::ResourceLimitError::Elapsed { .. }
             ));
             break;
         }
@@ -1365,7 +1363,7 @@ fn scoped_elapsed_budget_stops_a_cached_request_and_releases_the_scope() {
 
 #[test]
 fn scoped_ram_headroom_failure_keeps_the_original_typed_cause() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     let routed = tadpole(Default::default());
     let c = routed.programs.context.family().coefficient_context();
     let mut application = routed.application();

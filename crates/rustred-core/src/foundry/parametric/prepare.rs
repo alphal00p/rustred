@@ -570,7 +570,7 @@ pub(super) fn check_limit(
     requested: usize,
     limit: usize,
 ) -> Result<(), ParametricRuleError> {
-    symbolica::utils::resources::checkpoint()?;
+    crate::resources::checkpoint()?;
     if diagnostics_enabled && requested > limit {
         Err(ParametricRuleError::ResourceLimit {
             resource,
@@ -590,7 +590,7 @@ pub(super) fn try_vec<T>(
         .checked_mul(std::mem::size_of::<T>())
         .and_then(|bytes| u64::try_from(bytes).ok())
         .ok_or(ParametricRuleError::ResourceCountOverflow { resource })?;
-    symbolica::utils::resources::check_allocation(bytes)?;
+    crate::resources::check_allocation(bytes)?;
     let mut values = Vec::new();
     values
         .try_reserve_exact(capacity)

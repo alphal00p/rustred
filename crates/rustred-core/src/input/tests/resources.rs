@@ -254,16 +254,14 @@ fn ordinary_input_ignores_diagnostic_count_templates_and_keeps_ambient_resources
         diagnostic.compile_compact(&one_loop_source(1, "1"), None),
         Err(Error::ResourceLimit { .. })
     ));
-    let budget = symbolica::utils::resources::ResourceBudget::new(
-        symbolica::utils::resources::ResourceLimits {
-            max_elapsed: Some(std::time::Duration::ZERO),
-            ..Default::default()
-        },
-    );
+    let budget = crate::resources::ResourceBudget::new(crate::resources::ResourceLimits {
+        max_elapsed: Some(std::time::Duration::ZERO),
+        ..Default::default()
+    });
     assert!(matches!(
         budget.run(|| ordinary.compile_compact(&one_loop_source(1, "1"), None)),
         Err(Error::Resource(
-            symbolica::utils::resources::ResourceLimitError::Elapsed { .. }
+            crate::resources::ResourceLimitError::Elapsed { .. }
         ))
     ));
 }
@@ -283,7 +281,7 @@ fn resource_errors_remain_discoverable_through_typed_input_wrappers() {
     use crate::algebra::ExactAlgebraError;
     use crate::family::IntegralFamilyError;
     use crate::family::presentation::FamilyPresentationError;
-    use symbolica::utils::resources::ResourceLimitError;
+    use crate::resources::ResourceLimitError;
 
     let resource = ResourceLimitError::Elapsed {
         elapsed: Duration::from_secs(2),

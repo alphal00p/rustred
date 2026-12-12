@@ -503,7 +503,7 @@ impl<'s, const N: usize> Closure<'s, N> {
         };
         let mut visited = BTreeSet::new();
         while !pending.is_empty() {
-            symbolica::utils::resources::checkpoint()?;
+            crate::resources::checkpoint()?;
             if let Some(limit) = options.max_targets
                 && visited.len().saturating_add(pending.len()) > limit
             {
@@ -670,7 +670,7 @@ fn zero_census<const N: usize>(
     let analyzer = Analyzer::try_new(family, restrictions.clone()).map_err(invalid_input)?;
     let mut zero = Vec::new();
     for bits in 0..sector_count {
-        symbolica::utils::resources::checkpoint()?;
+        crate::resources::checkpoint()?;
         let sector = std::array::from_fn(|axis| axis < arity && bits & (1 << axis) != 0);
         if !sectors
             .iter()
@@ -722,7 +722,7 @@ fn substitute(
     done: &mut BTreeSet<usize>,
     visiting: &mut BTreeSet<usize>,
 ) -> Result<(), SolverError> {
-    symbolica::utils::resources::checkpoint()?;
+    crate::resources::checkpoint()?;
     if done.contains(&index) {
         return Ok(());
     }

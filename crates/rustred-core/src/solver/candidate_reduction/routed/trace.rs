@@ -32,7 +32,7 @@ pub(super) fn charge(
     limit: Option<usize>,
     resource: &'static str,
 ) -> Result<(), CandidateRoutedError> {
-    symbolica::utils::resources::checkpoint().map_err(crate::reduction::ReductionError::from)?;
+    crate::resources::checkpoint().map_err(crate::reduction::ReductionError::from)?;
     let requested = value.saturating_add(addition);
     if let Some(limit) = limit {
         if requested > limit {

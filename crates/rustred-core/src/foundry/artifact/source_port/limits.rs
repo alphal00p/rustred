@@ -42,7 +42,7 @@ impl SourcePortLimits {
 
     /// Validate the caller's shared resource scope before proof work.
     pub fn validate(&self) -> Result<(), super::SourcePortAuditError> {
-        symbolica::utils::resources::checkpoint().map_err(super::SourcePortAuditError::Resources)
+        crate::resources::checkpoint().map_err(super::SourcePortAuditError::Resources)
     }
 }
 

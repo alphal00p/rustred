@@ -294,8 +294,8 @@ fn work_estimate_overflow_is_observational_without_diagnostics() {
         diagnostic.charge_native(Stage::BaseReduction, None, Shape::default()),
         Err(WorkExhausted::Diagnostic)
     );
-    let exhausted = symbolica::utils::resources::ResourceBudget::with_memory_monitor(
-        symbolica::utils::resources::ResourceLimits {
+    let exhausted = crate::resources::ResourceBudget::with_memory_monitor(
+        crate::resources::ResourceLimits {
             max_process_rss_bytes: Some(1),
             ..Default::default()
         },

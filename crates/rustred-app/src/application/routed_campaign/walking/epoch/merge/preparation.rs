@@ -8,11 +8,11 @@
 //! order. The former HashMap iteration did not specify a cross-bucket error.
 use super::*;
 use rayon::prelude::*;
+use rustred::resources::ResourceBudget;
 use std::collections::BTreeMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
-use symbolica::utils::resources::ResourceBudget;
 
 mod source;
 

@@ -183,7 +183,7 @@ pub(in crate::foundry::artifact::source_port) fn coefficient_vanishes_in_affine_
     local.extend(finite.iter().map(|(_, lower, _)| *lower));
     fixed.clear();
     for leaf in 0..leaves {
-        symbolica::utils::resources::checkpoint().map_err(error)?;
+        crate::resources::checkpoint().map_err(error)?;
         fixed.clear();
         for (position, &(axis, _, _)) in finite.iter().enumerate() {
             let value = physical_value(local[position], sector[axis]).ok_or_else(|| {
@@ -249,7 +249,7 @@ fn check_limit(
     requested: usize,
     limit: usize,
 ) -> Result<(), SourcePortAuditError> {
-    symbolica::utils::resources::checkpoint().map_err(error)?;
+    crate::resources::checkpoint().map_err(error)?;
     if diagnostics_enabled && requested > limit {
         Err(error(format!(
             "bounded coefficient restriction {resource} exceeds geometry budget: {requested} > {limit}"

@@ -34,12 +34,12 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Instant;
 
+use crate::resources;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use symbolica::domains::finite_field::{FiniteFieldCore, PrimeIteratorU64, Zp64};
 use symbolica::domains::rational_polynomial::FromNumeratorAndDenominator;
 use symbolica::domains::{Field, Ring, RingOps};
 use symbolica::prelude::{Integer, Rational, Z};
-use symbolica::utils::resources;
 
 use super::executor::Executor;
 use super::field::{self, Fe, Poly};

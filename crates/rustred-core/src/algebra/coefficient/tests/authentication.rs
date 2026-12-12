@@ -108,7 +108,7 @@ fn exact_authentication_rejects_every_backend_representation_of_numeric_zero() {
 
 #[test]
 fn membership_predicate_does_not_turn_an_expired_budget_into_invalid_data() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimits};
     let context = CoefficientContext::new(["pure_membership_parameter"]);
     let valid = context.parameter("pure_membership_parameter").unwrap();
     let mut malformed = valid.clone();

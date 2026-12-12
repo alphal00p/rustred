@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+use crate::resources::{ResourceBudget, ResourceLimits};
 
 use crate::algebra::Coefficient;
 use crate::family::IntegralKey;
@@ -545,7 +545,7 @@ pub(crate) enum ChildOutcome {
 pub(crate) fn stopped_by_bound(error: &super::error::PError, bound: u64) -> bool {
     matches!(
         crate::reduction::resource_limit_error(error),
-        Some(symbolica::utils::resources::ResourceLimitError::Memory { limit_bytes, .. })
+        Some(crate::resources::ResourceLimitError::Memory { limit_bytes, .. })
             if *limit_bytes == bound
     )
 }
@@ -885,11 +885,11 @@ pub(crate) fn armed_here() -> bool {
 /// under the budgets captured from the calling thread): the resource error
 /// when a chunk is armed and its bound is exceeded.
 #[inline]
-pub(crate) fn closure_check() -> Option<symbolica::utils::resources::ResourceLimitError> {
+pub(crate) fn closure_check() -> Option<crate::resources::ResourceLimitError> {
     if ARMED_CALLS.load(Ordering::Relaxed) == 0 {
         return None;
     }
-    symbolica::utils::resources::checkpoint().err()
+    crate::resources::checkpoint().err()
 }
 
 /// Samples the anonymous memory every 200 ms on a thread of its own while a
@@ -1965,7 +1965,7 @@ mod tests {
         let probe = ChunkProbe::new(100, Some(150));
         assert!(run_armed(&probe, || {
             assert!(armed_here());
-            symbolica::utils::resources::checkpoint().is_err()
+            crate::resources::checkpoint().is_err()
         }));
         assert!(probe.tripped());
         assert!(!armed_here());

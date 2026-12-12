@@ -55,7 +55,7 @@ pub(super) fn verify_wide(
         .checked_add(rhs.len())
         .and_then(|n| n.checked_add(1))
         .ok_or_else(|| error("original replay column count overflow"))?;
-    symbolica::utils::resources::checkpoint().map_err(error)?;
+    crate::resources::checkpoint().map_err(error)?;
     if limits.diagnostics_enabled
         && (input_columns > limits.max_shift_columns
             || input_columns

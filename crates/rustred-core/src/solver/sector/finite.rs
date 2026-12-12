@@ -3,9 +3,9 @@
 //! This does not infer independent masters, cut sources/successors, or prove
 //! recursive closure. A complete finite in-scope case may simply be retained.
 
+use crate::resources::{self, ResourceLimitError};
 use std::collections::BTreeSet;
 use std::fmt;
-use symbolica::utils::resources::{self, ResourceLimitError};
 
 use crate::solver::{AffineGeometryError, Case, CoordinateCase, Integral, Power};
 

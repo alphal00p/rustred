@@ -82,7 +82,7 @@ pub(super) fn check_limit(
 }
 
 pub(super) fn checkpoint() -> Result<(), FeynmanPolynomialError> {
-    symbolica::utils::resources::checkpoint()
+    crate::resources::checkpoint()
         .map_err(crate::algebra::ExactAlgebraError::Resource)
         .map_err(FeynmanPolynomialError::ExactAlgebra)
 }

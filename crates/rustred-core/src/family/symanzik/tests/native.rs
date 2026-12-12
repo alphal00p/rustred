@@ -525,7 +525,7 @@ fn native_u16_exponent_boundary_remains_enforced_without_diagnostics() {
 #[test]
 fn ambient_resource_budget_is_typed_and_applies_with_diagnostics_disabled() {
     use crate::algebra::ExactAlgebraError;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
     let family = matrix_family("feynman-ambient-resource-budget");
     let budget = ResourceBudget::with_memory_monitor(

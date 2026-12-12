@@ -45,7 +45,7 @@ fn message_location_keeps_typed_proof_errors_intact() {
 /// which callers retry, instead of an ordinary validation message.
 #[test]
 fn zero_sector_resource_refusals_stay_typed_resource_errors() {
-    use symbolica::utils::resources::ResourceLimitError;
+    use crate::resources::ResourceLimitError;
     let refusal = ResourceLimitError::MonitorUnavailable {
         resource: "request",
         message: "request cancelled".into(),

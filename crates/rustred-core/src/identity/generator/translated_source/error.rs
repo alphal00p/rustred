@@ -5,7 +5,7 @@ use super::super::super::relation::ParametricRelationError;
 /// Typed failures while constructing or applying a translated-source plan.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TranslatedSourceError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     EmptyIntegralShift,
     EmptySourceRows,
     EmptyOffsets,
@@ -143,8 +143,8 @@ impl std::error::Error for TranslatedSourceError {
     }
 }
 
-impl From<symbolica::utils::resources::ResourceLimitError> for TranslatedSourceError {
-    fn from(error: symbolica::utils::resources::ResourceLimitError) -> Self {
+impl From<crate::resources::ResourceLimitError> for TranslatedSourceError {
+    fn from(error: crate::resources::ResourceLimitError) -> Self {
         Self::Resources(error)
     }
 }

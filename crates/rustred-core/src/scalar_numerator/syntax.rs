@@ -334,8 +334,7 @@ pub(super) fn contains_head(
 ) -> Result<bool, ScalarNumeratorError> {
     let mut pending = vec![atom];
     while let Some(part) = pending.pop() {
-        symbolica::utils::resources::checkpoint()
-            .map_err(crate::algebra::ExactAlgebraError::Resource)?;
+        crate::resources::checkpoint().map_err(crate::algebra::ExactAlgebraError::Resource)?;
         match part {
             AtomView::Var(variable) if variable.get_symbol() == head => return Ok(true),
             AtomView::Fun(function) => {
@@ -403,8 +402,7 @@ pub(super) fn fold_expression<'a, T>(
     let mut pending = vec![(atom, None)];
     let mut values = Vec::new();
     while let Some((part, child_count)) = pending.pop() {
-        symbolica::utils::resources::checkpoint()
-            .map_err(crate::algebra::ExactAlgebraError::Resource)?;
+        crate::resources::checkpoint().map_err(crate::algebra::ExactAlgebraError::Resource)?;
         if let Some(child_count) = child_count {
             let start = values
                 .len()

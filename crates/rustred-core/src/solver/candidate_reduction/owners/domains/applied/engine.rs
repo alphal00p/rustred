@@ -23,7 +23,7 @@ fn charge(
     limit: Option<usize>,
     resource: &'static str,
 ) -> Result<(), OwnerAppliedFailure> {
-    symbolica::utils::resources::checkpoint().map_err(OwnerAppliedFailure::Resources)?;
+    crate::resources::checkpoint().map_err(OwnerAppliedFailure::Resources)?;
     let requested = if limit.is_some() {
         value
             .checked_add(addition)
@@ -45,7 +45,7 @@ fn charge(
 }
 impl Budget<'_> {
     pub fn cancelled(&self) -> Result<(), OwnerAppliedFailure> {
-        symbolica::utils::resources::checkpoint().map_err(OwnerAppliedFailure::Resources)?;
+        crate::resources::checkpoint().map_err(OwnerAppliedFailure::Resources)?;
         if self.cancel.load(Ordering::Acquire) {
             Err(OwnerAppliedFailure::Cancelled)
         } else {
@@ -58,7 +58,7 @@ impl Budget<'_> {
         limit: usize,
         resource: &'static str,
     ) -> Result<(), OwnerAppliedFailure> {
-        symbolica::utils::resources::checkpoint().map_err(OwnerAppliedFailure::Resources)?;
+        crate::resources::checkpoint().map_err(OwnerAppliedFailure::Resources)?;
         if self.limits.diagnostics_enabled && requested > limit {
             Err(OwnerAppliedFailure::ResourceLimit {
                 resource,

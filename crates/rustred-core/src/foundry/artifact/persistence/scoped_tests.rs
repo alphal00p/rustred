@@ -28,7 +28,7 @@ fn ordinary_artifact_codecs_ignore_count_templates_but_explicit_diagnostics_enfo
 
 #[test]
 fn stopped_artifact_decoding_preserves_the_original_resource_error_and_can_be_retried() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
     let bytes = super::super::derive_one_loop_unit_mass_tadpole()
         .unwrap()

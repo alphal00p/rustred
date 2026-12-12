@@ -684,7 +684,7 @@ impl EnvelopeBudget {
         &mut self,
         increment: [Option<usize>; 3],
     ) -> Result<(), SourcePortAuditError> {
-        symbolica::utils::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
+        crate::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
         let consumed = [self.boxes, self.coordinates, self.work];
         let attempted = std::array::from_fn(|axis| {
             increment[axis].and_then(|value| consumed[axis].checked_add(value))

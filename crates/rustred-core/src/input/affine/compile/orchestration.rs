@@ -120,7 +120,7 @@ impl SymbolicaAffineDenominatorCompiler {
                 self.limits.diagnostics_enabled,
             )?;
         }
-        symbolica::utils::resources::checkpoint().map_err(|error| {
+        crate::resources::checkpoint().map_err(|error| {
             SymbolicaAffineDenominatorError::ExactAlgebra(
                 crate::algebra::ExactAlgebraError::Resource(error),
             )

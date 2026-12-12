@@ -66,10 +66,9 @@ impl CachedTerms {
                         requested: weight.coefficient_bytes,
                     }
                 })?;
-                symbolica::utils::resources::check_allocation(bytes)
-                    .map_err(ReductionError::from)?;
+                crate::resources::check_allocation(bytes).map_err(ReductionError::from)?;
                 let cloned = terms.clone();
-                symbolica::utils::resources::checkpoint().map_err(ReductionError::from)?;
+                crate::resources::checkpoint().map_err(ReductionError::from)?;
                 Ok(cloned)
             }
             Self::Factorized(terms) => terms

@@ -703,12 +703,10 @@ fn main() {
     // checks. Unset = no budget (unchanged).
     let rss_budget = std::env::var("P_RSS_LIMIT_GB").ok().map(|gb| {
         let gb: f64 = gb.parse().expect("P_RSS_LIMIT_GB");
-        symbolica::utils::resources::ResourceBudget::new(
-            symbolica::utils::resources::ResourceLimits {
-                max_process_rss_bytes: Some((gb * 1e9) as u64),
-                ..Default::default()
-            },
-        )
+        rustred::resources::ResourceBudget::new(rustred::resources::ResourceLimits {
+            max_process_rss_bytes: Some((gb * 1e9) as u64),
+            ..Default::default()
+        })
     });
     #[cfg(feature = "alloc-sites")]
     {

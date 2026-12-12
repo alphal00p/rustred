@@ -10,7 +10,7 @@ use super::super::{CampaignError, SourceDiscoveryError};
 /// successful report instead of aborting sibling probes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProbeLocalSchedulerError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     EmptyProbeSchedule,
     WrongSourceLayout {
         actual: &'static str,

@@ -962,15 +962,12 @@ impl OrderedStepCache {
         }
         while total > self.granted.load(Ordering::Relaxed) {
             let grant = self.options.budget_grant_bytes.max(bytes);
-            match symbolica::utils::resources::check_allocation(grant as u64) {
+            match crate::resources::check_allocation(grant as u64) {
                 Ok(()) => {
                     self.granted.fetch_add(grant, Ordering::Relaxed);
                 }
                 Err(error) => {
-                    if matches!(
-                        error,
-                        symbolica::utils::resources::ResourceLimitError::Memory { .. }
-                    ) {
+                    if matches!(error, crate::resources::ResourceLimitError::Memory { .. }) {
                         self.exhausted.store(true, Ordering::Relaxed);
                     }
                     self.resident.fetch_sub(bytes, Ordering::Relaxed);

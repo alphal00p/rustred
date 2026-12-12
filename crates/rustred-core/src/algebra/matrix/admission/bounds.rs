@@ -41,7 +41,7 @@ pub(in crate::algebra::matrix) fn check_limit(
 }
 
 pub(in crate::algebra::matrix) fn checkpoint() -> Result<(), SymbolicaCoefficientMatrixError> {
-    symbolica::utils::resources::checkpoint()
+    crate::resources::checkpoint()
         .map_err(crate::algebra::ExactAlgebraError::Resource)
         .map_err(SymbolicaCoefficientMatrixError::ExactAlgebra)
 }

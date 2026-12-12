@@ -5,12 +5,12 @@ use std::sync::atomic::AtomicBool;
 use std::time::Instant;
 
 use rustred::algebra::IndexedAlgebraError;
+use rustred::resources::ResourceLimitError;
 use rustred::solver::{
     OwnerAppliedEvent, OwnerAppliedNonzero, OwnerAppliedStats, OwnerDomainMatchDisposition,
     RoutedCandidateReducer,
 };
 use serde_json::{Value, json};
-use symbolica::utils::resources::ResourceLimitError;
 
 use super::{
     OwnerDomainWalkRequest,

@@ -427,5 +427,5 @@ fn check_limit(
 }
 
 pub(super) fn checkpoint() -> Result<(), Error> {
-    symbolica::utils::resources::checkpoint().map_err(Error::Resource)
+    crate::resources::checkpoint().map_err(Error::Resource)
 }

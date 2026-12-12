@@ -38,7 +38,7 @@ impl<const N: usize> BoundOwnerSearch<N> {
         overlay_limits: OwnerOverlayLimits,
         replay_limits: SourcePortLimits,
     ) -> Result<(BoundOwnerOverlay<N>, SourcePortRuleReplayAudit<N>), OwnerFeedbackError<N>> {
-        symbolica::utils::resources::checkpoint().map_err(OwnerFeedbackError::from)?;
+        crate::resources::checkpoint().map_err(OwnerFeedbackError::from)?;
         if !solution.finite_residuals.is_empty() {
             return Err(OwnerFeedbackError::InvalidInput(
                 "restored rules-only owner overlay must not retain finite residual terminals"
@@ -87,7 +87,7 @@ impl<const N: usize> BoundOwnerSearch<N> {
                 &solution,
             )
             .map_err(OwnerFeedbackError::Replay)?;
-        symbolica::utils::resources::checkpoint().map_err(OwnerFeedbackError::from)?;
+        crate::resources::checkpoint().map_err(OwnerFeedbackError::from)?;
         let overlay = BoundOwnerOverlay {
             lineage: self.lineage.clone(),
             sector: self.sector,

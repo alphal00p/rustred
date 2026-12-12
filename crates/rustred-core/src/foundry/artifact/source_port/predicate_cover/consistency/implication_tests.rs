@@ -380,7 +380,7 @@ fn ordinary_consistency_ignores_count_templates_and_preserves_native_resource_re
         .map(|(i, value)| (i, value.unwrap()))
         .collect::<Vec<_>>();
     let mut cache = RestrictionCache::with_policy(&[false; 3], &atoms, 0, false);
-    let expected = symbolica::utils::resources::ResourceLimitError::Memory {
+    let expected = crate::resources::ResourceLimitError::Memory {
         rss_bytes: 2,
         additional_bytes: 0,
         limit_bytes: 1,

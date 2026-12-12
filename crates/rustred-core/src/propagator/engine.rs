@@ -4807,7 +4807,7 @@ impl OrderedKernel for PKernel<'_, '_> {
             .is_multiple_of(super::chunking::WALK_CHECK_KEYS)
             && super::chunking::armed_here()
         {
-            symbolica::utils::resources::checkpoint().map_err(ReductionError::from)?;
+            crate::resources::checkpoint().map_err(ReductionError::from)?;
         }
         if let Some(stats) = &mut self.phase_stats
             && current.is_some()
@@ -5363,7 +5363,7 @@ impl<'l> ConcurrentStepCacheKernel for PKernel<'l, '_> {
 #[cfg(test)]
 mod interruption_tests {
     use super::*;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimits};
 
     /// A route preparation cut off by an exhausted budget (a cancelled
     /// request, a deadline) is not kept: the next request prepares the route

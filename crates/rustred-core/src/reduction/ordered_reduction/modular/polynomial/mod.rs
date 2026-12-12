@@ -33,7 +33,7 @@ mod parallel;
 use std::sync::Arc;
 use std::time::Instant;
 
-use symbolica::utils::resources;
+use crate::resources;
 
 use self::basis::LaneTables;
 pub(super) use self::basis::{Basis, BasisBuilder};

@@ -36,10 +36,10 @@ struct WorkBudget {
 pub(super) enum WorkExhausted {
     Diagnostic,
     NativeUnavailable,
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
 }
-impl From<symbolica::utils::resources::ResourceLimitError> for WorkExhausted {
-    fn from(error: symbolica::utils::resources::ResourceLimitError) -> Self {
+impl From<crate::resources::ResourceLimitError> for WorkExhausted {
+    fn from(error: crate::resources::ResourceLimitError) -> Self {
         Self::Resources(error)
     }
 }
@@ -56,7 +56,7 @@ impl Default for WorkBudget {
 
 impl WorkBudget {
     fn charge_units(&mut self, work: usize) -> Result<(), WorkExhausted> {
-        symbolica::utils::resources::checkpoint()?;
+        crate::resources::checkpoint()?;
         if !self.enforce_diagnostics {
             return Ok(());
         }
@@ -164,7 +164,7 @@ impl<'a> RestrictionCache<'a> {
         cell: &LatticeBox,
         assignments: &[Option<bool>],
     ) -> Result<bool, WorkExhausted> {
-        symbolica::utils::resources::checkpoint()?;
+        crate::resources::checkpoint()?;
         if self.contradicts_without_refinement(cell, assignments)? {
             return Ok(true);
         }
@@ -288,7 +288,7 @@ impl<'a> RestrictionCache<'a> {
         // Estimated native work is telemetry unless diagnostics are enabled.
         // Real matrix/input-cell/allocation sizes have separate checked admission.
         if requested.is_none() && !self.budget.enforce_diagnostics {
-            symbolica::utils::resources::checkpoint()?;
+            crate::resources::checkpoint()?;
             add(&mut self.statistics.native_work, usize::MAX);
             return Ok(usize::MAX);
         }

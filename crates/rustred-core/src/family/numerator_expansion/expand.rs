@@ -807,8 +807,7 @@ fn validate_polynomial(
     polynomial: &EndpointPolynomial,
     limits: MultiAffineNumeratorExpansionLimits,
 ) -> Result<(), MultiAffineNumeratorExpansionError> {
-    symbolica::utils::resources::checkpoint()
-        .map_err(crate::algebra::ExactAlgebraError::Resource)?;
+    crate::resources::checkpoint().map_err(crate::algebra::ExactAlgebraError::Resource)?;
     if limits.diagnostics_enabled && polynomial.nterms() > limits.max_native_polynomial_terms {
         return Err(
             MultiAffineNumeratorExpansionError::NativePolynomialSupportExceeded {
@@ -1022,8 +1021,7 @@ fn admit_limit(
     limit: usize,
     diagnostics_enabled: bool,
 ) -> Result<(), MultiAffineNumeratorExpansionError> {
-    symbolica::utils::resources::checkpoint()
-        .map_err(crate::algebra::ExactAlgebraError::Resource)?;
+    crate::resources::checkpoint().map_err(crate::algebra::ExactAlgebraError::Resource)?;
     if !diagnostics_enabled || requested <= limit {
         Ok(())
     } else {

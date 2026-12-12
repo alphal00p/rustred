@@ -14,8 +14,8 @@ use std::collections::HashSet;
 use std::sync::Mutex;
 use std::thread::ThreadId;
 
+use crate::resources::{self, ResourceBudget, ResourceLimitError};
 use rayon::prelude::*;
-use symbolica::utils::resources::{self, ResourceBudget, ResourceLimitError};
 
 use super::error;
 use crate::reduction::ReductionError;

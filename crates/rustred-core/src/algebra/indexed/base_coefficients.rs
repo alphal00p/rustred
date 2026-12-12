@@ -976,8 +976,7 @@ where
     I: Clone + ExactSizeIterator<Item = (usize, &'a Integer)>,
 {
     if !limits.diagnostics_enabled {
-        symbolica::utils::resources::checkpoint()
-            .map_err(crate::algebra::ExactAlgebraError::Resource)?;
+        crate::resources::checkpoint().map_err(crate::algebra::ExactAlgebraError::Resource)?;
         return Ok(());
     }
     let root_count = roots.len();
@@ -1127,8 +1126,7 @@ fn separable_factor_work(
     limits: IndexedGuardLimits,
 ) -> Result<usize, IndexedAlgebraError> {
     if !limits.diagnostics_enabled {
-        symbolica::utils::resources::checkpoint()
-            .map_err(crate::algebra::ExactAlgebraError::Resource)?;
+        crate::resources::checkpoint().map_err(crate::algebra::ExactAlgebraError::Resource)?;
         return Ok(0);
     }
     validate_factor_payload(polynomial, limits)?;

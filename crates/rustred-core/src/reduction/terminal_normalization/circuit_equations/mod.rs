@@ -317,7 +317,7 @@ fn check(
     limit: usize,
     diagnostics_enabled: bool,
 ) -> Result<(), TerminalNormalizationError> {
-    symbolica::utils::resources::checkpoint().map_err(TerminalNormalizationError::Resources)?;
+    crate::resources::checkpoint().map_err(TerminalNormalizationError::Resources)?;
     if diagnostics_enabled && requested > limit {
         Err(TerminalNormalizationError::Limit {
             resource,

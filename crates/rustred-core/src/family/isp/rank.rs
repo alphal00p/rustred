@@ -397,7 +397,7 @@ pub(super) fn check_limit(
 }
 
 pub(super) fn checkpoint() -> Result<(), IspCompletionError> {
-    symbolica::utils::resources::checkpoint()
+    crate::resources::checkpoint()
         .map_err(ExactAlgebraError::Resource)
         .map_err(IspCompletionError::ExactAlgebra)
 }

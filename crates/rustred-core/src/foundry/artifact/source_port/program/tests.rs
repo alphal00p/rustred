@@ -637,8 +637,8 @@ fn ordinary_zero_child_templates_preserve_installed_and_cold_replayed_bytes() {
     assert!(
         ClosedArtifact::decode_durable_with_limits(&baseline, cold.with_diagnostics()).is_err()
     );
-    let budget = symbolica::utils::resources::ResourceBudget::with_memory_monitor(
-        symbolica::utils::resources::ResourceLimits {
+    let budget = crate::resources::ResourceBudget::with_memory_monitor(
+        crate::resources::ResourceLimits {
             max_process_rss_bytes: Some(1),
             ..Default::default()
         },

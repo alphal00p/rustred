@@ -19,14 +19,14 @@ use super::manifest::{Manifest, Section};
 use super::sections::{self, Identity};
 #[cfg(not(target_arch = "wasm32"))]
 use rayon::prelude::*;
+#[cfg(not(target_arch = "wasm32"))]
+use rustred::resources::ResourceBudget;
 use serde_json::{Value, json};
 use std::fs::File;
 use std::io::Read;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::Instant;
-#[cfg(not(target_arch = "wasm32"))]
-use symbolica::utils::resources::ResourceBudget;
 
 /// Wall seconds of each restore phase, in execution order, for the
 /// `checkpoint_restored` report (`phase_seconds`). A phase that runs once per

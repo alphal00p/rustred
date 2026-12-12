@@ -28,7 +28,7 @@ use rustred::propagator::topology::{
     Normalised, PTopo, canonical, normalise, reduction_graph,
 };
 use rustred::propagator::{NodeIndex, PresentationId};
-use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+use rustred::resources::{ResourceBudget, ResourceLimits};
 
 #[path = "../../../rustred-topology/tests/support/forcer.rs"]
 mod forcer;

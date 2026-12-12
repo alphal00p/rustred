@@ -107,7 +107,7 @@ pub(super) fn build_family_fingerprint(
             resource: "family fingerprint allocation bytes",
         }
     })?;
-    symbolica::utils::resources::check_allocation(additional_bytes)
+    crate::resources::check_allocation(additional_bytes)
         .map_err(|error| IntegralFamilyError::ExactAlgebra(ExactAlgebraError::Resource(error)))?;
     let mut writer = FamilyFingerprintWriter::try_new(stats.encoded_bytes)?;
     encode_family_fingerprint(
@@ -122,7 +122,7 @@ pub(super) fn build_family_fingerprint(
         power_shifts,
     )?;
     let fingerprint = writer.finish()?;
-    symbolica::utils::resources::checkpoint()
+    crate::resources::checkpoint()
         .map_err(|error| IntegralFamilyError::ExactAlgebra(ExactAlgebraError::Resource(error)))?;
     Ok(fingerprint)
 }

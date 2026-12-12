@@ -341,7 +341,7 @@ pub(super) fn validate<const N: usize>(
     drop(candidates);
     let next = AtomicUsize::new(0);
     let total = Mutex::new(Stats::default());
-    let resources = symbolica::utils::resources::ResourceBudget::capture_current();
+    let resources = rustred::resources::ResourceBudget::capture_current();
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
             scope.spawn(|| {

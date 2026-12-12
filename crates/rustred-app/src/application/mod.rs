@@ -815,5 +815,5 @@ pub fn closing_artifact_reduce(
 }
 
 pub(super) fn validate_ingress(source: &str) -> Result<(), AppError> {
-    symbolica::utils::resources::check_allocation(source.len() as u64).map_err(AppError::resource)
+    rustred::resources::check_allocation(source.len() as u64).map_err(AppError::resource)
 }

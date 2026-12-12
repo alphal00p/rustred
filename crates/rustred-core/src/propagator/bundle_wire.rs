@@ -23,8 +23,8 @@ use std::error::Error;
 use std::fmt;
 use std::sync::Arc;
 
+use crate::resources::{self, ResourceLimitError};
 use symbolica::poly::PolyVariable;
-use symbolica::utils::resources::{self, ResourceLimitError};
 
 use crate::algebra::{Coefficient, CoefficientPolynomial, IndexedCoefficientContext};
 use crate::persistence::{

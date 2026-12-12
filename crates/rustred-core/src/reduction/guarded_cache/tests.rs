@@ -396,7 +396,7 @@ fn invalid_backing_records_and_typed_errors_never_become_misses() {
 
 #[test]
 fn backing_resource_failures_remain_typed_and_never_become_cache_misses() {
-    use symbolica::utils::resources::ResourceLimitError;
+    use crate::resources::ResourceLimitError;
 
     let artifact = derive_one_loop_unit_mass_tadpole().unwrap();
     let program = ClosedUnitMassProgram::new(&artifact, [94; 32]);

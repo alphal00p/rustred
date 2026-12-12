@@ -87,7 +87,7 @@ fn native_specialization_ignores_cached_rows_and_respects_work_limits() {
 
 #[test]
 fn singleton_native_resource_failure_remains_typed_and_retry_is_healthy() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     let first = domain(&["a-3*c-3", "b-c-1"], [false; 3]);
     let bad = LatticeBox::try_new([1, 0, 0], [Some(2), Some(0), None]).unwrap();
     let expected = ResourceLimitError::Memory {

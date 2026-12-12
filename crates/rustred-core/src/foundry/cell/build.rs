@@ -756,7 +756,7 @@ fn check_limit(
     requested: usize,
     limit: usize,
 ) -> Result<(), RuleCellError> {
-    symbolica::utils::resources::checkpoint()?;
+    crate::resources::checkpoint()?;
     if diagnostics_enabled && requested > limit {
         Err(RuleCellError::ResourceLimit {
             resource,

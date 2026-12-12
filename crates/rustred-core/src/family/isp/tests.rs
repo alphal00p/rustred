@@ -169,7 +169,7 @@ mod coefficient_limit_tests {
     #[test]
     fn ambient_resource_budget_applies_with_diagnostics_disabled() {
         use crate::algebra::ExactAlgebraError;
-        use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+        use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
         let context = CoefficientContext::new(["d"]);
         let coefficient = context.one();

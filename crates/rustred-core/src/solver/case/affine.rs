@@ -32,7 +32,7 @@ mod one_parameter;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AffineGeometryError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     Coordinate(GeometryError),
     /// The equations have not been replaced by sampled or rectangular cases.
     UnsupportedNonlinear {
@@ -72,9 +72,9 @@ impl std::error::Error for AffineGeometryError {
 fn resource_boundary<T>(
     run: impl FnOnce() -> Result<T, AffineGeometryError>,
 ) -> Result<T, AffineGeometryError> {
-    symbolica::utils::resources::checkpoint().map_err(AffineGeometryError::Resources)?;
+    crate::resources::checkpoint().map_err(AffineGeometryError::Resources)?;
     let result = run();
-    symbolica::utils::resources::checkpoint().map_err(AffineGeometryError::Resources)?;
+    crate::resources::checkpoint().map_err(AffineGeometryError::Resources)?;
     result
 }
 

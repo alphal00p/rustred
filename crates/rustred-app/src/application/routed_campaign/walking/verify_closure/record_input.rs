@@ -3,10 +3,10 @@
 use super::super::epoch::records::typed::Record;
 use super::{RecordRow, result_binding};
 use rayon::prelude::*;
+use rustred::resources::ResourceBudget;
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
-use symbolica::utils::resources::ResourceBudget;
 
 pub(super) enum RecordValue {
     Typed(Record),

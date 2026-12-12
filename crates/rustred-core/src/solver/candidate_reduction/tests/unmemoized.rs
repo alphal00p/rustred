@@ -163,7 +163,7 @@ fn candidate_program_unmemoized_bypasses_outer_completed_root_state() {
 
 #[test]
 fn candidate_unmemoized_errors_do_not_leave_state_and_keep_elapsed_checks() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
     let source = diamond();
     assert!(matches!(

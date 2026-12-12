@@ -289,7 +289,7 @@ fn census(atom: &Atom, limits: ScalarNumeratorLimits) -> Result<usize, Error> {
     let mut nodes = 0usize;
     let mut stack = vec![(atom.as_view(), 0usize)];
     while let Some((node, depth)) = stack.pop() {
-        symbolica::utils::resources::checkpoint().map_err(Error::Resources)?;
+        crate::resources::checkpoint().map_err(Error::Resources)?;
         if limits.diagnostics_enabled && depth > max_depth {
             return Err(Error::ResourceLimit {
                 resource: "projection atom depth",

@@ -147,7 +147,7 @@ impl<'a, const N: usize> OwnerSuccessorRegion<'a, N> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnerSuccessorFailure {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     UnknownOwner,
     Cancelled,
     StoppedByConsumer,

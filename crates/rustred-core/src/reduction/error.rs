@@ -9,7 +9,7 @@ use crate::sector::symmetry::CanonicalizationError;
 /// Typed failure while applying a sealed closing artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReductionError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     WrongArity {
         expected: usize,
         actual: usize,
@@ -222,15 +222,15 @@ impl std::error::Error for ReductionError {
     }
 }
 
-impl From<symbolica::utils::resources::ResourceLimitError> for ReductionError {
-    fn from(error: symbolica::utils::resources::ResourceLimitError) -> Self {
+impl From<crate::resources::ResourceLimitError> for ReductionError {
+    fn from(error: crate::resources::ResourceLimitError) -> Self {
         Self::Resources(error)
     }
 }
 
 pub(crate) fn resource_limit_error<'a>(
     error: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a symbolica::utils::resources::ResourceLimitError> {
+) -> Option<&'a crate::resources::ResourceLimitError> {
     let mut cause = Some(error);
     while let Some(error) = cause {
         if let Some(resource) = error.downcast_ref() {

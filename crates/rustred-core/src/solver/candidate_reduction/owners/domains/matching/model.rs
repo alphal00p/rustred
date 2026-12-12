@@ -184,7 +184,7 @@ impl<const N: usize> OwnerDomainMatchPiece<N> {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnerDomainMatchFailure {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     UnknownOwner,
     InvalidInput(String),
     Cancelled,

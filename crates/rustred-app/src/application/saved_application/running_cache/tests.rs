@@ -385,11 +385,11 @@ fn mathematical_errors_preserve_their_value_and_flush_completed_prefixes() {
 
 #[test]
 fn queued_resource_scopes_are_flattened_and_checked_once_per_distinct_budget() {
+    use rustred::resources::ResourceLimits;
     use std::sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     };
-    use symbolica::utils::resources::ResourceLimits;
     let calls = Arc::new(AtomicUsize::new(0));
     let budget = |calls: &Arc<AtomicUsize>| {
         let calls = calls.clone();
@@ -406,7 +406,7 @@ fn queued_resource_scopes_are_flattened_and_checked_once_per_distinct_budget() {
     };
     let shared = budget(&calls);
     let repeated = (0..4096).map(|_| shared.clone()).collect::<Vec<_>>();
-    under_budgets(&repeated, symbolica::utils::resources::checkpoint).unwrap();
+    under_budgets(&repeated, rustred::resources::checkpoint).unwrap();
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 
     calls.store(0, Ordering::Relaxed);
@@ -416,7 +416,7 @@ fn queued_resource_scopes_are_flattened_and_checked_once_per_distinct_budget() {
         .run(|| {
             under_budgets(
                 &[shared.clone(), other, shared],
-                symbolica::utils::resources::checkpoint,
+                rustred::resources::checkpoint,
             )
         })
         .unwrap();
@@ -462,12 +462,12 @@ fn snapshot_descriptor_roundtrips_and_rejects_malformed_metadata_without_io() {
 
 #[test]
 fn close_rejects_a_reserved_producer_before_releasing_the_writer() {
+    use rustred::resources::ResourceLimits;
     use std::sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
         mpsc,
     };
-    use symbolica::utils::resources::ResourceLimits;
 
     #[derive(Clone)]
     struct Gate(Arc<(Mutex<bool>, Condvar)>);
@@ -617,12 +617,12 @@ fn close_rejects_a_reserved_producer_before_releasing_the_writer() {
 
 #[test]
 fn a_full_close_queue_remains_open_until_close_is_admitted() {
+    use rustred::resources::ResourceLimits;
     use std::sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicUsize, Ordering},
         mpsc,
     };
-    use symbolica::utils::resources::ResourceLimits;
     struct ReleaseOnDrop(Arc<(Mutex<bool>, Condvar)>);
     impl Drop for ReleaseOnDrop {
         fn drop(&mut self) {

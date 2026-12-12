@@ -3,7 +3,7 @@ use super::super::{
     invert_and_verify_coefficient_matrix, rank_of_coefficient_matrix,
 };
 use crate::algebra::{CoefficientContext, ExactAlgebraError};
-use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
 #[test]
 fn matrix_count_and_retained_thresholds_require_diagnostic_opt_in() {

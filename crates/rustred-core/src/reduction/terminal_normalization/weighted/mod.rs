@@ -201,7 +201,7 @@ impl TerminalNormalizationPlan {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TerminalNormalizationError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     Alias(TerminalAliasError),
     Binary(BinaryIoError),
     Transport(crate::sector::symmetry::integral_transport::Error),
@@ -257,7 +257,7 @@ fn check(
     limit: usize,
     diagnostics_enabled: bool,
 ) -> Result<(), TerminalNormalizationError> {
-    symbolica::utils::resources::checkpoint().map_err(TerminalNormalizationError::Resources)?;
+    crate::resources::checkpoint().map_err(TerminalNormalizationError::Resources)?;
     if diagnostics_enabled && requested > limit {
         Err(TerminalNormalizationError::Limit {
             resource,

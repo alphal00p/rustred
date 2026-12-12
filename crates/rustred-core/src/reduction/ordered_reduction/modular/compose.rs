@@ -15,10 +15,10 @@
 //! per-prime interpolations).
 use std::collections::{HashMap, HashSet};
 
+use crate::resources;
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use symbolica::domains::finite_field::{FiniteFieldCore, Zp64};
 use symbolica::domains::{Ring, RingOps};
-use symbolica::utils::resources;
 
 use super::error;
 use super::field::{self, DenseRational, Fe, Poly, batch_invert, horner, reduce};

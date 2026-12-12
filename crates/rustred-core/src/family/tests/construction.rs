@@ -212,18 +212,14 @@ fn ordinary_family_construction_ignores_diagnostic_count_templates() {
         make(limits.with_diagnostics()),
         Err(IntegralFamilyError::ResourceLimit { .. })
     ));
-    let budget = symbolica::utils::resources::ResourceBudget::new(
-        symbolica::utils::resources::ResourceLimits {
-            max_elapsed: Some(std::time::Duration::ZERO),
-            ..Default::default()
-        },
-    );
+    let budget = crate::resources::ResourceBudget::new(crate::resources::ResourceLimits {
+        max_elapsed: Some(std::time::Duration::ZERO),
+        ..Default::default()
+    });
     assert!(matches!(
         budget.run(|| make(limits)),
         Err(IntegralFamilyError::ExactAlgebra(
-            ExactAlgebraError::Resource(
-                symbolica::utils::resources::ResourceLimitError::Elapsed { .. }
-            )
+            ExactAlgebraError::Resource(crate::resources::ResourceLimitError::Elapsed { .. })
         ))
     ));
 }

@@ -76,7 +76,7 @@ pub(super) fn check_limit(
 }
 
 pub(super) fn checkpoint() -> Result<(), Error> {
-    symbolica::utils::resources::checkpoint()
+    crate::resources::checkpoint()
         .map_err(crate::algebra::ExactAlgebraError::Resource)
         .map_err(Error::ExactAlgebra)
 }

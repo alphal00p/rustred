@@ -200,7 +200,7 @@ fn public_application_operations_are_byte_identical_to_the_cli() {
 
 #[test]
 fn public_application_limits_fail_before_semantic_work() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
     assert_eq!(MAX_INPUT_BYTES, usize::MAX);
     let budget = ResourceBudget::new(ResourceLimits {

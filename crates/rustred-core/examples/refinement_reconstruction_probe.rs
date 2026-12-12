@@ -3,13 +3,13 @@
 //! Recover existing nonconstant terminal coefficients from native finite-field
 //! evaluations and compare exactly. The oracle here evaluates an already known
 //! coefficient: these times are not end-to-end elimination speedups.
+use rustred::algebra::Coefficient;
 use rustred::reduction::terminal_relations::{TerminalRelationLimits, TerminalRelationSession};
 use std::time::Instant;
 use symbolica::domains::finite_field::{ToFiniteField, Zp64};
+use symbolica::domains::integer::Z;
 use symbolica::domains::{Field, Ring};
-use symbolica::poly::reconstruction::{
-    ReconstructionMethod, ReconstructionOptions, reconstruct_rational_function_over_q,
-};
+use symbolica::poly::reconstruction::{ReconstructionMethod, Reconstructor};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<_> = std::env::args().skip(1).collect();
@@ -47,19 +47,24 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .map(|i| value.numerator.degree(i).max(value.denominator.degree(i)))
             .max()
             .unwrap_or(0);
-        let options = ReconstructionOptions {
-            max_degree: degree.saturating_add(2).max(1),
-            ..Default::default()
-        };
+        // MAX_PRIMES is read as before but, as with 394f6e16d's options without
+        // diagnostics, not applied.
+        let _ = max_primes;
+        let max_degree = degree.saturating_add(2).max(1);
         for method in [
             ReconstructionMethod::Automatic,
             ReconstructionMethod::HuMonagan,
             ReconstructionMethod::CuytLee,
         ] {
             let started = Instant::now();
-            let lifted = reconstruct_rational_function_over_q(
-                variables.clone(),
-                |field: &Zp64, point| {
+            let mut reconstructor = Reconstructor::<Coefficient>::new(&Z, variables.clone())
+                .method(method)
+                .max_degree(max_degree)
+                .max_probes(1_000_000)
+                .max_attempts(4)
+                .verification_points(3);
+            let lifted = reconstructor.reconstruct(
+                |field: &Zp64, point: &[symbolica::domains::finite_field::FiniteFieldElement<u64>]| {
                     let denominator = value.denominator.evaluate_with_coeff_map(
                         |c| c.to_finite_field(field),
                         point,
@@ -75,12 +80,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     Some(field.div(&numerator, &denominator))
                 },
-                method,
-                &options,
-                max_primes,
             );
             match lifted {
-                Ok((result, stats)) => {
+                Ok(result) => {
+                    let stats = reconstructor.stats();
                     let exact = result == value;
                     println!(
                         "{{\"coefficient\":{index},\"method\":\"{method:?}\",\"variables\":{},\"degree\":{degree},\"terms\":{},\"seconds\":{},\"probes\":{},\"primes\":{},\"exact_equal\":{exact}}}",

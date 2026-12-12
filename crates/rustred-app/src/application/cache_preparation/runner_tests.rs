@@ -804,7 +804,7 @@ fn ordinary_preparation_ignores_count_templates_but_explicit_diagnostics_refuse(
 
 #[test]
 fn zero_job_time_budget_refuses_before_configuration_or_output() {
-    use symbolica::utils::resources::ResourceLimitError;
+    use rustred::resources::ResourceLimitError;
     let scratch = Scratch::new();
     let output = scratch.0.join("expired-before-setup");
     let mut backend = Backend::new(1);
@@ -830,7 +830,7 @@ fn zero_job_time_budget_refuses_before_configuration_or_output() {
 
 #[test]
 fn resource_refusal_keeps_the_typed_allocation_cause_after_unwinding() {
-    use symbolica::utils::resources::{ResourceLimitError, checkpoint};
+    use rustred::resources::{ResourceLimitError, checkpoint};
     let scratch = Scratch::new();
     let output = scratch.0.join("resource-cause");
     let mut backend = Backend::new(1);
@@ -865,8 +865,8 @@ fn resource_refusal_keeps_the_typed_allocation_cause_after_unwinding() {
 
 #[test]
 fn the_final_observer_remains_inside_the_job_resource_scope() {
+    use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     use std::sync::{Arc, atomic::AtomicU64};
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     let scratch = Scratch::new();
     let output = scratch.0.join("final-observer-resource");
     let mut backend = Backend::new(1);

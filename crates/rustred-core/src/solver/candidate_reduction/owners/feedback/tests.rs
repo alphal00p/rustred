@@ -208,8 +208,8 @@ fn ordinary_owner_attempt_ignores_zero_count_template_without_changing_finite_sc
 
 #[test]
 fn owner_attempt_preserves_nested_resource_cause_and_allows_healthy_reuse() {
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     use std::sync::atomic::Ordering;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
     const LIMIT: u64 = 1024 * 1024 * 1024;
     let base = tadpole(vec![], &[], Default::default());

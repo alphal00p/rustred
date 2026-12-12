@@ -220,7 +220,7 @@ impl FiniteEntryDomain {
         let mut count = Integer::from(0);
         let inactive = self.support.len() - self.active;
         for (layer, positive) in self.positive_totals().enumerate() {
-            symbolica::utils::resources::checkpoint().map_err(AppError::resource)?;
+            rustred::resources::checkpoint().map_err(AppError::resource)?;
             if max_positive_layers.is_some_and(|limit| layer >= limit) {
                 return Err(AppError::limit(
                     "entry count exceeds positive-layer allowance",

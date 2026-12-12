@@ -1,8 +1,8 @@
 //! Bounded preparation-only sink. Exact intermediate identities and their
 //! guard provenance are supplied by the native program, never reconstructed
 //! from the requested root's guards or from a guardless coefficient memo.
+use rustred::resources::checkpoint;
 use std::sync::atomic::{AtomicBool, Ordering};
-use symbolica::utils::resources::checkpoint;
 
 use rustred::{
     algebra::CoefficientContext,

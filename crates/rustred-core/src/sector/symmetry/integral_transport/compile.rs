@@ -307,7 +307,7 @@ pub(super) fn admit(
     limit: usize,
     diagnostics_enabled: bool,
 ) -> Result<(), Error> {
-    symbolica::utils::resources::checkpoint()
+    crate::resources::checkpoint()
         .map_err(crate::algebra::ExactAlgebraError::Resource)
         .map_err(ExpansionError::ExactAlgebra)?;
     if diagnostics_enabled && requested > limit {

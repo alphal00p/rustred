@@ -253,7 +253,7 @@ pub(crate) fn checkpoint_exact() -> Result<(), ExactAlgebraError> {
             return Ok(());
         }
     }
-    symbolica::utils::resources::checkpoint().map_err(ExactAlgebraError::Resource)
+    crate::resources::checkpoint().map_err(ExactAlgebraError::Resource)
 }
 
 thread_local! {

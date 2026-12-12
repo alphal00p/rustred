@@ -1,15 +1,12 @@
 use std::{collections::BTreeMap, sync::Arc};
 
+use rustred::resources::{check_allocation, checkpoint};
 use rustred::{
     family::IntegralKey,
     persistence::application_cache::{ApplicationCacheBinding, ApplicationCacheIoLimits},
     solver::RootRegionInput,
 };
-use symbolica::{
-    combinatorics::CombinationIterator,
-    domains::integer::Integer,
-    utils::resources::{check_allocation, checkpoint},
-};
+use symbolica::{combinatorics::CombinationIterator, domains::integer::Integer};
 
 use super::{binary_error, resource_error};
 

@@ -1,5 +1,5 @@
+use crate::resources;
 use std::sync::Arc;
-use symbolica::utils::resources;
 
 use super::super::super::condition::IdentityConditionSource;
 use super::super::super::relation::{

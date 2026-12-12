@@ -475,7 +475,7 @@ fn preflight_cell_storage(
     limits: ParametricRuleLimits,
 ) -> Result<(), SourcePortAuditError> {
     let check = |resource: &str, requested: usize, limit: usize| {
-        symbolica::utils::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
+        crate::resources::checkpoint().map_err(SourcePortAuditError::Resources)?;
         if limits.diagnostics_enabled && requested > limit {
             Err(error(format!(
                 "{resource} budget exceeded: requested {requested}, limit {limit}"

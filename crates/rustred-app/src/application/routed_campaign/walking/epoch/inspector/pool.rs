@@ -1,12 +1,12 @@
 //! One scoped worker pool shared by the S2 batch adapter and S3 controller.
 //! Cancellation drops queued/unmerged bytes before the caller saves; joining
 //! remains scoped and may wait on a slow native AFTER that save has completed.
+use rustred::resources::ResourceBudget;
 use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::Duration;
-use symbolica::utils::resources::ResourceBudget;
 
 const MAX_BATCH: usize = 4096;
 mod memory;

@@ -45,7 +45,7 @@ fn charge(
     limit: Option<usize>,
     resource: &'static str,
 ) -> Result<(), OwnerSuccessorFailure> {
-    symbolica::utils::resources::checkpoint().map_err(OwnerSuccessorFailure::Resources)?;
+    crate::resources::checkpoint().map_err(OwnerSuccessorFailure::Resources)?;
     let requested = value.saturating_add(addition);
     if let Some(limit) = limit
         && requested > limit
@@ -61,7 +61,7 @@ fn charge(
 }
 
 fn cancelled(cancellation: &AtomicBool) -> Result<(), OwnerSuccessorFailure> {
-    symbolica::utils::resources::checkpoint().map_err(OwnerSuccessorFailure::Resources)?;
+    crate::resources::checkpoint().map_err(OwnerSuccessorFailure::Resources)?;
     if cancellation.load(Ordering::Acquire) {
         Err(OwnerSuccessorFailure::Cancelled)
     } else {
@@ -306,7 +306,7 @@ fn check(
     limit: Option<usize>,
     resource: &'static str,
 ) -> Result<(), OwnerSuccessorFailure> {
-    symbolica::utils::resources::checkpoint().map_err(OwnerSuccessorFailure::Resources)?;
+    crate::resources::checkpoint().map_err(OwnerSuccessorFailure::Resources)?;
     if let Some(limit) = limit
         && requested > limit
     {

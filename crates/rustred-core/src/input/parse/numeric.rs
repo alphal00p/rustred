@@ -16,7 +16,7 @@ pub(super) fn validate_numeric_preconversion_envelope(
     token: &Token,
     limits: Limits,
 ) -> Result<usize, Error> {
-    symbolica::utils::resources::checkpoint().map_err(Error::Resource)?;
+    crate::resources::checkpoint().map_err(Error::Resource)?;
     if !limits.diagnostics_enabled {
         return Ok(0);
     }

@@ -63,7 +63,7 @@ impl bincode::de::read::Reader for ResourceReader<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
     #[test]
     fn cooperative_adapter_preserves_wire_bytes_and_typed_budget_errors() {

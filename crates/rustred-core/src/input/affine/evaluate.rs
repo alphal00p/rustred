@@ -141,7 +141,7 @@ impl<'a> CheckedEvaluator<'a> {
         base: &Coefficient,
         exponent: i64,
     ) -> Result<Coefficient, SymbolicaAffineDenominatorError> {
-        symbolica::utils::resources::checkpoint().map_err(|error| {
+        crate::resources::checkpoint().map_err(|error| {
             SymbolicaAffineDenominatorError::ExactAlgebra(
                 crate::algebra::ExactAlgebraError::Resource(error),
             )
@@ -221,7 +221,7 @@ impl<'a> CheckedEvaluator<'a> {
     }
 
     fn charge_arithmetic(&mut self) -> Result<(), SymbolicaAffineDenominatorError> {
-        symbolica::utils::resources::checkpoint().map_err(|error| {
+        crate::resources::checkpoint().map_err(|error| {
             SymbolicaAffineDenominatorError::ExactAlgebra(
                 crate::algebra::ExactAlgebraError::Resource(error),
             )

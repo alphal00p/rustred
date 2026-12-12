@@ -11,7 +11,7 @@ use crate::family::IntegralFamilyError;
 /// Typed failures while lowering normalized syntax to an exact family.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoweringError {
-    Resource(symbolica::utils::resources::ResourceLimitError),
+    Resource(crate::resources::ResourceLimitError),
     CoefficientContext(CoefficientContextError),
     AffineDenominator(SymbolicaAffineDenominatorError),
     IntegralFamily(IntegralFamilyError),
@@ -90,7 +90,7 @@ impl From<IntegralFamilyError> for LoweringError {
 /// Typed syntax and normalization failures.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
-    Resource(symbolica::utils::resources::ResourceLimitError),
+    Resource(crate::resources::ResourceLimitError),
     ResourceLimit {
         resource: &'static str,
         requested: usize,
@@ -369,14 +369,14 @@ impl std::error::Error for Error {
     }
 }
 
-impl From<symbolica::utils::resources::ResourceLimitError> for LoweringError {
-    fn from(error: symbolica::utils::resources::ResourceLimitError) -> Self {
+impl From<crate::resources::ResourceLimitError> for LoweringError {
+    fn from(error: crate::resources::ResourceLimitError) -> Self {
         Self::Resource(error)
     }
 }
 
-impl From<symbolica::utils::resources::ResourceLimitError> for Error {
-    fn from(error: symbolica::utils::resources::ResourceLimitError) -> Self {
+impl From<crate::resources::ResourceLimitError> for Error {
+    fn from(error: crate::resources::ResourceLimitError) -> Self {
         Self::Resource(error)
     }
 }

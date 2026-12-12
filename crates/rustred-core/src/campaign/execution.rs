@@ -7,10 +7,10 @@
 use std::fmt;
 use std::num::NonZeroUsize;
 
+use crate::resources::ResourceBudget;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use symbolica::license::LicenseManager;
-use symbolica::utils::resources::ResourceBudget;
 
 /// Failure to construct an explicitly bounded RustRed execution context.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -401,9 +401,7 @@ mod tests {
 
     #[test]
     fn ordered_calls_capture_current_scopes_instead_of_pool_construction() {
-        use symbolica::utils::resources::{
-            ResourceBudget, ResourceLimitError, ResourceLimits, checkpoint,
-        };
+        use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits, checkpoint};
         for workers in [1, 2] {
             if ParallelExecution::preflight_requested_core_budget(workers).is_err() {
                 continue;

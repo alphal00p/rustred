@@ -147,7 +147,7 @@ fn ordinary_zero_analysis_ignores_diagnostic_count_thresholds() {
 #[test]
 fn ambient_zero_analysis_budget_is_typed_with_diagnostics_disabled() {
     use crate::algebra::ExactAlgebraError;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
     let family = one_denominator_massive_family();
     let analyzer = Analyzer::try_unrestricted(&family).unwrap();

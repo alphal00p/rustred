@@ -18,7 +18,7 @@ pub enum SectorSymmetryCensusError {
     Sector(crate::sector::Error),
     ExactAlgebra(String),
     /// The inherited Symbolica RSS/time budget was exhausted.
-    Resource(symbolica::utils::resources::ResourceLimitError),
+    Resource(crate::resources::ResourceLimitError),
     /// A declared sector or integral key has the wrong denominator arity.
     WrongArity {
         expected: usize,

@@ -3,7 +3,7 @@ use std::fmt;
 /// Typed failures in finite sector-lattice geometry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum CompletionGeometryError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     EmptyCoordinateSpace,
     WrongArity {
         object: &'static str,
@@ -132,8 +132,8 @@ impl std::error::Error for CompletionGeometryError {
         }
     }
 }
-impl From<symbolica::utils::resources::ResourceLimitError> for CompletionGeometryError {
-    fn from(error: symbolica::utils::resources::ResourceLimitError) -> Self {
+impl From<crate::resources::ResourceLimitError> for CompletionGeometryError {
+    fn from(error: crate::resources::ResourceLimitError) -> Self {
         Self::Resources(error)
     }
 }

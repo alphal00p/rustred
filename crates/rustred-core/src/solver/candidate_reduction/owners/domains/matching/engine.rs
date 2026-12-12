@@ -170,7 +170,7 @@ impl<'a, const N: usize, F: FnMut(OwnerDomainMatchPiece<N>) -> ControlFlow<()>>
     Matcher<'a, '_, N, F>
 {
     fn cancelled(&self) -> Result<(), OwnerDomainMatchFailure> {
-        symbolica::utils::resources::checkpoint().map_err(OwnerDomainMatchFailure::Resources)?;
+        crate::resources::checkpoint().map_err(OwnerDomainMatchFailure::Resources)?;
         if self.cancel.load(Ordering::Acquire) {
             Err(OwnerDomainMatchFailure::Cancelled)
         } else {

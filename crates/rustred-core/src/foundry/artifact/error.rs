@@ -12,7 +12,7 @@ use crate::sector::symmetry::{CanonicalizationError, permutation};
 /// Typed failure while generating or sealing a closing artifact.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ArtifactError {
-    Resources(symbolica::utils::resources::ResourceLimitError),
+    Resources(crate::resources::ResourceLimitError),
     CoefficientContext(CoefficientContextError),
     Family(IntegralFamilyError),
     Identity(ParametricIbpError),

@@ -187,7 +187,7 @@ impl<'artifact> Reducer<'artifact> {
         let mut initial = BTreeMap::new();
         let mut initial_work = ReductionStatistics::default();
         for (target, coefficient) in terms {
-            symbolica::utils::resources::checkpoint()?;
+            crate::resources::checkpoint()?;
             reducer.validate_target(&target)?;
             artifact
                 .coefficient_context()

@@ -126,7 +126,7 @@ fn ordinary_zero_templates_and_large_diagnostic_atom_allowances_are_supported() 
 
 #[test]
 fn shared_resource_refusal_is_typed_and_next_cover_remains_healthy() {
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
     let boxes = [full::<1>()];
     let owners = [PredicateCoveragePiece {
         boxes: &boxes,

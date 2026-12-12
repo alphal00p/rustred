@@ -26,7 +26,7 @@
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use symbolica::utils::resources::{self, ResourceBudget};
+use crate::resources::{self, ResourceBudget};
 
 use super::super::lift::Image;
 use super::super::{OpTag, Trace, error};

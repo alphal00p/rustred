@@ -240,7 +240,7 @@ fn refuse_shared_resource_failure(
 mod resource_tests {
     use std::time::Duration;
 
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimits};
 
     use super::super::{ProbeLocalStage, ProbeLocalStopContext};
     use super::*;
@@ -297,7 +297,7 @@ mod resource_tests {
                 );
             }
             ResourceBudget::new(ResourceLimits::default())
-                .run(symbolica::utils::resources::checkpoint)
+                .run(crate::resources::checkpoint)
                 .unwrap();
         }
     }

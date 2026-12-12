@@ -171,7 +171,7 @@ pub(in crate::application) fn map_reduction_error(
 /// an allocation refusal may no longer be observable after stack unwinding.
 fn resource_limit_error<'a>(
     error: &'a (dyn std::error::Error + 'static),
-) -> Option<&'a symbolica::utils::resources::ResourceLimitError> {
+) -> Option<&'a rustred::resources::ResourceLimitError> {
     let mut current = Some(error);
     while let Some(error) = current {
         if let Some(resource) = error.downcast_ref() {
@@ -654,7 +654,7 @@ mod tests {
 
     #[test]
     fn nested_resource_causes_survive_application_mapping() {
-        use symbolica::utils::resources::ResourceLimitError;
+        use rustred::resources::ResourceLimitError;
         let cause = ResourceLimitError::Memory {
             rss_bytes: 100,
             additional_bytes: 20,

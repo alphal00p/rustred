@@ -89,8 +89,7 @@ impl Work {
         if self.limits.diagnostics_enabled || self.limits.exact_algebra.diagnostics_enabled {
             shape(atom, self.limits, self).map(|_| ())
         } else {
-            symbolica::utils::resources::checkpoint()
-                .map_err(crate::algebra::ExactAlgebraError::Resource)?;
+            crate::resources::checkpoint().map_err(crate::algebra::ExactAlgebraError::Resource)?;
             Ok(())
         }
     }
@@ -104,8 +103,7 @@ impl Work {
         if self.limits.diagnostics_enabled || self.limits.exact_algebra.diagnostics_enabled {
             collection(atom, self.limits, self).map(|_| ())
         } else {
-            symbolica::utils::resources::checkpoint()
-                .map_err(crate::algebra::ExactAlgebraError::Resource)?;
+            crate::resources::checkpoint().map_err(crate::algebra::ExactAlgebraError::Resource)?;
             Ok(())
         }
     }

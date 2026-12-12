@@ -28,7 +28,7 @@ pub(crate) enum RootUse {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GuardedCacheBackingErrorKind {
-    Resource(symbolica::utils::resources::ResourceLimitError),
+    Resource(crate::resources::ResourceLimitError),
     Invalid,
     Limit,
     Io,
@@ -40,7 +40,7 @@ pub struct GuardedCacheBackingError {
     pub message: String,
 }
 impl GuardedCacheBackingError {
-    pub fn resource(error: symbolica::utils::resources::ResourceLimitError) -> Self {
+    pub fn resource(error: crate::resources::ResourceLimitError) -> Self {
         Self {
             message: error.to_string(),
             kind: GuardedCacheBackingErrorKind::Resource(error),

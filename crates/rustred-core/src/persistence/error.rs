@@ -1,5 +1,5 @@
+use crate::resources::ResourceLimitError;
 use std::fmt;
-use symbolica::utils::resources::ResourceLimitError;
 
 /// A structural, resource, or native-decoder error at the binary I/O boundary.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -63,13 +63,13 @@ impl From<ResourceLimitError> for BinaryIoError {
 }
 
 pub(crate) fn resource_checkpoint() -> Result<(), BinaryIoError> {
-    symbolica::utils::resources::checkpoint().map_err(BinaryIoError::Resource)
+    crate::resources::checkpoint().map_err(BinaryIoError::Resource)
 }
 
 pub(crate) fn resource_allocation(bytes: usize) -> Result<(), BinaryIoError> {
     let bytes =
         u64::try_from(bytes).map_err(|_| BinaryIoError::Invalid("allocation bytes exceed u64"))?;
-    symbolica::utils::resources::check_allocation(bytes).map_err(BinaryIoError::Resource)
+    crate::resources::check_allocation(bytes).map_err(BinaryIoError::Resource)
 }
 
 /// Check representable allocation size before any reserve or native decode.
@@ -151,7 +151,7 @@ pub(super) fn check_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use symbolica::utils::resources::{ResourceBudget, ResourceLimits};
+    use crate::resources::{ResourceBudget, ResourceLimits};
 
     #[test]
     fn ambient_ram_failure_is_typed_even_under_nested_unbounded_scope() {

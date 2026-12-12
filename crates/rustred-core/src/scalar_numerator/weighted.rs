@@ -21,10 +21,10 @@ use crate::algebra::{Coefficient, CoefficientContext, ExactAlgebraError};
 use crate::family::{IntegralFamily, IntegralKey};
 
 fn native<T>(operation: &'static str, run: impl FnOnce() -> T) -> Result<T, Error> {
-    symbolica::utils::resources::checkpoint().map_err(ExactAlgebraError::Resource)?;
+    crate::resources::checkpoint().map_err(ExactAlgebraError::Resource)?;
     let value = std::panic::catch_unwind(std::panic::AssertUnwindSafe(run))
         .map_err(|_| Error::SymbolicaPanic { operation })?;
-    symbolica::utils::resources::checkpoint().map_err(ExactAlgebraError::Resource)?;
+    crate::resources::checkpoint().map_err(ExactAlgebraError::Resource)?;
     Ok(value)
 }
 
@@ -69,7 +69,7 @@ impl Conditions {
     fn scan(&mut self, expression: AtomView<'_>) -> Result<(), Error> {
         let mut pending = vec![expression];
         while let Some(part) = pending.pop() {
-            symbolica::utils::resources::checkpoint().map_err(ExactAlgebraError::Resource)?;
+            crate::resources::checkpoint().map_err(ExactAlgebraError::Resource)?;
             match part {
                 AtomView::Num(number) => match number.get_coeff_view() {
                     CoefficientView::Natural(..) | CoefficientView::Large(..) => {}

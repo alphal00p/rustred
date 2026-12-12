@@ -7,10 +7,10 @@ use std::sync::{
 };
 use std::time::{Duration, Instant};
 
+use crate::resources::ResourceBudget;
 use rayon::prelude::*;
 use rayon::{ThreadPool, ThreadPoolBuilder};
 use symbolica::license::LicenseManager;
-use symbolica::utils::resources::ResourceBudget;
 
 use super::{
     SectorConfig, SectorEvent, SectorSolution, SectorSolveError, SectorSolveOptions, SectorSolver,

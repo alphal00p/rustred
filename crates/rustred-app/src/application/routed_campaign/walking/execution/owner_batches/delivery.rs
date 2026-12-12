@@ -1,7 +1,7 @@
 //! Source accounting stays with the publisher; geometry goes to its destination.
 use super::*;
 use rayon::prelude::*;
-use symbolica::utils::resources::ResourceBudget;
+use rustred::resources::ResourceBudget;
 
 struct Incoming<const N: usize> {
     ordinal: usize,

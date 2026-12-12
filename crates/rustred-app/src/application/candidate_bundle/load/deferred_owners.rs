@@ -364,7 +364,7 @@ mod tests {
 
     #[test]
     fn deferred_native_resources_keep_the_typed_cause_in_both_directions() {
-        let resource = symbolica::utils::resources::ResourceLimitError::Memory {
+        let resource = rustred::resources::ResourceLimitError::Memory {
             rss_bytes: 100,
             additional_bytes: 20,
             limit_bytes: 110,
@@ -446,7 +446,7 @@ powers=[1]
 
     #[test]
     fn production_loader_retries_resources_with_authenticated_preferred_source_intact() {
-        use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
+        use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits};
 
         let (family, bytes) = fixture();
         let preferred = replace_first_coefficient(&bytes, |value| value + value);

@@ -436,7 +436,7 @@ fn reserve_box_push(
     limits: CompletionGeometryLimits,
 ) -> Result<(), CompletionGeometryError> {
     let requested = checked_add("uncovered lattice boxes", output.len(), 1)?;
-    symbolica::utils::resources::check_allocation(std::mem::size_of::<LatticeBox>() as u64)?;
+    crate::resources::check_allocation(std::mem::size_of::<LatticeBox>() as u64)?;
     preflight_box_push(output.len(), arity, limits)?;
     output
         .try_reserve_exact(1)

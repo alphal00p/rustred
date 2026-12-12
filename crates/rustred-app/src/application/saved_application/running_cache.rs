@@ -11,6 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rustred::resources::{ResourceBudget, checkpoint};
 use rustred::{
     algebra::CoefficientContext,
     persistence::application_cache::{
@@ -21,7 +22,6 @@ use rustred::{
         GuardedIntermediateCapture,
     },
 };
-use symbolica::utils::resources::{ResourceBudget, checkpoint};
 
 use super::{
     NativePackSnapshot, SavedApplicationCacheBundle, SavedApplicationCacheFile,
@@ -603,8 +603,7 @@ impl SavedApplicationRunningCache {
         let queue_bytes = capacity
             .checked_mul(std::mem::size_of::<Message>())
             .ok_or_else(|| AppError::limit("running cache channel byte count overflow"))?;
-        symbolica::utils::resources::check_allocation(queue_bytes as u64)
-            .map_err(AppError::resource)?;
+        rustred::resources::check_allocation(queue_bytes as u64).map_err(AppError::resource)?;
         let (sender, receiver) = mpsc::sync_channel(capacity);
         let control = SavedApplicationRunningCacheControl {
             sender,

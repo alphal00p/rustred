@@ -35,7 +35,7 @@ impl fmt::Display for ExactAlgebraOperation {
 /// successful native result is authenticated before it leaves the boundary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExactAlgebraError {
-    Resource(symbolica::utils::resources::ResourceLimitError),
+    Resource(crate::resources::ResourceLimitError),
     VariableMapMismatch {
         part: CoefficientPolynomialPart,
     },

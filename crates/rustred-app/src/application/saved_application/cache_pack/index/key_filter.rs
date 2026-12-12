@@ -50,7 +50,7 @@ pub(crate) fn may_contain(fingerprints: &[u64], fingerprint: u64) -> bool {
 struct HashWriter(blake3::Hasher);
 impl Write for HashWriter {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        symbolica::utils::resources::checkpoint().map_err(io::Error::other)?;
+        rustred::resources::checkpoint().map_err(io::Error::other)?;
         self.0.update(bytes);
         Ok(bytes.len())
     }

@@ -11,7 +11,7 @@ pub(super) fn charge(
     limit: Option<usize>,
     resource: &'static str,
 ) -> Result<(), OwnerDomainMatchFailure> {
-    symbolica::utils::resources::checkpoint().map_err(OwnerDomainMatchFailure::Resources)?;
+    crate::resources::checkpoint().map_err(OwnerDomainMatchFailure::Resources)?;
     let requested = value.saturating_add(n);
     if let Some(limit) = limit
         && requested > limit

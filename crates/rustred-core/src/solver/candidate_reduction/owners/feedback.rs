@@ -1,7 +1,7 @@
 //! Explicit prospective source searches and immutable partial-domain overlays.
+use crate::resources::{self, ResourceLimitError};
 use std::fmt;
 use std::sync::Arc;
-use symbolica::utils::resources::{self, ResourceLimitError};
 
 use super::super::CandidateReductionError;
 use super::super::preparation::shared::{prepare_batch, validate_solution_order};

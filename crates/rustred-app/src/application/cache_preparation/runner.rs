@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use rustred::resources::{ResourceBudget, ResourceLimitError, ResourceLimits, checkpoint};
 use rustred::{
     algebra::CoefficientContext,
     persistence::application_cache::{
@@ -12,7 +13,6 @@ use rustred::{
     reduction::GuardedIntermediateCapture,
 };
 use serde_json::{Value, json};
-use symbolica::utils::resources::{ResourceBudget, ResourceLimitError, ResourceLimits, checkpoint};
 
 use super::{
     CachePreparationResolvedOptions, CachePreparationTarget, CachePreparationWorkload,
