@@ -1165,7 +1165,7 @@ impl<'a> Run<'a> {
         }
         // A series sweep (T6): every right-hand side, a null one too, is `orders` of them.
         let orders = options.series.as_ref().map_or(1, |series| series.orders);
-        if demands.len() % orders != 0 {
+        if !demands.len().is_multiple_of(orders) {
             return Err(input(format!(
                 "a series sweep of {orders} orders has {} right-hand sides",
                 demands.len()

@@ -314,7 +314,10 @@ impl TerminalBasis {
         seed: u64,
         expected: Option<usize>,
     ) -> Result<ExpressedSeries, SolverError> {
-        if orders == 0 || sums.len() % orders != 0 || relations.len() % orders != 0 {
+        if orders == 0
+            || !sums.len().is_multiple_of(orders)
+            || !relations.len().is_multiple_of(orders)
+        {
             return Err(SolverError::InvalidInput(format!(
                 "{} sums and {} relations are not series of {orders} orders",
                 sums.len(),

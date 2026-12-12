@@ -31,8 +31,8 @@ use std::time::Instant;
 
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
+use symbolica::domains::RingOps;
 use symbolica::domains::finite_field::{FiniteFieldCore, ToFiniteField, Zp64};
-use symbolica::domains::{Field, RingOps};
 use symbolica::prelude::Ring;
 
 use crate::algebra::reconstruct::poly::{from_u64, horner, normalise};
