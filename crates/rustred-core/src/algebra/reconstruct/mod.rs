@@ -1,13 +1,15 @@
 //! Univariate rational reconstruction over prime fields, lifted to Q.
 //!
 //! Univariate rational functions are interpolated from black-box probes
-//! modulo word-size primes and lifted to Q. Everything is RustRed code on
-//! numerica primitives present in every Symbolica lineage RustRed builds
-//! against (`Zp64`, `Integer::chinese_remainder`,
-//! `Rational::maximal_quotient_reconstruction`); no Symbolica
-//! `poly::reconstruction` is needed.
+//! modulo word-size primes and lifted to Q. [`reconstruct_univariate`]
+//! ([`engine`]) runs Symbolica's black-box reconstructor
+//! (`RationalPolynomial::reconstructor`, `poly::reconstruction`) on a RustRed
+//! [`BlackBox`], with RustRed's probe log, denominator hints and fresh-prime
+//! verification around it.
 //!
-//! Algorithms, implemented from the papers (no third-party code):
+//! The FireFly driver that it replaces ([`driver`],
+//! `reconstruct_univariate_firefly`, kept for the A/B comparison) implements
+//! these algorithms from the papers (no third-party code):
 //!
 //! | Piece | Source |
 //! |---|---|
@@ -28,7 +30,9 @@
 //! - [`factors`]: linear factors with small rational roots;
 //! - [`rational`]: [`RationalFunction`] over Q, Wang and MQRR;
 //! - [`lift`]: [`Lift`] (CRT + race + acceptance);
-//! - [`driver`]: [`reconstruct_univariate`] over a [`BlackBox`];
+//! - [`driver`]: the [`BlackBox`] contract, the options and reports, and the
+//!   FireFly driver;
+//! - [`engine`]: [`reconstruct_univariate`] on Symbolica's reconstructor;
 //! - [`checkpoint`]: the resumable probe log, [`FileProbeLog`];
 //! - [`series`]: truncated power series and their Pade approximants
 //!   ([`pade`]), for the series of a tangent-field series sweep.
@@ -40,6 +44,7 @@
 
 pub mod checkpoint;
 pub mod driver;
+pub mod engine;
 pub mod factors;
 pub mod interpolate;
 pub mod known;
@@ -55,8 +60,9 @@ pub use checkpoint::FileProbeLog;
 pub use driver::{
     BlackBox, PrimeBlackBox, PrimeReport, ProbeFailure, ProbeLog, ProbeResult, Reconstruction,
     ReconstructionError, ReconstructionReport, UnivariateOptions, VerificationReport, probe_points,
-    reconstruct_univariate, reconstruction_primes,
+    reconstruct_univariate_firefly, reconstruction_primes,
 };
+pub use engine::{DenominatorHint, check_primes, image_primes, reconstruct_univariate};
 pub use interpolate::{Interpolator, Newton, Thiele};
 pub use known::{Shape, fit_known_shape};
 pub use lift::{Lift, LiftMethod, LiftStatus};

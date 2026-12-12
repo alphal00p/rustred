@@ -9,7 +9,6 @@
 //!     [--again FILE] [--primes FILE] [--seed N] [--log DIR] --out DIR
 //! MODE: learn  --d D --prime P
 //!       value  --d D --prime P            (repeat --d for several values)
-//!       probe  --prime P --first I --count N
 //!       solve  [--max-primes N] [--verify-points N]
 //! ```
 //!
@@ -18,17 +17,17 @@
 //! - `--keep 0`: fields and rows do not stay in memory between sweeps (they need
 //!   some tens of megabytes per sector);
 //! - `learn` writes the structures of all sectors; `value` prints the
-//!   coefficients at one point; `probe` computes the points `I .. I+N` of a
-//!   prime and appends them to the log; `solve` reads the logs (`--log`, several),
-//!   computes the points that are missing and reconstructs.
+//!   coefficients at one point; `solve` reads the logs (`--log`, several),
+//!   computes the points that are missing and reconstructs. (The points come
+//!   from the reconstruction as it goes, so they cannot be computed ahead;
+//!   batch systems use `solver::tangent_sweep::{finish_exact, compute_points}`.)
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
 use rustred::algebra::reconstruct::{
-    BlackBox, FileProbeLog, PrimeBlackBox, ProbeLog, UnivariateOptions, probe_points,
-    reconstruct_univariate,
+    BlackBox, FileProbeLog, ProbeLog, UnivariateOptions, reconstruct_univariate,
 };
 use rustred::family::IntegralFamily;
 use rustred::input::{Compiler, Limits, LoweringLimits};
@@ -52,8 +51,6 @@ struct Args {
     primes: Option<PathBuf>,
     d: Vec<u64>,
     prime: u64,
-    first: usize,
-    count: usize,
     workers: usize,
     cut: Vec<usize>,
     top: Option<Vec<usize>>,
@@ -119,8 +116,6 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             "--primes" => args.primes = Some(value.into()),
             "--d" => args.d.push(long()?),
             "--prime" => args.prime = long()?,
-            "--first" => args.first = int()?,
-            "--count" => args.count = int()?,
             "--workers" => args.workers = int()?,
             "--cut" => args.cut = numbers(&value)?,
             "--top" => args.top = Some(numbers(&value)?),
@@ -135,7 +130,7 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
             other => return Err(format!("unknown option {other}")),
         }
     }
-    if !matches!(args.mode.as_str(), "learn" | "value" | "probe" | "solve") {
+    if !matches!(args.mode.as_str(), "learn" | "value" | "solve") {
         return Err(format!("unknown mode {}", args.mode));
     }
     if args.workers == 0 {
@@ -143,9 +138,6 @@ fn parse(mut argv: impl Iterator<Item = String>) -> Result<Args, String> {
     }
     if matches!(args.mode.as_str(), "learn" | "value") && args.d.is_empty() {
         return Err(format!("{} needs --d", args.mode));
-    }
-    if args.mode == "probe" && args.count == 0 {
-        return Err("probe needs --count".into());
     }
     Ok(args)
 }
@@ -565,49 +557,6 @@ impl Job {
         FileProbeLog::new(dir, self.key()?, outputs).map_err(|e| e.to_string())
     }
 
-    fn probe(&self) -> Result<(), String> {
-        let function = self.function()?;
-        let dir = self.args.logs.first().ok_or("--log is required")?;
-        let mut log = self.log(dir, function.outputs())?;
-        let done: std::collections::HashSet<u64> = log
-            .load(self.args.prime)
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|(x, _)| x)
-            .collect();
-        let points: Vec<u64> = probe_points(
-            UnivariateOptions::default().seed,
-            self.args.prime,
-            self.args.first + self.args.count,
-        )
-        .split_off(self.args.first)
-        .into_iter()
-        .filter(|x| !done.contains(x))
-        .collect();
-        let at = function.at_prime(self.args.prime).ok_or("no prime")?;
-        for chunk in points.chunks(self.args.workers) {
-            let results = at.probe(chunk);
-            let records: Vec<(u64, Option<Vec<u64>>)> = chunk
-                .iter()
-                .copied()
-                .zip(results.into_iter().map(Result::ok))
-                .collect();
-            if let Some(error) = function.error() {
-                return Err(error);
-            }
-            log.record(self.args.prime, &records)
-                .map_err(|e| e.to_string())?;
-            println!(
-                "{} of {} points, fields {:?}, cpu {:.0} s",
-                records.len(),
-                points.len(),
-                at.statistics(),
-                cpu_seconds()
-            );
-        }
-        Ok(())
-    }
-
     fn solve(&self) -> Result<(), String> {
         let function = self.function()?;
         let outputs = function.outputs();
@@ -749,7 +698,6 @@ fn run() -> Result<(), String> {
             );
             Ok(())
         }
-        "probe" => job.probe(),
         "solve" => rayon::ThreadPoolBuilder::new()
             .num_threads(job.args.workers)
             .build()
@@ -780,11 +728,11 @@ mod tests {
             assert!(parsed(text).unwrap_err().contains(reason), "{text}");
         };
         assert_eq!(parsed("value --d 7"), Ok(()));
-        assert_eq!(parsed("probe --count 3 --workers 2"), Ok(()));
-        refused("probe --count 3 --workers 0", "--workers");
+        assert_eq!(parsed("solve --workers 2"), Ok(()));
+        refused("solve --workers 0", "--workers");
         refused("value --prime 7", "--d");
         refused("learn", "--d");
-        refused("probe --first 3", "--count");
+        refused("probe --first 3", "unknown option");
         refused("values --d 7", "values");
     }
 }

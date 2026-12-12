@@ -4,11 +4,12 @@
 //! The black box is the bunch kernel of [`super::probe`] (the selected rows
 //! compiled at a prime and eliminated along the modular pivots, `K` points
 //! per traversal; Rayon runs over bunches). Reconstruction is
-//! [`crate::algebra::reconstruct::reconstruct_univariate`] (FireFly
-//! arXiv:1904.00009 §2): Thiele/Newton with early termination in the first
-//! prime, known degrees later, CRT with Wang/MQRR, and a check at a fresh
-//! prime and fresh points. The check uses the independent reference probe
-//! (Symbolica's sparse row reducer with pivot search), not the bunch kernel.
+//! [`crate::algebra::reconstruct::reconstruct_univariate`] (Symbolica's
+//! black-box reconstructor over Q: interpolation with early termination in
+//! the first prime, the known support later, rational reconstruction checked
+//! at further primes), and a check at a fresh prime and fresh points. The
+//! check uses the independent reference probe (Symbolica's sparse row reducer
+//! with pivot search), not the bunch kernel.
 //!
 //! A lane that does not reproduce the modular pivots or master set (a
 //! [`super::LaneFailure`]) is a failed point: it is counted and a new point
@@ -26,7 +27,7 @@ use symbolica::domains::rational::Rational;
 
 use crate::algebra::reconstruct::{
     BlackBox, FileProbeLog, PrimeBlackBox, ProbeFailure, ProbeLog, ProbeResult, RationalFunction,
-    ReconstructionError, ReconstructionReport, UnivariateOptions, rational_image,
+    ReconstructionError, ReconstructionReport, UnivariateOptions, image_primes, rational_image,
     reconstruct_univariate, reconstruction_primes,
 };
 
@@ -45,12 +46,12 @@ pub struct FaultInjection {
     /// parameter (for example a known pole): they must be detected as
     /// unlucky, or give correct values.
     pub special_points: Vec<Rational>,
-    /// `(prime ordinal, entry)`: at the prime with this position in the
-    /// prime stream ([`reconstruction_primes`]), every probe value of
-    /// `entry` (row-major `target * masters + master`) is doubled, i.e. a
-    /// corrupted prime image that the lifting must reject. It is rejected
-    /// by the leave-one-prime-out retry at 8 images, so this needs
-    /// `max_primes >= 8`.
+    /// `(prime ordinal, entry)`: at the image prime with this position
+    /// ([`image_primes`]), every probe value of `entry` (row-major
+    /// `target * masters + master`) is doubled, i.e. a corrupted prime image
+    /// that the lifting must reject. No candidate agrees with it, so the
+    /// reconstruction of `entry` runs into the prime limit and is repeated
+    /// with one image prime left out at a time, which drops it.
     pub corrupt_prime: Option<(usize, usize)>,
     /// Discard this many otherwise good probe lanes as if unlucky (counted
     /// as `injected`). With parallel bunches, which lanes are discarded
@@ -319,6 +320,7 @@ fn reconstruction_error(error: ReconstructionError) -> SolverError {
         ReconstructionError::InvalidOptions(message) => {
             SolverError::InvalidInput(format!("finite-field options: {message}"))
         }
+        ReconstructionError::Resources(error) => SolverError::Resources(error),
         other => SolverError::Certification(format!("finite-field reconstruction: {other}")),
     }
 }
@@ -351,12 +353,13 @@ pub(crate) fn reconstruct<const N: usize>(
         ));
     }
     let fault = options.fault.clone().unwrap_or_default();
-    // The prime stream of `reconstruct_univariate` (each prime used once,
-    // reconstruction first, verification later), materialised here so that
-    // fault injection can name a prime by its position.
+    // The fresh verification primes of `reconstruct_univariate`; the image
+    // primes are Symbolica's, named here by their position for fault
+    // injection.
     let primes = reconstruction_primes(options.max_primes + 8 * options.max_verifications + 8);
+    let images = image_primes(2 * options.max_primes + 8);
     if let Some((ordinal, entry)) = fault.corrupt_prime
-        && (ordinal >= primes.len() || entry >= request.entries())
+        && (ordinal >= images.len() || entry >= request.entries())
     {
         return Err(SolverError::InvalidInput(format!(
             "fault injection: no prime {ordinal} or entry {entry} to corrupt"
@@ -367,7 +370,7 @@ pub(crate) fn reconstruct<const N: usize>(
         bunch: options.bunch,
         corrupt: fault
             .corrupt_prime
-            .and_then(|(ordinal, entry)| primes.get(ordinal).map(|&prime| (prime, entry))),
+            .and_then(|(ordinal, entry)| images.get(ordinal).map(|&prime| (prime, entry))),
         discard: AtomicUsize::new(fault.discard_lanes),
         unlucky: Default::default(),
     };
@@ -396,6 +399,8 @@ pub(crate) fn reconstruct<const N: usize>(
         }),
         carry_denominators: false,
         split_denominators: false,
+        denominator_hints: Vec::new(),
+        output_denominator_hints: Vec::new(),
     };
     let key = request.key(session_key, options.seed, options.fault.as_ref());
     let mut log = match &options.checkpoint_dir {

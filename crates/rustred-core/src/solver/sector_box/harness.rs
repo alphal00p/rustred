@@ -166,7 +166,7 @@ impl<const N: usize> BoxSolution<N> {
                        "failed_functions": v.failed_functions})
             })
             .collect();
-        let stats = json!({
+        let mut stats = json!({
             "rows": report.rows, "terms": report.terms, "columns": report.columns,
             "targets": report.targets, "masters": report.masters, "entries": report.entries,
             "nonzero_entries": report.nonzero_entries, "functions": recon.functions,
@@ -184,6 +184,18 @@ impl<const N: usize> BoxSolution<N> {
             "verification_seconds": micros(recon.verification_seconds),
             "build_seconds": micros(report.build_seconds), "seconds": micros(report.seconds),
         });
+        // The counters of Symbolica's reconstructor (optional v1 keys).
+        if let Some(object) = stats.as_object_mut() {
+            for (key, value) in [
+                ("probes", recon.probes),
+                ("replayed_probes", recon.replayed_probes),
+                ("unused_replay_samples", recon.unused_replay_samples),
+                ("batches", recon.batches),
+                ("calls", recon.calls),
+            ] {
+                object.insert(key.to_string(), json!(value));
+            }
+        }
         let provenance = json!({
             "lane": "FiniteField", "free": self.free,
             "selected_hash": self.provenance.selected_hash,
@@ -650,6 +662,11 @@ fn read_harness<const N: usize>(
             probe_seconds: seconds(stats, "probe_seconds")?,
             reconstruction_seconds: seconds(stats, "reconstruction_seconds")?,
             verification_seconds: seconds(stats, "verification_seconds")?,
+            probes: count(stats, "probes")?,
+            replayed_probes: count(stats, "replayed_probes")?,
+            unused_replay_samples: count(stats, "unused_replay_samples")?,
+            batches: count(stats, "batches")?,
+            calls: count(stats, "calls")?,
         },
         resumed_probes: count(stats, "resumed_probes")?,
         build_seconds: seconds(stats, "build_seconds")?,

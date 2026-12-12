@@ -65,6 +65,13 @@ use super::rational::{RationalFunction, rational_image};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct ProbeFailure(pub &'static str);
 
+impl ProbeFailure {
+    /// The value is not available here (it is computed elsewhere): the
+    /// reconstruction stops with [`ReconstructionError::Absent`], which lists
+    /// every point it asked for that was absent. Never logged.
+    pub const ABSENT: Self = Self("absent");
+}
+
 /// Values of every function at one point, or the failure.
 pub type ProbeResult = Result<Vec<u64>, ProbeFailure>;
 
@@ -79,13 +86,13 @@ pub trait BlackBox: Sync {
 }
 
 /// The black box at one prime.
-pub trait PrimeBlackBox: Sync {
+pub trait PrimeBlackBox: Sync + Send {
     /// Evaluate one bunch of distinct points (canonical residues).
     fn probe(&self, xs: &[u64]) -> Vec<ProbeResult>;
 }
 
 /// Records and replays probe values (checkpoints).
-pub trait ProbeLog {
+pub trait ProbeLog: Send {
     /// Probes recorded earlier at `prime`: `(x, values)`, `None` for a
     /// failed point.
     /// A log that belongs to another black box, or a corrupted one, is an
@@ -95,7 +102,7 @@ pub trait ProbeLog {
     fn record(&mut self, prime: u64, probes: &[(u64, Option<Vec<u64>>)]) -> std::io::Result<()>;
 }
 
-/// Settings of [`reconstruct_univariate`].
+/// Settings of [`reconstruct_univariate`](super::reconstruct_univariate).
 #[derive(Clone, Debug)]
 pub struct UnivariateOptions {
     /// Agreeing extra points before an interpolation terminates.
@@ -146,7 +153,18 @@ pub struct UnivariateOptions {
     /// roots off every function's denominator ([`super::factors`]); later
     /// primes fit the function times these factors, whose denominator has a
     /// much lower degree, whenever that needs fewer points.
+    ///
+    /// [`reconstruct_univariate`](super::reconstruct_univariate): learn these factors from each function's
+    /// image modulo the first image prime and pass them to Symbolica as
+    /// denominator hints of that function.
     pub split_denominators: bool,
+    /// [`reconstruct_univariate`](super::reconstruct_univariate): factors that may divide the denominators of
+    /// all functions (Symbolica's `denominator_hint`), for example from the
+    /// structure of the black box.
+    pub denominator_hints: Vec<super::engine::DenominatorHint>,
+    /// [`reconstruct_univariate`](super::reconstruct_univariate): factors that may divide the denominator of
+    /// one function, by its index (Symbolica's `output_denominator_hint`).
+    pub output_denominator_hints: Vec<(usize, super::engine::DenominatorHint)>,
 }
 
 impl Default for UnivariateOptions {
@@ -166,6 +184,8 @@ impl Default for UnivariateOptions {
             groups: None,
             carry_denominators: false,
             split_denominators: false,
+            denominator_hints: Vec::new(),
+            output_denominator_hints: Vec::new(),
         }
     }
 }
@@ -247,9 +267,23 @@ pub struct ReconstructionReport {
     pub probe_seconds: f64,
     pub reconstruction_seconds: f64,
     pub verification_seconds: f64,
+    /// Symbolica's points over all calls ([`reconstruct_univariate`](super::reconstruct_univariate)),
+    /// including those that the probe log answered (`replayed_probes`).
+    pub probes: usize,
+    /// Of `probes`, the points that the probe log answered.
+    pub replayed_probes: usize,
+    /// Logged probes that no call asked for (for example those of another
+    /// reconstruction engine).
+    pub unused_replay_samples: usize,
+    /// Batches that Symbolica asked the black box for.
+    pub batches: usize,
+    /// Symbolica reconstructions: the first, those that learn denominator
+    /// factors, the leave-one-prime-out retries and those after a failed
+    /// verification.
+    pub calls: usize,
 }
 
-/// Result of [`reconstruct_univariate`].
+/// Result of [`reconstruct_univariate`](super::reconstruct_univariate).
 #[derive(Clone, Debug)]
 pub struct Reconstruction {
     pub functions: Vec<RationalFunction>,
@@ -278,6 +312,24 @@ pub enum ReconstructionError {
     BlackBox(String),
     /// Invalid options (for example a caller prime that is not a prime).
     InvalidOptions(String),
+    /// The black box answered [`ProbeFailure::ABSENT`]: the points it lacks,
+    /// per prime, in the order asked for. Probing them elsewhere into the
+    /// [`ProbeLog`] and calling again continues the reconstruction.
+    Absent {
+        wanted: Vec<(u64, Vec<u64>)>,
+    },
+    /// More than `max_points_per_prime` points at one prime.
+    PointBudget {
+        prime: u64,
+        points: usize,
+    },
+    /// A resource budget stopped the reconstruction between two rounds of
+    /// probes ([`crate::resources::checkpoint`]); the probes so far are
+    /// logged.
+    Resources(crate::resources::ResourceLimitError),
+    /// Symbolica refused the reconstruction of a function (for example its
+    /// degree limit).
+    Symbolica(String),
 }
 
 impl fmt::Display for ReconstructionError {
@@ -299,6 +351,20 @@ impl fmt::Display for ReconstructionError {
             Self::Log(message) => write!(f, "probe log: {message}"),
             Self::BlackBox(message) => write!(f, "black-box contract: {message}"),
             Self::InvalidOptions(message) => write!(f, "invalid options: {message}"),
+            Self::Absent { wanted } => write!(
+                f,
+                "{} points absent at {} primes",
+                wanted.iter().map(|(_, points)| points.len()).sum::<usize>(),
+                wanted.len()
+            ),
+            Self::PointBudget { prime, points } => {
+                write!(
+                    f,
+                    "{points} points at prime {prime} exceed the point budget"
+                )
+            }
+            Self::Resources(error) => write!(f, "{error}"),
+            Self::Symbolica(message) => write!(f, "symbolica: {message}"),
         }
     }
 }
@@ -557,7 +623,7 @@ fn retry_due(images: usize) -> bool {
     images >= 8 && images.is_power_of_two()
 }
 
-fn prime_rng(seed: u64, prime: u64, salt: u64) -> StdRng {
+pub(super) fn prime_rng(seed: u64, prime: u64, salt: u64) -> StdRng {
     let mut z = seed ^ prime.rotate_left(17) ^ salt;
     z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -567,7 +633,7 @@ fn prime_rng(seed: u64, prime: u64, salt: u64) -> StdRng {
 /// Salt of the points of a prime.
 const PROBE_SALT: u64 = 0x7072_6f62_6573;
 
-/// The first `count` points that [`reconstruct_univariate`] probes at `prime`
+/// The first `count` points that [`reconstruct_univariate_firefly`] probes at `prime`
 /// with this seed (and no forced points), in order. The probes of these points
 /// can be computed elsewhere and be put into the [`ProbeLog`] of the
 /// reconstruction. Fewer points than `count` only when the prime has no more.
@@ -584,14 +650,13 @@ pub fn probe_points(seed: u64, prime: u64, count: usize) -> Vec<u64> {
     points
 }
 
-/// Reconstruct every function of `black_box` as a univariate rational
-/// function over Q; verify with `verifier` (which may be `black_box`).
-pub fn reconstruct_univariate<B: BlackBox, V: BlackBox>(
+/// The contracts that both engines check before the first probe: the same
+/// number of outputs, caller primes that are primes of at least 16 bits.
+pub(super) fn validate<B: BlackBox, V: BlackBox>(
     black_box: &B,
     verifier: &V,
     options: &UnivariateOptions,
-    mut log: Option<&mut dyn ProbeLog>,
-) -> Result<Reconstruction, ReconstructionError> {
+) -> Result<(), ReconstructionError> {
     let outputs = black_box.outputs();
     if verifier.outputs() != outputs {
         return Err(ReconstructionError::BlackBox(format!(
@@ -608,6 +673,20 @@ pub fn reconstruct_univariate<B: BlackBox, V: BlackBox>(
             "caller prime {bad} is not a prime of at least 16 bits"
         )));
     }
+    Ok(())
+}
+
+/// The FireFly driver that [`reconstruct_univariate`](super::reconstruct_univariate) (Symbolica's
+/// reconstructor) replaces, kept for the A/B comparison only.
+#[doc(hidden)]
+pub fn reconstruct_univariate_firefly<B: BlackBox, V: BlackBox>(
+    black_box: &B,
+    verifier: &V,
+    options: &UnivariateOptions,
+    mut log: Option<&mut dyn ProbeLog>,
+) -> Result<Reconstruction, ReconstructionError> {
+    validate(black_box, verifier, options)?;
+    let outputs = black_box.outputs();
     let mut report = ReconstructionReport {
         functions: outputs,
         ..Default::default()
@@ -1246,7 +1325,7 @@ mod tests {
             forced_points: vec![Rational::from(Integer::from(2))],
             ..Default::default()
         };
-        let result = reconstruct_univariate(
+        let result = reconstruct_univariate_firefly(
             &Toy { corrupt: None },
             &Toy { corrupt: None },
             &options,
@@ -1325,8 +1404,8 @@ mod tests {
             groups: Some(vec![0; 4]),
             ..plain.clone()
         };
-        let a = reconstruct_univariate(&Shared, &Shared, &plain, None).unwrap();
-        let b = reconstruct_univariate(&Shared, &Shared, &grouped, None).unwrap();
+        let a = reconstruct_univariate_firefly(&Shared, &Shared, &plain, None).unwrap();
+        let b = reconstruct_univariate_firefly(&Shared, &Shared, &grouped, None).unwrap();
         assert_eq!(a.functions, b.functions);
         assert_eq!(b.report.known_denominators, 1);
         let fits: usize = b.report.primes.iter().map(|p| p.polynomial_fits).sum();
@@ -1362,7 +1441,7 @@ mod tests {
             .map(|(result, &x)| (x, result.ok()))
             .collect();
         let mut log = Memory([(prime, values)].into());
-        let result = reconstruct_univariate(&toy, &toy, &options, Some(&mut log)).unwrap();
+        let result = reconstruct_univariate_firefly(&toy, &toy, &options, Some(&mut log)).unwrap();
         check(&result.functions);
         let first = &result.report.primes[0];
         assert!(first.points <= 64);
@@ -1430,8 +1509,8 @@ mod tests {
             carry_denominators: true,
             ..plain.clone()
         };
-        let a = reconstruct_univariate(&Linear, &Linear, &plain, None).unwrap();
-        let b = reconstruct_univariate(&Linear, &Linear, &split, None).unwrap();
+        let a = reconstruct_univariate_firefly(&Linear, &Linear, &plain, None).unwrap();
+        let b = reconstruct_univariate_firefly(&Linear, &Linear, &split, None).unwrap();
         assert_eq!(a.functions, b.functions);
         let last = &b.report.primes[1];
         assert!(last.split_fits > 0);
@@ -1448,7 +1527,7 @@ mod tests {
             primes: Some(primes.clone()),
             ..Default::default()
         };
-        let result = reconstruct_univariate(
+        let result = reconstruct_univariate_firefly(
             &Toy {
                 corrupt: Some(primes[0]),
             },

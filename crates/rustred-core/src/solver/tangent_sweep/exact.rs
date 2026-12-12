@@ -5,12 +5,14 @@
 //! in pieces, which are files: [`plan_exact`] learns the sectors and chooses the
 //! terminals, [`compute_points`] computes the values at a range of points of one
 //! prime, [`finish_exact`] merges the point files and reconstructs, or names
-//! the points that are missing. Every file carries the digest of the plan.
+//! the points that are missing (and records them in the directory, since the
+//! reconstruction chooses its points as it goes). Every file carries the digest
+//! of the plan.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use rand::{Rng, SeedableRng};
@@ -19,7 +21,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::algebra::reconstruct::{
     BlackBox, PrimeBlackBox, ProbeFailure, ProbeLog, ProbeResult, RationalFunction,
-    ReconstructionError, UnivariateOptions, probe_points, reconstruct_univariate,
+    ReconstructionError, UnivariateOptions, reconstruct_univariate,
 };
 use crate::algebra::{Coefficient, ExactAlgebraLimits};
 use crate::family::{IntegralFamily, IntegralKey};
@@ -493,7 +495,8 @@ impl ExactPlan {
     }
 }
 
-/// Points `first .. first + count` of the plan's prime number `prime_index`.
+/// Points `first .. first + count` of the prime number `prime_index` of the
+/// points that [`finish_exact`] asked for (recorded in the plan's directory).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PointRange {
     pub prime_index: usize,
@@ -1425,7 +1428,8 @@ fn on_this_thread<T: Send>(
     with_threads(options.workers.min(1), || Ok(work()))
 }
 
-/// Options of the reconstruction: one group of functions per sum.
+/// Options of the reconstruction: one group of functions per sum; the plan's
+/// primes are those of the fresh verification.
 fn univariate(plan: &ExactPlan, options: &ExactOptions) -> UnivariateOptions {
     let terminals = plan.terminals.len().max(1);
     UnivariateOptions {
@@ -1448,6 +1452,7 @@ fn univariate(plan: &ExactPlan, options: &ExactOptions) -> UnivariateOptions {
 fn reconstruction_error(error: ReconstructionError) -> SolverError {
     match error {
         ReconstructionError::InvalidOptions(message) => input(message),
+        ReconstructionError::Resources(error) => SolverError::Resources(error),
         error => SolverError::Certification(error.to_string()),
     }
 }
@@ -1518,14 +1523,11 @@ pub fn compute_points(
     file: &Path,
 ) -> Result<PointReport, SolverError> {
     plan.check(request)?;
-    let prime = *plan
-        .primes
-        .get(range.prime_index)
-        .ok_or_else(|| input(format!("the plan has {} primes", plan.primes.len())))?;
     let directory = options
         .directory
         .clone()
         .ok_or_else(|| input("the points of a plan need its directory".into()))?;
+    let (prime, points) = Wanted::read(&directory, plan)?.range(range)?;
     let started = Instant::now();
     let tally = Arc::new(Tally::default());
     let function = function(request, plan, options, &directory, &tally)?;
@@ -1538,7 +1540,6 @@ pub fn compute_points(
     if file.exists() {
         store.merge(read_points(file, plan.digest(), plan.outputs())?)?;
     }
-    let points = points_of(plan, range);
     let missing: Vec<u64> = points
         .iter()
         .copied()
@@ -1587,47 +1588,145 @@ pub fn compute_points(
     Ok(report)
 }
 
-/// The points of a range, in the order in which the reconstruction asks.
-fn points_of(plan: &ExactPlan, range: PointRange) -> Vec<u64> {
-    let all = probe_points(
-        UnivariateOptions::default().seed,
-        plan.primes[range.prime_index],
-        range.first + range.count,
-    );
-    all.get(range.first..).unwrap_or_default().to_vec()
+/// The points that [`finish_exact`] asked for, per prime in the order of the
+/// first ask, each prime's points in the order asked. A file of the plan's
+/// directory, only ever extended, so that a [`PointRange`] keeps its points.
+const WANTED_FILE: &str = "wanted.json";
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct Wanted {
+    plan: String,
+    primes: Vec<WantedPrime>,
 }
 
-/// A black box that has no values of its own: it counts the points that are
-/// asked for and that no file has.
+#[derive(Debug, Serialize, Deserialize)]
+struct WantedPrime {
+    prime: u64,
+    points: Vec<u64>,
+}
+
+impl Wanted {
+    /// The points of the plan's directory; none before the first ask.
+    fn read(directory: &Path, plan: &ExactPlan) -> Result<Self, SolverError> {
+        let path = directory.join(WANTED_FILE);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(Self {
+                    plan: plan.digest.clone(),
+                    primes: Vec::new(),
+                });
+            }
+            Err(error) => return Err(input(format!("{}: {error}", path.display()))),
+        };
+        let wanted: Self = serde_json::from_slice(&bytes)
+            .map_err(|error| input(format!("{}: {error}", path.display())))?;
+        if wanted.plan != plan.digest {
+            return Err(input(format!(
+                "{}: the points of another plan",
+                path.display()
+            )));
+        }
+        Ok(wanted)
+    }
+
+    fn write(&self, directory: &Path) -> Result<(), SolverError> {
+        let bytes = serde_json::to_vec(self).map_err(|error| input(error.to_string()))?;
+        write_atomic(&directory.join(WANTED_FILE), &bytes)
+    }
+
+    /// Add the points that a reconstruction asked for.
+    fn add(&mut self, asked: &[(u64, Vec<u64>)]) {
+        for (prime, points) in asked {
+            let index = match self.primes.iter().position(|p| p.prime == *prime) {
+                Some(index) => index,
+                None => {
+                    self.primes.push(WantedPrime {
+                        prime: *prime,
+                        points: Vec::new(),
+                    });
+                    self.primes.len() - 1
+                }
+            };
+            let entry = &mut self.primes[index];
+            let mut known: BTreeSet<u64> = entry.points.iter().copied().collect();
+            entry
+                .points
+                .extend(points.iter().copied().filter(|&x| known.insert(x)));
+        }
+    }
+
+    /// The prime and the points of a range.
+    fn range(&self, range: PointRange) -> Result<(u64, Vec<u64>), SolverError> {
+        let prime = self.primes.get(range.prime_index).ok_or_else(|| {
+            input(format!(
+                "the finish asked for points at {} primes, not at prime {}",
+                self.primes.len(),
+                range.prime_index
+            ))
+        })?;
+        let points = range
+            .first
+            .checked_add(range.count)
+            .and_then(|end| prime.points.get(range.first..end))
+            .ok_or_else(|| {
+                input(format!(
+                    "the finish asked for {} points at prime {}, not for {} from {}",
+                    prime.points.len(),
+                    range.prime_index,
+                    range.count,
+                    range.first
+                ))
+            })?;
+        Ok((prime.prime, points.to_vec()))
+    }
+
+    /// The ranges of the points that `store` does not have.
+    fn missing(&self, store: &PointStore) -> Vec<PointRange> {
+        let mut ranges = Vec::new();
+        for (prime_index, prime) in self.primes.iter().enumerate() {
+            let mut open: Option<PointRange> = None;
+            for (position, &x) in prime.points.iter().enumerate() {
+                if store.has(prime.prime, x) {
+                    ranges.extend(open.take());
+                } else {
+                    open.get_or_insert(PointRange {
+                        prime_index,
+                        first: position,
+                        count: 0,
+                    })
+                    .count += 1;
+                }
+            }
+            ranges.extend(open);
+        }
+        ranges
+    }
+}
+
+/// A black box that has no values of its own: every point that no file has is
+/// absent, and the reconstruction stops with the points it asked for.
 struct Absent {
     outputs: usize,
-    /// Points asked for, per prime, in the first call that asks.
-    asked: Mutex<HashMap<u64, usize>>,
 }
 
-struct AbsentAtPrime<'a>(&'a Absent, u64);
+struct AbsentAtPrime;
 
-impl<'a> BlackBox for &'a Absent {
-    type Prime = AbsentAtPrime<'a>;
+impl BlackBox for &Absent {
+    type Prime = AbsentAtPrime;
 
     fn outputs(&self) -> usize {
         self.outputs
     }
 
-    fn at_prime(&self, prime: u64) -> Option<AbsentAtPrime<'a>> {
-        Some(AbsentAtPrime(self, prime))
+    fn at_prime(&self, _: u64) -> Option<AbsentAtPrime> {
+        Some(AbsentAtPrime)
     }
 }
 
-impl PrimeBlackBox for AbsentAtPrime<'_> {
+impl PrimeBlackBox for AbsentAtPrime {
     fn probe(&self, xs: &[u64]) -> Vec<ProbeResult> {
-        self.0
-            .asked
-            .lock()
-            .expect("asked")
-            .entry(self.1)
-            .or_insert(xs.len());
-        vec![Err(ProbeFailure("missing")); xs.len()]
+        vec![Err(ProbeFailure::ABSENT); xs.len()]
     }
 }
 
@@ -1657,19 +1756,15 @@ pub fn finish_exact(
         store.merge(read_points(file, plan.digest(), plan.outputs())?)?;
     }
     let known = store.counts();
-    let have: Vec<usize> = plan
-        .primes
-        .iter()
-        .map(|&prime| store.at_prime(prime))
-        .collect();
     let verifier = function(request, plan, options, &directory, &tally)?;
     let absent = Absent {
         outputs: plan.outputs(),
-        asked: Mutex::new(HashMap::new()),
     };
-    // All points of one round in one call: what is missing is then counted.
+    // The reconstruction reads up to `FINISH_AHEAD` points ahead where it
+    // does not know how many it needs (the first prime), so a round asks for
+    // many points at once.
     let univariate = UnivariateOptions {
-        bunch: MAX_POINTS,
+        bunch: FINISH_AHEAD,
         max_points_per_prime: MAX_POINTS,
         ..univariate(plan, options)
     };
@@ -1684,56 +1779,27 @@ pub fn finish_exact(
     match found {
         Ok(found) => reduction(request, plan, found, &tally, known, started)
             .map(|reduction| ExactOutcome::Done(Box::new(reduction))),
-        Err(error) => {
-            let asked = absent.asked.lock().expect("asked");
-            let missing = missing_ranges(plan, &have, &asked, options.max_primes);
+        Err(ReconstructionError::Absent { wanted: asked }) => {
+            let mut wanted = Wanted::read(&directory, plan)?;
+            wanted.add(&asked);
+            wanted.write(&directory)?;
+            let missing = wanted.missing(&store);
             if missing.is_empty() {
-                return Err(reconstruction_error(error));
+                return Err(SolverError::Certification(
+                    "the reconstruction asked for points that the files have".into(),
+                ));
             }
             Ok(ExactOutcome::Missing(missing))
         }
+        Err(error) => Err(reconstruction_error(error)),
     }
 }
 
 /// Most points of one prime.
 const MAX_POINTS: usize = 4096;
 
-/// What is missing. A prime whose degrees are unknown asks for all points of its
-/// budget at once, one whose degrees are known for the number it needs. So the
-/// first prime is complete when the second one asks for a known number (or for
-/// nothing). Then the next primes ask for the same number.
-fn missing_ranges(
-    plan: &ExactPlan,
-    have: &[usize],
-    asked: &HashMap<u64, usize>,
-    max_primes: usize,
-) -> Vec<PointRange> {
-    let primes = max_primes.min(plan.primes.len());
-    let asked = |index: usize| asked.get(&plan.primes[index]).copied().unwrap_or(0);
-    let unknown = |index: usize| asked(index) + have[index] >= MAX_POINTS;
-    if have[0] == 0 || primes < 2 || unknown(1) {
-        return vec![PointRange {
-            prime_index: 0,
-            first: have[0],
-            count: (have[0] / 4).max(32),
-        }];
-    }
-    let Some(first) = (1..primes).find(|&index| asked(index) > 0) else {
-        return Vec::new();
-    };
-    let need = have[first] + asked(first);
-    // The second prime says how many points a prime needs; three more than that are
-    // needed by nearly every result, later ones one at a time.
-    let ahead = if first == 1 { 4 } else { 1 };
-    (first..primes.min(first + ahead))
-        .filter(|&index| have[index] < need)
-        .map(|index| PointRange {
-            prime_index: index,
-            first: have[index],
-            count: need - have[index],
-        })
-        .collect()
-}
+/// Points that a finish reads ahead of those that it needs.
+const FINISH_AHEAD: usize = 64;
 
 /// A rough estimate, from the boxes of the sectors alone.
 ///

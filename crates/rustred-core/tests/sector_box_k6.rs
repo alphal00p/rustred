@@ -266,10 +266,21 @@ fn campaign_ff() -> FfOptions {
     }
 }
 
+fn golden_primes(list: &Value) -> Vec<u64> {
+    list.as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["prime"].as_u64().unwrap())
+        .collect()
+}
+
 /// Compare a solution with a golden `rustred-harness-solution.v1` file of
 /// the campaign engine: masters in order, every rule term by term
-/// (coefficients as printed), the fixed value and every reconstruction and
-/// verification prime.
+/// (coefficients as printed) and the fixed value. The primes are those of the
+/// reconstruction engine (the golden files were written by RustRed's FireFly
+/// driver, whose primes descend from `2^62`; Symbolica's reconstructor lifts
+/// over the primes above `2^61` and checks above `2^62`): both runs verify at
+/// a fresh prime that no reconstruction used, with no function failing.
 fn assert_matches_golden(solution: &BoxSolution<N>, golden: &Value) {
     let masters: Vec<[i16; N]> = golden["masters"]
         .as_array()
@@ -311,25 +322,23 @@ fn assert_matches_golden(solution: &BoxSolution<N>, golden: &Value) {
         .map(|(name, value)| (name.clone(), value.as_str().unwrap().to_string()))
         .collect();
     assert_eq!(fixed, golden_fixed);
-    let primes: Vec<u64> = golden["stats"]["primes"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|p| p["prime"].as_u64().unwrap())
-        .collect();
-    let verifications: Vec<u64> = golden["stats"]["verifications"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v["prime"].as_u64().unwrap())
-        .collect();
-    assert_eq!(solution.reconstruction_primes(), primes);
-    assert_eq!(solution.verification_primes(), verifications);
-    for prime in &verifications {
-        assert!(
-            !primes.contains(prime),
-            "verification prime {prime} was a reconstruction prime"
-        );
+    for (primes, verifications) in [
+        (
+            solution.reconstruction_primes(),
+            solution.verification_primes(),
+        ),
+        (
+            golden_primes(&golden["stats"]["primes"]),
+            golden_primes(&golden["stats"]["verifications"]),
+        ),
+    ] {
+        assert!(!primes.is_empty() && !verifications.is_empty());
+        for prime in &verifications {
+            assert!(
+                !primes.contains(prime),
+                "verification prime {prime} was a reconstruction prime"
+            );
+        }
     }
     assert_eq!(
         solution
@@ -599,13 +608,19 @@ fn finite_field_lane_rejects_bad_requests() {
         );
     }
     // A prime budget that cannot be met is an error, not a partial result.
+    // (At d = 319999/80000 one image prime and Symbolica's check prime lift
+    // every coefficient; at this d the coefficients need several.)
     let starved = FfOptions {
         max_primes: 1,
         ..Default::default()
     };
     assert!(
         session
-            .materialize_ff(&targets, &[("d".into(), q(319999, 80000))], &starved)
+            .materialize_ff(
+                &targets,
+                &[("d".into(), q(1_234_567_890_123, 987_654_321))],
+                &starved
+            )
             .is_err()
     );
 }

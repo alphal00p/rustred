@@ -308,38 +308,47 @@ as well as the
 
 [`algebra::reconstruct`](../crates/rustred-core/src/algebra/reconstruct/mod.rs)
 reconstructs univariate rational functions over Q from their values modulo
-word-size primes. It is RustRed code on numerica primitives that every
-Symbolica lineage RustRed builds against provides (`Zp64`,
-`Integer::chinese_remainder`, `Rational::maximal_quotient_reconstruction`);
-it needs no Symbolica `poly::reconstruction`. It is univariate only and is
-not the missing multivariate service listed below.
+word-size primes. `reconstruct_univariate` (`engine`) runs Symbolica's
+black-box reconstructor (`RationalPolynomial::reconstructor`,
+`poly::reconstruction`: balanced Zippel over Q, one probe of the black box for
+all functions, images modulo the primes above 2^61, candidates checked modulo
+primes above 2^62) on a RustRed `BlackBox`. It is univariate only and is not
+the missing multivariate service listed below. Around Symbolica:
 
-- `poly`: dense `Zp64` polynomials and the normalisation of a fraction
-  (lowest nonzero denominator coefficient one);
-- `interpolate`: Newton and Thiele interpolation with early termination,
-  raced on shared points (`Interpolator`);
-- `known`: the shape (degrees, normalisation index) of a normalised image and
-  the fit of a known shape from `unknowns + 1` points;
-- `rational`: `RationalFunction` over Q, Wang's reconstruction and MQRR;
-- `lift`: `Lift`, CRT accumulation with Wang and MQRR raced, accepted once a
-  guess is unchanged over two consecutive primes; an image of another shape
-  (an unlucky prime) is reported as `ShapeMismatch` and not accumulated;
-- `driver`: `reconstruct_univariate` over a `BlackBox` that evaluates many
-  functions together at points of one free variable: interpolation in the
-  first prime, known-shape fits in later primes, pruning of accepted
-  functions, a leave-one-prime-out retry, optional common denominators per
-  group, and a final check of every accepted function at fresh points of a
-  fresh prime. The verification primes are drawn from the same prime stream
-  after the reconstruction primes, so they never coincide with one; the
-  report lists both. A probe failure at a point (a pole) discards that point;
+- the black box goes in through `BlackBox::batched` (no `Clone`): rounds of
+  `bunch * parallel_bunches` points, `bunch` per `PrimeBlackBox::probe` call,
+  the calls of a round in parallel; where the reconstruction does not know how
+  many points it needs (the first prime) it reads up to one round ahead
+  (`Lookahead::Speculative`). A probe failure is an unusable point, a prime
+  that `at_prime` refuses an unusable prime, `ProbeFailure::ABSENT` stops the
+  call with the points it lacks (`ReconstructionError::Absent`, for batch
+  callers), and `resources::checkpoint` runs after every round;
 - `checkpoint`: `FileProbeLog`, an append-only per-prime probe log bound to a
-  caller key, so that an interrupted reconstruction resumes and re-reads
-  exactly the probes it needs (a torn last record is dropped).
+  caller key. Every round is logged before the next one, and a later call
+  replays the log (`Reconstructor::replay`): Symbolica's points follow from the
+  seed, the prime and their role, so a resumed reconstruction asks for the
+  same points and probes none that the log holds (a torn last record is
+  dropped);
+- denominator hints: `UnivariateOptions::denominator_hints` and
+  `output_denominator_hints` (`DenominatorHint`); with `split_denominators`
+  the linear factors with small rational roots (`factors`) of each function's
+  image modulo the first image prime are learned and passed as its hints;
+- leave one prime out: functions that a corrupted image keeps from lifting
+  (they reach the prime limit) are reconstructed again with each image prime
+  in turn declared unusable;
+- a final check of every function at fresh points of a fresh prime from the
+  caller's list (`UnivariateOptions::primes`) or `reconstruction_primes`,
+  never one that a reconstruction used; functions that fail are reconstructed
+  again with another seed, up to `max_verifications` rounds.
 
-The algorithms follow the FireFly papers (arXiv:1904.00009, arXiv:2004.01463)
-and were implemented from the papers only. The LiteRed lane's own
-reconstructor (`solver/litered/reconstruct.rs`, Thiele + CRT + MQRR) is the
-special case `Interpolator` + `Lift` of this module and is unchanged.
+The FireFly driver that it replaces (`driver`, `reconstruct_univariate_firefly`:
+Newton/Thiele interpolation with early termination, known-shape fits, CRT with
+Wang and MQRR raced; arXiv:1904.00009, arXiv:2004.01463, implemented from the
+papers only) is kept for the A/B comparison. `rational` (`RationalFunction`
+over Q, Wang's reconstruction and MQRR), `lift` (`Lift`, used by the exact
+series sweep), `poly`, `factors` and `series` stay. The LiteRed lane's own
+reconstructor (`solver/litered/reconstruct.rs`, Thiele + CRT + MQRR) is
+unchanged.
 
 ## Known public-API gaps
 

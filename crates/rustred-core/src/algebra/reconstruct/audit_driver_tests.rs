@@ -20,8 +20,9 @@ use super::Zp;
 use super::checkpoint::FileProbeLog;
 use super::driver::{
     BlackBox, PrimeBlackBox, ProbeFailure, ProbeResult, ReconstructionError, UnivariateOptions,
-    reconstruct_univariate, reconstruction_primes,
+    reconstruction_primes,
 };
+use super::engine::{image_primes, reconstruct_univariate};
 use super::rational::RationalFunction;
 
 fn q(v: i64) -> Rational {
@@ -276,10 +277,11 @@ fn d3_a_composite_caller_prime_is_refused() {
 
 /// D4: a reconstruction prime divides a coefficient denominator of the
 /// normalised function (degree drop, `low` change, numerator drop at the
-/// first prime): exact through relearning.
+/// first prime): exact through relearning. (The first image prime is
+/// Symbolica's, the first of [`image_primes`].)
 #[test]
 fn d4_a_prime_dividing_a_coefficient_denominator_is_survived() {
-    let p0 = reconstruction_primes(1)[0];
+    let p0 = image_primes(1)[0];
     let p0q = qi(Integer::from(p0));
     let f1 = exact(vec![q(1), q(1)], vec![p0q.clone(), q(1)]);
     let f2 = exact(vec![q(1), q(1)], vec![q(1), p0q.clone()]);
@@ -292,7 +294,7 @@ fn d4_a_prime_dividing_a_coefficient_denominator_is_survived() {
 
 /// D6: a degree beyond the point budget fails loudly.
 #[test]
-fn d6_a_degree_beyond_the_point_budget_is_out_of_primes() {
+fn d6_a_degree_beyond_the_point_budget_fails() {
     let f = RationalFunction {
         numerator: (0..=60).map(|i| q(i % 7 + 1)).collect(),
         denominator: (0..=60).map(|i| q(i % 5 + 1)).collect(),
@@ -303,7 +305,10 @@ fn d6_a_degree_beyond_the_point_budget_is_out_of_primes() {
         ..opts()
     };
     let r = reconstruct_univariate(&&bb, &&bb, &options, None);
-    assert!(matches!(r, Err(ReconstructionError::OutOfPrimes { .. })));
+    assert!(
+        matches!(r, Err(ReconstructionError::PointBudget { .. })),
+        "{r:?}"
+    );
 }
 
 /// D7: zero and constant functions only.
@@ -456,12 +461,11 @@ fn d12_swapped_log_files_are_refused() {
 }
 
 /// D13 (re-audit of #24): a corrupted image of the same shape at the first
-/// prime is dropped only by the leave-one-prime-out retry, which first runs
-/// at 8 images. With `max_primes < 8` the run fails loudly with
-/// `OutOfPrimes`; with more primes the image is dropped and the result is
-/// exact.
+/// prime keeps every candidate from agreeing with the later primes, so the
+/// reconstruction runs into the prime limit; leaving one image prime out at a
+/// time drops it, and the result is exact, with few primes as with many.
 #[test]
-fn d13_a_corrupted_first_prime_is_recovered_only_from_eight_images() {
+fn d13_a_corrupted_first_prime_is_left_out() {
     let f = exact(vec![q(1), q(2), q(5)], vec![q(1), q(3)]);
     let fs = vec![f];
     let verifier = Exact::new(fs.clone());
@@ -470,24 +474,14 @@ fn d13_a_corrupted_first_prime_is_recovered_only_from_eight_images() {
         bb.corrupt_first_prime = Some(0);
         bb
     };
-    let short = UnivariateOptions {
-        max_primes: 7,
-        ..opts()
-    };
-    let r = reconstruct_univariate(&&corrupted(), &&verifier, &short, None);
-    assert!(
-        matches!(r, Err(ReconstructionError::OutOfPrimes { .. })),
-        "{:?}",
-        r.err()
-    );
-    let long = UnivariateOptions {
-        max_primes: 16,
-        ..opts()
-    };
-    let r = reconstruct_univariate(&&corrupted(), &&verifier, &long, None).unwrap();
-    assert_eq!(r.functions, fs);
-    // The retry dropped the corrupted image: at least 8 primes were
-    // drawn, and the accepted lift keeps the others.
-    assert_eq!(r.report.recovered, 1);
-    assert!(r.report.primes.len() >= 8);
+    for max_primes in [4, 7, 16] {
+        let options = UnivariateOptions {
+            max_primes,
+            ..opts()
+        };
+        let r = reconstruct_univariate(&&corrupted(), &&verifier, &options, None).unwrap();
+        assert_eq!(r.functions, fs, "{max_primes}");
+        assert_eq!(r.report.recovered, 1, "{max_primes}");
+        assert!(r.report.calls >= 2, "{max_primes}");
+    }
 }

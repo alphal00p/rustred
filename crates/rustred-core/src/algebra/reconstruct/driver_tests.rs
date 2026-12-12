@@ -16,9 +16,9 @@ use symbolica::prelude::Ring;
 
 use super::checkpoint::FileProbeLog;
 use super::driver::{
-    BlackBox, PrimeBlackBox, ProbeFailure, ProbeLog, ProbeResult, Reconstruction,
-    UnivariateOptions, reconstruct_univariate,
+    BlackBox, PrimeBlackBox, ProbeFailure, ProbeLog, ProbeResult, Reconstruction, UnivariateOptions,
 };
+use super::engine::reconstruct_univariate;
 use super::rational::RationalFunction;
 
 fn q(value: i64) -> Rational {
@@ -68,6 +68,36 @@ impl Random {
             calls: AtomicUsize::new(0),
         }
     }
+
+    /// As [`Random::new`], with numerator coefficients of about 110 bits, so
+    /// that the lifting needs several image primes of full size (small
+    /// coefficients lift from one prime and a check).
+    fn wide(seed: u64, degrees: &[(usize, usize)]) -> Self {
+        let mut random = Self::new(seed, degrees);
+        let mut rng = StdRng::seed_from_u64(seed ^ 0x7769_6465);
+        for function in &mut random.functions {
+            for c in &mut function.numerator {
+                let big = &(&Integer::from(rng.random::<u64>()) * &Integer::from(1u64 << 46))
+                    + &Integer::from(rng.random::<u64>());
+                *c = &*c * &Rational::from(big);
+            }
+        }
+        random
+    }
+}
+
+/// The position in the report of the `n`-th image prime (Symbolica's check
+/// primes, above `2^62`, are listed in the order of use too).
+fn image_prime(result: &Reconstruction, n: usize) -> usize {
+    result
+        .report
+        .primes
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.prime < 1 << 62)
+        .nth(n)
+        .expect("image primes")
+        .0
 }
 
 struct RandomPrime<'a> {
@@ -215,9 +245,10 @@ fn an_interrupted_run_resumes_from_its_probe_log_with_an_identical_result() {
     let key = [0x5a; 32];
     let outputs = black_box.functions.len();
     let reference = reconstruct_univariate(&&black_box, &&black_box, &options(), None).unwrap();
+    let total: usize = reference.report.primes.iter().map(|p| p.points).sum();
     let mut interrupted = Interrupting {
         inner: FileProbeLog::new(&dir, key, outputs).unwrap(),
-        budget: 150,
+        budget: total / 2,
     };
     let stopped =
         reconstruct_univariate(&&black_box, &&black_box, &options(), Some(&mut interrupted));
@@ -291,7 +322,7 @@ impl ProbeLog for Appends {
 /// 342); the result is the same as without a log.
 #[test]
 fn a_known_shape_prime_is_probed_and_logged_in_rounds() {
-    let black_box = Random::new(0x726f_756e_6473, DEGREES);
+    let black_box = Random::wide(0x726f_756e_6473, DEGREES);
     let options = options();
     let round = options.bunch * options.parallel_bunches;
     let mut log = Appends::default();
@@ -303,16 +334,16 @@ fn a_known_shape_prime_is_probed_and_logged_in_rounds() {
         "an append above one round of {round}: {:?}",
         log.sizes
     );
-    let second = logged.report.primes[1].prime;
+    let second = &logged.report.primes[image_prime(&logged, 1)];
     let rounds = log
         .sizes
         .iter()
-        .filter(|(prime, _)| *prime == second)
+        .filter(|(prime, _)| *prime == second.prime)
         .count();
     assert!(
-        logged.report.primes[1].points > round && rounds > 1,
-        "the second prime took {} points in {rounds} appends",
-        logged.report.primes[1].points
+        second.points > round && rounds > 1,
+        "the second image prime took {} points in {rounds} appends",
+        second.points
     );
     let plain = reconstruct_univariate(&&black_box, &&black_box, &options, None).unwrap();
     assert_eq!(logged.functions, plain.functions);
@@ -325,7 +356,7 @@ fn a_known_shape_prime_is_probed_and_logged_in_rounds() {
 /// result.
 #[test]
 fn a_run_stopped_inside_a_known_shape_prime_resumes_from_its_finished_rounds() {
-    let black_box = Random::new(0x6b6e_6f77_6e73, DEGREES);
+    let black_box = Random::wide(0x6b6e_6f77_6e73, DEGREES);
     let options = options();
     let round = options.bunch * options.parallel_bunches;
     let dir = std::env::temp_dir().join(format!("rr-reconstruct-rounds-{}", std::process::id()));
@@ -333,9 +364,18 @@ fn a_run_stopped_inside_a_known_shape_prime_resumes_from_its_finished_rounds() {
     let key = [0x6b; 32];
     let outputs = black_box.functions.len();
     let reference = reconstruct_univariate(&&black_box, &&black_box, &options, None).unwrap();
-    let first = reference.report.primes[0].points;
-    assert!(reference.report.primes[1].points > 3 * round);
-    // The first prime's points and two and a half rounds of the second.
+    let second = image_prime(&reference, 1);
+    let first: usize = reference.report.primes[..second]
+        .iter()
+        .map(|p| p.points)
+        .sum();
+    // The points of the primes before the second image prime and two and a
+    // half rounds of it: the run stops inside its third round.
+    assert!(
+        reference.report.primes[second].points > 2 * round + round / 2,
+        "the second image prime took {} points",
+        reference.report.primes[second].points
+    );
     let mut interrupted = Interrupting {
         inner: FileProbeLog::new(&dir, key, outputs).unwrap(),
         budget: first + 2 * round + round / 2,
@@ -348,13 +388,17 @@ fn a_run_stopped_inside_a_known_shape_prime_resumes_from_its_finished_rounds() {
     assert_eq!(
         written,
         first + 2 * round,
-        "two rounds of the second prime logged"
+        "two rounds of the second image prime logged"
     );
     let mut log = FileProbeLog::new(&dir, key, outputs).unwrap();
     let resumed =
         reconstruct_univariate(&&black_box, &&black_box, &options, Some(&mut log)).unwrap();
     assert_eq!(resumed.functions, reference.functions);
-    assert_eq!(resumed.report.primes[0].replayed, first);
-    assert_eq!(resumed.report.primes[1].replayed, 2 * round);
+    let replayed: usize = resumed.report.primes[..second]
+        .iter()
+        .map(|p| p.replayed)
+        .sum();
+    assert_eq!(replayed, first);
+    assert_eq!(resumed.report.primes[second].replayed, 2 * round);
     let _ = std::fs::remove_dir_all(&dir);
 }

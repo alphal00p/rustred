@@ -207,11 +207,6 @@ impl PointStore {
             .count()
     }
 
-    /// Points of one prime.
-    pub(super) fn at_prime(&self, prime: u64) -> usize {
-        self.map.get(&prime).map_or(0, BTreeMap::len)
-    }
-
     /// Append records to the file: the header when it is new, and after a torn
     /// line a new one. A file of another schema version is written anew. One writer
     /// at a time, also across processes: every writer holds the lock of the file
@@ -395,7 +390,13 @@ mod tests {
         other.entry(101).or_default().insert(5, point);
         assert!(store.merge(other).is_err());
         assert!(store.has(101, 6) && !store.has(101, 7));
-        assert_eq!((store.counts(), store.at_prime(103)), ((3, 1), 2));
+        assert_eq!(
+            (
+                store.counts(),
+                ProbeLog::load(&mut store, 103).unwrap().len()
+            ),
+            ((3, 1), 2)
+        );
         assert_eq!(store.certified(101, &[5, 6, 7]), 1);
         std::fs::remove_file(&path).unwrap();
     }

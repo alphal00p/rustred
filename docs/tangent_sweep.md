@@ -338,10 +338,14 @@ replay that is refused discards its point; any other error is kept
 (`SweepFunction::error`) and the caller must report it.
 `UnivariateOptions::carry_denominators` lifts with a common denominator that is
 carried through the coefficients of a function, and `groups` names the functions
-whose common denominator is divided out once it is known. The example
-`tangent_sweep_reconstruct` learns, computes values, computes probes of one prime
-(for several processes: `probe_points` gives the points of a reconstruction in
-advance) and solves.
+whose common denominator is divided out once it is known (FireFly driver only;
+Symbolica's reconstructor reuses the support and the stable coefficients of
+earlier primes itself, and `split_denominators` passes the learned linear
+factors of each function as its denominator hints). The example
+`tangent_sweep_reconstruct` learns, computes values and solves. The points of a
+reconstruction come from the reconstruction as it goes: `finish_exact` records
+those it asks for in the plan's directory (`wanted.json`), and the ranges it
+returns index them.
 
 `reduce_exact` is the whole thing in one call: `ExactRequest` holds sums of
 integrals with coefficients in the family's context, the box rules and the choice

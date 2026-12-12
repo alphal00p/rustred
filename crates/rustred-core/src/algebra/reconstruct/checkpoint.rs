@@ -317,8 +317,9 @@ impl ProbeLog for FileProbeLog {
 mod tests {
     use super::*;
     use crate::algebra::reconstruct::driver::{
-        BlackBox, PrimeBlackBox, ProbeResult, UnivariateOptions, reconstruct_univariate,
+        BlackBox, PrimeBlackBox, ProbeResult, UnivariateOptions,
     };
+    use crate::algebra::reconstruct::reconstruct_univariate;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use symbolica::domains::finite_field::{FiniteFieldCore, Zp64};
     use symbolica::domains::{Field, RingOps};
