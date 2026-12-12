@@ -241,6 +241,10 @@ pub struct SeriesExactReport {
     pub extended: usize,
 }
 
+/// The image of a coefficient modulo a prime: numerator and denominator in `d`,
+/// normalised.
+type Image = (Vec<Zp>, Vec<Zp>);
+
 /// What an image (in `d`, normalised) gives at a scalar point: `None` where its
 /// denominator vanishes (it cannot be checked there), else whether it gives the
 /// value.
@@ -303,7 +307,7 @@ enum Checked {
 /// pole.
 fn check_images(
     field: &Zp64,
-    images: &[Option<(Vec<Zp>, Vec<Zp>)>],
+    images: &[Option<Image>],
     known: &[bool],
     d1: u64,
     check: &[u64],
@@ -396,7 +400,7 @@ fn full_image(
     surplus: usize,
     index: usize,
     prime: u64,
-) -> Result<Option<(Vec<Zp>, Vec<Zp>)>, SolverError> {
+) -> Result<Option<Image>, SolverError> {
     let Some(pade) = unique_pade(field, series).filter(|pade| pade.surplus >= surplus) else {
         return Ok(None);
     };
@@ -424,7 +428,7 @@ fn known_image(
     shape: &Shape,
     roots: &[SmallRoot],
     surplus: usize,
-) -> Option<(Vec<Zp>, Vec<Zp>)> {
+) -> Option<Image> {
     let x0 = field.to_element(d0 % field.get_prime());
     let product = taylor_shift(
         field,
@@ -626,8 +630,11 @@ fn refused(error: &SolverError) -> bool {
     matches!(error, SolverError::Certification(message) if message.starts_with(REFUSED))
 }
 
-/// A scalar value at a random point of the prime not in `avoid`: `(d1, values,
-/// relations, seconds)`; `None` when `attempts` points were refused.
+/// A scalar value at a point `d1` of a prime: `(d1, values, relations, seconds)`.
+type ScalarValue = (u64, Vec<u64>, usize, f64);
+
+/// A scalar value at a random point of the prime not in `avoid` ([`ScalarValue`]);
+/// `None` when `attempts` points were refused.
 fn check_value(
     at: &SweepFunctionAtPrime,
     random: &mut impl Rng,
@@ -636,7 +643,7 @@ fn check_value(
     tally: &Tally,
     certified: bool,
     refused_points: &mut usize,
-) -> Result<Option<(u64, Vec<u64>, usize, f64)>, SolverError> {
+) -> Result<Option<ScalarValue>, SolverError> {
     let prime = at.prime();
     for _ in 0..attempts {
         let x = random.random_range(1 << 20..prime);
@@ -775,7 +782,7 @@ fn run(
         let mut avoid = vec![d1];
         // Points d1 drawn after the first that gave no value of the prime's kind.
         let mut check_refused = 0usize;
-        let mut images: Vec<Option<(Vec<Zp>, Vec<Zp>)>> = vec![None; outputs];
+        let mut images: Vec<Option<Image>> = vec![None; outputs];
         let mut changed_known = false;
         let mut resume: Option<Arc<SeriesResume>> = None;
         let mut extended = 0usize;
