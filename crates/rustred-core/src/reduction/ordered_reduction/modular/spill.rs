@@ -45,6 +45,13 @@ pub(super) struct Spill {
     pub flushed: usize,
     /// Resume mode: the file is the request's `ops.bin` and is kept.
     keep: bool,
+    /// Whether `file` is open for writing. A resumed trace that already holds
+    /// exactly the saved ops is opened read-only (GPFS: an `O_RDWR` handle or
+    /// a same-length `ftruncate` on the node of the main job makes the
+    /// read-only openers on other nodes, e.g. sampled shards, revoke its
+    /// tokens and drop its page cache); the first append reopens it for
+    /// writing (`flush`).
+    writable: bool,
     /// Resume mode: BLAKE3 of every byte written to `ops.bin` so far (the
     /// prefix a saved state covers), updated at every flush.
     hasher: Option<blake3::Hasher>,
@@ -121,6 +128,7 @@ impl Spill {
             file: None,
             flushed: 0,
             keep: false,
+            writable: false,
             hasher: None,
             verified: None,
             failed: None,
@@ -135,7 +143,9 @@ impl Spill {
     /// one streaming pass and must equal the state's (states of format v1
     /// carry none: length check only, with a warning); then the file is cut
     /// back to exactly `ops` ops (the ops recorded after that save) and the
-    /// digest continues from the verified prefix. kept on drop.
+    /// digest continues from the verified prefix. kept on drop. The file is
+    /// opened for writing only to be cut; otherwise it stays read-only until
+    /// the first append (GPFS token sharing with read-only shards).
     pub(super) fn at(
         dir: &std::path::Path,
         resume: Option<(u64, Option<[u8; 32]>)>,
@@ -187,6 +197,7 @@ impl Spill {
                 file: Some((file, path)),
                 flushed: 0,
                 keep: true,
+                writable: true,
                 hasher: Some(blake3::Hasher::new()),
                 verified: None,
                 failed: None,
@@ -224,9 +235,16 @@ impl Spill {
                 path.display()
             )));
         }
+        // GPFS (coordinator 2026-12-13): the trace is opened for writing only
+        // when ops recorded after the save must be cut (`have > needed`);
+        // a trace that holds exactly the saved ops (every resume of a
+        // finished walk) is opened read-only and never truncated, so a main
+        // job and its shards (read-only too) share it without revoking each
+        // other's tokens. Appends reopen it for writing (`flush`).
+        let cut = !shard && have > needed;
         let mut file = std::fs::OpenOptions::new()
             .read(true)
-            .write(!shard)
+            .write(cut)
             .open(&path)
             .map_err(|e| error(format!("resume ops file: {e}")))?;
         // the digest of the prefix the state covers: one streaming pass, or
@@ -286,9 +304,14 @@ impl Spill {
                 path.display()
             ),
         }
-        if !shard {
+        if cut {
             file.set_len(needed)
+                .and_then(|()| file.sync_all())
                 .map_err(|e| error(format!("resume ops cut: {e}")))?;
+            // the cut is durable; the trace is kept open read-only like an
+            // uncut one until an append comes
+            file = std::fs::File::open(&path)
+                .map_err(|e| error(format!("resume ops file: {e}")))?;
         }
         file.seek(std::io::SeekFrom::End(0))
             .map_err(|e| error(format!("resume ops seek: {e}")))?;
@@ -305,6 +328,7 @@ impl Spill {
             file: Some((file, path)),
             flushed: ops as usize,
             keep: true,
+            writable: false,
             hasher,
             verified,
             failed: None,
@@ -376,6 +400,7 @@ impl Spill {
         // effort), so that a restart starts the request afresh instead of
         // refusing a trace without a state
         if self.keep
+            && self.writable
             && !self.dir.join("state.bin").exists()
             && let Some((file, _)) = &self.file
         {
@@ -404,6 +429,10 @@ impl Spill {
             let file =
                 File::create(&path).map_err(|e| storage(format!("trace spill file: {e}")))?;
             self.file = Some((file, path));
+            self.writable = true;
+        }
+        if !self.writable {
+            self.reopen_for_appends()?;
         }
         let (file, _) = self.file.as_mut().expect("spill file");
         // SAFETY: Op is repr(C) of two u32 (8 bytes, no padding).
@@ -429,6 +458,40 @@ impl Spill {
         Ok(())
     }
 
+    /// A resumed trace opened read-only (`at`): reopened for writing at its
+    /// first append, positioned at its end, which must still be exactly the
+    /// ops verified or flushed so far (another writer would make the append
+    /// land elsewhere: refused). A sampled shard never appends (refused).
+    fn reopen_for_appends(&mut self) -> Result<(), ReductionError> {
+        use std::io::Seek;
+        let (_, path) = self.file.as_ref().expect("a resumed trace has its file");
+        let path = path.clone();
+        if super::sampled::any_shard().unwrap_or(true) {
+            return Err(error(format!(
+                "sampled shard: the trace {} is read-only and is never appended to",
+                path.display()
+            )));
+        }
+        let mut file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .map_err(|e| storage(format!("trace reopen for appends ({}): {e}", path.display())))?;
+        let end = file
+            .seek(std::io::SeekFrom::End(0))
+            .map_err(|e| storage(format!("trace seek ({}): {e}", path.display())))?;
+        let want = op_bytes(self.flushed as u64);
+        if end != want {
+            return Err(storage(format!(
+                "trace {} changed while it was open read-only: {end} bytes, {want} expected; not appended to",
+                path.display()
+            )));
+        }
+        self.file = Some((file, path));
+        self.writable = true;
+        Ok(())
+    }
+
     /// 12d2: the request directory when this is a kept (resume) trace.
     pub(super) fn kept_dir(&self) -> Option<PathBuf> {
         self.keep.then(|| self.dir.clone())
@@ -439,7 +502,10 @@ impl Spill {
     /// failed fdatasync is unknown: never retried).
     pub(super) fn sync(&mut self) -> Result<(), ReductionError> {
         self.check_failed()?;
+        // a read-only trace holds nothing unwritten (its ops were durable
+        // before it was opened)
         if let Some((file, _)) = &mut self.file
+            && self.writable
             && let Err(e) = sync_ops(file)
         {
             return Err(self.fail("sync", &e));
@@ -1383,6 +1449,100 @@ mod tests {
         assert_eq!(std::fs::metadata(root.join("ops.bin")).unwrap().len(), 0);
         drop(spill);
         assert!(Spill::at(&root, None).is_ok(), "an empty trace is reused");
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// GPFS (coordinator 2026-12-13): resuming a trace that holds exactly the
+    /// saved ops opens it read-only (`O_RDONLY` in fdinfo) and never
+    /// truncates it (mtime and length unchanged; it also works on a
+    /// read-only file), and it maps for the replay; a longer trace is cut and
+    /// then kept read-only; an append reopens it for writing and continues
+    /// the digest; a trace changed while open read-only, and a read-only file,
+    /// refuse the append.
+    #[test]
+    fn a_resumed_complete_trace_stays_read_only_until_an_append() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::PermissionsExt;
+        let _serial = STOP_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let root = std::env::temp_dir().join(format!("rustred-ro-resume-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ops = |from: u32, n: u32| -> Vec<Op> {
+            (from..from + n)
+                .map(|i| Op::new(OpTag::Add, i % 7, CoefRef(i)))
+                .collect()
+        };
+        let access = |spill: &Spill| -> i32 {
+            let fd = spill.file.as_ref().unwrap().0.as_raw_fd();
+            let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).unwrap();
+            let flags = info
+                .lines()
+                .find_map(|l| l.strip_prefix("flags:"))
+                .map(|v| i32::from_str_radix(v.trim(), 8).unwrap())
+                .unwrap();
+            flags & libc::O_ACCMODE
+        };
+        let mut spill = Spill::at(&root, None).unwrap();
+        let mut buffer = ops(0, 3000);
+        spill.flush(&mut buffer).unwrap();
+        spill.sync().unwrap();
+        assert_eq!(access(&spill), libc::O_WRONLY, "a fresh trace is written");
+        let (saved, digest) = (spill.flushed as u64, spill.digest().unwrap());
+        drop(spill);
+        let path = root.join("ops.bin");
+        let original = std::fs::read(&path).unwrap();
+        let mtime = || std::fs::metadata(&path).unwrap().modified().unwrap();
+        let before = mtime();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        // exactly the saved ops: read-only, untouched, mapped for the replay
+        let mut spill = Spill::at(&root, Some((saved, Some(digest)))).expect("intact");
+        assert_eq!(access(&spill), libc::O_RDONLY);
+        spill.sync().unwrap();
+        assert_eq!(mtime(), before, "no truncation of a complete trace");
+        let store = spill.finish(&mut Vec::new()).unwrap();
+        assert!(matches!(store, OpStore::Mapped { .. }));
+        assert_eq!(store.len(), 3000);
+        for (a, b) in store.iter().zip(&ops(0, 3000)) {
+            assert_eq!((a.tag(), a.coefficient()), (b.tag(), b.coefficient()));
+        }
+        drop(store);
+        // a read-only file resumes too, and refuses an append
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let mut spill = Spill::at(&root, Some((saved, Some(digest)))).expect("read-only file");
+        let _ = super::super::super::resume::take_storage_stop();
+        let e = spill.flush(&mut ops(3000, 5)).unwrap_err().to_string();
+        assert!(e.contains("trace reopen for appends"), "{e}");
+        assert!(super::super::super::resume::take_storage_stop().is_some());
+        drop(spill);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        // ops recorded after the save are cut, then the trace is read-only
+        let mut longer = original.clone();
+        longer.extend_from_slice(&[7u8; 64]);
+        std::fs::write(&path, &longer).unwrap();
+        let mut spill = Spill::at(&root, Some((saved, Some(digest)))).expect("longer");
+        assert_eq!(access(&spill), libc::O_RDONLY);
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        // an append reopens for writing and continues the digest
+        let mut buffer = ops(3000, 41);
+        spill.flush(&mut buffer).unwrap();
+        spill.sync().unwrap();
+        assert_eq!(access(&spill), libc::O_RDWR);
+        let whole = std::fs::read(&path).unwrap();
+        assert_eq!(whole.len(), original.len() + 41 * std::mem::size_of::<Op>());
+        assert_eq!(spill.digest().unwrap(), *blake3::hash(&whole).as_bytes());
+        drop(spill);
+        // a trace that grows while open read-only refuses the append
+        std::fs::write(&path, &original).unwrap();
+        let mut spill = Spill::at(&root, Some((saved, Some(digest)))).expect("intact");
+        std::fs::write(&path, &longer).unwrap();
+        let _ = super::super::super::resume::take_storage_stop();
+        let e = spill.flush(&mut ops(3000, 5)).unwrap_err().to_string();
+        assert!(e.contains("changed while it was open read-only"), "{e}");
+        let _ = super::super::super::resume::take_storage_stop();
+        assert_eq!(std::fs::read(&path).unwrap(), longer, "nothing appended");
+        drop(spill);
         std::fs::remove_dir_all(&root).unwrap();
     }
 }
