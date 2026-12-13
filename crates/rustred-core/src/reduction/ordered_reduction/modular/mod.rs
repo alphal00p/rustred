@@ -38,6 +38,7 @@ mod entries;
 /// check (`switches.rs`).
 pub(super) use entries::parse_spill_threshold;
 mod field;
+mod lane;
 mod lift;
 mod polynomial;
 mod reorder;
@@ -57,8 +58,10 @@ pub(crate) use sampled::shard_start as sampled_shard_start;
 mod shared_spill;
 mod simd;
 mod spill;
+pub(crate) use spill::ops_io;
 pub(super) mod tadic;
 mod window;
+pub(crate) use window::CACHE_FILE as WINDOW_CACHE_FILE;
 
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, Hasher};
@@ -643,11 +646,16 @@ impl Trace {
     fn window(&self) -> &window::Window {
         self.window.get_or_init(|| {
             let started = Instant::now();
-            let window = window::Window::plan(self);
+            // replay-io-simd-u32 (Option D): the window cache of a resume
+            // trace (`RUSTRED_RESUME_WINDOW_CACHE=1`), else the plan.
+            let (window, source) = window::Window::plan_cached(self);
+            // Option B: the planning pass leaves no trace pages behind
+            // (`RUSTRED_REPLAY_OPS_IO` other than mmap).
+            self.ops.release_all();
             if replay::progress_enabled() {
                 eprintln!(
                     "rustred replay: coefficient window: {} polynomials ({} referenced), {} rows \
-                     (chunks of {}), planned in {:.1} s",
+                     (chunks of {}), {source} in {:.1} s",
                     self.polynomials.len(),
                     window.referenced(),
                     window.row_count(),

@@ -48,6 +48,9 @@ pub(super) struct Spill {
     /// Resume mode: BLAKE3 of every byte written to `ops.bin` so far (the
     /// prefix a saved state covers), updated at every flush.
     hasher: Option<blake3::Hasher>,
+    /// Option D (`RUSTRED_RESUME_VERIFY_THREADS`): the root of a prefix
+    /// verified in parallel, while no sequential hasher exists yet.
+    verified: Option<[u8; 32]>,
     /// R-B2: the first write or sync error (with the file): every later
     /// flush, sync or finish refuses with it, so a short write can never be
     /// followed by a retried append (a duplicated prefix) that a later state
@@ -119,6 +122,7 @@ impl Spill {
             flushed: 0,
             keep: false,
             hasher: None,
+            verified: None,
             failed: None,
         })
     }
@@ -184,6 +188,7 @@ impl Spill {
                 flushed: 0,
                 keep: true,
                 hasher: Some(blake3::Hasher::new()),
+                verified: None,
                 failed: None,
             });
         };
@@ -224,20 +229,47 @@ impl Spill {
             .write(!shard)
             .open(&path)
             .map_err(|e| error(format!("resume ops file: {e}")))?;
-        // the digest of the prefix the state covers: one streaming pass
-        let mut hasher = blake3::Hasher::new();
-        let mut buffer = vec![0u8; 16 << 20];
-        let mut left = needed;
-        while left > 0 {
-            let n = (left as usize).min(buffer.len());
-            file.read_exact(&mut buffer[..n])
+        // the digest of the prefix the state covers: one streaming pass, or
+        // (replay-io-simd-u32, Option D, `RUSTRED_RESUME_VERIFY_THREADS=<n>`
+        // above 1) the same BLAKE3 root from subtrees hashed in parallel; the
+        // sequential hasher that later appends continue from is then rebuilt
+        // only if an append comes (`ensure_hasher`).
+        let threads = verify_threads();
+        let started = std::time::Instant::now();
+        let (hasher, verified) = if threads > 1 {
+            let root = parallel_digest(&file, needed, threads)
                 .map_err(|e| error(format!("resume ops read: {e}")))?;
-            hasher.update(&buffer[..n]);
-            left -= n as u64;
+            (None, Some(root))
+        } else {
+            let mut hasher = blake3::Hasher::new();
+            let mut buffer = vec![0u8; 16 << 20];
+            let mut left = needed;
+            while left > 0 {
+                let n = (left as usize).min(buffer.len());
+                file.read_exact(&mut buffer[..n])
+                    .map_err(|e| error(format!("resume ops read: {e}")))?;
+                hasher.update(&buffer[..n]);
+                left -= n as u64;
+            }
+            (Some(hasher), None)
+        };
+        if verify_log() {
+            eprintln!(
+                "rustred resume: trace digest of {} ({needed} bytes) computed in {:.2} s ({} thread{})",
+                path.display(),
+                started.elapsed().as_secs_f64(),
+                threads,
+                if threads == 1 { "" } else { "s" }
+            );
         }
+        let got_root = |hasher: &Option<blake3::Hasher>| match (hasher, verified) {
+            (Some(hasher), _) => hasher.finalize(),
+            (None, Some(root)) => root,
+            (None, None) => unreachable!("a digest is computed"),
+        };
         match digest {
             Some(want) => {
-                let got = hasher.finalize();
+                let got = got_root(&hasher);
                 if got.as_bytes() != &want {
                     return Err(error(format!(
                         "resume refused: the first {ops} ops of {} do not match the saved state (trace digest {} \
@@ -260,19 +292,66 @@ impl Spill {
         }
         file.seek(std::io::SeekFrom::End(0))
             .map_err(|e| error(format!("resume ops seek: {e}")))?;
+        if ops_io() != OpsIo::Mmap {
+            // Option B: the verifying pass leaves no page cache behind
+            advise_dontneed(&file, None, 0, needed);
+        }
+        let verified = match (&hasher, verified) {
+            (None, Some(root)) => Some(*root.as_bytes()),
+            _ => None,
+        };
         Ok(Self {
             dir: dir.to_path_buf(),
             file: Some((file, path)),
             flushed: ops as usize,
             keep: true,
-            hasher: Some(hasher),
+            hasher,
+            verified,
             failed: None,
         })
     }
 
     /// Resume mode: the digest of every op written so far.
     pub(super) fn digest(&self) -> Option<[u8; 32]> {
-        self.hasher.as_ref().map(|h| *h.finalize().as_bytes())
+        match &self.hasher {
+            Some(h) => Some(*h.finalize().as_bytes()),
+            // verified in parallel, nothing appended since
+            None => self.verified,
+        }
+    }
+
+    /// Option D: a prefix verified in parallel has no sequential hasher; the
+    /// first append rebuilds it from the file (one sequential pass, as the
+    /// verification without the parallel switch), checked against the
+    /// verified root.
+    fn ensure_hasher(&mut self) -> Result<(), ReductionError> {
+        let Some(root) = self.verified else {
+            return Ok(());
+        };
+        if self.hasher.is_some() {
+            return Ok(());
+        }
+        use std::os::unix::fs::FileExt;
+        let (file, path) = self.file.as_ref().expect("a verified trace has its file");
+        let needed = op_bytes(self.flushed as u64);
+        let mut hasher = blake3::Hasher::new();
+        let mut buffer = vec![0u8; 16 << 20];
+        let mut offset = 0u64;
+        while offset < needed {
+            let n = ((needed - offset) as usize).min(buffer.len());
+            file.read_exact_at(&mut buffer[..n], offset)
+                .map_err(|e| error(format!("resume ops read ({}): {e}", path.display())))?;
+            hasher.update(&buffer[..n]);
+            offset += n as u64;
+        }
+        if hasher.finalize().as_bytes() != &root {
+            return Err(error(format!(
+                "resume refused: {} changed after its verification",
+                path.display()
+            )));
+        }
+        self.hasher = Some(hasher);
+        Ok(())
     }
 
     /// R-B2: refuse with the first earlier write or sync error.
@@ -315,6 +394,7 @@ impl Spill {
         if ops.is_empty() {
             return Ok(());
         }
+        self.ensure_hasher()?;
         if self.file.is_none() {
             std::fs::create_dir_all(&self.dir)
                 .map_err(|e| storage(format!("trace spill directory: {e}")))?;
@@ -382,11 +462,13 @@ impl Spill {
         }
         self.flush(rest)?;
         *rest = Vec::new();
+        // Option D: a kept trace's digest binds the window cache beside it
+        let digest = if self.keep { self.digest() } else { None };
         let (mut file, path) = self.file.take().expect("spill file");
         file.flush()
             .map_err(|e| storage(format!("trace spill flush: {e}")))?;
         drop(file);
-        OpStore::map(path, self.flushed, self.keep)
+        OpStore::map(path, self.flushed, self.keep, digest)
     }
 }
 
@@ -411,6 +493,15 @@ pub(super) enum OpStore {
         /// 12d2: a resume trace, removed by its request once the result
         /// exists (never by the replay that maps it).
         keep: bool,
+        /// Option B: the file stays open for the block readers (`pread`,
+        /// `posix_fadvise`).
+        file: File,
+        /// Option D: the BLAKE3 digest of a kept trace (the saved state's
+        /// trace digest), which binds the window cache beside it.
+        digest: Option<[u8; 32]>,
+        /// Option B: the positions of the replays reading the trace now, and
+        /// how far behind all of them the pages were released.
+        readers: std::sync::Mutex<Readers>,
     },
 }
 
@@ -419,7 +510,12 @@ unsafe impl Send for OpStore {}
 unsafe impl Sync for OpStore {}
 
 impl OpStore {
-    fn map(path: PathBuf, len: usize, keep: bool) -> Result<Self, ReductionError> {
+    fn map(
+        path: PathBuf,
+        len: usize,
+        keep: bool,
+        digest: Option<[u8; 32]>,
+    ) -> Result<Self, ReductionError> {
         if len == 0 {
             if !keep {
                 let _ = std::fs::remove_file(&path);
@@ -444,12 +540,100 @@ impl OpStore {
             return Err(storage("trace spill mmap failed"));
         }
         unsafe { libc::madvise(ptr, bytes, libc::MADV_SEQUENTIAL) };
+        if ops_io() == OpsIo::Stream {
+            // the block readers read the file sequentially with pread
+            unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
+        }
         Ok(Self::Mapped {
             ptr: ptr.cast::<Op>(),
             len,
             path,
             keep,
+            file,
+            digest,
+            readers: std::sync::Mutex::new(Readers::default()),
         })
+    }
+
+    /// Option D: the request directory and trace digest of a kept (resume)
+    /// trace, where its window cache lives.
+    pub(super) fn cache_binding(&self) -> Option<(PathBuf, [u8; 32])> {
+        match self {
+            Self::Mapped {
+                path,
+                keep: true,
+                digest: Some(digest),
+                ..
+            } => Some((path.parent()?.to_path_buf(), *digest)),
+            _ => None,
+        }
+    }
+
+    /// Option B: release every page of the trace (mapping and page cache)
+    /// unless the mmap mode is in force (after a whole pass that is not the
+    /// replay's, e.g. the window plan).
+    pub(super) fn release_all(&self) {
+        if let Self::Mapped {
+            ptr, len, file, ..
+        } = self
+            && ops_io() != OpsIo::Mmap
+        {
+            advise_dontneed(file, Some(*ptr), 0, op_bytes(*len as u64));
+        }
+    }
+
+    /// A sequential reader of the ops in blocks of `block` ops (Option B):
+    /// slices of the memory or the mapping (`mmap`), the same with the pages
+    /// behind the slowest reader released (`dontneed`), or `pread` into a
+    /// buffer of its own (`stream`).
+    pub(super) fn reader(&self, io: OpsIo, block: usize) -> OpReader<'_> {
+        let id = match self {
+            Self::Mapped { readers, .. } if io != OpsIo::Mmap => Some(
+                readers
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .register(),
+            ),
+            _ => None,
+        };
+        OpReader {
+            store: self,
+            io,
+            block: block.max(1),
+            position: 0,
+            buffer: Vec::new(),
+            id,
+        }
+    }
+
+    /// Option B: reader `id` is at op `position`; release the pages behind
+    /// every reader once they lie at least `ADVISE_OPS` ops behind.
+    fn reached(&self, id: u64, position: usize) {
+        let Self::Mapped {
+            ptr,
+            file,
+            readers,
+            ..
+        } = self
+        else {
+            return;
+        };
+        let release = readers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .reached(id, position);
+        if let Some((from, to)) = release {
+            advise_dontneed(file, Some(*ptr), op_bytes(from as u64), op_bytes(to as u64));
+        }
+    }
+
+    fn leave(&self, id: u64) {
+        if let Self::Mapped { readers, .. } = self {
+            readers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .leave(id);
+        }
     }
 }
 
@@ -460,6 +644,7 @@ impl Drop for OpStore {
             len,
             path,
             keep,
+            ..
         } = self
         {
             unsafe { libc::munmap((*ptr).cast_mut().cast(), *len * std::mem::size_of::<Op>()) };
@@ -468,6 +653,273 @@ impl Drop for OpStore {
             }
         }
     }
+}
+
+/// replay-io-simd-u32, Option B: how a replay reads a spilled trace
+/// (`RUSTRED_REPLAY_OPS_IO`, checked in `switches.rs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OpsIo {
+    /// The read-only mapping, as before (the default).
+    Mmap,
+    /// The mapping, with the pages behind the slowest replay released
+    /// (`MADV_DONTNEED` on the mapping, `POSIX_FADV_DONTNEED` on the file).
+    DontNeed,
+    /// No mapping in the replay: sequential `pread` of blocks into a buffer
+    /// of the replay's own (readahead asked one block ahead), and the page
+    /// cache behind the slowest replay released.
+    Stream,
+}
+
+impl OpsIo {
+    pub(crate) fn parse(text: &str) -> Option<Self> {
+        match text {
+            "mmap" => Some(Self::Mmap),
+            "dontneed" => Some(Self::DontNeed),
+            "stream" => Some(Self::Stream),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Self::Mmap => "mmap",
+            Self::DontNeed => "dontneed",
+            Self::Stream => "stream",
+        }
+    }
+}
+
+/// `RUSTRED_REPLAY_OPS_IO` (unset: `mmap`; a malformed value is refused at
+/// the request's start by `switches.rs`).
+pub(crate) fn ops_io() -> OpsIo {
+    static IO: std::sync::OnceLock<OpsIo> = std::sync::OnceLock::new();
+    *IO.get_or_init(|| {
+        std::env::var("RUSTRED_REPLAY_OPS_IO")
+            .ok()
+            .and_then(|text| OpsIo::parse(text.trim()))
+            .unwrap_or(OpsIo::Mmap)
+    })
+}
+
+/// Option B: ops between two page releases of the readers (128 MB).
+const ADVISE_OPS: usize = 16 << 20;
+
+/// Option B: the replays reading one trace now (by id) and the op below
+/// which its pages were released.
+#[derive(Default)]
+pub(super) struct Readers {
+    next: u64,
+    positions: std::collections::BTreeMap<u64, usize>,
+    released: usize,
+}
+
+impl Readers {
+    fn register(&mut self) -> u64 {
+        let id = self.next;
+        self.next += 1;
+        self.positions.insert(id, 0);
+        // a new reader starts at op 0: pages before the mark are read again
+        self.released = 0;
+        id
+    }
+
+    /// The op range to release once every reader is past it.
+    fn reached(&mut self, id: u64, position: usize) -> Option<(usize, usize)> {
+        if let Some(at) = self.positions.get_mut(&id) {
+            *at = position;
+        }
+        let slowest = self.positions.values().copied().min()?;
+        if slowest >= self.released + ADVISE_OPS {
+            let range = (self.released, slowest);
+            self.released = slowest;
+            Some(range)
+        } else {
+            None
+        }
+    }
+
+    fn leave(&mut self, id: u64) {
+        self.positions.remove(&id);
+    }
+}
+
+/// Option B: release the bytes `[from, to)` of a trace: the whole pages of
+/// the mapping (if any) and the file's page cache.
+pub(super) fn advise_dontneed(file: &File, map: Option<*const Op>, from: u64, to: u64) {
+    use std::os::fd::AsRawFd;
+    if to <= from {
+        return;
+    }
+    let page = 4096u64;
+    if let Some(map) = map {
+        let start = from.div_ceil(page) * page;
+        let end = to / page * page;
+        if end > start {
+            // SAFETY: the range lies inside the live read-only mapping; a
+            // released page of a file mapping is read again on its next use.
+            unsafe {
+                libc::madvise(
+                    (map as *const u8).add(start as usize).cast_mut().cast(),
+                    (end - start) as usize,
+                    libc::MADV_DONTNEED,
+                )
+            };
+        }
+    }
+    unsafe {
+        libc::posix_fadvise(
+            file.as_raw_fd(),
+            from as libc::off_t,
+            (to - from) as libc::off_t,
+            libc::POSIX_FADV_DONTNEED,
+        )
+    };
+}
+
+/// Option B: the ops of a trace in blocks, in order (see [`OpStore::reader`]).
+pub(super) struct OpReader<'s> {
+    store: &'s OpStore,
+    io: OpsIo,
+    block: usize,
+    position: usize,
+    buffer: Vec<Op>,
+    /// Registered with the store's readers (`dontneed`, `stream`).
+    id: Option<u64>,
+}
+
+impl OpReader<'_> {
+    /// Ops read so far.
+    pub(super) fn position(&self) -> usize {
+        self.position
+    }
+
+    /// The next block (`None` at the end).
+    pub(super) fn next_block(&mut self) -> std::io::Result<Option<&[Op]>> {
+        if let Some(id) = self.id {
+            self.store.reached(id, self.position);
+        }
+        let total = self.store.len();
+        if self.position >= total {
+            return Ok(None);
+        }
+        let from = self.position;
+        let to = (from + self.block).min(total);
+        self.position = to;
+        match (self.store, self.io) {
+            (OpStore::Mapped { file, len, .. }, OpsIo::Stream) => {
+                use std::os::fd::AsRawFd;
+                use std::os::unix::fs::FileExt;
+                self.buffer.resize(to - from, Op::bare(super::OpTag::Pop, 0));
+                // SAFETY: Op is repr(C) of two u32: every byte pattern is an
+                // Op, and the buffer holds exactly `to - from` of them.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        self.buffer.as_mut_ptr().cast::<u8>(),
+                        (to - from) * std::mem::size_of::<Op>(),
+                    )
+                };
+                file.read_exact_at(bytes, op_bytes(from as u64))?;
+                // readahead of the next block while this one is replayed
+                let next = (to + self.block).min(*len);
+                if next > to {
+                    unsafe {
+                        libc::posix_fadvise(
+                            file.as_raw_fd(),
+                            op_bytes(to as u64) as libc::off_t,
+                            op_bytes((next - to) as u64) as libc::off_t,
+                            libc::POSIX_FADV_WILLNEED,
+                        )
+                    };
+                }
+                Ok(Some(&self.buffer))
+            }
+            _ => Ok(Some(&self.store[from..to])),
+        }
+    }
+}
+
+impl Drop for OpReader<'_> {
+    fn drop(&mut self) {
+        if let Some(id) = self.id {
+            self.store.leave(id);
+        }
+    }
+}
+
+/// Option D: `RUSTRED_RESUME_VERIFY_THREADS=<n>` (unset or 1: the one
+/// sequential pass).
+pub(crate) fn verify_threads() -> usize {
+    #[cfg(test)]
+    if let Some(n) = VERIFY_TEST.with(std::cell::Cell::get) {
+        return n;
+    }
+    std::env::var("RUSTRED_RESUME_VERIFY_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(1)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the verifying threads of this thread's resumes.
+    static VERIFY_TEST: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// `RUSTRED_RESUME_VERIFY_LOG=1`: one line with the verification's time.
+fn verify_log() -> bool {
+    std::env::var("RUSTRED_RESUME_VERIFY_LOG").is_ok_and(|v| v == "1")
+}
+
+/// Option D: the BLAKE3 root of the first `len` bytes of `file`, from
+/// subtrees hashed by `threads` threads, each reading its own range with
+/// `pread` (the tree of BLAKE3 section 2.1: a subtree's left part is the
+/// largest power of two of chunks below its length, `hazmat::left_subtree_len`).
+/// Equal to the sequential digest (tested on lengths around chunk and
+/// subtree boundaries).
+pub(crate) fn parallel_digest(file: &File, len: u64, threads: usize) -> std::io::Result<blake3::Hash> {
+    // Subtrees at most 16 MB long are hashed by one thread in one read.
+    parallel_digest_with(file, len, threads, 16 << 20)
+}
+
+/// [`parallel_digest`] with leaves of at most `leaf` bytes (tests).
+fn parallel_digest_with(file: &File, len: u64, threads: usize, leaf: u64) -> std::io::Result<blake3::Hash> {
+    use blake3::hazmat::{HasherExt, Mode, left_subtree_len, merge_subtrees_non_root, merge_subtrees_root};
+    use std::os::unix::fs::FileExt;
+    fn subtree(file: &File, offset: u64, len: u64, leaf: u64) -> std::io::Result<blake3::hazmat::ChainingValue> {
+        if len <= leaf || len <= blake3::CHUNK_LEN as u64 {
+            let mut buffer = vec![0u8; len as usize];
+            file.read_exact_at(&mut buffer, offset)?;
+            return Ok(blake3::Hasher::new()
+                .set_input_offset(offset)
+                .update(&buffer)
+                .finalize_non_root());
+        }
+        let left = left_subtree_len(len);
+        let (a, b) = rayon::join(
+            || subtree(file, offset, left, leaf),
+            || subtree(file, offset + left, len - left, leaf),
+        );
+        Ok(merge_subtrees_non_root(&a?, &b?, Mode::Hash))
+    }
+    if len <= blake3::CHUNK_LEN as u64 {
+        let mut buffer = vec![0u8; len as usize];
+        file.read_exact_at(&mut buffer, 0)?;
+        return Ok(blake3::hash(&buffer));
+    }
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(threads.max(1))
+        .thread_name(|index| format!("rustred-verify-{index}"))
+        .build()
+        .map_err(std::io::Error::other)?;
+    pool.install(|| {
+        let left = left_subtree_len(len);
+        let (a, b) = rayon::join(
+            || subtree(file, 0, left, leaf),
+            || subtree(file, left, len - left, leaf),
+        );
+        Ok(merge_subtrees_root(&a?, &b?, Mode::Hash))
+    })
 }
 
 impl OpStore {
@@ -515,6 +967,140 @@ impl From<Vec<Op>> for OpStore {
 mod tests {
     use super::super::{CoefRef, Op, OpTag};
     use super::*;
+
+    /// replay-io-simd-u32 Option D: the parallel BLAKE3 root equals the
+    /// sequential hash at lengths around chunk (1 KiB) and subtree
+    /// boundaries, for leaves of one chunk up to the whole input and 1 to 8
+    /// threads.
+    #[test]
+    fn the_parallel_digest_equals_the_sequential_hash_at_every_boundary() {
+        use rand::{RngCore, SeedableRng, rngs::StdRng};
+        let dir = std::env::temp_dir().join(format!("rustred-pdigest-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("data.bin");
+        let mut data = vec![0u8; 300_000];
+        StdRng::seed_from_u64(3).fill_bytes(&mut data);
+        std::fs::write(&path, &data).unwrap();
+        let file = File::open(&path).unwrap();
+        for len in [
+            0usize, 1, 1023, 1024, 1025, 2047, 2048, 2049, 3072, 4095, 4096, 4097, 8193, 65_536,
+            65_536 + 1024 + 3, 131_072, 262_143, 300_000,
+        ] {
+            let want = blake3::hash(&data[..len]);
+            for leaf in [1024u64, 4096, 65_536, 1 << 24] {
+                for threads in [1, 3, 8] {
+                    let got = parallel_digest_with(&file, len as u64, threads, leaf).unwrap();
+                    assert_eq!(got, want, "len {len}, leaf {leaf}, threads {threads}");
+                }
+            }
+        }
+        assert!(parallel_digest(&file, 400_000, 2).is_err(), "a short file is an error");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Option D: a resume verified with several threads accepts the intact
+    /// trace, refuses one flipped byte, and appends continue the digest (the
+    /// sequential hasher is rebuilt at the first flush).
+    #[test]
+    fn a_parallel_verified_resume_refuses_a_flipped_byte_and_continues_the_digest() {
+        let root = std::env::temp_dir().join(format!("rustred-pverify-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ops = |from: u32, n: u32| -> Vec<Op> {
+            (from..from + n)
+                .map(|i| Op::new(OpTag::Add, i % 5, CoefRef(i)))
+                .collect()
+        };
+        let mut spill = Spill::at(&root, None).unwrap();
+        let mut buffer = ops(0, 5000);
+        spill.flush(&mut buffer).unwrap();
+        spill.sync().unwrap();
+        let (saved, digest) = (spill.flushed as u64, spill.digest().unwrap());
+        drop(spill);
+        let path = root.join("ops.bin");
+        let original = std::fs::read(&path).unwrap();
+        VERIFY_TEST.with(|n| n.set(Some(4)));
+        let mut flipped = original.clone();
+        flipped[20_001] ^= 0x10;
+        std::fs::write(&path, &flipped).unwrap();
+        let refused = Spill::at(&root, Some((saved, Some(digest))));
+        assert!(
+            refused.err().is_some_and(|e| e.to_string().contains("do not match")),
+            "a flipped byte must be refused"
+        );
+        std::fs::write(&path, &original).unwrap();
+        let mut spill = Spill::at(&root, Some((saved, Some(digest)))).expect("intact");
+        assert_eq!(spill.digest().unwrap(), digest);
+        let mut buffer = ops(5000, 77);
+        spill.flush(&mut buffer).unwrap();
+        let whole = std::fs::read(&path).unwrap();
+        assert_eq!(spill.digest().unwrap(), *blake3::hash(&whole).as_bytes());
+        VERIFY_TEST.with(|n| n.set(None));
+        drop(spill);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Option B: the readers of every I/O mode give the ops in order at
+    /// every block size, from memory and from a kept mapping.
+    #[test]
+    fn op_readers_give_the_ops_in_order_in_every_mode() {
+        let root = std::env::temp_dir().join(format!("rustred-reader-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let all: Vec<Op> = (0..10_007u32)
+            .map(|i| Op::new(OpTag::Add, i % 11, CoefRef(i)))
+            .collect();
+        let mut spill = Spill::at(&root, None).unwrap();
+        let mut buffer = all[..6000].to_vec();
+        spill.flush(&mut buffer).unwrap();
+        let mut rest = all[6000..].to_vec();
+        let mapped = spill.finish(&mut rest).unwrap();
+        assert!(matches!(mapped, OpStore::Mapped { .. }));
+        assert!(mapped.cache_binding().is_some(), "a kept trace binds a window cache");
+        let memory = OpStore::from(all.clone());
+        assert!(memory.cache_binding().is_none());
+        let same = |a: &Op, b: &Op| a.tag() == b.tag() && a.slot() == b.slot() && a.coefficient() == b.coefficient();
+        for store in [&memory, &mapped] {
+            for io in [OpsIo::Mmap, OpsIo::DontNeed, OpsIo::Stream] {
+                for block in [1usize, 7, 4096, 10_007, 1 << 20] {
+                    let mut reader = store.reader(io, block);
+                    let mut got = Vec::new();
+                    while let Some(ops) = reader.next_block().unwrap() {
+                        assert!(ops.len() <= block && !ops.is_empty());
+                        got.extend_from_slice(ops);
+                        assert_eq!(reader.position(), got.len());
+                    }
+                    assert_eq!(got.len(), all.len(), "{io:?} {block}");
+                    assert!(got.iter().zip(&all).all(|(a, b)| same(a, b)), "{io:?} {block}");
+                    assert!(reader.next_block().unwrap().is_none());
+                }
+            }
+        }
+        mapped.release_all();
+        assert!(mapped.iter().zip(&all).all(|(a, b)| same(a, b)), "released pages read again");
+        drop(mapped);
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// Option B: pages are released only behind the slowest registered
+    /// reader, in steps of at least `ADVISE_OPS`; a new reader starts the
+    /// mark again at 0; a reader that left no longer holds them back.
+    #[test]
+    fn pages_are_released_only_behind_the_slowest_reader() {
+        let mut readers = Readers::default();
+        let a = readers.register();
+        let b = readers.register();
+        assert_eq!(readers.reached(a, 3 * ADVISE_OPS), None, "b is at 0");
+        assert_eq!(readers.reached(b, ADVISE_OPS - 1), None, "below one step");
+        assert_eq!(readers.reached(b, ADVISE_OPS), Some((0, ADVISE_OPS)));
+        assert_eq!(readers.reached(b, ADVISE_OPS + 5), None);
+        readers.leave(b);
+        assert_eq!(readers.reached(a, 3 * ADVISE_OPS), Some((ADVISE_OPS, 3 * ADVISE_OPS)));
+        let c = readers.register();
+        assert_eq!(readers.reached(a, 4 * ADVISE_OPS), None, "c is at 0");
+        assert_eq!(readers.reached(c, ADVISE_OPS), Some((0, ADVISE_OPS)));
+        readers.leave(a);
+        readers.leave(c);
+        assert_eq!(readers.reached(a, 9 * ADVISE_OPS), None, "no reader left");
+    }
 
     /// Ops flushed in blocks and finished come back from the mapping in order;
     /// the file is removed with the mapping.

@@ -25,7 +25,7 @@ const CHECKPOINT_ELEMENTS: usize = 1 << 16;
 /// memlow1: field elements of one chunk of denominators inverted together
 /// (512 KB, and as much for the prefix products of the batch inversion; one
 /// field inversion per chunk).
-const INVERT_CHUNK_ELEMENTS: usize = 1 << 16;
+pub(super) const INVERT_CHUNK_ELEMENTS: usize = 1 << 16;
 
 /// Trace operations of a batch of `width` points between two checkpoints.
 pub(super) fn checkpoint_interval(width: usize) -> usize {
@@ -41,7 +41,7 @@ pub(super) struct ReplayBatch {
 }
 
 /// The values of the rational constants modulo `field`.
-fn evaluate_constants(trace: &Trace, field: &Zp64) -> Result<Vec<Fe>, ReplayError> {
+pub(super) fn evaluate_constants(trace: &Trace, field: &Zp64) -> Result<Vec<Fe>, ReplayError> {
     let mut numerators = Vec::with_capacity(trace.constants.len());
     let mut denominators = Vec::with_capacity(trace.constants.len());
     for (numerator, denominator) in &trace.constants {
@@ -285,6 +285,11 @@ impl Progress {
         }
     }
 
+    /// Seconds since the replay began.
+    pub(super) fn seconds(&self) -> f64 {
+        self.started.elapsed().as_secs_f64()
+    }
+
     /// Called with the number of ops replayed so far (cheap unless due).
     #[inline]
     pub(super) fn at(&mut self, position: usize) {
@@ -320,7 +325,7 @@ impl Progress {
 /// threads, the two arms side by side): replay -12 % on an EPYC 9654, -3 to
 /// -4 % on an EPYC 7742. A prefetch is only a hint: values and rows are
 /// unchanged.
-fn prefetch_distance() -> usize {
+pub(super) fn prefetch_distance() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("RUSTRED_REPLAY_PREFETCH")
@@ -382,7 +387,7 @@ fn prefetch_op(
 }
 
 /// Astra proposal 3: `RUSTRED_REPLAY_PRODUCT_CACHE` entries (0 = off).
-fn product_cache_entries() -> usize {
+pub(super) fn product_cache_entries() -> usize {
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("RUSTRED_REPLAY_PRODUCT_CACHE")
@@ -393,7 +398,23 @@ fn product_cache_entries() -> usize {
 }
 
 /// Evaluate the trace at `points` (distinct, Montgomery form) modulo `field`.
+/// replay-io-simd-u32: with `RUSTRED_REPLAY_U32` on and a prime below 2³¹,
+/// or `RUSTRED_REPLAY_OPS_IO` other than mmap, the block-wise lane engine
+/// (`lane.rs`, the same batch bit for bit); otherwise [`replay_default`].
 pub(super) fn replay(
+    trace: &Trace,
+    field: &Zp64,
+    points: &[Fe],
+) -> Result<ReplayBatch, ReplayError> {
+    if super::lane::wanted(field) {
+        return super::lane::replay_one(trace, field, points);
+    }
+    replay_default(trace, field, points)
+}
+
+/// The default replay: one pass over the ops (memory or mapping) on 64-bit
+/// words.
+pub(super) fn replay_default(
     trace: &Trace,
     field: &Zp64,
     points: &[Fe],

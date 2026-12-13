@@ -39,6 +39,15 @@
 //!   (`modular::entries::parse_spill_threshold`), so check and reader agree.
 //! - `RUSTRED_P_CACHE_REPORT`: `0`, `off`, `false` or `1`, `on`, `true`.
 //!
+//! replay-io-simd-u32 (2026-12-13; every one off by default, surrounding
+//! spaces allowed):
+//! - `RUSTRED_REPLAY_SHARED_STREAM`, `RUSTRED_RESUME_WINDOW_CACHE`: `0`,
+//!   `off`, `false` or `1`, `on`, `true`.
+//! - `RUSTRED_REPLAY_OPS_IO`: `mmap` (the default), `dontneed` or `stream`.
+//! - `RUSTRED_REPLAY_U32`: empty, `0`, `off`, `first`, `all` or `mutate`.
+//! - `RUSTRED_RESUME_VERIFY_THREADS`, `RUSTRED_REPLAY_BLOCK_OPS`: a number
+//!   >= 1; `RUSTRED_REPLAY_RING_BLOCKS`: a number >= 2.
+//!
 //! A value that is not UTF-8 is refused for every checked switch. Unset is
 //! always valid (the default).
 
@@ -57,7 +66,7 @@ pub(crate) fn check() -> Result<(), String> {
 }
 
 /// Every switch [`check`] reads.
-const CHECKED_NAMES: [&str; 17] = [
+const CHECKED_NAMES: [&str; 24] = [
     "RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES",
     "RUSTRED_ORDERED_JOURNAL_CLOSURE_ORDER",
     "RUSTRED_REPLAY_PREFETCH",
@@ -75,6 +84,13 @@ const CHECKED_NAMES: [&str; 17] = [
     "RUSTRED_P_CACHE_BUDGET_GB",
     "RUSTRED_DICTIONARY_SPILL_BYTES",
     "RUSTRED_P_CACHE_REPORT",
+    "RUSTRED_REPLAY_SHARED_STREAM",
+    "RUSTRED_RESUME_WINDOW_CACHE",
+    "RUSTRED_REPLAY_OPS_IO",
+    "RUSTRED_REPLAY_U32",
+    "RUSTRED_RESUME_VERIFY_THREADS",
+    "RUSTRED_REPLAY_BLOCK_OPS",
+    "RUSTRED_REPLAY_RING_BLOCKS",
 ];
 
 /// [`check`]: a checked switch whose value (`get`, `None`: unset) is not
@@ -183,6 +199,40 @@ fn check_values(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
     if let Some(text) = get("RUSTRED_DICTIONARY_SPILL_BYTES") {
         super::modular::parse_spill_threshold(&text)?;
     }
+    for name in ["RUSTRED_REPLAY_SHARED_STREAM", "RUSTRED_RESUME_WINDOW_CACHE"] {
+        if let Some(text) = get(name)
+            && !on_off(text.trim())
+        {
+            return Err(format!(
+                "{name}={text:?} is not one of 0, off, false, 1, on, true"
+            ));
+        }
+    }
+    if let Some(text) = get("RUSTRED_REPLAY_OPS_IO")
+        && !matches!(text.trim(), "mmap" | "dontneed" | "stream")
+    {
+        return Err(format!(
+            "RUSTRED_REPLAY_OPS_IO={text:?} is not one of mmap, dontneed, stream"
+        ));
+    }
+    if let Some(text) = get("RUSTRED_REPLAY_U32")
+        && !matches!(text.trim(), "" | "0" | "off" | "first" | "all" | "mutate")
+    {
+        return Err(format!(
+            "RUSTRED_REPLAY_U32={text:?} is not one of 0, off, first, all, mutate"
+        ));
+    }
+    for (name, least) in [
+        ("RUSTRED_RESUME_VERIFY_THREADS", 1),
+        ("RUSTRED_REPLAY_BLOCK_OPS", 1),
+        ("RUSTRED_REPLAY_RING_BLOCKS", 2),
+    ] {
+        if let Some(text) = get(name)
+            && text.trim().parse::<usize>().map_or(true, |n| n < least)
+        {
+            return Err(format!("{name}={text:?} is not a number >= {least}"));
+        }
+    }
     Ok(())
 }
 
@@ -253,6 +303,22 @@ mod tests {
             ("RUSTRED_P_CACHE_REPORT", "1"),
             ("RUSTRED_P_CACHE_REPORT", "on"),
             ("RUSTRED_P_CACHE_REPORT", "true"),
+            ("RUSTRED_REPLAY_SHARED_STREAM", "1"),
+            ("RUSTRED_REPLAY_SHARED_STREAM", " off "),
+            ("RUSTRED_RESUME_WINDOW_CACHE", "on"),
+            ("RUSTRED_RESUME_WINDOW_CACHE", "0"),
+            ("RUSTRED_REPLAY_OPS_IO", "mmap"),
+            ("RUSTRED_REPLAY_OPS_IO", "dontneed"),
+            ("RUSTRED_REPLAY_OPS_IO", " stream "),
+            ("RUSTRED_REPLAY_U32", ""),
+            ("RUSTRED_REPLAY_U32", "off"),
+            ("RUSTRED_REPLAY_U32", "first"),
+            ("RUSTRED_REPLAY_U32", "all"),
+            ("RUSTRED_REPLAY_U32", "mutate"),
+            ("RUSTRED_RESUME_VERIFY_THREADS", "16"),
+            ("RUSTRED_RESUME_VERIFY_THREADS", "1"),
+            ("RUSTRED_REPLAY_BLOCK_OPS", "1048576"),
+            ("RUSTRED_REPLAY_RING_BLOCKS", "2"),
         ] {
             assert_eq!(with(&[(name, value)]), Ok(()), "{name}={value:?}");
         }
@@ -318,6 +384,16 @@ mod tests {
             ("RUSTRED_P_CACHE_REPORT", "2"),
             ("RUSTRED_P_CACHE_REPORT", "ON"),
             ("RUSTRED_P_CACHE_REPORT", " 1 "),
+            ("RUSTRED_REPLAY_SHARED_STREAM", "yes"),
+            ("RUSTRED_RESUME_WINDOW_CACHE", ""),
+            ("RUSTRED_REPLAY_OPS_IO", "madvise"),
+            ("RUSTRED_REPLAY_OPS_IO", ""),
+            ("RUSTRED_REPLAY_U32", "1"),
+            ("RUSTRED_REPLAY_U32", "u32"),
+            ("RUSTRED_RESUME_VERIFY_THREADS", "0"),
+            ("RUSTRED_RESUME_VERIFY_THREADS", "auto"),
+            ("RUSTRED_REPLAY_BLOCK_OPS", "1M"),
+            ("RUSTRED_REPLAY_RING_BLOCKS", "1"),
         ] {
             let refused = with(&[(name, value)]).unwrap_err();
             assert!(refused.starts_with(name), "{name}={value:?}: {refused}");

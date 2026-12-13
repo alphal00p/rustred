@@ -1550,20 +1550,10 @@ impl<'a> SampledSource<'a> {
         let most = std::sync::atomic::AtomicUsize::new(0);
         let columns = self.columns();
         let stopped = std::sync::atomic::AtomicBool::new(false);
-        let results = executor.map_bounded(jobs, running, |job| {
+        // A replayed job: composed, stored, and returned with its CPU seconds.
+        let finish = |job: Job<'a>, mut result: Result<ReplayBatch, ReplayError>, replayed: f64| {
             use std::sync::atomic::Ordering;
-            // The stop-after hook fired: the round's other jobs are not run.
-            if stopped.load(Ordering::SeqCst) {
-                return (job.owner, job.points, None, 0.0, 0.0, None);
-            }
-            let width = job.points.len();
-            let now = in_flight.fetch_add(width, Ordering::SeqCst) + width;
-            most.fetch_max(now, Ordering::SeqCst);
-            // EN-3: the job runs on this thread alone: its thread CPU.
             let begun = super::CpuClock::Thread.seconds();
-            let mut result = replay(trace, &job.field, &job.points);
-            in_flight.fetch_sub(width, Ordering::SeqCst);
-            let replayed = super::CpuClock::Thread.seconds() - begun;
             if let (Ok(batch), Some(program)) = (&mut result, &job.program) {
                 let width = job.points.len();
                 let values = &batch.values;
@@ -1574,7 +1564,7 @@ impl<'a> SampledSource<'a> {
                 );
                 batch.values = composed;
             }
-            let composed = super::CpuClock::Thread.seconds() - begun - replayed;
+            let composed = super::CpuClock::Thread.seconds() - begun;
             // Batch 6: a resumable replay stores every batch as soon as it is
             // done, not when its round has returned: a stop inside a round
             // keeps the batches finished before it.
@@ -1616,7 +1606,70 @@ impl<'a> SampledSource<'a> {
                 composed,
                 stored,
             )
-        })?;
+        };
+        let results = if super::lane::shared_stream() && jobs.len() > 1 {
+            // replay-io-simd-u32 Option A (RUSTRED_REPLAY_SHARED_STREAM=1):
+            // the jobs in waves of the batches running together, each wave in
+            // lockstep over one read of the ops (`lane::replay_lockstep`);
+            // the same batches, composed and stored in job order.
+            let lanes = running.min(executor.threads()).max(1);
+            let mut queue = jobs.into_iter().peekable();
+            let mut waves = Vec::new();
+            while queue.peek().is_some() {
+                waves.push(queue.by_ref().take(lanes).collect::<Vec<Job<'a>>>());
+            }
+            let budget = executor.budget().clone();
+            executor
+                .map_bounded(waves, 1, |wave: Vec<Job<'a>>| {
+                    use std::sync::atomic::Ordering;
+                    if stopped.load(Ordering::SeqCst) {
+                        return wave
+                            .into_iter()
+                            .map(|job| (job.owner, job.points, None, 0.0, 0.0, None))
+                            .collect::<Vec<_>>();
+                    }
+                    let width: usize = wave.iter().map(|job| job.points.len()).sum();
+                    let now = in_flight.fetch_add(width, Ordering::SeqCst) + width;
+                    most.fetch_max(now, Ordering::SeqCst);
+                    let batches: Vec<(&Zp64, &[Fe])> = wave
+                        .iter()
+                        .map(|job| (&job.field, &job.points[..]))
+                        .collect();
+                    let replayed = super::lane::replay_lockstep(trace, &batches, &budget);
+                    drop(batches);
+                    in_flight.fetch_sub(width, Ordering::SeqCst);
+                    wave.into_iter()
+                        .zip(replayed)
+                        .map(|(job, (result, cpu))| {
+                            // The stop-after hook fired: later jobs are dropped.
+                            if stopped.load(Ordering::SeqCst) {
+                                return (job.owner, job.points, None, 0.0, 0.0, None);
+                            }
+                            finish(job, result, cpu)
+                        })
+                        .collect()
+                })?
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+        } else {
+            executor.map_bounded(jobs, running, |job| {
+                use std::sync::atomic::Ordering;
+                // The stop-after hook fired: the round's other jobs are not run.
+                if stopped.load(Ordering::SeqCst) {
+                    return (job.owner, job.points, None, 0.0, 0.0, None);
+                }
+                let width = job.points.len();
+                let now = in_flight.fetch_add(width, Ordering::SeqCst) + width;
+                most.fetch_max(now, Ordering::SeqCst);
+                // EN-3: the job runs on this thread alone: its thread CPU.
+                let begun = super::CpuClock::Thread.seconds();
+                let result = replay(trace, &job.field, &job.points);
+                in_flight.fetch_sub(width, Ordering::SeqCst);
+                let replayed = super::CpuClock::Thread.seconds() - begun;
+                finish(job, result, replayed)
+            })?
+        };
         statistics.replay_seconds += started.elapsed().as_secs_f64();
         statistics.replay_points_in_flight =
             statistics.replay_points_in_flight.max(most.into_inner());
@@ -1811,6 +1864,18 @@ impl<'a> SampledSource<'a> {
     /// touched), and prints one line per pair: wall, seconds per batch, us per
     /// op, ns per op and point, anon memory after the pair.
     /// `RUSTRED_REPLAY_WIDTH_BENCH_EXIT=1` then stops the request (an error).
+    ///
+    /// replay-io-simd-u32 (A/B arms in one process, same points):
+    /// `RUSTRED_REPLAY_WIDTH_BENCH_PAIRS=<c>x<w>,...` replaces the products
+    /// of the two lists; `RUSTRED_REPLAY_WIDTH_BENCH_MODES=<mode,...>` runs
+    /// every pair once per mode, alternated `RUSTRED_REPLAY_WIDTH_BENCH_REPEAT`
+    /// times (default 1): `default` (`replay::replay`, as a request would),
+    /// `base` (the default replay, whatever the switches), `lane` (the lane
+    /// engine, independent batches, 64-bit words), `u32` (the same on 31-bit
+    /// words), `shared` and `u32shared` (the batches in lockstep over one
+    /// read of the ops); every mode's batches are compared with the first
+    /// mode's (`identical yes/no`). `RUSTRED_REPLAY_WIDTH_BENCH_PRIME_BITS=31`
+    /// draws the bench prime in (2³⁰, 2³¹) (the 31-bit modes need it).
     fn width_bench(&self, executor: &Executor) -> Result<(), ReductionError> {
         let list = |name: &str, default: &str| -> Vec<usize> {
             std::env::var(name)
@@ -1829,57 +1894,151 @@ impl<'a> SampledSource<'a> {
             .first()
             .copied()
             .unwrap_or(256);
-        let prime = symbolica::domains::finite_field::PrimeIteratorU64::new((1 << 62) + (1 << 40))
+        let pairs: Vec<(usize, usize)> = match std::env::var("RUSTRED_REPLAY_WIDTH_BENCH_PAIRS") {
+            Ok(text) => text
+                .split(',')
+                .filter_map(|item| {
+                    let (c, w) = item.trim().split_once('x')?;
+                    Some((c.trim().parse().ok()?, w.trim().parse().ok()?))
+                })
+                .filter(|&(c, w): &(usize, usize)| c > 0 && w > 0)
+                .collect(),
+            Err(_) => jobs
+                .iter()
+                .flat_map(|&c| widths.iter().map(move |&w| (c, w)))
+                .collect(),
+        };
+        let modes: Vec<String> = std::env::var("RUSTRED_REPLAY_WIDTH_BENCH_MODES")
+            .unwrap_or_else(|_| "default".to_owned())
+            .split(',')
+            .map(|mode| mode.trim().to_owned())
+            .filter(|mode| !mode.is_empty())
+            .collect();
+        if let Some(mode) = modes.iter().find(|mode| {
+            !matches!(
+                mode.as_str(),
+                "default" | "base" | "lane" | "u32" | "shared" | "u32shared"
+            )
+        }) {
+            return Err(error(format!("unknown replay bench mode {mode:?}")));
+        }
+        let repeat = list("RUSTRED_REPLAY_WIDTH_BENCH_REPEAT", "1")
+            .first()
+            .copied()
+            .unwrap_or(1);
+        let start: u64 = if std::env::var("RUSTRED_REPLAY_WIDTH_BENCH_PRIME_BITS").is_ok_and(|v| v.trim() == "31") {
+            (1 << 30) + (1 << 20)
+        } else {
+            (1 << 62) + (1 << 40)
+        };
+        let prime = symbolica::domains::finite_field::PrimeIteratorU64::new(start)
             .next()
             .ok_or_else(|| error("no bench prime"))?;
         let field = Zp64::new(prime);
         let mut rng = StdRng::seed_from_u64(self.seed ^ 0x6265_6e63_68);
         let ops = self.trace.ops.len().max(1) as f64;
-        for &c in &jobs {
-            for &w in &widths {
-                if c * w > most {
-                    eprintln!(
-                        "rustred replay bench: width {w}, jobs {c}: skipped ({} points > {most})",
-                        c * w
-                    );
-                    continue;
-                }
-                let batch: Vec<Job<'a>> = (0..c)
-                    .map(|_| Job {
-                        owner: 0,
-                        field: field.clone(),
-                        points: (0..w)
-                            .map(|_| field.to_element(rng.random_range(2..prime)))
-                            .collect(),
-                        program: None,
-                    })
-                    .collect();
-                let trace = self.trace;
-                let started = Instant::now();
-                let seconds = executor.map_bounded(batch, c, |job| {
-                    let begun = Instant::now();
-                    let ok = replay(trace, &job.field, &job.points).is_ok();
-                    (begun.elapsed().as_secs_f64(), ok)
-                })?;
-                let wall = started.elapsed().as_secs_f64();
-                let mean = seconds.iter().map(|(s, _)| s).sum::<f64>() / c as f64;
-                let anon = std::fs::read_to_string("/proc/self/status")
-                    .ok()
-                    .and_then(|s| {
-                        s.lines()
-                            .find(|l| l.starts_with("RssAnon:"))
-                            .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
-                    })
-                    .unwrap_or(0);
+        let trace = self.trace;
+        let io = super::ops_io();
+        for &(c, w) in &pairs {
+            if c * w > most {
                 eprintln!(
-                    "rustred replay bench: width {w}, jobs {c}, wall {wall:.3} s, per batch {mean:.3} s, \
-                     {:.4} us/op, {:.3} ns/(op point), ok {}, anon {:.2} GiB, ops {}",
-                    1e6 * mean / ops,
-                    1e9 * mean / ops / w as f64,
-                    seconds.iter().all(|(_, ok)| *ok),
-                    anon as f64 / 1048576.0,
-                    self.trace.ops.len()
+                    "rustred replay bench: width {w}, jobs {c}: skipped ({} points > {most})",
+                    c * w
                 );
+                continue;
+            }
+            let points: Vec<Vec<Fe>> = (0..c)
+                .map(|_| {
+                    (0..w)
+                        .map(|_| field.to_element(rng.random_range(2..prime)))
+                        .collect()
+                })
+                .collect();
+            let mut reference: Option<Vec<Option<(Vec<Fe>, Vec<bool>, usize)>>> = None;
+            for round in 0..repeat {
+                for mode in &modes {
+                    let started = Instant::now();
+                    let outcome: Vec<(f64, Result<ReplayBatch, ReplayError>)> = match mode.as_str() {
+                        "shared" | "u32shared" => {
+                            let words = if mode == "shared" {
+                                super::lane::Words::Wide
+                            } else {
+                                super::lane::Words::Narrow
+                            };
+                            let batches: Vec<(&Zp64, &[Fe])> =
+                                points.iter().map(|p| (&field, &p[..])).collect();
+                            let results = super::lane::replay_lockstep_with(
+                                trace,
+                                &batches,
+                                executor.budget(),
+                                io,
+                                super::lane::block_ops(),
+                                super::lane::ring_blocks(),
+                                words,
+                            );
+                            let wall = started.elapsed().as_secs_f64();
+                            results.into_iter().map(|(result, _)| (wall, result)).collect()
+                        }
+                        _ => executor.map_bounded(points.clone(), c, |points| {
+                            let begun = Instant::now();
+                            let result = match mode.as_str() {
+                                "base" => super::replay::replay_default(trace, &field, &points),
+                                "lane" | "u32" => super::lane::replay_blocks(
+                                    trace,
+                                    &field,
+                                    &points,
+                                    io,
+                                    super::lane::block_ops(),
+                                    if mode == "lane" {
+                                        super::lane::Words::Wide
+                                    } else {
+                                        super::lane::Words::Narrow
+                                    },
+                                ),
+                                _ => replay(trace, &field, &points),
+                            };
+                            (begun.elapsed().as_secs_f64(), result)
+                        })?,
+                    };
+                    let wall = started.elapsed().as_secs_f64();
+                    let mean = outcome.iter().map(|(s, _)| s).sum::<f64>() / c as f64;
+                    let anon = std::fs::read_to_string("/proc/self/status")
+                        .ok()
+                        .and_then(|s| {
+                            s.lines()
+                                .find(|l| l.starts_with("RssAnon:"))
+                                .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+                        })
+                        .unwrap_or(0);
+                    let batches: Vec<Option<(Vec<Fe>, Vec<bool>, usize)>> = outcome
+                        .into_iter()
+                        .map(|(_, result)| {
+                            result
+                                .ok()
+                                .map(|batch| (batch.values, batch.good, batch.cancel_checks))
+                        })
+                        .collect();
+                    let ok = batches.iter().all(Option::is_some);
+                    let identical = match &reference {
+                        None => {
+                            reference = Some(batches);
+                            "reference"
+                        }
+                        Some(reference) if *reference == batches => "yes",
+                        Some(_) => "NO",
+                    };
+                    eprintln!(
+                        "rustred replay bench: width {w}, jobs {c}, wall {wall:.3} s, per batch {mean:.3} s, \
+                         {:.4} us/op, {:.3} ns/(op point), ok {ok}, anon {:.2} GiB, ops {}, mode {mode}, \
+                         io {}, prime bits {}, round {round}, identical {identical}",
+                        1e6 * mean / ops,
+                        1e9 * mean / ops / w as f64,
+                        anon as f64 / 1048576.0,
+                        self.trace.ops.len(),
+                        io.name(),
+                        64 - prime.leading_zeros(),
+                    );
+                }
             }
         }
         if std::env::var("RUSTRED_REPLAY_WIDTH_BENCH_EXIT").is_ok_and(|v| v == "1") {

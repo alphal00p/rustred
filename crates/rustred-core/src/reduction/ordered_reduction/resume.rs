@@ -89,6 +89,8 @@ fn remove_request(dir: &Path) {
     let _ = std::fs::remove_file(dir.join("ops.bin"));
     // the resumable sampled replay's point store of this request
     let _ = std::fs::remove_file(dir.join("samples.jsonl"));
+    // replay-io-simd-u32 (Option D): the window cache of its trace
+    let _ = std::fs::remove_file(dir.join(super::modular::WINDOW_CACHE_FILE));
     // walk-resume-a (gate point P): a trace set aside by an earlier launch
     // that never saved a state (`ops.bin.orphan-<utc>`): nothing continues
     // from it, and the request's result now exists.

@@ -274,11 +274,423 @@ fn montgomery(
     }
 }
 
-/// The coefficient of one replay operation.
+/// The coefficient of one replay operation (`E`: the element word, `Fe` for
+/// the 62-bit primes, `u32` for the 31-bit replay of Option C).
 #[derive(Clone, Copy)]
-pub(super) enum Coefficient<'a> {
-    Constant(Fe),
-    Row(&'a [Fe]),
+pub(super) enum Coefficient<'a, E = Fe> {
+    Constant(E),
+    Row(&'a [E]),
+}
+
+/// replay-io-simd-u32 (Option C): Montgomery arithmetic modulo a prime
+/// `p < 2³¹` on `u32` words with `R = 2³²` (the convention of Symbolica's
+/// `Zp` = `FiniteField<u32>`, the reference of the tests). Half the bytes of
+/// the 62-bit replay per value, sixteen points per 64-byte line, and one
+/// `vpmuludq` per 32×32→64 product. The product `t = a·b < p² < 2⁶²` and
+/// `t + m·p < 2⁶² + 2⁶³` stay below 2⁶⁴, `u = (t + m·p) / 2³² < 2p < 2³²`, and
+/// the reduction to `[0, p)` is `min(u, u − p)` (unsigned: `u − p` wraps above
+/// `u` exactly when `u < p`), so every kernel gives the unique Montgomery
+/// product bit for bit.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Kernel32 {
+    p: u32,
+    /// `−p⁻¹ mod 2³²`.
+    neg_inverse: u32,
+    path: Path,
+    /// Mutant control (`RUSTRED_REPLAY_U32=mutate`, tests): `to_fe` doubles
+    /// every value.
+    mutate: bool,
+}
+
+/// The largest prime the 31-bit kernels accept (exclusive bound).
+pub(super) const U32_PRIME_BOUND: u64 = 1 << 31;
+
+impl Kernel32 {
+    /// The kernel of this process's path for an odd prime `p < 2³¹` (None
+    /// otherwise).
+    pub(super) fn new(p: u64) -> Option<Self> {
+        Self::with_path(p, path())
+    }
+
+    /// The kernel of `path` (tests and measurements); `Path::Scalar` is the
+    /// reference (Symbolica's `Zp` operations).
+    pub(super) fn with_path(p: u64, path: Path) -> Option<Self> {
+        if p >= U32_PRIME_BOUND || p < 3 || p % 2 == 0 {
+            return None;
+        }
+        let p = p as u32;
+        // p⁻¹ mod 2³² by Newton iteration (p odd).
+        let mut inverse = p;
+        for _ in 0..5 {
+            inverse = inverse.wrapping_mul(2u32.wrapping_sub(p.wrapping_mul(inverse)));
+        }
+        debug_assert_eq!(p.wrapping_mul(inverse), 1);
+        let path = match path {
+            Path::Avx2 | Path::Avx512 if !path.supported_u32() => Path::Montgomery,
+            other => other,
+        };
+        Some(Self {
+            p,
+            neg_inverse: inverse.wrapping_neg(),
+            path,
+            mutate: false,
+        })
+    }
+
+    /// The kernel with the mutant conversion out of the 31-bit form when
+    /// `on` (a control the bit-identity tests and the verification primes
+    /// must refuse).
+    pub(super) fn mutated(mut self, on: bool) -> Self {
+        self.mutate = on;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn prime(&self) -> u32 {
+        self.p
+    }
+
+    #[cfg(test)]
+    pub(super) fn path(&self) -> Path {
+        self.path
+    }
+
+    /// `t · 2⁻³² mod p` for `t < p · 2³²`.
+    #[inline(always)]
+    fn redc(&self, t: u64) -> u32 {
+        let m = (t as u32).wrapping_mul(self.neg_inverse);
+        let u = ((t + m as u64 * self.p as u64) >> 32) as u32;
+        u.min(u.wrapping_sub(self.p))
+    }
+
+    /// A Zp64 element (Montgomery form `a·2⁶⁴ mod p`) in this kernel's form
+    /// (`a·2³² mod p`).
+    #[inline(always)]
+    pub(super) fn from_fe(&self, x: Fe) -> u32 {
+        self.redc(fe_bits(x))
+    }
+
+    /// The Zp64 element of a word of this kernel (`a·2³² ↦ a·2⁶⁴ mod p`).
+    #[inline(always)]
+    pub(super) fn to_fe(&self, x: u32) -> Fe {
+        let value = ((x as u64) << 32) % self.p as u64;
+        if self.mutate {
+            return bits_fe((2 * value) % self.p as u64);
+        }
+        bits_fe(value)
+    }
+
+    /// `destination[j] = source[j] · c[j]` (`c` a row) or `· c` (a constant),
+    /// assigned or added.
+    #[inline]
+    pub(super) fn apply(
+        &self,
+        d: &mut [u32],
+        s: &[u32],
+        coefficient: Coefficient<'_, u32>,
+        assign: bool,
+    ) {
+        let (row, constant) = match coefficient {
+            Coefficient::Constant(c) => (None, c),
+            Coefficient::Row(c) => (Some(c), 0),
+        };
+        match self.path {
+            Path::Scalar => scalar32(self.p, d, s, row, constant, assign),
+            #[cfg(target_arch = "x86_64")]
+            Path::Avx512 if d.len() >= 8 => unsafe {
+                x86_32::apply512(self.p, self.neg_inverse, d, s, row, constant, assign)
+            },
+            #[cfg(target_arch = "x86_64")]
+            Path::Avx2 if d.len() >= 8 => unsafe {
+                x86_32::apply256(self.p, self.neg_inverse, d, s, row, constant, assign)
+            },
+            _ => montgomery32(self.p, self.neg_inverse, d, s, row, constant, assign),
+        }
+    }
+}
+
+impl Path {
+    /// The 31-bit kernels need AVX2 (8 lanes) or AVX-512 F (16 lanes).
+    fn supported_u32(self) -> bool {
+        match self {
+            Path::Scalar | Path::Montgomery => true,
+            #[cfg(target_arch = "x86_64")]
+            Path::Avx2 => std::is_x86_feature_detected!("avx2"),
+            #[cfg(target_arch = "x86_64")]
+            Path::Avx512 => {
+                std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx2")
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            Path::Avx2 | Path::Avx512 => false,
+        }
+    }
+}
+
+/// The raw Montgomery word of a Zp64 element (`Fe` is a u64 newtype).
+#[inline(always)]
+pub(super) fn fe_bits(x: Fe) -> u64 {
+    const { assert!(std::mem::size_of::<Fe>() == 8) };
+    // SAFETY: Fe is FiniteFieldElement<u64>, a single u64 (size checked).
+    unsafe { std::mem::transmute::<Fe, u64>(x) }
+}
+
+/// The Zp64 element of a raw Montgomery word in `[0, p)`.
+#[inline(always)]
+pub(super) fn bits_fe(x: u64) -> Fe {
+    // SAFETY: as `fe_bits`; the caller passes a value in [0, p).
+    unsafe { std::mem::transmute::<u64, Fe>(x) }
+}
+
+#[inline(always)]
+fn mont_mul_u32(a: u32, b: u32, p: u32, neg_inverse: u32) -> u32 {
+    let t = a as u64 * b as u64;
+    let m = (t as u32).wrapping_mul(neg_inverse);
+    let u = ((t + m as u64 * p as u64) >> 32) as u32;
+    #[cfg(test)]
+    if corrupt_redc() {
+        return u;
+    }
+    u.min(u.wrapping_sub(p))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests (mutant control): the 31-bit Montgomery reductions of this
+    /// thread skip their final conditional subtraction.
+    static CORRUPT_REDC: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn corrupt_redc() -> bool {
+    CORRUPT_REDC.with(std::cell::Cell::get)
+}
+
+#[inline(always)]
+fn add_u32(a: u32, b: u32, p: u32) -> u32 {
+    let s = a + b;
+    s.min(s.wrapping_sub(p))
+}
+
+/// The scalar 31-bit Montgomery kernel (and the vector paths' tails).
+#[inline]
+fn montgomery32(
+    p: u32,
+    neg_inverse: u32,
+    d: &mut [u32],
+    s: &[u32],
+    row: Option<&[u32]>,
+    constant: u32,
+    assign: bool,
+) {
+    match (row, assign) {
+        (None, true) => {
+            for (d, &s) in d.iter_mut().zip(s) {
+                *d = mont_mul_u32(s, constant, p, neg_inverse);
+            }
+        }
+        (None, false) => {
+            for (d, &s) in d.iter_mut().zip(s) {
+                *d = add_u32(*d, mont_mul_u32(s, constant, p, neg_inverse), p);
+            }
+        }
+        (Some(c), true) => {
+            for ((d, &s), &c) in d.iter_mut().zip(s).zip(c) {
+                *d = mont_mul_u32(s, c, p, neg_inverse);
+            }
+        }
+        (Some(c), false) => {
+            for ((d, &s), &c) in d.iter_mut().zip(s).zip(c) {
+                *d = add_u32(*d, mont_mul_u32(s, c, p, neg_inverse), p);
+            }
+        }
+    }
+}
+
+/// The 31-bit reference: Symbolica's `Zp` (FiniteField<u32>, R = 2³²)
+/// operations, one point at a time.
+fn scalar32(p: u32, d: &mut [u32], s: &[u32], row: Option<&[u32]>, constant: u32, assign: bool) {
+    use symbolica::domains::finite_field::{FiniteFieldElement, Zp};
+    let field = Zp::new(p);
+    // SAFETY: FiniteFieldElement<u32> is a single u32 (Montgomery form with
+    // R = 2³², the representation of these words).
+    let e = |x: u32| unsafe { std::mem::transmute::<u32, FiniteFieldElement<u32>>(x) };
+    let w = |x: FiniteFieldElement<u32>| unsafe {
+        std::mem::transmute::<FiniteFieldElement<u32>, u32>(x)
+    };
+    for (j, (d, &s)) in d.iter_mut().zip(s).enumerate() {
+        let c = row.map_or(constant, |row| row[j]);
+        let product = field.mul(&e(s), &e(c));
+        *d = if assign {
+            w(product)
+        } else {
+            w(field.add(&e(*d), &product))
+        };
+    }
+}
+
+/// replay-io-simd-u32: the 31-bit vector kernels. A 64-bit lane's
+/// `vpmuludq` multiplies its low 32-bit halves, so the even points of a
+/// vector are multiplied in place and the odd ones after a 32-bit shift; the
+/// high half of `t + m·p` is `u`, which the even products bring down by a
+/// shift and the odd ones keep in place, and one 32-bit blend joins them.
+#[cfg(target_arch = "x86_64")]
+mod x86_32 {
+    use std::arch::x86_64::*;
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn mont16(a: __m512i, b: __m512i, p64: __m512i, p32: __m512i, ni: __m512i) -> __m512i {
+        let t_even = _mm512_mul_epu32(a, b);
+        let t_odd = _mm512_mul_epu32(_mm512_srli_epi64::<32>(a), _mm512_srli_epi64::<32>(b));
+        let m_even = _mm512_mul_epu32(t_even, ni);
+        let m_odd = _mm512_mul_epu32(t_odd, ni);
+        let u_even =
+            _mm512_srli_epi64::<32>(_mm512_add_epi64(t_even, _mm512_mul_epu32(m_even, p64)));
+        let u_odd = _mm512_add_epi64(t_odd, _mm512_mul_epu32(m_odd, p64));
+        let u = _mm512_mask_blend_epi32(0xAAAA, u_even, u_odd);
+        #[cfg(test)]
+        if super::corrupt_redc() {
+            return u;
+        }
+        _mm512_min_epu32(u, _mm512_sub_epi32(u, p32))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx512f")]
+    fn add16(a: __m512i, b: __m512i, p32: __m512i) -> __m512i {
+        let s = _mm512_add_epi32(a, b);
+        _mm512_min_epu32(s, _mm512_sub_epi32(s, p32))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn mont8(a: __m256i, b: __m256i, p64: __m256i, p32: __m256i, ni: __m256i) -> __m256i {
+        let t_even = _mm256_mul_epu32(a, b);
+        let t_odd = _mm256_mul_epu32(_mm256_srli_epi64::<32>(a), _mm256_srli_epi64::<32>(b));
+        let m_even = _mm256_mul_epu32(t_even, ni);
+        let m_odd = _mm256_mul_epu32(t_odd, ni);
+        let u_even =
+            _mm256_srli_epi64::<32>(_mm256_add_epi64(t_even, _mm256_mul_epu32(m_even, p64)));
+        let u_odd = _mm256_add_epi64(t_odd, _mm256_mul_epu32(m_odd, p64));
+        let u = _mm256_blend_epi32::<0b1010_1010>(u_even, u_odd);
+        #[cfg(test)]
+        if super::corrupt_redc() {
+            return u;
+        }
+        _mm256_min_epu32(u, _mm256_sub_epi32(u, p32))
+    }
+
+    #[inline]
+    #[target_feature(enable = "avx2")]
+    fn add8(a: __m256i, b: __m256i, p32: __m256i) -> __m256i {
+        let s = _mm256_add_epi32(a, b);
+        _mm256_min_epu32(s, _mm256_sub_epi32(s, p32))
+    }
+
+    /// Eight points from `j` with 256-bit vectors, then the scalar tail.
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn apply256(
+        p: u32,
+        neg_inverse: u32,
+        d: &mut [u32],
+        s: &[u32],
+        row: Option<&[u32]>,
+        constant: u32,
+        assign: bool,
+    ) {
+        unsafe { tail256(p, neg_inverse, d, s, row, constant, assign, 0) }
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn tail256(
+        p: u32,
+        neg_inverse: u32,
+        d: &mut [u32],
+        s: &[u32],
+        row: Option<&[u32]>,
+        constant: u32,
+        assign: bool,
+        mut j: usize,
+    ) {
+        let n = d.len().min(s.len()).min(row.map_or(usize::MAX, <[u32]>::len));
+        let p64 = _mm256_set1_epi64x(p as i64);
+        let p32 = _mm256_set1_epi32(p as i32);
+        let ni = _mm256_set1_epi64x(neg_inverse as i64);
+        let cv = _mm256_set1_epi32(constant as i32);
+        while j + 8 <= n {
+            unsafe {
+                let sv = _mm256_loadu_si256(s.as_ptr().add(j) as *const __m256i);
+                let c = match row {
+                    Some(row) => _mm256_loadu_si256(row.as_ptr().add(j) as *const __m256i),
+                    None => cv,
+                };
+                let product = mont8(sv, c, p64, p32, ni);
+                let out = if assign {
+                    product
+                } else {
+                    add8(
+                        _mm256_loadu_si256(d.as_ptr().add(j) as *const __m256i),
+                        product,
+                        p32,
+                    )
+                };
+                _mm256_storeu_si256(d.as_mut_ptr().add(j) as *mut __m256i, out);
+            }
+            j += 8;
+        }
+        super::montgomery32(
+            p,
+            neg_inverse,
+            &mut d[j..n],
+            &s[j..n],
+            row.map(|row| &row[j..n]),
+            constant,
+            assign,
+        );
+    }
+
+    /// Sixteen points per 512-bit vector, an 8-point AVX2 step, then the
+    /// scalar tail.
+    #[target_feature(enable = "avx512f,avx2")]
+    pub(super) unsafe fn apply512(
+        p: u32,
+        neg_inverse: u32,
+        d: &mut [u32],
+        s: &[u32],
+        row: Option<&[u32]>,
+        constant: u32,
+        assign: bool,
+    ) {
+        let n = d.len().min(s.len()).min(row.map_or(usize::MAX, <[u32]>::len));
+        let p64 = _mm512_set1_epi64(p as i64);
+        let p32 = _mm512_set1_epi32(p as i32);
+        let ni = _mm512_set1_epi64(neg_inverse as i64);
+        let cv = _mm512_set1_epi32(constant as i32);
+        let mut j = 0;
+        while j + 16 <= n {
+            unsafe {
+                let sv = _mm512_loadu_si512(s.as_ptr().add(j) as *const __m512i);
+                let c = match row {
+                    Some(row) => _mm512_loadu_si512(row.as_ptr().add(j) as *const __m512i),
+                    None => cv,
+                };
+                let product = mont16(sv, c, p64, p32, ni);
+                let out = if assign {
+                    product
+                } else {
+                    add16(
+                        _mm512_loadu_si512(d.as_ptr().add(j) as *const __m512i),
+                        product,
+                        p32,
+                    )
+                };
+                _mm512_storeu_si512(d.as_mut_ptr().add(j) as *mut __m512i, out);
+            }
+            j += 16;
+        }
+        unsafe { tail256(p, neg_inverse, &mut d[..n], &s[..n], row, constant, assign, j) }
+    }
 }
 
 #[inline]
@@ -887,5 +1299,140 @@ mod tests {
             [Path::Scalar, Path::Montgomery, Path::Avx2, Path::Avx512].map(Path::packet),
             [1, 1, 1, 8]
         );
+    }
+
+    /// Option C: the elements of the 31-bit tests (residues: random ones and
+    /// the edges 0, 1, 2, p − 2, p − 1).
+    fn residues32(rng: &mut StdRng, p: u64, n: usize) -> Vec<u64> {
+        let edges = [0, 1, 2, p - 2, p - 1];
+        (0..n)
+            .map(|k| {
+                if k % 3 == 0 {
+                    edges[(k / 3) % edges.len()]
+                } else {
+                    rng.random_range(0..p)
+                }
+            })
+            .collect()
+    }
+
+    /// The 31-bit primes of the tests: just above 2³⁰, the bench prime,
+    /// just below 2³¹, 2³¹ − 1, and small ones.
+    fn primes32() -> Vec<u64> {
+        vec![
+            prime_from(1 << 30),
+            prime_from((1 << 30) + (1 << 20)),
+            prime_below(1 << 31),
+            2_147_483_629,
+            1_000_000_007,
+            65_537,
+            3,
+        ]
+    }
+
+    /// Mismatches of the 31-bit kernel of `path` against the Zp64 arithmetic
+    /// of the same prime, through the conversions (`from_fe` in, `to_fe`
+    /// out): rows and constants, assigned and added, widths 1..=20 and wider
+    /// ones with 8- and 16-point tails.
+    fn u32_mismatches_on(path: Path) -> usize {
+        let mut rng = StdRng::seed_from_u64(31);
+        let mut mismatches = 0;
+        for p in primes32() {
+            let field = Zp64::new(p);
+            let kernel = Kernel32::with_path(p, path).expect("a 31-bit prime");
+            for width in (1..=20).chain([31, 32, 33, 47, 64, 67, 128]) {
+                let fe = |values: Vec<u64>| -> Vec<Fe> {
+                    values.into_iter().map(|x| field.to_element(x)).collect()
+                };
+                let s = fe(residues32(&mut rng, p, width));
+                let c = fe(residues32(&mut rng, p, width));
+                let d = fe(residues32(&mut rng, p, width));
+                let constant = field.to_element(rng.random_range(0..p));
+                let words = |values: &[Fe]| -> Vec<u32> {
+                    values.iter().map(|&x| kernel.from_fe(x)).collect()
+                };
+                for (row, assign) in [(true, true), (true, false), (false, true), (false, false)] {
+                    let mut expected = d.clone();
+                    let coefficient = |j: usize| if row { c[j] } else { constant };
+                    for j in 0..width {
+                        let product = field.mul(&s[j], &coefficient(j));
+                        expected[j] = if assign {
+                            product
+                        } else {
+                            field.add(&d[j], &product)
+                        };
+                    }
+                    let mut got = words(&d);
+                    let row_words = words(&c);
+                    let coefficient = if row {
+                        Coefficient::Row(&row_words[..])
+                    } else {
+                        Coefficient::Constant(kernel.from_fe(constant))
+                    };
+                    kernel.apply(&mut got, &words(&s), coefficient, assign);
+                    mismatches += got
+                        .iter()
+                        .zip(&expected)
+                        .filter(|&(&g, e)| g >= kernel.prime() || kernel.to_fe(g) != *e)
+                        .count();
+                }
+                // the conversions are inverse bijections
+                for x in s.iter().chain(&c).chain(&d) {
+                    let word = kernel.from_fe(*x);
+                    assert!(word < kernel.prime());
+                    assert_eq!(kernel.to_fe(word), *x, "p = {p}");
+                }
+            }
+        }
+        mismatches
+    }
+
+    fn paths32() -> [Path; 4] {
+        [Path::Scalar, Path::Montgomery, Path::Avx2, Path::Avx512]
+    }
+
+    /// replay-io-simd-u32 Option C: every 31-bit kernel path the machine has
+    /// (the Symbolica `Zp` reference, the branch-free Montgomery, AVX2 8-wide,
+    /// AVX-512 16-wide; a path the CPU lacks runs the Montgomery one) gives
+    /// the Zp64 values of the same prime bit for bit.
+    #[test]
+    fn the_u32_kernels_equal_the_zp64_arithmetic_on_every_path() {
+        for path in paths32() {
+            assert_eq!(u32_mismatches_on(path), 0, "{path:?}");
+            let kernel = Kernel32::with_path(2_147_483_629, path).unwrap();
+            assert!(kernel.path().supported_u32(), "{path:?}");
+        }
+        assert!(Kernel32::new(1 << 31).is_none() && Kernel32::new(4611686018427388039).is_none());
+        assert!(Kernel32::new(2).is_none() && Kernel32::new(1 << 20).is_none());
+    }
+
+    /// Option C mutant control: a 31-bit Montgomery reduction without its
+    /// final conditional subtraction (every path but the Symbolica reference)
+    /// is caught by the same comparison.
+    #[test]
+    fn a_corrupted_u32_reduction_is_caught_on_every_path() {
+        CORRUPT_REDC.with(|c| c.set(true));
+        let caught: Vec<(Path, usize)> = paths32()
+            .into_iter()
+            .map(|path| (path, u32_mismatches_on(path)))
+            .collect();
+        CORRUPT_REDC.with(|c| c.set(false));
+        for (path, mismatches) in caught {
+            if path == Path::Scalar {
+                assert_eq!(mismatches, 0, "the reference is not corrupted");
+            } else {
+                assert!(mismatches > 0, "{path:?}: the corrupted reduction passed");
+            }
+        }
+        assert_eq!(u32_mismatches_on(Path::Montgomery), 0);
+    }
+
+    /// The mutant conversion (`RUSTRED_REPLAY_U32=mutate`) doubles values.
+    #[test]
+    fn the_mutant_conversion_doubles_values() {
+        let field = Zp64::new(2_147_483_629);
+        let kernel = Kernel32::new(2_147_483_629).unwrap().mutated(true);
+        let x = field.to_element(12345);
+        assert_eq!(kernel.to_fe(kernel.from_fe(x)), field.to_element(24690));
     }
 }
