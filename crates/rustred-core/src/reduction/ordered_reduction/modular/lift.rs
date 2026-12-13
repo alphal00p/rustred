@@ -26,6 +26,23 @@
 //! - fails closed after `max_primes` consumed primes (reconstruction,
 //!   verification and unusable ones).
 //!
+//! replay-recon-opt (both off by default, each a checked switch, see
+//! `switches.rs`):
+//!
+//! - T2 `RUSTRED_LIFT_EARLY_VERIFY` ([`EarlyVerify`]): a coefficient whose
+//!   every rational reconstructs with `|num| * den < modulus / 2^32`
+//!   ([`GUESS_MARGIN_BITS`], Symbolica's margin) is stable at once, without
+//!   waiting for a further reconstruction prime to confirm it; the
+//!   verification primes then check it as any stable candidate (a refuting
+//!   one re-opens the disagreeing coefficients, the CRT state is kept). The
+//!   images and the rows are the same; the reconstruction primes are one
+//!   fewer when the last prime leaves the margin.
+//! - T3 (`RUSTRED_SAMPLED_FREEZE_COEFFS`, the sampled replay only): a source
+//!   that asks for it ([`ImageSource::wants_frozen`]) learns before every
+//!   round the rationals of the leading group that are frozen
+//!   (reconstructed twice alike, or within the margin) and may use them to
+//!   sample fewer points; it must check every image it builds from them.
+//!
 //! The driver checks the caller's resource budgets before every round and
 //! every consumed prime, and the executor before every job (see
 //! `executor.rs`): a refused budget (e.g. a cancelled request) returns its
@@ -130,6 +147,19 @@ pub(super) trait ImageSource {
     fn prefetch_verification(&self) -> bool {
         false
     }
+
+    /// replay-recon-opt T3: whether the lift should tell this source, before
+    /// every round, the coefficients it has frozen ([`ImageSource::learn`]).
+    fn wants_frozen(&self) -> bool {
+        false
+    }
+
+    /// replay-recon-opt T3: the frozen coefficients of the leading group, one
+    /// entry per terminal, before a round (only when
+    /// [`ImageSource::wants_frozen`]). A source that builds images from them
+    /// must check every such image (a wrong frozen value is a hypothesis,
+    /// never a fact): the lift trusts its images.
+    fn learn(&mut self, _frozen: &[Frozen<'_>]) {}
 
     /// Check `candidates` (one per terminal of `structure`) at fresh primes.
     /// The default computes full images, which the driver compares.
@@ -245,6 +275,106 @@ fn exponent(context: &CoefficientContext, degree: usize) -> Option<Vec<u16>> {
     }
 }
 
+/// replay-recon-opt T2/T3: a reconstructed rational `num / den` is accepted
+/// before it repeats when `|num| * den < modulus / 2^GUESS_MARGIN_BITS`
+/// (Symbolica `lifting/functions.rs`, the same value). Maximal-quotient
+/// reconstruction itself returns a rational only with a quotient above
+/// `2^11 log2(modulus)` (about 21 bits of slack at 5L sizes), so the margin
+/// asks for about 11 bits more than any returned rational has.
+pub(super) const GUESS_MARGIN_BITS: u32 = 32;
+
+/// replay-recon-opt T2: `RUSTRED_LIFT_EARLY_VERIFY` (off by default).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum EarlyVerify {
+    /// Unset, empty or `0`: a coefficient is stable once a further prime
+    /// confirms it (or two consecutive candidates agree).
+    Off,
+    /// `1` (`images` 1) or `2` (`images` 2): also stable as soon as it has
+    /// `images` images and every rational of its candidate lies within
+    /// `margin_bits` (`GUESS_MARGIN_BITS`); `mutate` (test hook): margin 0,
+    /// one image, so premature candidates reach the verification primes,
+    /// which must refute them (the rows stay the same).
+    On { images: usize, margin_bits: u32 },
+}
+
+impl EarlyVerify {
+    pub(super) fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("" | "0") => Ok(Self::Off),
+            Some("1") => Ok(Self::On {
+                images: 1,
+                margin_bits: GUESS_MARGIN_BITS,
+            }),
+            Some("2") => Ok(Self::On {
+                images: 2,
+                margin_bits: GUESS_MARGIN_BITS,
+            }),
+            Some("mutate") => Ok(Self::On {
+                images: 1,
+                margin_bits: 0,
+            }),
+            Some(other) => Err(format!(
+                "RUSTRED_LIFT_EARLY_VERIFY={other:?}: expected 0, 1, 2 or mutate"
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `RUSTRED_LIFT_EARLY_VERIFY` of the lifts run on this thread
+    /// (the variable is read by every test of the process).
+    pub(crate) static EARLY_VERIFY_TEST: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+    /// Tests (T2 mutant): before each of the next this many verifications of
+    /// a lift on this thread, one candidate of the leading group (an early
+    /// one when there is one) gets its first rational moved by one: a wrong
+    /// candidate that the verification primes must refute.
+    pub(crate) static PERTURB_EARLY_TEST: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+/// The setting of `RUSTRED_LIFT_EARLY_VERIFY` (see [`EarlyVerify`]).
+pub(super) fn early_verify_setting() -> Result<EarlyVerify, String> {
+    #[cfg(test)]
+    if let Some(value) = EARLY_VERIFY_TEST.with(std::cell::Cell::get) {
+        return EarlyVerify::parse(Some(value));
+    }
+    EarlyVerify::parse(std::env::var("RUSTRED_LIFT_EARLY_VERIFY").ok().as_deref())
+}
+
+/// `modulus / 2^bits`: the bound of [`within_margin`].
+pub(super) fn margin_bound(modulus: &Integer, bits: u32) -> Integer {
+    if bits == 0 {
+        return modulus.clone();
+    }
+    modulus.quot_rem(&Integer::from(1u64 << bits)).0
+}
+
+/// `|num| * den < bound`.
+pub(super) fn within_margin(r: &Rational, bound: &Integer) -> bool {
+    &(r.numerator_ref().abs() * r.denominator_ref()) < bound
+}
+
+/// replay-recon-opt T3: what the lift knows of one terminal before a round
+/// (see [`ImageSource::learn`]).
+pub(super) struct Frozen<'a> {
+    /// The terminal's degrees in the leading group (`None`: zero).
+    pub degrees: Option<(usize, usize)>,
+    /// Per value of its images (numerator coefficients, ascending, then the
+    /// non-leading coefficients of the monic denominator): the rational once
+    /// frozen (its reconstruction repeated, or within the margin).
+    pub values: &'a [Option<Rational>],
+}
+
+/// How the lift decides stability (read once per lift).
+#[derive(Clone, Copy, Debug)]
+struct LiftSettings {
+    early: EarlyVerify,
+    /// T3: track frozen rationals for the source.
+    freeze: bool,
+}
+
 /// CRT accumulation of one terminal coefficient within one signature group.
 struct Lift {
     degrees: Option<(usize, usize)>,
@@ -253,6 +383,12 @@ struct Lift {
     images: usize,
     candidate: Option<Candidate>,
     stable: bool,
+    /// T3 (with `LiftSettings::freeze` only): the last reconstruction of
+    /// every value, and the frozen ones.
+    previous_guesses: Vec<Option<Rational>>,
+    frozen: Vec<Option<Rational>>,
+    /// T2: stable through the margin alone (not yet confirmed).
+    early: bool,
 }
 
 impl Lift {
@@ -264,10 +400,19 @@ impl Lift {
             images: 0,
             candidate: None,
             stable: false,
+            previous_guesses: vec![],
+            frozen: vec![],
+            early: false,
         }
     }
 
-    fn add(&mut self, prime: u64, image: &Image, context: &CoefficientContext) {
+    fn add(
+        &mut self,
+        prime: u64,
+        image: &Image,
+        context: &CoefficientContext,
+        settings: &LiftSettings,
+    ) {
         // A candidate built from earlier primes that also matches this image
         // is confirmed by a prime it was not built from.
         let confirmed = self
@@ -292,20 +437,60 @@ impl Lift {
         self.images += 1;
         if confirmed {
             self.stable = true;
+            self.early = false;
+            if settings.freeze
+                && let Some(candidate) = &self.candidate
+            {
+                self.frozen = candidate.rationals.iter().cloned().map(Some).collect();
+            }
             return;
         }
-        let candidate = self
-            .residues
-            .iter()
-            .map(|residue| {
-                Rational::maximal_quotient_reconstruction(residue, &self.modulus, None).ok()
-            })
-            .collect::<Option<Vec<_>>>()
-            .and_then(|rationals| Candidate::new(context, self.degrees, rationals));
-        self.stable = self.images >= 2
+        let reconstruct =
+            |residue: &Integer| Rational::maximal_quotient_reconstruction(residue, &self.modulus, None).ok();
+        let candidate = if settings.freeze {
+            // T3: every value is reconstructed (not only up to the first
+            // failure); frozen once it repeats or lies within the margin.
+            let guesses: Vec<Option<Rational>> = self.residues.iter().map(reconstruct).collect();
+            let bound = margin_bound(&self.modulus, GUESS_MARGIN_BITS);
+            self.frozen = guesses
+                .iter()
+                .enumerate()
+                .map(|(i, guess)| {
+                    guess
+                        .as_ref()
+                        .filter(|guess| {
+                            self.previous_guesses
+                                .get(i)
+                                .is_some_and(|previous| previous.as_ref() == Some(*guess))
+                                || within_margin(guess, &bound)
+                        })
+                        .cloned()
+                })
+                .collect();
+            self.previous_guesses = guesses.clone();
+            guesses.into_iter().collect::<Option<Vec<_>>>()
+        } else {
+            self.residues.iter().map(reconstruct).collect::<Option<Vec<_>>>()
+        }
+        .and_then(|rationals| Candidate::new(context, self.degrees, rationals));
+        let repeated = self.images >= 2
             && candidate.is_some()
             && candidate.as_ref().map(|c| &c.coefficient)
                 == self.candidate.as_ref().map(|c| &c.coefficient);
+        // T2: within the margin, stable at once (the verification primes
+        // check it like any stable candidate).
+        let early = match settings.early {
+            EarlyVerify::On {
+                images,
+                margin_bits,
+            } if self.images >= images => candidate.as_ref().is_some_and(|candidate| {
+                let bound = margin_bound(&self.modulus, margin_bits);
+                candidate.rationals.iter().all(|r| within_margin(r, &bound))
+            }),
+            _ => false,
+        };
+        self.stable = repeated || early;
+        self.early = early && !repeated;
         self.candidate = candidate;
     }
 }
@@ -416,6 +601,7 @@ struct Driver<'a, S> {
     context: &'a CoefficientContext,
     common: &'a ModularCommon,
     executor: &'a Executor,
+    settings: LiftSettings,
     groups: Vec<Group<S>>,
     /// Usable images absorbed into some group.
     usable: usize,
@@ -486,13 +672,37 @@ impl<S: PartialEq + Send + Sync> Driver<'_, S> {
         let group = &mut self.groups[index];
         group.images += 1;
         let context = self.context;
+        let settings = self.settings;
         let terminals = &image.terminals;
         self.executor.map_mut(&mut group.lifts, |t, lift| {
-            lift.add(prime, &terminals[t], context)
+            lift.add(prime, &terminals[t], context, &settings)
         })?;
         statistics.lift_seconds += started.elapsed().as_secs_f64();
         self.usable += 1;
         Ok(index)
+    }
+
+    /// Tests (T2 mutant, `PERTURB_EARLY_TEST`): make one candidate of the
+    /// leader wrong before it is verified.
+    #[cfg(test)]
+    fn perturb_for_test(&mut self, leader: usize) {
+        if PERTURB_EARLY_TEST.with(std::cell::Cell::get) == 0 {
+            return;
+        }
+        let context = self.context;
+        let lifts = &mut self.groups[leader].lifts;
+        let usable = |lift: &Lift| lift.candidate.as_ref().is_some_and(|c| !c.rationals.is_empty());
+        let Some(lift) = (match lifts.iter().position(|l| l.early && usable(l)) {
+            Some(index) => Some(&mut lifts[index]),
+            None => lifts.iter_mut().find(|l| usable(l)),
+        }) else {
+            return;
+        };
+        PERTURB_EARLY_TEST.with(|n| n.set(n.get() - 1));
+        let candidate = lift.candidate.take().expect("a candidate");
+        let mut rationals = candidate.rationals;
+        rationals[0] = &rationals[0] + &Rational::one();
+        lift.candidate = Candidate::new(context, lift.degrees, rationals);
     }
 
     /// Check the leader on fresh primes; false re-opens the lift.
@@ -618,10 +828,15 @@ pub(super) fn lift<I: ImageSource>(
     let mut lift_primes = PrimeStream::reconstruction(common.seed);
     let mut verification_primes =
         PrimeStream::new(common.seed, VERIFICATION_SALT, (1 << 62) + (1 << 61), 5);
+    let settings = LiftSettings {
+        early: early_verify_setting().map_err(error)?,
+        freeze: source.wants_frozen(),
+    };
     let mut driver = Driver {
         context,
         common,
         executor,
+        settings,
         groups: vec![],
         usable: 0,
         consumed: 0,
@@ -633,6 +848,8 @@ pub(super) fn lift<I: ImageSource>(
     let leader = loop {
         resources::checkpoint().map_err(ReductionError::from)?;
         if let Some(leader) = driver.leader() {
+            #[cfg(test)]
+            driver.perturb_for_test(leader);
             if driver.verify(
                 leader,
                 source,
@@ -664,6 +881,25 @@ pub(super) fn lift<I: ImageSource>(
             } else {
                 0
             };
+            // T3: the source learns the leading group's frozen rationals
+            // before the round (the group `leader` would pick).
+            if driver.settings.freeze
+                && let Some((_, group)) = driver
+                    .groups
+                    .iter()
+                    .enumerate()
+                    .max_by(|(i, a), (j, b)| a.images.cmp(&b.images).then(j.cmp(i)))
+            {
+                let frozen: Vec<Frozen<'_>> = group
+                    .lifts
+                    .iter()
+                    .map(|lift| Frozen {
+                        degrees: lift.degrees,
+                        values: &lift.frozen,
+                    })
+                    .collect();
+                source.learn(&frozen);
+            }
             let mut primes = lift_primes.take(count - ahead)?;
             let verification = verification_primes.take(ahead)?;
             primes.extend_from_slice(&verification);
@@ -688,6 +924,24 @@ pub(super) fn lift<I: ImageSource>(
         }
     };
     statistics.discarded_images += pending.len() + prefetched.len();
+    if let EarlyVerify::On {
+        images,
+        margin_bits,
+    } = driver.settings.early
+    {
+        let early = driver
+            .groups
+            .iter()
+            .map(|group| group.lifts.iter().filter(|lift| lift.early).count())
+            .max()
+            .unwrap_or(0);
+        eprintln!(
+            "rustred lift: early verification (RUSTRED_LIFT_EARLY_VERIFY, margin {margin_bits} bits, \
+             images >= {images}): verified after {} reconstruction primes, {} verification primes, \
+             {} verification failures; {early} coefficients verified unconfirmed (margin only)",
+            statistics.primes, statistics.verification_primes, statistics.verification_failures
+        );
+    }
     let Driver { groups, usable, .. } = driver;
     let group = groups.into_iter().nth(leader).expect("leading group");
     statistics.unlucky_images += usable - group.images;
@@ -751,6 +1005,12 @@ mod tests {
         minimum: usize,
         prefetch: bool,
         requests: Vec<usize>,
+        /// T3: ask for the frozen rationals, and what was learned per round.
+        wants: bool,
+        learned: Vec<Vec<(Option<(usize, usize)>, Vec<Option<Rational>>)>>,
+        /// Verify as the sampled source does (`Checked`: the refuting
+        /// prime is not a reconstruction image) instead of full images.
+        checked: bool,
     }
 
     impl Scripted {
@@ -769,6 +1029,9 @@ mod tests {
                 minimum: 1,
                 prefetch: false,
                 requests: vec![],
+                wants: false,
+                learned: vec![],
+                checked: false,
             }
         }
 
@@ -831,19 +1094,46 @@ mod tests {
             self.prefetch
         }
 
+        fn wants_frozen(&self) -> bool {
+            self.wants
+        }
+
+        fn learn(&mut self, frozen: &[Frozen<'_>]) {
+            self.learned.push(
+                frozen
+                    .iter()
+                    .map(|f| (f.degrees, f.values.to_vec()))
+                    .collect(),
+            );
+        }
+
         fn verify(
             &mut self,
             primes: &[u64],
             _: &u8,
-            _: &[&Candidate],
+            candidates: &[&Candidate],
             executor: &Executor,
             statistics: &mut ModularStatistics,
         ) -> Result<Vec<Verification<u8>>, ReductionError> {
             self.verifications += primes.len();
+            let checked = self.checked;
             Ok(self
                 .images(primes, executor, statistics)?
                 .into_iter()
-                .map(|image| image.map_or(Verification::Unusable, Verification::Image))
+                .zip(primes)
+                .map(|(image, &prime)| match image {
+                    None => Verification::Unusable,
+                    Some(image) if checked => Verification::Checked {
+                        disagreeing: candidates
+                            .iter()
+                            .zip(&image.terminals)
+                            .enumerate()
+                            .filter(|(_, (candidate, image))| !candidate.agrees(prime, image))
+                            .map(|(t, _)| t)
+                            .collect(),
+                    },
+                    Some(image) => Verification::Image(image),
+                })
                 .collect())
         }
     }
@@ -1115,5 +1405,208 @@ mod tests {
             assert_eq!(&primes[small..], &default[..6 - small]);
         }
         assert_eq!(first_primes(seed, false, 6), default);
+    }
+
+    /// The exact values a lift reconstructs for `text`: numerator
+    /// coefficients over the leading denominator coefficient, then the
+    /// non-leading denominator coefficients over it.
+    fn exact_values(context: &CoefficientContext, text: &str) -> Vec<Rational> {
+        let function = DenseRational::from_coefficient(&context.coefficient_fixture(text));
+        if function.numerator.iter().all(|c| c.is_zero()) {
+            return vec![];
+        }
+        let lead = function.denominator.last().unwrap().clone();
+        let lower = function.denominator.len() - 1;
+        function
+            .numerator
+            .iter()
+            .chain(&function.denominator[..lower])
+            .map(|c| Rational::from((c.clone(), lead.clone())))
+            .collect()
+    }
+
+    fn with_early<T>(value: Option<&'static str>, run: impl FnOnce() -> T) -> T {
+        EARLY_VERIFY_TEST.with(|v| v.set(value));
+        let result = run();
+        EARLY_VERIFY_TEST.with(|v| v.set(None));
+        result
+    }
+
+    /// replay-recon-opt T2: `RUSTRED_LIFT_EARLY_VERIFY` values.
+    #[test]
+    fn early_verify_values_are_off_one_two_mutate_or_refused() {
+        assert_eq!(EarlyVerify::parse(None), Ok(EarlyVerify::Off));
+        assert_eq!(EarlyVerify::parse(Some("")), Ok(EarlyVerify::Off));
+        assert_eq!(EarlyVerify::parse(Some("0")), Ok(EarlyVerify::Off));
+        assert_eq!(
+            EarlyVerify::parse(Some("1")),
+            Ok(EarlyVerify::On {
+                images: 1,
+                margin_bits: 32
+            })
+        );
+        assert_eq!(
+            EarlyVerify::parse(Some("2")),
+            Ok(EarlyVerify::On {
+                images: 2,
+                margin_bits: 32
+            })
+        );
+        assert_eq!(
+            EarlyVerify::parse(Some("mutate")),
+            Ok(EarlyVerify::On {
+                images: 1,
+                margin_bits: 0
+            })
+        );
+        for bad in ["on", "yes", "3", " 1"] {
+            assert!(EarlyVerify::parse(Some(bad)).is_err(), "{bad}");
+        }
+        // the margin bound: |num| * den < modulus / 2^bits
+        let modulus = Integer::from(1u64 << 40);
+        let bound = margin_bound(&modulus, 32);
+        assert_eq!(bound, Integer::from(256u64));
+        assert!(within_margin(&Rational::from((-85, 3)), &bound));
+        assert!(!within_margin(&Rational::from((-86, 3)), &bound));
+        assert_eq!(margin_bound(&modulus, 0), modulus);
+    }
+
+    /// replay-recon-opt T2: within the margin a candidate is verified at
+    /// once: one reconstruction prime fewer (two primes: the 67-bit
+    /// coefficient of FUNCTIONS needs two), the same verification prime, the
+    /// same rows; one image suffices for small constants (`1`), two with `2`.
+    #[test]
+    fn early_verification_saves_the_confirming_prime_with_the_same_rows() {
+        let context = CoefficientContext::try_new(["d"]).unwrap();
+        let mut source = Scripted::new(&context, &FUNCTIONS);
+        let (reference, off) = run(&mut source, ModularCommon::default()).unwrap();
+        assert_eq!(reference.coefficients, expected());
+        assert_eq!((off.primes, off.verification_primes), (3, 1));
+        for value in ["1", "2"] {
+            let mut source = Scripted::new(&context, &FUNCTIONS);
+            let (lifted, on) = with_early(Some(value), || run(&mut source, ModularCommon::default()))
+                .unwrap();
+            assert_eq!(lifted.coefficients, expected(), "{value}");
+            assert_eq!(
+                (on.primes, on.verification_primes, on.verification_failures),
+                (2, 1, 0),
+                "{value}"
+            );
+        }
+        // Small constants alone: one image (`1`) or two (`2`, as off).
+        const SMALL: [&str; 3] = ["-11/13", "0", "(3*d-1)/(d+5)"];
+        let small: Vec<_> = SMALL.iter().map(|t| context.coefficient_fixture(t)).collect();
+        for (value, primes) in [(None, 2), (Some("1"), 1), (Some("2"), 2)] {
+            let mut source = Scripted::new(&context, &SMALL);
+            let (lifted, stats) =
+                with_early(value, || run(&mut source, ModularCommon::default())).unwrap();
+            assert_eq!(lifted.coefficients, small, "{value:?}");
+            assert_eq!((stats.primes, stats.verification_failures), (primes, 0), "{value:?}");
+        }
+    }
+
+    /// replay-recon-opt T2 mutant: an early candidate made wrong (its first
+    /// rational moved by one) is refuted by the disjoint verification prime;
+    /// only the disagreeing coefficient re-opens, its CRT residues are kept
+    /// (the next reconstruction prime restabilises it: exactly one prime more
+    /// than a clean early lift, no restart), and the rows are exact. The
+    /// margin-0 mutant (`mutate`) gives the same rows. Both with one and
+    /// several threads.
+    #[test]
+    fn a_wrong_early_candidate_is_refuted_and_the_lift_recovers_exactly() {
+        let context = CoefficientContext::try_new(["d"]).unwrap();
+        for threads in [1, 3] {
+            let common = ModularCommon {
+                threads,
+                ..Default::default()
+            };
+            for checked in [false, true] {
+                let mut clean = Scripted::new(&context, &FUNCTIONS);
+                clean.checked = checked;
+                let (_, early) = with_early(Some("1"), || run(&mut clean, common)).unwrap();
+                PERTURB_EARLY_TEST.with(|n| n.set(1));
+                let mut source = Scripted::new(&context, &FUNCTIONS);
+                source.checked = checked;
+                let (lifted, stats) = with_early(Some("1"), || run(&mut source, common)).unwrap();
+                let case = format!("threads {threads}, checked {checked}");
+                assert_eq!(PERTURB_EARLY_TEST.with(|n| n.replace(0)), 0, "{case}: perturbed");
+                assert_eq!(lifted.coefficients, expected(), "{case}");
+                assert_eq!(stats.verification_failures, 1, "{case}");
+                assert_eq!(stats.verification_primes, early.verification_primes + 1, "{case}");
+                // The refuted coefficient re-opens and the next
+                // reconstruction prime restabilises it (a refuting full image
+                // is also absorbed, a `Checked` one, the sampled source's, is
+                // not): exactly one prime more, the CRT state kept.
+                assert_eq!(stats.primes, early.primes + 1, "{case}");
+            }
+            let mut mutated = Scripted::new(&context, &FUNCTIONS);
+            let (lifted, _) = with_early(Some("mutate"), || run(&mut mutated, common)).unwrap();
+            assert_eq!(lifted.coefficients, expected(), "{threads} mutate");
+        }
+        // A perturbed candidate before each of three verifications (large
+        // coefficients over several primes): every one is refuted, the rows
+        // stay exact.
+        const LARGE: [&str; 2] = [
+            "(1234567890123456789012345678901234567890123456789012345678901234567890123456789*d+1)\
+             /(98765432109876543210987654321098765432109876543210987654321*d-3)",
+            "1/3",
+        ];
+        let large: Vec<_> = LARGE.iter().map(|t| context.coefficient_fixture(t)).collect();
+        PERTURB_EARLY_TEST.with(|n| n.set(3));
+        let mut source = Scripted::new(&context, &LARGE);
+        let (lifted, stats) =
+            with_early(Some("1"), || run(&mut source, ModularCommon::default())).unwrap();
+        assert_eq!(PERTURB_EARLY_TEST.with(|n| n.replace(0)), 0);
+        assert_eq!(lifted.coefficients, large);
+        assert_eq!(stats.verification_failures, 3);
+    }
+
+    /// replay-recon-opt T3: a source that asks learns before every round the
+    /// rationals the leading group froze; every frozen rational is exact (no
+    /// false freeze on these functions), freezing only grows, and the rows
+    /// are unchanged. Without the request nothing is learned.
+    #[test]
+    fn frozen_rationals_reach_the_source_and_are_exact() {
+        const LARGE: [&str; 3] = [
+            "(123456789012345678901234567890123456789*d^2+7*d+1)/(98765432109876543210*d-3)",
+            "d^2/(7*d+5)",
+            "0",
+        ];
+        let context = CoefficientContext::try_new(["d"]).unwrap();
+        let exact: Vec<Vec<Rational>> = LARGE.iter().map(|t| exact_values(&context, t)).collect();
+        let mut plain = Scripted::new(&context, &LARGE);
+        let (reference, _) = run(&mut plain, ModularCommon::default()).unwrap();
+        assert!(plain.learned.is_empty());
+        let mut source = Scripted::new(&context, &LARGE);
+        source.wants = true;
+        let (lifted, _) = run(&mut source, ModularCommon::default()).unwrap();
+        assert_eq!(lifted.coefficients, reference.coefficients);
+        assert!(source.learned.len() >= 2, "{}", source.learned.len());
+        let mut previous = 0;
+        for round in &source.learned {
+            assert_eq!(round.len(), LARGE.len());
+            let mut count = 0;
+            for ((degrees, values), exact) in round.iter().zip(&exact) {
+                if degrees.is_none() {
+                    assert!(values.is_empty());
+                    continue;
+                }
+                assert_eq!(values.len(), exact.len());
+                for (value, exact) in values.iter().zip(exact) {
+                    if let Some(value) = value {
+                        assert_eq!(value, exact);
+                        count += 1;
+                    }
+                }
+            }
+            assert!(count >= previous);
+            previous = count;
+        }
+        // the small values froze after the first image, the large one later
+        let first = &source.learned[0];
+        assert!(first[1].1.iter().all(Option::is_some));
+        assert!(first[0].1[0].is_none());
+        let last = source.learned.last().unwrap();
+        assert!(last[0].1.iter().all(Option::is_some));
     }
 }

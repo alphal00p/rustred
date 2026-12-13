@@ -49,6 +49,13 @@
 //! - `RUSTRED_RESUME_VERIFY_THREADS`, `RUSTRED_REPLAY_BLOCK_OPS`: a number
 //!   >= 1; `RUSTRED_REPLAY_RING_BLOCKS`: a number >= 2.
 //!
+//! replay-recon-opt (both off by default):
+//! - `RUSTRED_LIFT_EARLY_VERIFY` (T2, every modular lift): empty, `0`, `1`,
+//!   `2` or `mutate`.
+//! - `RUSTRED_SAMPLED_FREEZE_COEFFS` (T3, the sampled replay): empty, `0`,
+//!   `1` or `mutate`; `1` and `mutate` need S1
+//!   (`RUSTRED_SAMPLED_KNOWN_DENOMINATOR=1` or `mutate`), else refused.
+//!
 //! A value that is not UTF-8 is refused for every checked switch. Unset is
 //! always valid (the default).
 
@@ -67,7 +74,7 @@ pub(crate) fn check() -> Result<(), String> {
 }
 
 /// Every switch [`check`] reads.
-const CHECKED_NAMES: [&str; 26] = [
+const CHECKED_NAMES: [&str; 28] = [
     "RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES",
     "RUSTRED_ORDERED_JOURNAL_CLOSURE_ORDER",
     "RUSTRED_REPLAY_PREFETCH",
@@ -94,6 +101,8 @@ const CHECKED_NAMES: [&str; 26] = [
     "RUSTRED_REPLAY_RING_BLOCKS",
     "RUSTRED_REPLAY_HUGEPAGE",
     "RUSTRED_ORDERED_MODULAR_STATS_DIGEST",
+    "RUSTRED_LIFT_EARLY_VERIFY",
+    "RUSTRED_SAMPLED_FREEZE_COEFFS",
 ];
 
 /// [`check`]: a checked switch whose value (`get`, `None`: unset) is not
@@ -191,6 +200,29 @@ fn check_values(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
         return Err(format!(
             "RUSTRED_SAMPLED_KNOWN_DENOMINATOR={text:?}: expected 0, 1 or mutate"
         ));
+    }
+    if let Some(text) = get("RUSTRED_LIFT_EARLY_VERIFY")
+        && !matches!(text.as_str(), "" | "0" | "1" | "2" | "mutate")
+    {
+        return Err(format!(
+            "RUSTRED_LIFT_EARLY_VERIFY={text:?}: expected 0, 1, 2 or mutate"
+        ));
+    }
+    if let Some(text) = get("RUSTRED_SAMPLED_FREEZE_COEFFS") {
+        if !matches!(text.as_str(), "" | "0" | "1" | "mutate") {
+            return Err(format!(
+                "RUSTRED_SAMPLED_FREEZE_COEFFS={text:?}: expected 0, 1 or mutate"
+            ));
+        }
+        let known = get("RUSTRED_SAMPLED_KNOWN_DENOMINATOR");
+        if matches!(text.as_str(), "1" | "mutate")
+            && !matches!(known.as_deref(), Some("1" | "mutate"))
+        {
+            return Err(format!(
+                "RUSTRED_SAMPLED_FREEZE_COEFFS={text:?} needs RUSTRED_SAMPLED_KNOWN_DENOMINATOR=1: frozen \
+                 numerator coefficients are used only with a kept denominator (S1)"
+            ));
+        }
     }
     if let Some(text) = get("RUSTRED_P_CACHE_BUDGET_GB")
         && !crate::propagator::cache_budget::budget_text_is_valid(&text)
@@ -331,8 +363,28 @@ mod tests {
             ("RUSTRED_REPLAY_HUGEPAGE", "off"),
             ("RUSTRED_ORDERED_MODULAR_STATS_DIGEST", "0"),
             ("RUSTRED_ORDERED_MODULAR_STATS_DIGEST", " on "),
+            ("RUSTRED_LIFT_EARLY_VERIFY", ""),
+            ("RUSTRED_LIFT_EARLY_VERIFY", "0"),
+            ("RUSTRED_LIFT_EARLY_VERIFY", "1"),
+            ("RUSTRED_LIFT_EARLY_VERIFY", "2"),
+            ("RUSTRED_LIFT_EARLY_VERIFY", "mutate"),
+            ("RUSTRED_SAMPLED_FREEZE_COEFFS", ""),
+            ("RUSTRED_SAMPLED_FREEZE_COEFFS", "0"),
         ] {
             assert_eq!(with(&[(name, value)]), Ok(()), "{name}={value:?}");
+        }
+        // replay-recon-opt T3: a freeze with S1.
+        for freeze in ["1", "mutate"] {
+            for known in ["1", "mutate"] {
+                assert_eq!(
+                    with(&[
+                        ("RUSTRED_SAMPLED_FREEZE_COEFFS", freeze),
+                        ("RUSTRED_SAMPLED_KNOWN_DENOMINATOR", known),
+                    ]),
+                    Ok(()),
+                    "{freeze} {known}"
+                );
+            }
         }
     }
 
@@ -408,9 +460,23 @@ mod tests {
             ("RUSTRED_REPLAY_RING_BLOCKS", "1"),
             ("RUSTRED_REPLAY_HUGEPAGE", "huge"),
             ("RUSTRED_ORDERED_MODULAR_STATS_DIGEST", "skip"),
+            ("RUSTRED_LIFT_EARLY_VERIFY", "on"),
+            ("RUSTRED_LIFT_EARLY_VERIFY", "3"),
+            ("RUSTRED_LIFT_EARLY_VERIFY", " 1"),
+            ("RUSTRED_SAMPLED_FREEZE_COEFFS", "on"),
+            ("RUSTRED_SAMPLED_FREEZE_COEFFS", "2"),
+            // a freeze without S1
+            ("RUSTRED_SAMPLED_FREEZE_COEFFS", "1"),
+            ("RUSTRED_SAMPLED_FREEZE_COEFFS", "mutate"),
         ] {
             let refused = with(&[(name, value)]).unwrap_err();
             assert!(refused.starts_with(name), "{name}={value:?}: {refused}");
         }
+        let refused = with(&[
+            ("RUSTRED_SAMPLED_FREEZE_COEFFS", "1"),
+            ("RUSTRED_SAMPLED_KNOWN_DENOMINATOR", "0"),
+        ])
+        .unwrap_err();
+        assert!(refused.contains("needs RUSTRED_SAMPLED_KNOWN_DENOMINATOR=1"), "{refused}");
     }
 }

@@ -6505,6 +6505,232 @@ mod tests {
         assert!(refusals > 0, "the refusals must have been tested");
     }
 
+    /// replay-recon-opt Task 1 (gate test): S1
+    /// (`RUSTRED_SAMPLED_KNOWN_DENOMINATOR=1`) with `RUSTRED_SAMPLED_SHARD=k/N`
+    /// and the replay-only assembly resume gives, byte for byte, the row of
+    /// the unsharded run without S1; so do S1 + T2 (`RUSTRED_LIFT_EARLY_VERIFY=1`),
+    /// S1 + T2 + T3 (`RUSTRED_SAMPLED_FREEZE_COEFFS=1`) and S1 + T2 + T3 with
+    /// every freeze corrupted (`=mutate`: refuted by the check points). The
+    /// lattice starts from large rational coefficients (several primes). For
+    /// each arm: the whole resumable run with the switches equals the
+    /// reference; then the first prime closed by one job, three shards `k/3`
+    /// (each a copy of that resume directory, the switches on), their stores
+    /// appended to the main one, and one replay-only resume of the main
+    /// directory with the switches: the same row, every reconstruction point
+    /// imported (the store does not grow: the frozen solves and their
+    /// refutations need no point beyond the S1 ones the shards stored). S1
+    /// kept denominators in every sampled run; frozen coefficients were used,
+    /// and with `mutate` every frozen output was refuted.
+    #[test]
+    fn s1_shards_and_the_assembly_resume_give_the_unsharded_row() {
+        use super::super::{modular, resume};
+        use std::path::{Path, PathBuf};
+        let _serial = resume::CALLER_COMMIT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let base = std::env::temp_dir().join(format!(
+            "rustred-s1-shard-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        fn terminals(record: &Record) -> String {
+            let output = &record.output.as_ref().expect("an output").0;
+            format!(
+                "{:?}",
+                (&output.terms, &output.composed, &output.nonzero_conditions)
+            )
+        }
+        fn error(record: &Record) -> String {
+            match &record.output {
+                Ok(_) => "an output".to_owned(),
+                Err(error) => error.clone(),
+            }
+        }
+        fn request(root: &Path) -> Option<PathBuf> {
+            std::fs::read_dir(root)
+                .ok()?
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| path.join("state.bin").exists())
+        }
+        fn copy_tree(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap().flatten() {
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_tree(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+        fn store(dir: &Path) -> Vec<String> {
+            std::fs::read_to_string(dir.join("samples.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+        fn write_store(dir: &Path, lines: &[String]) {
+            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(dir.join("samples.jsonl"), text).unwrap();
+        }
+        fn prime(line: &str) -> u64 {
+            let body = line.rsplit_once('\t').expect("a line digest").0;
+            let record: serde_json::Value = serde_json::from_str(body).unwrap();
+            record["prime"].as_u64().expect("a prime")
+        }
+        type Switches = (Option<&'static str>, Option<&'static str>, Option<&'static str>);
+        const ARMS: [(&str, Switches); 4] = [
+            ("S1", (Some("1"), Some("0"), Some("0"))),
+            ("S1+EV", (Some("1"), Some("0"), Some("1"))),
+            ("S1+EV+FREEZE", (Some("1"), Some("1"), Some("1"))),
+            ("S1+EV+FREEZE=mutate", (Some("1"), Some("mutate"), Some("1"))),
+        ];
+        let journal = (true, 0, 0);
+        let run = |lattice: &Lattice,
+                   initial: &BTreeMap<IntegralKey, Coefficient>,
+                   arithmetic: OrderedWeightArithmetic,
+                   root: Option<&Path>,
+                   switches: Switches,
+                   shard: Option<Result<modular::SampledShard, String>>| {
+            resume::set_caller_commit(true);
+            resume::TEST_DIR.with(|dir| *dir.borrow_mut() = root.map(Path::to_path_buf));
+            modular::SAMPLED_SHARD_TEST.with(|s| *s.borrow_mut() = shard);
+            modular::test_hooks::set_recon_switches(switches.0, switches.1, switches.2);
+            let (record, _, _) =
+                run_journal(lattice, initial, arithmetic, p_tuned(4, 5), journal, None);
+            modular::test_hooks::set_recon_switches(None, None, None);
+            modular::SAMPLED_SHARD_TEST.with(|s| *s.borrow_mut() = None);
+            resume::TEST_DIR.with(|dir| *dir.borrow_mut() = None);
+            record
+        };
+        const PRIMES: usize = 8;
+        let shard = |index: usize| {
+            Some(Ok(modular::SampledShard {
+                index,
+                count: 3,
+                primes: PRIMES,
+                stop: None,
+            }))
+        };
+        let off: Switches = (Some("0"), Some("0"), Some("0"));
+        let mut assembled = std::collections::BTreeMap::<&str, usize>::new();
+        let (mut used, mut refuted, mut used_mutated, mut refuted_mutated) = (0, 0, 0, 0);
+        for seed in 0..3 {
+            let lattice = Lattice::new(60, seed);
+            // Large rational initial coefficients (~90-bit numerators over
+            // 3^40): the lifts need several primes, so the shards carry the
+            // later primes, T2 can save one and T3 can freeze between them
+            // (the lattice's own small coefficients close after one prime
+            // with T2: nothing left to shard).
+            let initial: BTreeMap<IntegralKey, Coefficient> = lattice
+                .initial()
+                .into_keys()
+                .enumerate()
+                .map(|(i, key)| {
+                    let text = format!(
+                        "({}+{})/{}",
+                        "1237940039285380274899124224",
+                        1_000_003 * i + 17,
+                        "12157665459056928801"
+                    );
+                    (key, lattice.context.coefficient_fixture(&text))
+                })
+                .collect();
+            for arithmetic in recorded() {
+                let sampled = matches!(arithmetic, OrderedWeightArithmetic::ModularSampled(..));
+                modular::test_hooks::set_recon_switches(off.0, off.1, off.2);
+                let (reference, _, _) =
+                    run_journal(&lattice, &initial, arithmetic, p_tuned(4, 5), journal, None);
+                modular::test_hooks::set_recon_switches(None, None, None);
+                let _ = modular::test_hooks::take_recon_counts();
+                for (arm, switches) in ARMS {
+                    let context = format!("seed {seed} {arithmetic:?} {arm}");
+                    let main = base.join("main");
+                    let whole = run(&lattice, &initial, arithmetic, Some(&main), switches, None);
+                    assert_eq!(terminals(&whole), terminals(&reference), "{context}: whole");
+                    let (kept, _, _) = modular::test_hooks::take_recon_counts();
+                    if sampled {
+                        assert!(kept > 0, "{context}: S1 kept no denominator");
+                    }
+                    let lines = request(&main).map(|dir| store(&dir)).unwrap_or_default();
+                    let first = lines.first().map(|line| prime(line));
+                    let first_lines = lines
+                        .iter()
+                        .take_while(|line| Some(prime(line)) == first)
+                        .count();
+                    if lines.is_empty() || first_lines == lines.len() {
+                        assert!(!sampled || !lines.is_empty(), "{context}: no sample store");
+                        resume::set_caller_commit(false);
+                        let _ = resume::commit();
+                        let _ = std::fs::remove_dir_all(&base);
+                        continue;
+                    }
+                    let dir = request(&main).expect("the main request directory");
+                    let name = dir.file_name().expect("a request name").to_owned();
+                    write_store(&dir, &lines[..first_lines]);
+                    let mut merged = store(&dir);
+                    for k in 0..3 {
+                        let root = base.join(format!("shard{k}"));
+                        copy_tree(&main, &root);
+                        let ended = run(&lattice, &initial, arithmetic, Some(&root), switches, shard(k));
+                        let message = error(&ended);
+                        assert!(
+                            message.contains(&format!("sampled shard {k}/3: first prime"))
+                                && message.contains(&format!("{PRIMES} of the shard's {PRIMES} primes done")),
+                            "{context} shard {k}: {message}"
+                        );
+                        let own = store(&root.join(&name));
+                        assert!(own.len() > first_lines, "{context} shard {k}: stored nothing");
+                        merged.extend(own);
+                    }
+                    let _ = modular::test_hooks::take_recon_counts();
+                    write_store(&dir, &merged);
+                    let resumed = run(&lattice, &initial, arithmetic, Some(&main), switches, None);
+                    assert_eq!(
+                        terminals(&resumed),
+                        terminals(&reference),
+                        "{context}: the row from the S1 shards"
+                    );
+                    assert_eq!(
+                        store(&dir).len(),
+                        merged.len(),
+                        "{context}: every reconstruction point imported, none replayed"
+                    );
+                    let (_, u, r) = modular::test_hooks::take_recon_counts();
+                    if switches.1 == Some("mutate") {
+                        (used_mutated, refuted_mutated) = (used_mutated + u, refuted_mutated + r);
+                    } else {
+                        (used, refuted) = (used + u, refuted + r);
+                    }
+                    eprintln!("{context}: assembled; frozen outputs used {u}, refuted {r}");
+                    *assembled.entry(arm).or_default() += 1;
+                    resume::set_caller_commit(false);
+                    let _ = resume::commit();
+                    let _ = std::fs::remove_dir_all(&base);
+                }
+            }
+        }
+        resume::set_caller_commit(false);
+        let _ = std::fs::remove_dir_all(&base);
+        for (arm, _) in ARMS {
+            assert!(
+                assembled.get(arm).copied().unwrap_or(0) > 0,
+                "{arm}: a row must have been made from S1 shards ({assembled:?})"
+            );
+        }
+        eprintln!(
+            "S1 shards: assembled {assembled:?}; frozen used {used} refuted {refuted}; \
+             mutated used {used_mutated} refuted {refuted_mutated}"
+        );
+        assert!(used > 0, "T3 froze no output in an assembly resume");
+        assert_eq!(refuted, 0, "an honest freeze was refuted");
+        assert!(used_mutated > 0, "T3=mutate froze no output in an assembly resume");
+        assert_eq!(refuted_mutated, used_mutated, "every corrupted freeze must be refuted");
+    }
+
     /// memlow2: with the workers' shared table writing every value to its
     /// file (digests for equality, values read back by the recorder's
     /// finish), the journaled pass still records the sequential trace byte

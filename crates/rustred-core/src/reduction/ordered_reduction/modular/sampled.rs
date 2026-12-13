@@ -17,6 +17,13 @@
 //!   output whose first-prime denominator splits into small rational linear
 //!   factors keeps it, and the later primes interpolate only its numerator
 //!   (the check points refute a wrong denominator; see [`KnownMode`]);
+//! - replay-recon-opt T3 (`RUSTRED_SAMPLED_FREEZE_COEFFS=1`, off by default,
+//!   only with S1): before every round the lift hands over the numerator
+//!   coefficients it froze (reconstructed twice alike, or within its 32-bit
+//!   margin); an output with a kept denominator and frozen coefficients then
+//!   solves only its other coefficients and checks the result at
+//!   `verification_points` further points (see [`FreezeMode`]), so a prime
+//!   draws the most unfrozen coefficients of any output plus the checks;
 //! - points are split into replay batches of at most `batch_points` (and at
 //!   least `MIN_BATCH_POINTS`) so that the batches of a round fill whole
 //!   waves of the threads; several primes share a round only when one prime's
@@ -58,9 +65,11 @@ use rand::{Rng, SeedableRng, rngs::StdRng};
 use symbolica::domains::finite_field::{FiniteFieldCore, Zp64};
 use symbolica::domains::{Field, Ring, RingOps};
 
+use symbolica::prelude::{Integer, Rational};
+
 use super::executor::Executor;
 use super::field::{self, Fe, Poly};
-use super::lift::{Candidate, ImageSource, PrimeImages, Verification, image_from};
+use super::lift::{Candidate, Frozen, ImageSource, PrimeImages, Verification, image_from};
 use super::replay::{ReplayBatch, ReplayError, replay};
 use super::{ModularStatistics, Trace, error};
 use crate::reduction::ReductionError;
@@ -196,6 +205,10 @@ enum KnownMode {
 
 impl KnownMode {
     fn from_env() -> Result<Self, String> {
+        #[cfg(test)]
+        if let Some(value) = KNOWN_TEST.with(std::cell::Cell::get) {
+            return Self::parse(Some(value));
+        }
         Self::parse(
             std::env::var("RUSTRED_SAMPLED_KNOWN_DENOMINATOR")
                 .ok()
@@ -218,6 +231,325 @@ impl KnownMode {
 /// Largest `|b|` and `a` of a kept root `b / a` (S1).
 const KNOWN_ROOT_HEIGHT: u64 = 64;
 
+/// replay-recon-opt T3: `RUSTRED_SAMPLED_FREEZE_COEFFS` (off by default; needs
+/// S1, `RUSTRED_SAMPLED_KNOWN_DENOMINATOR=1`, else refused).
+///
+/// Before every round of the lift ([`ImageSource::learn`]) the source learns
+/// the numerator coefficients of the leading group that the lift froze (their
+/// maximal-quotient reconstruction repeated, or lies within `|num| * den <
+/// modulus / 2^32`). At a later prime an output with a kept denominator `D`
+/// whose numerator has `U` unfrozen coefficients (of degrees `e_1..e_U`)
+/// subtracts the frozen part `sum c_k x^k` from `value x D` at its first `U`
+/// good points and solves for the `U` others (a generalized Vandermonde system
+/// over the prime), then checks the whole numerator at the next
+/// `verification_points` points. Any disagreement (or a singular system)
+/// refutes the frozen values: the output is interpolated by S1's Newton on all
+/// the prime's points (topped up to its S1 need) and is never frozen again
+/// (from the next call on). The image is reduced as S1's and Thiele's, so the
+/// images and rows are the same; a prime draws `max_t U_t + checks` points
+/// instead of S1's `max_t (numerator degree + 1) + checks` (outputs without a
+/// kept denominator keep their own need). A wrong frozen value survives the
+/// checks only if the true and the frozen numerators agree at every check
+/// point (about `(degree / p)^checks`), as for S1 and Thiele; the lift's
+/// verification primes check the rows again.
+///
+/// Frozen denominators (T3b, part of `1`): an output WITHOUT a kept
+/// denominator (its first-prime denominator does not split into small
+/// rational roots, e.g. an irreducible quadratic factor) whose monic
+/// denominator the lift froze whole (every non-leading coefficient, with the
+/// lift's degrees) is interpolated at a later prime as with S1, the frozen
+/// denominator taking the kept one's place: Newton on `value x D` limited to
+/// the lift's numerator degree plus one nodes, or, with frozen numerator
+/// coefficients too, the solve above. A refutation falls back as for S1
+/// (frozen solve -> Newton -> Thiele on all the prime's points, topped up to
+/// the first prime's need) and the output is never frozen again.
+///
+/// Lifted non-split parts (T3c, part of `1`): the first-prime denominator of
+/// an output that S1 does not keep is its small rational roots times a monic
+/// rest `R` (the product of its irreducible factors of degree >= 2 and of
+/// its large roots, usually a few shared factors of small height). The source
+/// lifts `R` over Q from the images of the primes it interpolates, as its
+/// square-free parts `R = prod_j s_j^j` (Yun's decomposition modulo each
+/// prime, which must show the first prime's pattern; CRT of the non-leading
+/// coefficients of every `s_j`, maximal-quotient reconstruction accepted
+/// only within the lift's 32-bit margin, `|num| * den < M / 2^32`); from then on
+/// the output is kept as with S1, its denominator the small roots times `R`
+/// (refuted as S1's, then never kept again). The expanded denominator the
+/// lift freezes (T3b) has the height of the whole product and freezes late;
+/// the square-free parts of `R` reconstruct after a few primes (the real
+/// five-loop rows: one to three). Shards never freeze
+/// (they draw S1's points: a sharded store holds every point a freezing
+/// resume draws).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FreezeMode {
+    /// Unset, empty or `0`.
+    Off,
+    /// `1`.
+    On,
+    /// `mutate` (test hook): as `On`, with the lowest frozen coefficient of
+    /// every frozen output moved by one (of a frozen denominator: its
+    /// constant coefficient; a constant one becomes `x + 1`): every such
+    /// output must be refuted
+    /// and the rows stay the same.
+    Mutate,
+}
+
+impl FreezeMode {
+    fn from_env() -> Result<Self, String> {
+        #[cfg(test)]
+        if let Some(value) = FREEZE_TEST.with(std::cell::Cell::get) {
+            return Self::parse(Some(value));
+        }
+        Self::parse(std::env::var("RUSTRED_SAMPLED_FREEZE_COEFFS").ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("" | "0") => Ok(Self::Off),
+            Some("1") => Ok(Self::On),
+            Some("mutate") => Ok(Self::Mutate),
+            Some(other) => Err(format!(
+                "RUSTRED_SAMPLED_FREEZE_COEFFS={other:?}: expected 0, 1 or mutate"
+            )),
+        }
+    }
+
+    /// The setting given S1's: a freeze without kept denominators is refused.
+    fn with_known(freeze: Result<Self, String>, known: &Result<KnownMode, String>) -> Result<Self, String> {
+        match (freeze?, known) {
+            (Self::On | Self::Mutate, Ok(KnownMode::Off)) => Err(
+                "RUSTRED_SAMPLED_FREEZE_COEFFS needs RUSTRED_SAMPLED_KNOWN_DENOMINATOR=1: frozen \
+                 numerator coefficients are used only with a kept denominator (S1)"
+                    .to_owned(),
+            ),
+            (mode, _) => Ok(mode),
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: `RUSTRED_SAMPLED_KNOWN_DENOMINATOR` and
+    /// `RUSTRED_SAMPLED_FREEZE_COEFFS` of the sources made on this thread
+    /// (the variables are read by every test of the process).
+    pub(crate) static KNOWN_TEST: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+    pub(crate) static FREEZE_TEST: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+    /// Tests: denominators kept (S1), frozen outputs used and refuted (T3)
+    /// by the sources of this thread.
+    pub(crate) static RECON_COUNTS_TEST: std::cell::Cell<(usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
+    /// Tests: one entry per later-prime call of the T3 sources of this thread.
+    pub(crate) static FREEZE_LOG_TEST: std::cell::RefCell<Vec<FreezeRound>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Tests: what one later-prime call of a freezing source did.
+#[cfg(test)]
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FreezeRound {
+    pub primes: Vec<u64>,
+    /// Most unfrozen numerator coefficients of a frozen output, their total,
+    /// and the numerator coefficients of all outputs with a kept denominator.
+    pub max_unfrozen: usize,
+    pub total_unfrozen: usize,
+    pub total_coefficients: usize,
+    pub frozen_outputs: usize,
+    /// T3b: outputs interpolated with a frozen denominator.
+    pub frozen_denominators: usize,
+    /// T3c: outputs kept with a lifted non-split part, and still lifting.
+    pub lifted_rests: usize,
+    pub pending_rests: usize,
+    /// Points drawn per prime (before top-ups), and S1's.
+    pub needed: usize,
+    pub s1_needed: usize,
+    /// Frozen outputs used and refuted (summed over the call's primes).
+    pub used: usize,
+    pub refuted: usize,
+}
+
+/// T3: the numerator of an output with a kept denominator (S1) and frozen
+/// coefficients: the frozen ones subtracted, the others solved from as many
+/// points, then checked (see [`FreezeMode`]).
+struct FrozenSolve {
+    /// Per numerator degree: the frozen value modulo the prime (`None`:
+    /// solved).
+    known: Vec<Option<Fe>>,
+    /// The solved degrees, ascending.
+    unknown: Vec<usize>,
+    /// `(x, value x denominator - frozen part)` of the points of the solve.
+    rows: Vec<(Fe, Fe)>,
+    /// The solved coefficients (degrees `unknown`).
+    solution: Option<Vec<Fe>>,
+    checks: usize,
+    consumed: usize,
+    result: Option<Poly>,
+}
+
+impl FrozenSolve {
+    /// `None` when no value is frozen modulo this prime (a frozen rational
+    /// whose denominator the prime divides counts as unfrozen).
+    fn new(f: &Zp64, values: &[Option<Rational>], mutate: bool) -> Option<Self> {
+        let mut known: Vec<Option<Fe>> = values
+            .iter()
+            .map(|value| {
+                value.as_ref().and_then(|r| {
+                    let denominator = field::reduce(f, r.denominator_ref());
+                    (!f.is_zero(&denominator))
+                        .then(|| f.div(&field::reduce(f, r.numerator_ref()), &denominator))
+                })
+            })
+            .collect();
+        if mutate && let Some(first) = known.iter_mut().find_map(Option::as_mut) {
+            *first = f.add(&*first, &f.one());
+        }
+        if known.iter().all(Option::is_none) {
+            return None;
+        }
+        let unknown: Vec<usize> = (0..known.len()).filter(|&k| known[k].is_none()).collect();
+        let solution = unknown.is_empty().then(Vec::new);
+        Some(Self {
+            known,
+            unknown,
+            rows: vec![],
+            solution,
+            checks: 0,
+            consumed: 0,
+            result: None,
+        })
+    }
+
+    /// `sum_{frozen k} c_k t^k`.
+    fn frozen_part(&self, f: &Zp64, t: Fe) -> Fe {
+        let mut value = f.zero();
+        for c in self.known.iter().rev() {
+            value = f.mul(&value, &t);
+            if let Some(c) = c {
+                value = f.add(&value, c);
+            }
+        }
+        value
+    }
+
+    /// `sum_i u_i t^{e_i}`.
+    fn solved_part(&self, f: &Zp64, t: Fe, solution: &[Fe]) -> Fe {
+        let mut value = f.zero();
+        let mut power = f.one();
+        let mut degree = 0;
+        for (&e, u) in self.unknown.iter().zip(solution) {
+            while degree < e {
+                power = f.mul(&power, &t);
+                degree += 1;
+            }
+            value = f.add(&value, &f.mul(u, &power));
+        }
+        value
+    }
+
+    fn feed(
+        &mut self,
+        f: &Zp64,
+        xs: &[Fe],
+        values: impl Fn(usize) -> Option<Fe>,
+        required: usize,
+    ) -> Fed {
+        if self.result.is_some() {
+            return Fed::Done;
+        }
+        while self.consumed < xs.len() {
+            let i = self.consumed;
+            self.consumed += 1;
+            let Some(y) = values(i) else {
+                continue;
+            };
+            let t = xs[i];
+            let residual = f.sub(&y, &self.frozen_part(f, t));
+            match &self.solution {
+                None => {
+                    self.rows.push((t, residual));
+                    if self.rows.len() == self.unknown.len() {
+                        match solve_powers(f, &self.rows, &self.unknown) {
+                            Some(solution) => self.solution = Some(solution),
+                            None => return Fed::Refuted,
+                        }
+                    }
+                }
+                Some(solution) => {
+                    if self.solved_part(f, t, solution) != residual {
+                        return Fed::Refuted;
+                    }
+                    self.checks += 1;
+                    if self.checks >= required {
+                        let mut solved = solution.iter();
+                        let mut poly: Poly = self
+                            .known
+                            .iter()
+                            .map(|c| c.unwrap_or_else(|| *solved.next().expect("a solved value")))
+                            .collect();
+                        field::trim(f, &mut poly);
+                        self.result = Some(poly);
+                        return Fed::Done;
+                    }
+                }
+            }
+        }
+        Fed::Open
+    }
+}
+
+/// T3: the coefficients `u` of `sum_i u_i x^{e_i}` taking the values `r_j`
+/// at the points `x_j` (`rows`, as many as `exponents`), by Gaussian
+/// elimination over the prime; `None` when the system is singular.
+fn solve_powers(f: &Zp64, rows: &[(Fe, Fe)], exponents: &[usize]) -> Option<Vec<Fe>> {
+    let n = exponents.len();
+    let width = n + 1;
+    let mut m = vec![f.zero(); n * width];
+    for (j, (x, r)) in rows.iter().enumerate() {
+        let mut power = f.one();
+        let mut degree = 0;
+        for (i, &e) in exponents.iter().enumerate() {
+            while degree < e {
+                power = f.mul(&power, x);
+                degree += 1;
+            }
+            m[j * width + i] = power;
+        }
+        m[j * width + n] = *r;
+    }
+    for col in 0..n {
+        let pivot = (col..n).find(|&row| !f.is_zero(&m[row * width + col]))?;
+        if pivot != col {
+            for c in col..width {
+                m.swap(pivot * width + c, col * width + c);
+            }
+        }
+        let inverse = f.inv(&m[col * width + col]);
+        for c in col..width {
+            m[col * width + c] = f.mul(&m[col * width + c], &inverse);
+        }
+        for row in col + 1..n {
+            let factor = m[row * width + col];
+            if f.is_zero(&factor) {
+                continue;
+            }
+            for c in col..width {
+                let value = f.mul(&factor, &m[col * width + c]);
+                m[row * width + c] = f.sub(&m[row * width + c], &value);
+            }
+        }
+    }
+    let mut solution = vec![f.zero(); n];
+    for row in (0..n).rev() {
+        let mut value = m[row * width + n];
+        for c in row + 1..n {
+            value = f.sub(&value, &f.mul(&m[row * width + c], &solution[c]));
+        }
+        solution[row] = value;
+    }
+    Some(solution)
+}
+
 /// A denominator kept over Q after the first prime (S1): the monic product of
 /// `(x - b / a)^m`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -230,6 +562,11 @@ struct KnownDenominator {
 }
 
 impl KnownDenominator {
+    /// The degree of the kept denominator.
+    fn degree(&self) -> usize {
+        self.roots.iter().map(|&(_, _, m)| m).sum()
+    }
+
     fn root(f: &Zp64, b: i64, a: u64) -> Fe {
         let numerator = f.to_element(b.unsigned_abs());
         let numerator = if b < 0 { f.neg(&numerator) } else { numerator };
@@ -298,6 +635,16 @@ fn split_small_roots(
     denominator: &Poly,
     seen: &mut Vec<(i64, u64)>,
 ) -> Option<Vec<(i64, u64, usize)>> {
+    let (roots, rest) = split_with_rest(f, denominator, seen);
+    (rest.len() == 1).then_some(roots)
+}
+
+/// [`split_small_roots`] with the monic rest it leaves (`[1]`: split).
+fn split_with_rest(
+    f: &Zp64,
+    denominator: &Poly,
+    seen: &mut Vec<(i64, u64)>,
+) -> (Vec<(i64, u64, usize)>, Poly) {
     let mut rest = denominator.clone();
     let mut roots = vec![];
     for &(b, a) in seen.iter() {
@@ -325,8 +672,192 @@ fn split_small_roots(
             }
         }
     }
-    (rest.len() == 1).then_some(roots)
+    (roots, rest)
 }
+
+/// T3c: the monic non-split part `R` of an output's first-prime
+/// denominator (degree >= 1), lifted over Q from the images of the primes
+/// as its square-free parts `R = prod_j s_j^j` (each `s_j` monic: the
+/// product of the distinct factors of multiplicity `j`, of far smaller height
+/// than `R` when shared factors repeat; see [`FreezeMode`]).
+struct PendingRest {
+    /// The small rational roots of the first-prime denominator (as S1's).
+    roots: Vec<(i64, u64, usize)>,
+    numerator_degree: usize,
+    /// Per square-free part `s_j` (multiplicity `j`): the CRT residues of its
+    /// non-leading coefficients; their common modulus.
+    parts: Vec<(usize, Vec<Integer>)>,
+    modulus: Integer,
+}
+
+impl PendingRest {
+    fn new(f: &Zp64, roots: Vec<(i64, u64, usize)>, numerator_degree: usize, rest: &Poly) -> Self {
+        Self {
+            roots,
+            numerator_degree,
+            parts: square_free(f, rest)
+                .into_iter()
+                .map(|(j, part)| {
+                    let lower = part[..part.len() - 1]
+                        .iter()
+                        .map(|c| Integer::from(field::to_u64(f, c)))
+                        .collect();
+                    (j, lower)
+                })
+                .collect(),
+            modulus: Integer::from(f.get_prime()),
+        }
+    }
+
+    fn roots_degree(&self) -> usize {
+        self.roots.iter().map(|&(_, _, m)| m).sum()
+    }
+
+    fn rest_degree(&self) -> usize {
+        self.parts.iter().map(|(j, lower)| j * lower.len()).sum()
+    }
+
+    /// The square-free parts of `R` modulo the prime of an image `numerator /
+    /// denominator` (monic), non-leading coefficients; `None` when the
+    /// image's degrees, a small root or the multiplicity pattern differ from
+    /// the first prime's.
+    fn rest_of(&self, f: &Zp64, numerator: &Poly, denominator: &Poly) -> Option<Vec<Vec<u64>>> {
+        if numerator.len() != self.numerator_degree + 1
+            || denominator.len() != self.roots_degree() + self.rest_degree() + 1
+        {
+            return None;
+        }
+        let mut rest = denominator.clone();
+        for &(b, a, m) in &self.roots {
+            let r = KnownDenominator::root(f, b, a);
+            for _ in 0..m {
+                if !f.is_zero(&field::horner(f, &rest, r)) {
+                    return None;
+                }
+                rest = divide_linear(f, &rest, r);
+            }
+        }
+        if rest.last() != Some(&f.one()) {
+            return None;
+        }
+        let parts = square_free(f, &rest);
+        let same = parts.len() == self.parts.len()
+            && parts
+                .iter()
+                .zip(&self.parts)
+                .all(|((j, part), (k, lower))| j == k && part.len() == lower.len() + 1);
+        same.then(|| {
+            parts
+                .iter()
+                .map(|(_, part)| part[..part.len() - 1].iter().map(|c| field::to_u64(f, c)).collect())
+                .collect()
+        })
+    }
+
+    /// Absorb the parts modulo `prime`; their rationals once every
+    /// coefficient reconstructs within the margin.
+    fn absorb(&mut self, prime: u64, parts: &[Vec<u64>]) -> Option<Vec<(usize, Vec<Rational>)>> {
+        let p = Integer::from(prime);
+        for ((_, residues), values) in self.parts.iter_mut().zip(parts) {
+            for (residue, &value) in residues.iter_mut().zip(values) {
+                *residue = Integer::chinese_remainder(
+                    Integer::from(value),
+                    std::mem::replace(residue, Integer::zero()),
+                    p.clone(),
+                    self.modulus.clone(),
+                );
+            }
+        }
+        self.modulus = &self.modulus * &p;
+        self.reconstruct()
+    }
+
+    fn reconstruct(&self) -> Option<Vec<(usize, Vec<Rational>)>> {
+        let bound = super::lift::margin_bound(&self.modulus, super::lift::GUESS_MARGIN_BITS);
+        self.parts
+            .iter()
+            .map(|(j, residues)| {
+                let rationals = residues
+                    .iter()
+                    .map(|residue| {
+                        let q = Rational::maximal_quotient_reconstruction(residue, &self.modulus, None)
+                            .ok()?;
+                        super::lift::within_margin(&q, &bound).then_some(q)
+                    })
+                    .collect::<Option<Vec<Rational>>>()?;
+                Some((*j, rationals))
+            })
+            .collect()
+    }
+}
+
+/// `p'` over the prime.
+fn derivative(f: &Zp64, p: &Poly) -> Poly {
+    let mut out: Poly = p
+        .iter()
+        .enumerate()
+        .skip(1)
+        .map(|(i, c)| f.mul(c, &f.to_element(i as u64)))
+        .collect();
+    field::trim(f, &mut out);
+    out
+}
+
+/// `a - b` over the prime.
+fn poly_sub(f: &Zp64, a: &Poly, b: &Poly) -> Poly {
+    let mut out = vec![f.zero(); a.len().max(b.len())];
+    for (i, c) in a.iter().enumerate() {
+        out[i] = *c;
+    }
+    for (i, c) in b.iter().enumerate() {
+        out[i] = f.sub(&out[i], c);
+    }
+    field::trim(f, &mut out);
+    out
+}
+
+/// T3c: the square-free decomposition (Yun) of a monic `r` over a prime
+/// above its degree: `[(j, s_j)]` with `s_j` monic of degree >= 1 and
+/// `r = prod_j s_j^j`.
+fn square_free(f: &Zp64, r: &Poly) -> Vec<(usize, Poly)> {
+    let d = derivative(f, r);
+    let a = field::gcd(f, r, &d);
+    let (mut b, _) = field::quot_rem(f, r, &a);
+    let (c, _) = field::quot_rem(f, &d, &a);
+    let mut e = poly_sub(f, &c, &derivative(f, &b));
+    let mut parts = vec![];
+    let mut j = 1;
+    while b.len() > 1 {
+        let a = field::gcd(f, &b, &e);
+        let (next_b, _) = field::quot_rem(f, &b, &a);
+        let (next_c, _) = field::quot_rem(f, &e, &a);
+        if a.len() > 1 {
+            parts.push((j, a));
+        }
+        e = poly_sub(f, &next_c, &derivative(f, &next_b));
+        b = next_b;
+        j += 1;
+    }
+    parts
+}
+
+/// `a * b` over the prime.
+fn poly_mul(f: &Zp64, a: &Poly, b: &Poly) -> Poly {
+    let mut out = vec![f.zero(); a.len() + b.len() - 1];
+    for (i, x) in a.iter().enumerate() {
+        for (j, y) in b.iter().enumerate() {
+            out[i + j] = f.add(&out[i + j], &f.mul(x, y));
+        }
+    }
+    out
+}
+
+/// T3: an interpolation started as a frozen solve (refuted when it ends in
+/// any other state: a frozen numerator value was wrong).
+const FROM_SOLVE: u8 = 1;
+/// T3b/T3c: an interpolation started as S1's Newton on a frozen or lifted
+/// denominator (refuted when it ends in Thiele: the denominator was wrong).
+const FROM_DENOMINATOR: u8 = 2;
 
 /// Outcome of feeding samples to a [`Newton`] interpolation.
 enum Fed {
@@ -440,11 +971,26 @@ enum Interpolation {
     },
     /// A kept denominator refuted at this prime: Thiele on all its points.
     FellBack(Thiele),
+    /// T3: S1 with frozen numerator coefficients (the kept denominator modulo
+    /// this prime and S1's node limit, for the fallback).
+    Frozen {
+        solve: FrozenSolve,
+        denominator: Poly,
+        limit: usize,
+    },
+}
+
+/// What [`Interpolation::feed`] does after a refutation.
+enum Refutation {
+    /// A kept denominator: Thiele on all the points.
+    Known,
+    /// Frozen values: S1's Newton on all the points.
+    Frozen(Poly, usize),
 }
 
 impl Interpolation {
     fn feed(&mut self, f: &Zp64, xs: &[Fe], ys: &[Fe], required: usize) -> bool {
-        let refuted = match self {
+        let refutation = match self {
             Self::Thiele(state) | Self::FellBack(state) => {
                 return state.feed(f, xs, ys, required);
             }
@@ -461,21 +1007,49 @@ impl Interpolation {
                 match newton.feed(f, xs, values, required, *limit) {
                     Fed::Done => return true,
                     Fed::Open => return false,
-                    Fed::Refuted => true,
+                    Fed::Refuted => Refutation::Known,
+                }
+            }
+            Self::Frozen {
+                solve,
+                denominator,
+                limit,
+            } => {
+                let kept = &*denominator;
+                let values = |i: usize| {
+                    let d = field::horner(f, kept, xs[i]);
+                    (!f.is_zero(&d)).then(|| f.mul(&ys[i], &d))
+                };
+                match solve.feed(f, xs, values, required) {
+                    Fed::Done => return true,
+                    Fed::Open => return false,
+                    Fed::Refuted => Refutation::Frozen(std::mem::take(denominator), *limit),
                 }
             }
         };
-        debug_assert!(refuted);
-        let mut state = Thiele::new(f);
-        let done = state.feed(f, xs, ys, required);
-        *self = Self::FellBack(state);
-        done
+        match refutation {
+            Refutation::Known => {
+                let mut state = Thiele::new(f);
+                let done = state.feed(f, xs, ys, required);
+                *self = Self::FellBack(state);
+                done
+            }
+            Refutation::Frozen(denominator, limit) => {
+                *self = Self::Known {
+                    newton: Newton::new(),
+                    denominator,
+                    limit,
+                };
+                self.feed(f, xs, ys, required)
+            }
+        }
     }
 
     fn nodes(&self) -> usize {
         match self {
             Self::Thiele(state) | Self::FellBack(state) => state.nodes.len(),
             Self::Known { newton, .. } => newton.nodes.len(),
+            Self::Frozen { solve, .. } => solve.rows.len(),
         }
     }
 
@@ -488,6 +1062,12 @@ impl Interpolation {
                 denominator,
                 ..
             } => newton
+                .result
+                .as_ref()
+                .map(|numerator| reduced_known(f, numerator, denominator)),
+            Self::Frozen {
+                solve, denominator, ..
+            } => solve
                 .result
                 .as_ref()
                 .map(|numerator| reduced_known(f, numerator, denominator)),
@@ -1483,7 +2063,34 @@ pub(super) struct SampledSource<'a> {
     /// replayed (the others were read back from the store). `None` outside a
     /// shard.
     shard_replayed: Option<std::sync::Mutex<HashSet<u64>>>,
+    /// replay-recon-opt T3 (see [`FreezeMode`]): the switch (or its refusal),
+    /// the frozen numerator rationals of every output (learned from the lift
+    /// before a round), and the outputs whose frozen values were refuted
+    /// (never frozen again).
+    freeze_mode: Result<FreezeMode, String>,
+    frozen: Vec<Option<Vec<Option<Rational>>>>,
+    /// T3b: per output without a kept denominator, the lift's numerator
+    /// degree and the non-leading coefficients of its frozen monic
+    /// denominator.
+    frozen_denominators: Vec<Option<(usize, Vec<Rational>)>>,
+    /// T3c: per output kept with a lifted non-split part, its non-leading
+    /// coefficients (the kept denominator is S1's roots times it), and the
+    /// parts still lifting.
+    rests: Vec<Option<Vec<(usize, Vec<Rational>)>>>,
+    pending: Vec<Option<PendingRest>>,
+    /// T3: outputs whose frozen numerator values were refuted (never frozen
+    /// again), and whose frozen denominator was refuted (T3b never again).
+    unfreezable: Vec<bool>,
+    no_frozen_denominator: Vec<bool>,
+    /// Tests: values of the outputs at the points of a prime, in place of
+    /// the trace's replay (the reconstruction harness).
+    #[cfg(test)]
+    oracle: Option<Oracle<'a>>,
 }
+
+/// Tests: an oracle in place of the replay of the trace.
+#[cfg(test)]
+pub(super) type Oracle<'a> = Arc<dyn Fn(&Zp64, &[Fe]) -> Result<ReplayBatch, ReplayError> + Send + Sync + 'a>;
 
 impl<'a> SampledSource<'a> {
     pub fn new(
@@ -1495,6 +2102,8 @@ impl<'a> SampledSource<'a> {
         store: Option<PointStore>,
         bound: Option<usize>,
     ) -> Self {
+        let known_mode = KnownMode::from_env();
+        let freeze_mode = FreezeMode::with_known(FreezeMode::from_env(), &known_mode);
         Self {
             store: store.map(std::sync::Mutex::new),
             trace,
@@ -1506,23 +2115,201 @@ impl<'a> SampledSource<'a> {
             compose,
             identity: compose.map_or(vec![], |program| (0..program.outputs()).collect()),
             bound,
-            known_mode: KnownMode::from_env(),
+            known_mode,
             known: vec![],
             first_nodes: vec![],
             stored_only: false,
             shard_replayed: None,
+            freeze_mode,
+            frozen: vec![],
+            frozen_denominators: vec![],
+            rests: vec![],
+            pending: vec![],
+            unfreezable: vec![],
+            no_frozen_denominator: vec![],
+            #[cfg(test)]
+            oracle: None,
+        }
+    }
+
+    /// T3: frozen coefficients are learned and used.
+    fn freezing(&self) -> bool {
+        matches!(self.freeze_mode, Ok(FreezeMode::On | FreezeMode::Mutate))
+    }
+
+    /// The nodes output `t` needs at a later prime in `state` (T3).
+    fn need_of(&self, t: usize, state: &Interpolation) -> usize {
+        match state {
+            Interpolation::Frozen { solve, .. } => solve.unknown.len(),
+            Interpolation::Known { limit, .. } => *limit,
+            Interpolation::Thiele(_) | Interpolation::FellBack(_) => {
+                self.first_nodes.get(t).copied().unwrap_or(0)
+            }
         }
     }
 
     /// S1: the interpolation of output `t` at a prime after the first one.
     fn interpolation(&self, t: usize, f: &Zp64) -> Interpolation {
         match self.known.get(t) {
-            Some(Some(known)) => Interpolation::Known {
-                newton: Newton::new(),
-                denominator: known.modulo(f),
-                limit: known.numerator_degree + 1,
-            },
-            _ => Interpolation::Thiele(Thiele::new(f)),
+            Some(Some(known)) => {
+                let Some(denominator) = self.kept_modulo(t, known, f) else {
+                    return Interpolation::Thiele(Thiele::new(f));
+                };
+                let limit = known.numerator_degree + 1;
+                // T3: frozen numerator coefficients (learned from the lift).
+                if let Some(Some(values)) = self.frozen.get(t)
+                    && let Some(solve) =
+                        FrozenSolve::new(f, values, self.freeze_mode == Ok(FreezeMode::Mutate))
+                {
+                    return Interpolation::Frozen {
+                        solve,
+                        denominator,
+                        limit,
+                    };
+                }
+                Interpolation::Known {
+                    newton: Newton::new(),
+                    denominator,
+                    limit,
+                }
+            }
+            _ => self
+                .frozen_interpolation(t, f)
+                .unwrap_or_else(|| Interpolation::Thiele(Thiele::new(f))),
+        }
+    }
+
+    /// The kept denominator of output `t` modulo `f`: S1's roots, times the
+    /// lifted non-split part (T3c; `None` when the prime divides one of its
+    /// denominators; moved by one with `mutate`).
+    fn kept_modulo(&self, t: usize, known: &KnownDenominator, f: &Zp64) -> Option<Poly> {
+        let mut product = known.modulo(f);
+        let Some(Some(parts)) = self.rests.get(t) else {
+            return Some(product);
+        };
+        for (k, (j, part)) in parts.iter().enumerate() {
+            let mut part: Poly = part
+                .iter()
+                .map(|r| {
+                    let d = field::reduce(f, r.denominator_ref());
+                    (!f.is_zero(&d)).then(|| f.div(&field::reduce(f, r.numerator_ref()), &d))
+                })
+                .collect::<Option<Poly>>()?;
+            part.push(f.one());
+            if k == 0 && self.freeze_mode == Ok(FreezeMode::Mutate) {
+                // s + 1 is coprime to s
+                part[0] = f.add(&part[0], &f.one());
+            }
+            for _ in 0..*j {
+                product = poly_mul(f, &product, &part);
+            }
+        }
+        Some(product)
+    }
+
+    /// The degree of the kept denominator of output `t` (S1 and T3c).
+    fn kept_degree(&self, t: usize, known: &KnownDenominator) -> usize {
+        known.degree()
+            + self
+                .rests
+                .get(t)
+                .and_then(Option::as_ref)
+                .map_or(0, |parts| parts.iter().map(|(j, part)| j * part.len()).sum())
+    }
+
+    /// T3c: output `t`'s non-split part is lifted: keep its denominator.
+    fn promote(&mut self, t: usize, rest: Vec<(usize, Vec<Rational>)>) {
+        let Some(pending) = self.pending.get_mut(t).and_then(Option::take) else {
+            return;
+        };
+        self.known[t] = Some(KnownDenominator {
+            roots: pending.roots,
+            numerator_degree: pending.numerator_degree,
+        });
+        self.rests[t] = Some(rest);
+    }
+
+    /// T3c: absorb the non-split parts of the converged images of a call;
+    /// the outputs promoted.
+    fn absorb_rests(&mut self, samples: &[PrimeSamples<'a>], states: &[Interpolation], usable: &[bool]) -> usize {
+        let terminals = self.outputs();
+        let mut promoted = 0;
+        for (i, sample) in samples.iter().enumerate() {
+            if !usable.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            let f = &sample.field;
+            for t in 0..terminals {
+                let Some(Some(pending)) = self.pending.get_mut(t) else {
+                    continue;
+                };
+                let Some((numerator, denominator)) = states[i * terminals + t].result(f) else {
+                    continue;
+                };
+                let Some(rest) = pending.rest_of(f, &numerator, &denominator) else {
+                    continue;
+                };
+                if let Some(rationals) = pending.absorb(f.get_prime(), &rest) {
+                    self.promote(t, rationals);
+                    promoted += 1;
+                }
+            }
+        }
+        promoted
+    }
+
+    /// T3b: the interpolation of output `t` (no kept denominator) with its
+    /// frozen denominator modulo this prime; `None` without one, or when the
+    /// prime divides a frozen value's denominator.
+    fn frozen_interpolation(&self, t: usize, f: &Zp64) -> Option<Interpolation> {
+        let (numerator_degree, lower) = self.frozen_denominators.get(t)?.as_ref()?;
+        let mut denominator: Poly = lower
+            .iter()
+            .map(|r| {
+                let d = field::reduce(f, r.denominator_ref());
+                (!f.is_zero(&d)).then(|| f.div(&field::reduce(f, r.numerator_ref()), &d))
+            })
+            .collect::<Option<Poly>>()?;
+        denominator.push(f.one());
+        if self.freeze_mode == Ok(FreezeMode::Mutate) {
+            // D + 1 is coprime to D; a constant D becomes x + 1: `value x D`
+            // is then no polynomial of the lift's numerator degree.
+            if denominator.len() == 1 {
+                denominator.insert(0, f.one());
+            } else {
+                denominator[0] = f.add(&denominator[0], &f.one());
+            }
+        }
+        let limit = numerator_degree + 1;
+        if let Some(Some(values)) = self.frozen.get(t)
+            && let Some(solve) = FrozenSolve::new(f, values, false)
+        {
+            return Some(Interpolation::Frozen {
+                solve,
+                denominator,
+                limit,
+            });
+        }
+        Some(Interpolation::Known {
+            newton: Newton::new(),
+            denominator,
+            limit,
+        })
+    }
+
+    /// T3: how `state` (of output `t`) starts from frozen values:
+    /// [`FROM_SOLVE`] (a frozen solve), [`FROM_DENOMINATOR`] (S1's Newton on
+    /// a frozen denominator, T3b, or on a lifted non-split part, T3c) or 0.
+    fn frozen_kind(&self, t: usize, state: &Interpolation) -> u8 {
+        match state {
+            Interpolation::Frozen { .. } => FROM_SOLVE,
+            Interpolation::Known { .. }
+                if self.known.get(t).is_some_and(Option::is_none)
+                    || self.rests.get(t).is_some_and(Option::is_some) =>
+            {
+                FROM_DENOMINATOR
+            }
+            _ => 0,
         }
     }
 
@@ -1535,9 +2322,13 @@ impl<'a> SampledSource<'a> {
         mode: KnownMode,
     ) -> Vec<usize> {
         let mut seen = vec![];
+        // T3c (with T3 on): the non-split parts start lifting at this prime.
+        let freezing = self.freezing();
+        let mut pending: Vec<Option<PendingRest>> = Vec::new();
         self.known = states
             .iter()
             .map(|state| {
+                pending.push(None);
                 let (numerator, denominator) = state.result(f)?;
                 if numerator.is_empty() {
                     return Some(KnownDenominator {
@@ -1545,7 +2336,14 @@ impl<'a> SampledSource<'a> {
                         numerator_degree: 0,
                     });
                 }
-                let mut roots = split_small_roots(f, &denominator, &mut seen)?;
+                let (mut roots, rest) = split_with_rest(f, &denominator, &mut seen);
+                if rest.len() > 1 {
+                    if freezing {
+                        *pending.last_mut().expect("pushed") =
+                            Some(PendingRest::new(f, roots, numerator.len() - 1, &rest));
+                    }
+                    return None;
+                }
                 if mode == KnownMode::Mutate {
                     match roots.first_mut() {
                         Some(root) => root.0 += 1,
@@ -1558,6 +2356,28 @@ impl<'a> SampledSource<'a> {
                 })
             })
             .collect();
+        #[cfg(test)]
+        RECON_COUNTS_TEST.with(|c| {
+            let (kept, used, refuted) = c.get();
+            c.set((kept + self.known.iter().filter(|k| k.is_some()).count(), used, refuted));
+        });
+        // T3c: a non-split part may reconstruct from the first prime alone.
+        self.rests = vec![None; self.known.len()];
+        self.pending = pending;
+        let pending_rests = self.pending.iter().flatten().count();
+        let mut promoted = 0;
+        for t in 0..self.pending.len() {
+            if let Some(rest) = self.pending[t].as_ref().and_then(PendingRest::reconstruct) {
+                self.promote(t, rest);
+                promoted += 1;
+            }
+        }
+        if freezing {
+            eprintln!(
+                "rustred sampled: non-split denominator parts (T3c): {pending_rests} outputs lift theirs; \
+                 {promoted} reconstructed from the first prime"
+            );
+        }
         let need: Vec<usize> = self
             .known
             .iter()
@@ -1654,6 +2474,8 @@ impl<'a> SampledSource<'a> {
         let in_flight = std::sync::atomic::AtomicUsize::new(0);
         let most = std::sync::atomic::AtomicUsize::new(0);
         let columns = self.columns();
+        #[cfg(test)]
+        let oracle = &self.oracle;
         let stopped = std::sync::atomic::AtomicBool::new(false);
         // A replayed job: composed, stored, and returned with its CPU seconds.
         let finish = |job: Job<'a>, mut result: Result<ReplayBatch, ReplayError>, replayed: f64| {
@@ -1712,7 +2534,12 @@ impl<'a> SampledSource<'a> {
                 stored,
             )
         };
-        let results = if super::lane::shared_stream() && jobs.len() > 1 {
+        // replay-recon-opt (tests): an oracle replaces the replay, so never the shared stream.
+        #[cfg(test)]
+        let shared = super::lane::shared_stream() && jobs.len() > 1 && oracle.is_none();
+        #[cfg(not(test))]
+        let shared = super::lane::shared_stream() && jobs.len() > 1;
+        let results = if shared {
             // replay-io-simd-u32 Option A (RUSTRED_REPLAY_SHARED_STREAM=1):
             // the jobs in waves of the batches running together, each wave in
             // lockstep over one read of the ops (`lane::replay_lockstep`);
@@ -1769,6 +2596,13 @@ impl<'a> SampledSource<'a> {
                 most.fetch_max(now, Ordering::SeqCst);
                 // EN-3: the job runs on this thread alone: its thread CPU.
                 let begun = super::CpuClock::Thread.seconds();
+                // replay-recon-opt (tests): the reconstruction harness's oracle in place of the replay.
+                #[cfg(test)]
+                let result = match oracle {
+                    Some(oracle) => oracle(&job.field, &job.points),
+                    None => replay(trace, &job.field, &job.points),
+                };
+                #[cfg(not(test))]
                 let result = replay(trace, &job.field, &job.points);
                 in_flight.fetch_sub(width, Ordering::SeqCst);
                 let replayed = super::CpuClock::Thread.seconds() - begun;
@@ -2314,7 +3148,7 @@ impl<'a> SampledSource<'a> {
         statistics: &mut ModularStatistics,
     ) -> Result<Vec<Option<PrimeImages<()>>>, ReductionError> {
         let terminals = self.outputs();
-        let needed = self.needed.expect("degrees discovered");
+        let s1_needed = self.needed.expect("degrees discovered");
         let mut samples: Vec<PrimeSamples<'a>> = primes
             .iter()
             .map(|prime| self.prime_samples(*prime))
@@ -2323,6 +3157,26 @@ impl<'a> SampledSource<'a> {
             .iter()
             .flat_map(|sample| (0..terminals).map(|t| self.interpolation(t, &sample.field)))
             .collect();
+        // T3: the outputs interpolated from frozen values, and the points a
+        // prime draws: the most nodes of any output (unfrozen coefficients,
+        // S1's or Thiele's need) plus the checks, at most S1's.
+        let freezing = self.freezing();
+        let frozen_at: Vec<u8> = states
+            .iter()
+            .enumerate()
+            .map(|(index, state)| self.frozen_kind(index % terminals.max(1), state))
+            .collect();
+        let needed = if freezing {
+            let nodes = states
+                .iter()
+                .enumerate()
+                .map(|(index, state)| self.need_of(index % terminals.max(1), state))
+                .max()
+                .unwrap_or(0);
+            (nodes + self.checks()).max(1).min(s1_needed)
+        } else {
+            s1_needed
+        };
         let mut usable = vec![true; primes.len()];
         let mut requests: Vec<(usize, usize)> = (0..primes.len()).map(|i| (i, needed)).collect();
         let top_up = (needed / 8).max(self.checks() + 2);
@@ -2337,28 +3191,56 @@ impl<'a> SampledSource<'a> {
             )?;
             // S1: an output whose kept denominator was refuted needs its
             // first-prime Thiele nodes; the prime is topped up to them at once.
+            // T3: an output whose frozen values were refuted needs S1's nodes.
             requests = open
                 .into_iter()
                 .map(|owner| {
                     let refuted = (0..terminals)
-                        .filter(|&t| {
-                            matches!(states[owner * terminals + t], Interpolation::FellBack(_))
+                        .filter_map(|t| match &states[owner * terminals + t] {
+                            Interpolation::FellBack(_) => {
+                                Some(self.first_nodes.get(t).copied().unwrap_or(0) + self.checks())
+                            }
+                            Interpolation::Known { limit, .. } if frozen_at[owner * terminals + t] != 0 => {
+                                Some(limit + self.checks())
+                            }
+                            _ => None,
                         })
-                        .map(|t| self.first_nodes.get(t).copied().unwrap_or(0) + self.checks())
                         .max()
                         .unwrap_or(0);
-                    (
-                        owner,
-                        top_up.max(refuted.saturating_sub(samples[owner].xs.len())),
-                    )
+                    let missing = refuted.saturating_sub(samples[owner].xs.len());
+                    // T3: a refutation tops up exactly to its need (S1's or
+                    // the first prime's, within the points S1 draws: a
+                    // sharded store holds them all).
+                    let more = if freezing && missing > 0 {
+                        missing
+                    } else {
+                        top_up.max(missing)
+                    };
+                    (owner, more)
                 })
                 .collect();
+        }
+        // T3c: the non-split parts absorb this call's images.
+        let lifting = self.pending.iter().flatten().count();
+        if freezing && lifting > 0 {
+            let promoted = self.absorb_rests(&samples, &states, &usable);
+            eprintln!(
+                "rustred sampled: non-split denominator parts (T3c): {promoted} of {lifting} lifted after \
+                 this call's {} primes; {} kept so far",
+                primes.len(),
+                self.rests.iter().flatten().count()
+            );
         }
         // S1: a refuted denominator is not kept for the later primes (those of
         // later calls: the primes of this call kept it; see the module docs on
         // the thread count).
         for (index, state) in states.iter().enumerate() {
             let t = index % terminals.max(1);
+            if matches!(state, Interpolation::FellBack(_))
+                && let Some(slot) = self.rests.get_mut(t)
+            {
+                *slot = None;
+            }
             if matches!(state, Interpolation::FellBack(_))
                 && let Some(slot) = self.known.get_mut(t)
                 && slot.take().is_some()
@@ -2370,13 +3252,132 @@ impl<'a> SampledSource<'a> {
                 );
             }
         }
+        // T3: frozen values refuted at a prime are not used again (from the
+        // next call on, as a refuted kept denominator).
+        if freezing {
+            self.freeze_report(primes, &states, &frozen_at, needed, s1_needed);
+        }
         // A prime needing more nodes than the first one sets the new need.
         let nodes = states.iter().map(Interpolation::nodes).max().unwrap_or(0);
-        if nodes + self.checks() > needed {
+        if nodes + self.checks() > s1_needed {
             self.needed = Some(nodes + self.checks());
             statistics.points_per_prime = statistics.points_per_prime.max(nodes + self.checks());
         }
         Ok(self.images_of(&samples, states, &usable))
+    }
+
+    /// T3: drop the refuted frozen values for good and report the call.
+    fn freeze_report(
+        &mut self,
+        primes: &[u64],
+        states: &[Interpolation],
+        frozen_at: &[u8],
+        needed: usize,
+        s1_needed: usize,
+    ) {
+        let terminals = self.outputs().max(1);
+        let (mut used, mut refuted) = (0, 0);
+        for (index, state) in states.iter().enumerate() {
+            let kind = frozen_at[index];
+            if kind == 0 {
+                continue;
+            }
+            used += 1;
+            let t = index % terminals;
+            // A wrong frozen numerator value: the solve fell back (to S1's
+            // Newton, which converged, or further). A wrong frozen or lifted
+            // denominator: Thiele (S1's refutation loop has dropped a kept
+            // one already).
+            let numerator_refuted = kind == FROM_SOLVE && !matches!(state, Interpolation::Frozen { .. });
+            let denominator_refuted = matches!(state, Interpolation::FellBack(_));
+            if numerator_refuted || denominator_refuted {
+                refuted += 1;
+            }
+            if numerator_refuted {
+                if let Some(slot) = self.unfreezable.get_mut(t) {
+                    *slot = true;
+                }
+                if let Some(slot) = self.frozen.get_mut(t) {
+                    *slot = None;
+                }
+            }
+            if denominator_refuted {
+                if let Some(slot) = self.no_frozen_denominator.get_mut(t) {
+                    *slot = true;
+                }
+                if let Some(slot) = self.frozen_denominators.get_mut(t) {
+                    *slot = None;
+                }
+                if let Some(slot) = self.rests.get_mut(t) {
+                    *slot = None;
+                }
+            }
+        }
+        // The frozen state of the call (first prime's view).
+        let unfrozen: Vec<usize> = states
+            .iter()
+            .take(terminals)
+            .enumerate()
+            .filter(|&(t, _)| frozen_at[t] != 0)
+            .map(|(t, state)| match state {
+                Interpolation::Frozen { solve, .. } => solve.unknown.len(),
+                // refuted at the first prime: S1's or Thiele's need
+                other => self.need_of(t, other),
+            })
+            .collect();
+        let frozen_denominators = self.frozen_denominators.iter().flatten().count();
+        let lifted_rests = self.rests.iter().flatten().count();
+        let pending_rests = self.pending.iter().flatten().count();
+        let total_coefficients: usize = self
+            .known
+            .iter()
+            .flatten()
+            .map(|k| k.numerator_degree + 1)
+            .chain(self.frozen_denominators.iter().flatten().map(|(n, _)| n + 1))
+            .sum();
+        let max_unfrozen = unfrozen.iter().copied().max().unwrap_or(0);
+        let total_unfrozen: usize = unfrozen.iter().sum();
+        eprintln!(
+            "rustred sampled: frozen coefficients ({}): {} primes, {} of {} outputs solve {} of their \
+             numerator coefficients (most {} unfrozen of an output; {} numerator coefficients under \
+             kept or frozen denominators; {frozen_denominators} frozen denominators, {lifted_rests} lifted \
+             non-split parts, {pending_rests} lifting); points per prime {needed} (S1 {s1_needed}); frozen \
+             values refuted at {refuted} of {used} output-primes",
+            if self.freeze_mode == Ok(FreezeMode::Mutate) {
+                "T3, MUTATED"
+            } else {
+                "T3"
+            },
+            primes.len(),
+            unfrozen.len(),
+            terminals,
+            total_unfrozen,
+            max_unfrozen,
+            total_coefficients,
+        );
+        #[cfg(test)]
+        {
+            RECON_COUNTS_TEST.with(|c| {
+                let (kept, u, r) = c.get();
+                c.set((kept, u + used, r + refuted));
+            });
+            FREEZE_LOG_TEST.with(|log| {
+                log.borrow_mut().push(FreezeRound {
+                    primes: primes.to_vec(),
+                    max_unfrozen,
+                    total_unfrozen,
+                    total_coefficients,
+                    frozen_outputs: unfrozen.len(),
+                    frozen_denominators,
+                    lifted_rests,
+                    pending_rests,
+                    needed,
+                    s1_needed,
+                    used,
+                    refuted,
+                })
+            });
+        }
     }
 
     /// Run as `shard` (see [`Shard`]) over the first `max_primes` primes of
@@ -2512,6 +3513,13 @@ impl<'a> SampledSource<'a> {
         if let Err(refusal) = &self.known_mode {
             return Err(error(refusal.clone()));
         }
+        if let Err(refusal) = &self.freeze_mode {
+            return Err(error(refusal.clone()));
+        }
+        // T3: a shard never lifts, so it learns nothing to freeze; it does not
+        // lift non-split parts either (T3c): it draws S1's points, every point
+        // a freezing resume of the main job draws.
+        self.freeze_mode = Ok(FreezeMode::Off);
         let path = match &self.store {
             Some(store) => store
                 .lock()
@@ -2632,6 +3640,9 @@ impl<'a> ImageSource for SampledSource<'a> {
         if let Err(refusal) = &self.known_mode {
             return Err(error(refusal.clone()));
         }
+        if let Err(refusal) = &self.freeze_mode {
+            return Err(error(refusal.clone()));
+        }
         let mut images = Vec::with_capacity(primes.len());
         let mut rest = primes;
         if self.needed.is_none() {
@@ -2648,6 +3659,63 @@ impl<'a> ImageSource for SampledSource<'a> {
             images.extend(self.sample_known(rest, executor, statistics)?);
         }
         Ok(images)
+    }
+
+    fn wants_frozen(&self) -> bool {
+        self.freezing()
+    }
+
+    /// T3: keep the frozen numerator rationals of every output with a kept
+    /// denominator whose degrees in the lift are S1's (the lift's numerator
+    /// values are then the coefficients of `value x kept denominator`), unless
+    /// its frozen values were refuted before.
+    ///
+    /// T3b: an output without a kept denominator whose monic denominator the
+    /// lift froze whole keeps it (and its frozen numerator rationals).
+    fn learn(&mut self, frozen: &[Frozen<'_>]) {
+        let outputs = self.outputs();
+        if !self.freezing() || frozen.len() != outputs || self.known.len() != outputs {
+            return;
+        }
+        self.unfreezable.resize(outputs, false);
+        self.no_frozen_denominator.resize(outputs, false);
+        self.frozen_denominators = (0..outputs)
+            .map(|t| {
+                if self.no_frozen_denominator[t] || self.known[t].is_some() {
+                    return None;
+                }
+                let (numerator, denominator) = frozen[t].degrees?;
+                let lower = frozen[t]
+                    .values
+                    .get(numerator + 1..numerator + 1 + denominator)?
+                    .iter()
+                    .cloned()
+                    .collect::<Option<Vec<Rational>>>()?;
+                (frozen[t].values.len() == numerator + 1 + denominator).then_some((numerator, lower))
+            })
+            .collect();
+        self.frozen = (0..outputs)
+            .map(|t| {
+                if self.unfreezable[t] {
+                    return None;
+                }
+                let numerator = match (&self.known[t], &self.frozen_denominators[t]) {
+                    (Some(known), _) => {
+                        let (numerator, denominator) = frozen[t].degrees?;
+                        if numerator != known.numerator_degree
+                            || denominator != self.kept_degree(t, known)
+                        {
+                            return None;
+                        }
+                        numerator
+                    }
+                    (None, Some((numerator, _))) => *numerator,
+                    (None, None) => return None,
+                };
+                let values = frozen[t].values.get(..=numerator)?.to_vec();
+                values.iter().any(Option::is_some).then_some(values)
+            })
+            .collect();
     }
 
     /// One prime per round while its points can occupy every lane (the
@@ -2936,6 +4004,234 @@ mod tests {
                 "{roots:?} {degree}"
             );
         }
+    }
+
+
+    /// T3: `numerator` as frozen rationals at `degrees` (others unfrozen).
+    fn t3_values(numerator: &[i64], frozen: &[usize]) -> Vec<Option<Rational>> {
+        numerator
+            .iter()
+            .enumerate()
+            .map(|(k, &c)| frozen.contains(&k).then(|| Rational::from(c)))
+            .collect()
+    }
+
+    fn t3_frozen(f: &Zp64, values: &[Option<Rational>], mutate: bool) -> Interpolation {
+        let known = KnownDenominator {
+            roots: S1_ROOTS.to_vec(),
+            numerator_degree: values.len() - 1,
+        };
+        Interpolation::Frozen {
+            solve: FrozenSolve::new(f, values, mutate).expect("some value frozen"),
+            denominator: known.modulo(f),
+            limit: values.len(),
+        }
+    }
+
+    /// T3: `RUSTRED_SAMPLED_FREEZE_COEFFS` values, and the refusal without S1.
+    /// T3c: Yun's square-free decomposition over the prime gives `s_j` with
+    /// `r = prod_j s_j^j`, and `PendingRest` lifts the parts of a known `R`
+    /// from images whose denominators carry the small roots too (the margin
+    /// accepts the small parts after one prime, a part with a 150-bit
+    /// coefficient only after enough primes; a wrong multiplicity pattern or a
+    /// missing small root is not absorbed).
+    #[test]
+    fn t3c_square_free_parts_are_lifted_over_q() {
+        let f = Zp64::new(super::super::lift::first_primes(1, false, 1)[0]);
+        let c = |v: i64| {
+            let e = f.to_element(v.unsigned_abs());
+            if v < 0 { f.neg(&e) } else { e }
+        };
+        let s1: Poly = vec![c(7), c(1), c(1)]; // x^2 + x + 7
+        let s2: Poly = vec![c(5), c(-3), c(1)]; // x^2 - 3x + 5
+        let s3: Poly = vec![c(11), c(1)]; // x + 11
+        let mut r = s1.clone();
+        for _ in 0..2 {
+            r = poly_mul(&f, &r, &s2);
+        }
+        for _ in 0..3 {
+            r = poly_mul(&f, &r, &s3);
+        }
+        assert_eq!(square_free(&f, &r), vec![(1, s1.clone()), (2, s2.clone()), (3, s3.clone())]);
+        assert_eq!(square_free(&f, &s1), vec![(1, s1.clone())]);
+        // The kept roots (x - 2)^2 (x + 1/3) times R; numerator degree 4.
+        let roots = vec![(2, 1, 2), (-1, 3, 1)];
+        let known = KnownDenominator { roots: roots.clone(), numerator_degree: 4 };
+        let denominator = poly_mul(&f, &known.modulo(&f), &r);
+        let numerator: Poly = vec![c(1), c(2), c(3), c(4), c(5)];
+        let mut pending = PendingRest::new(&f, roots.clone(), 4, &r);
+        assert_eq!(pending.rest_degree(), 2 + 4 + 3);
+        let parts = pending.reconstruct().expect("small parts from one prime");
+        let rational = |v: i64| Rational::from(v);
+        assert_eq!(
+            parts,
+            vec![
+                (1, vec![rational(7), rational(1)]),
+                (2, vec![rational(5), rational(-3)]),
+                (3, vec![rational(11)]),
+            ]
+        );
+        assert_eq!(
+            pending.rest_of(&f, &numerator, &denominator),
+            Some(vec![vec![7, 1], vec![5, f.get_prime() - 3], vec![11]])
+        );
+        // Another pattern (s2 once more) or a missing root: not absorbed.
+        let other = poly_mul(&f, &denominator, &s2);
+        assert_eq!(pending.rest_of(&f, &numerator, &other), None);
+        let (without, _) = field::quot_rem(&f, &denominator, &vec![f.neg(&c(2)), c(1)]);
+        let without = poly_mul(&f, &without, &vec![c(9), c(1)]);
+        assert_eq!(pending.rest_of(&f, &numerator, &without), None);
+        // A part with a large coefficient needs several primes.
+        let big = Integer::from(3u64).pow(95) + Integer::from(7u64);
+        let primes = super::super::lift::first_primes(1, false, 4);
+        let mut lifted = None;
+        let mut first: Option<PendingRest> = None;
+        for (k, &prime) in primes.iter().enumerate() {
+            let g = Zp64::new(prime);
+            let part: Poly = vec![field::reduce(&g, &big), g.one()]; // x + big
+            let rest = poly_mul(&g, &part, &part); // (x + big)^2
+            let lower = square_free(&g, &rest)[0].1[0];
+            match first.as_mut() {
+                None => {
+                    let p = PendingRest::new(&g, vec![], 0, &rest);
+                    assert_eq!(p.parts[0].0, 2);
+                    lifted = p.reconstruct();
+                    first = Some(p);
+                }
+                Some(p) => lifted = p.absorb(prime, &[vec![field::to_u64(&g, &lower)]]),
+            }
+            if lifted.is_some() {
+                assert!(k >= 2, "a 151-bit coefficient within the margin after {} primes", k + 1);
+                break;
+            }
+        }
+        assert_eq!(lifted, Some(vec![(2, vec![Rational::from(big)])]));
+    }
+
+    #[test]
+    fn t3_freeze_values_and_the_s1_requirement() {
+        assert_eq!(FreezeMode::parse(None), Ok(FreezeMode::Off));
+        assert_eq!(FreezeMode::parse(Some("0")), Ok(FreezeMode::Off));
+        assert_eq!(FreezeMode::parse(Some("1")), Ok(FreezeMode::On));
+        assert_eq!(FreezeMode::parse(Some("mutate")), Ok(FreezeMode::Mutate));
+        assert!(FreezeMode::parse(Some("on")).is_err());
+        let off = Ok(KnownMode::Off);
+        let on = Ok(KnownMode::On);
+        assert_eq!(FreezeMode::with_known(Ok(FreezeMode::Off), &off), Ok(FreezeMode::Off));
+        assert_eq!(FreezeMode::with_known(Ok(FreezeMode::On), &on), Ok(FreezeMode::On));
+        assert!(
+            FreezeMode::with_known(Ok(FreezeMode::On), &off)
+                .unwrap_err()
+                .contains("needs RUSTRED_SAMPLED_KNOWN_DENOMINATOR=1")
+        );
+        assert!(FreezeMode::with_known(Ok(FreezeMode::Mutate), &off).is_err());
+    }
+
+    /// T3: with frozen numerator coefficients only the others are solved:
+    /// U unfrozen coefficients take U points plus the checks (all frozen: the
+    /// checks alone), and the image is S1's and Thiele's.
+    #[test]
+    fn t3_frozen_coefficients_give_the_s1_image_with_fewer_points() {
+        let f = Zp64::new(S1_PRIME);
+        let checks = 2;
+        const N: [i64; 7] = [5, -3, 0, 11, 1, -7, 2];
+        let numerator = s1_dense(&f, &N);
+        let denominator = s1_product(&f, &S1_ROOTS);
+        let (xs, ys) = s1_samples(&f, &numerator, &denominator, 40);
+        let mut thiele = Interpolation::Thiele(Thiele::new(&f));
+        assert!(thiele.feed(&f, &xs, &ys, checks));
+        let reference = thiele.result(&f).expect("converged");
+        for frozen in [
+            vec![0, 1, 2, 5, 6],
+            vec![3],
+            vec![0, 6],
+            vec![1, 2, 3, 4, 5, 6],
+            (0..7).collect::<Vec<_>>(),
+        ] {
+            let values = t3_values(&N, &frozen);
+            let unknown = 7 - frozen.len();
+            let mut state = t3_frozen(&f, &values, false);
+            // one point short: not done
+            if unknown + checks > 1 {
+                assert!(!state.feed(&f, &xs[..unknown + checks - 1], &ys[..unknown + checks - 1], checks));
+            }
+            assert!(
+                state.feed(&f, &xs[..unknown + checks], &ys[..unknown + checks], checks),
+                "{frozen:?}"
+            );
+            assert!(matches!(state, Interpolation::Frozen { .. }), "{frozen:?}");
+            assert_eq!(state.nodes(), unknown, "{frozen:?}");
+            assert_eq!(state.result(&f), Some(reference.clone()), "{frozen:?}");
+        }
+        // the solver alone: x^1 + 3 x^4 at three points
+        let rows: Vec<(Fe, Fe)> = [2u64, 3, 5]
+            .iter()
+            .map(|&x| {
+                let x = f.to_element(x);
+                let x4 = f.mul(&f.mul(&x, &x), &f.mul(&x, &x));
+                (x, f.add(&x, &f.mul(&f.to_element(3), &x4)))
+            })
+            .collect();
+        assert_eq!(
+            solve_powers(&f, &rows, &[0, 1, 4]),
+            Some(vec![f.zero(), f.one(), f.to_element(3)])
+        );
+        // a singular system (the same point twice) is refused
+        let twice = [rows[0], rows[0]];
+        assert_eq!(solve_powers(&f, &twice, &[0, 1]), None);
+    }
+
+    /// T3 mutation test: a wrong frozen value (moved by one: `mutate`, or
+    /// replaced) is refuted by the check points within U + checks points, the
+    /// output falls back to S1's Newton on all its points and, topped up,
+    /// gives the reference image. A wrong frozen value under a wrong kept
+    /// denominator falls back twice (to Thiele).
+    #[test]
+    fn t3_the_check_points_refute_a_wrong_frozen_value() {
+        let f = Zp64::new(S1_PRIME);
+        let checks = 2;
+        const N: [i64; 7] = [5, -3, 0, 11, 1, -7, 2];
+        let numerator = s1_dense(&f, &N);
+        let denominator = s1_product(&f, &S1_ROOTS);
+        let (xs, ys) = s1_samples(&f, &numerator, &denominator, 40);
+        let mut thiele = Interpolation::Thiele(Thiele::new(&f));
+        assert!(thiele.feed(&f, &xs, &ys, checks));
+        let reference = thiele.result(&f).expect("converged");
+        let mut refuted = 0;
+        for frozen in [vec![0, 1, 2, 5, 6], vec![3], (0..7).collect::<Vec<_>>()] {
+            let unknown = 7 - frozen.len();
+            let mut wrong = t3_values(&N, &frozen);
+            let k = frozen[frozen.len() / 2];
+            wrong[k] = Some(Rational::from((123457, 11)));
+            for (values, mutate) in [(t3_values(&N, &frozen), true), (wrong, false)] {
+                let mut state = t3_frozen(&f, &values, mutate);
+                // U + checks points: refuted (not done), now S1's Newton
+                let done = state.feed(&f, &xs[..unknown + checks], &ys[..unknown + checks], checks);
+                assert!(!done, "{frozen:?} {mutate}");
+                assert!(
+                    matches!(state, Interpolation::Known { .. }),
+                    "{frozen:?} {mutate}: refuted to S1"
+                );
+                refuted += 1;
+                assert!(state.feed(&f, &xs, &ys, checks));
+                assert_eq!(state.result(&f), Some(reference.clone()), "{frozen:?} {mutate}");
+            }
+        }
+        assert_eq!(refuted, 6);
+        // a wrong frozen value over a wrong kept denominator: Thiele at last
+        let moved = [(9, 2, 2), (-1, 1, 1), (3, 5, 1), (10, 3, 1)];
+        let known = KnownDenominator {
+            roots: moved.to_vec(),
+            numerator_degree: 6,
+        };
+        let mut state = Interpolation::Frozen {
+            solve: FrozenSolve::new(&f, &t3_values(&N, &[0, 1]), true).unwrap(),
+            denominator: known.modulo(&f),
+            limit: 7,
+        };
+        assert!(state.feed(&f, &xs, &ys, checks));
+        assert!(matches!(state, Interpolation::FellBack(_)));
+        assert_eq!(state.result(&f), Some(reference));
     }
 
     fn store_dir(name: &str) -> std::path::PathBuf {
@@ -3528,3 +4824,9 @@ mod tests {
         assert!(refused.contains("refused") && refused.contains("RUSTRED_RESUME_DIR"), "{refused}");
     }
 }
+
+/// replay-recon-opt: the reconstruction harness on real five-loop rows
+/// (ignored tests; see the file).
+#[cfg(test)]
+#[path = "recon_bench.rs"]
+mod recon_bench;

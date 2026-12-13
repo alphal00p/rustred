@@ -2618,6 +2618,26 @@ pub(crate) mod test_hooks {
         super::shared_spill::TEST_WRITTEN.load(std::sync::atomic::Ordering::Relaxed)
     }
 
+    /// replay-recon-opt: `RUSTRED_SAMPLED_KNOWN_DENOMINATOR` (S1),
+    /// `RUSTRED_SAMPLED_FREEZE_COEFFS` (T3) and `RUSTRED_LIFT_EARLY_VERIFY`
+    /// (T2) of the sampled replays and lifts made on this thread (`None`: as
+    /// the environment says).
+    pub(crate) fn set_recon_switches(
+        known: Option<&'static str>,
+        freeze: Option<&'static str>,
+        early: Option<&'static str>,
+    ) {
+        super::sampled::KNOWN_TEST.with(|v| v.set(known));
+        super::sampled::FREEZE_TEST.with(|v| v.set(freeze));
+        super::lift::EARLY_VERIFY_TEST.with(|v| v.set(early));
+    }
+
+    /// replay-recon-opt: denominators kept (S1), frozen outputs used and
+    /// refuted (T3) by the sampled replays of this thread since the last call.
+    pub(crate) fn take_recon_counts() -> (usize, usize, usize) {
+        super::sampled::RECON_COUNTS_TEST.with(|c| c.replace((0, 0, 0)))
+    }
+
     /// The first `count` reconstruction primes of a lift with `seed`.
     pub(crate) fn lift_primes(seed: u64, count: usize) -> Vec<u64> {
         super::lift::first_primes(seed, false, count)
