@@ -467,7 +467,8 @@ fn corrupt_redc() -> bool {
 
 #[inline(always)]
 fn add_u32(a: u32, b: u32, p: u32) -> u32 {
-    let s = a + b;
+    // a, b < p < 2^31: no wrap (wrapping only for the tests' unreduced mutant)
+    let s = a.wrapping_add(b);
     s.min(s.wrapping_sub(p))
 }
 

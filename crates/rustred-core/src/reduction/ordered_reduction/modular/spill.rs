@@ -216,7 +216,7 @@ impl Spill {
         // read-only and never cuts it, so it needs exactly the saved ops. A
         // malformed setting is refused before the trace is opened (the
         // request's start refuses it first: `sampled::shard_start`).
-        let shard = super::sampled::shard_setting().map_err(error)?.is_some();
+        let shard = super::sampled::any_shard().map_err(error)?;
         if shard && have != needed {
             return Err(error(format!(
                 "sampled shard refused: the trace file {} holds {have} bytes, the saved state {needed} bytes \

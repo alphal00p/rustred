@@ -2431,6 +2431,8 @@ impl ModularRecorder {
         // A sampled shard (`RUSTRED_SAMPLED_SHARD=k/N`, off by default) replays
         // and stores its share of the primes and never lifts (`sampled::Shard`).
         let shard = sampled::shard_setting().map_err(error)?;
+        // replay-io-simd-u32 Option E: a prime-1 point shard (off by default).
+        let prime1 = sampled::prime1_shard_setting().map_err(error)?;
         let executor = Executor::new(self.common.threads)?;
         let lift_with =
             |program: Option<&compose::Program>, statistics: &mut ModularStatistics| match lifter {
@@ -2470,6 +2472,9 @@ impl ModularRecorder {
                             statistics,
                         ));
                     }
+                    if let Some(prime1) = &prime1 {
+                        return Err(source.prime1_shard(prime1, &executor, statistics));
+                    }
                     let lifted = lift::lift(
                         &mut source,
                         &self.context,
@@ -2487,7 +2492,7 @@ impl ModularRecorder {
                     lifted
                 }
                 Lifter::Polynomial(options) => {
-                    if shard.is_some() {
+                    if shard.is_some() || prime1.is_some() {
                         return Err(error(
                             "sampled shard refused: RUSTRED_SAMPLED_SHARD applies to the sampled \
                              replay only, and this request's lift is the polynomial one",

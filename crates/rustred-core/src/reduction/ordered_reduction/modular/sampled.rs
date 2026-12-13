@@ -1264,7 +1264,103 @@ pub(crate) fn shard_setting() -> Result<Option<Shard>, String> {
     )
 }
 
+/// replay-io-simd-u32 Option E: a prime-1 point shard
+/// (`RUSTRED_SAMPLED_PRIME1_SHARD=k/N` with `RUSTRED_SAMPLED_PRIME1_POINTS=<total>`,
+/// off by default): a resumed request whose walk has ended replays and stores
+/// only its slice `[k·total/N, (k+1)·total/N)` of the first `total` points
+/// the lift draws at the first prime of its reconstruction stream (stream
+/// index 0), and never lifts. The points of a prime come from a generator
+/// seeded by the seed and the prime and are drawn in one sequence over the
+/// rounds, so the first `total` points of the main job's degree discovery
+/// are these, whichever process replays them; the batches are stored with
+/// the main job's binding (the same saved state, seed and lift). Like
+/// `RUSTRED_SAMPLED_SHARD` it runs from a copy of the main job's resume
+/// directory (its trace may be one read-only file linked into every copy:
+/// a shard opens it read-only), ends with a summary error and writes no row;
+/// a replay-only resume of the main directory with the shards'
+/// `samples.jsonl` appended to its own imports the points (a batch is
+/// imported when all its points are stored) and replays the rest itself.
+/// Refused at the request's start like a shard (malformed values, `k >= N`,
+/// `total` missing or below `N`, both shard kinds at once, no resume
+/// directory or saved state, a state saved before the walk's end).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Prime1Shard {
+    pub(crate) index: usize,
+    pub(crate) count: usize,
+    /// The first points of the first prime shared by the shards.
+    pub(crate) points: usize,
+}
+
+impl Prime1Shard {
+    fn from_values(
+        shard: Option<&str>,
+        points: Option<&str>,
+        other: Option<&str>,
+    ) -> Result<Option<Self>, String> {
+        let Some(shard) = shard.map(str::trim).filter(|shard| !shard.is_empty()) else {
+            return Ok(None);
+        };
+        let (index, count) = Shard::parse(shard).map_err(|why| {
+            why.replacen("RUSTRED_SAMPLED_SHARD=", "RUSTRED_SAMPLED_PRIME1_SHARD=", 1)
+        })?;
+        if other.is_some_and(|other| !other.trim().is_empty()) {
+            return Err(format!(
+                "RUSTRED_SAMPLED_PRIME1_SHARD={shard:?} and RUSTRED_SAMPLED_SHARD exclude each other \
+                 (a prime-1 shard replays points of the first prime only)"
+            ));
+        }
+        let text = points.map(str::trim).unwrap_or("");
+        let points = text.parse::<usize>().ok().filter(|&n| n >= count).ok_or_else(|| {
+            format!(
+                "RUSTRED_SAMPLED_PRIME1_SHARD={shard:?} needs RUSTRED_SAMPLED_PRIME1_POINTS=<total>: the \
+                 number of first-prime points the shards share, at least N = {count} (got {text:?})"
+            )
+        })?;
+        Ok(Some(Self {
+            index,
+            count,
+            points,
+        }))
+    }
+
+    /// The points `[from, to)` of the first `points` this shard replays.
+    pub(crate) fn range(&self) -> (usize, usize) {
+        (
+            self.index * self.points / self.count,
+            (self.index + 1) * self.points / self.count,
+        )
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: the prime-1 shard setting of this thread (replaces the variables).
+    pub(crate) static PRIME1_TEST: std::cell::RefCell<Option<Result<Prime1Shard, String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// The prime-1 shard setting (see [`Prime1Shard`]); `Ok(None)` without
+/// `RUSTRED_SAMPLED_PRIME1_SHARD` (the default).
+pub(crate) fn prime1_shard_setting() -> Result<Option<Prime1Shard>, String> {
+    #[cfg(test)]
+    if let Some(shard) = PRIME1_TEST.with(|shard| shard.borrow().clone()) {
+        return shard.map(Some);
+    }
+    Prime1Shard::from_values(
+        std::env::var("RUSTRED_SAMPLED_PRIME1_SHARD").ok().as_deref(),
+        std::env::var("RUSTRED_SAMPLED_PRIME1_POINTS").ok().as_deref(),
+        std::env::var("RUSTRED_SAMPLED_SHARD").ok().as_deref(),
+    )
+}
+
+/// Either kind of shard is set: the request only replays (its trace is
+/// opened read-only and never cut).
+pub(crate) fn any_shard() -> Result<bool, String> {
+    Ok(shard_setting()?.is_some() || prime1_shard_setting()?.is_some())
+}
+
 /// A request's start under `RUSTRED_SAMPLED_SHARD` (without it: nothing).
+/// The same for a prime-1 shard (`RUSTRED_SAMPLED_PRIME1_SHARD`, Option E).
 /// A shard only replays, from a copy of the main job's resume directory, so
 /// it is refused here, before any walk and before its trace is opened, when
 /// the setting is malformed, when the scheduler does not continue a saved
@@ -1280,15 +1376,14 @@ pub(crate) fn shard_start(
     phases: usize,
     dir: impl FnOnce() -> Option<std::path::PathBuf>,
 ) -> Result<(), ReductionError> {
-    let Some(shard) = shard_setting().map_err(error)? else {
-        return Ok(());
+    let shard = shard_setting().map_err(error)?;
+    let prime1 = prime1_shard_setting().map_err(error)?;
+    let name = match (&shard, &prime1) {
+        (Some(shard), _) => format!("sampled shard {}/{}", shard.index, shard.count),
+        (None, Some(prime1)) => format!("sampled prime-1 shard {}/{}", prime1.index, prime1.count),
+        (None, None) => return Ok(()),
     };
-    let refused = |why: String| {
-        error(format!(
-            "sampled shard {}/{} refused before any walk: {why}",
-            shard.index, shard.count
-        ))
-    };
+    let refused = |why: String| error(format!("{name} refused before any walk: {why}"));
     if !resumes {
         return Err(refused(
             "this scheduler (the layered mode) does not continue a saved state".to_owned(),
@@ -1319,17 +1414,27 @@ pub(crate) fn shard_start(
         && saved + 1 < phases
     {
         let message = format!(
-            "sampled shard {}/{} refused before any walk: the state in {} was saved during the walk \
+            "{name} refused before any walk: the state in {} was saved during the walk \
              (after phase {saved} of phases 0..{}), not at its end; a shard replays only a walk that \
              has ended: let the main job finish its walk first",
-            shard.index,
-            shard.count,
             dir.display(),
             phases.saturating_sub(1)
         );
         super::super::resume::storage_stop(&message);
         return Err(error(message));
     }
+    let Some(shard) = shard else {
+        let prime1 = prime1.expect("a prime-1 shard");
+        let (from, to) = prime1.range();
+        eprintln!(
+            "rustred replay: {name} of {}: continues its saved state, replays and stores the points \
+             {from}..{to} of the first {} drawn at the first prime (stream index 0); it never lifts \
+             and writes no row",
+            dir.display(),
+            prime1.points
+        );
+        return Ok(());
+    };
     eprintln!(
         "rustred replay: sampled shard {k}/{n} of {}: continues its saved state, replays and stores \
          at most {m} primes of the stream indices i > d with i mod {n} = {k} (d: the first prime's \
@@ -1876,6 +1981,11 @@ impl<'a> SampledSource<'a> {
     /// read of the ops); every mode's batches are compared with the first
     /// mode's (`identical yes/no`). `RUSTRED_REPLAY_WIDTH_BENCH_PRIME_BITS=31`
     /// draws the bench prime in (2³⁰, 2³¹) (the 31-bit modes need it).
+    /// `RUSTRED_REPLAY_WIDTH_BENCH_PREFETCH=<ops,...>` and
+    /// `RUSTRED_REPLAY_WIDTH_BENCH_HUGEPAGE=<0|1,...>` alternate the prefetch
+    /// distance and the huge-page hint (`replay::hugepage`) as further arms;
+    /// each line gives the peak `AnonHugePages` of the process during the
+    /// arm.
     fn width_bench(&self, executor: &Executor) -> Result<(), ReductionError> {
         let list = |name: &str, default: &str| -> Vec<usize> {
             std::env::var(name)
@@ -1939,6 +2049,31 @@ impl<'a> SampledSource<'a> {
         let ops = self.trace.ops.len().max(1) as f64;
         let trace = self.trace;
         let io = super::ops_io();
+        let prefetches: Vec<Option<usize>> = match std::env::var("RUSTRED_REPLAY_WIDTH_BENCH_PREFETCH") {
+            Ok(text) => text.split(',').filter_map(|v| v.trim().parse().ok()).map(Some).collect(),
+            Err(_) => vec![None],
+        };
+        let hugepages: Vec<Option<bool>> = match std::env::var("RUSTRED_REPLAY_WIDTH_BENCH_HUGEPAGE") {
+            Ok(text) => text
+                .split(',')
+                .filter_map(|v| match v.trim() {
+                    "0" => Some(Some(false)),
+                    "1" => Some(Some(true)),
+                    _ => None,
+                })
+                .collect(),
+            Err(_) => vec![None],
+        };
+        let kb = |field: &str| -> u64 {
+            std::fs::read_to_string("/proc/self/smaps_rollup")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with(field))
+                        .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
+                })
+                .unwrap_or(0)
+        };
         for &(c, w) in &pairs {
             if c * w > most {
                 eprintln!(
@@ -1956,9 +2091,37 @@ impl<'a> SampledSource<'a> {
                 .collect();
             let mut reference: Option<Vec<Option<(Vec<Fe>, Vec<bool>, usize)>>> = None;
             for round in 0..repeat {
+              for &prefetch in &prefetches {
+               for &hugepage in &hugepages {
+                super::replay::PREFETCH_OVERRIDE.store(
+                    prefetch.unwrap_or(usize::MAX),
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                super::replay::HUGEPAGE_OVERRIDE.store(
+                    match hugepage {
+                        None => 0,
+                        Some(false) => 1,
+                        Some(true) => 2,
+                    },
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 for mode in &modes {
+                    // the peak AnonHugePages and RssAnon during the arm
+                    let sampling = std::sync::atomic::AtomicBool::new(true);
+                    let (thp, rss) = (
+                        std::sync::atomic::AtomicU64::new(0),
+                        std::sync::atomic::AtomicU64::new(0),
+                    );
                     let started = Instant::now();
-                    let outcome: Vec<(f64, Result<ReplayBatch, ReplayError>)> = match mode.as_str() {
+                    let outcome: Vec<(f64, Result<ReplayBatch, ReplayError>)> = std::thread::scope(|scope| {
+                    scope.spawn(|| {
+                        while sampling.load(std::sync::atomic::Ordering::Relaxed) {
+                            thp.fetch_max(kb("AnonHugePages:"), std::sync::atomic::Ordering::Relaxed);
+                            rss.fetch_max(kb("Anonymous:"), std::sync::atomic::Ordering::Relaxed);
+                            std::thread::sleep(std::time::Duration::from_millis(500));
+                        }
+                    });
+                    let outcome = match mode.as_str() {
                         "shared" | "u32shared" => {
                             let words = if mode == "shared" {
                                 super::lane::Words::Wide
@@ -1977,7 +2140,7 @@ impl<'a> SampledSource<'a> {
                                 words,
                             );
                             let wall = started.elapsed().as_secs_f64();
-                            results.into_iter().map(|(result, _)| (wall, result)).collect()
+                            Ok(results.into_iter().map(|(result, _)| (wall, result)).collect())
                         }
                         _ => executor.map_bounded(points.clone(), c, |points| {
                             let begun = Instant::now();
@@ -1998,8 +2161,12 @@ impl<'a> SampledSource<'a> {
                                 _ => replay(trace, &field, &points),
                             };
                             (begun.elapsed().as_secs_f64(), result)
-                        })?,
+                        }),
                     };
+                    sampling.store(false, std::sync::atomic::Ordering::Relaxed);
+                    outcome
+                    })
+                    .map_err(ReductionError::from)?;
                     let wall = started.elapsed().as_secs_f64();
                     let mean = outcome.iter().map(|(s, _)| s).sum::<f64>() / c as f64;
                     let anon = std::fs::read_to_string("/proc/self/status")
@@ -2030,17 +2197,26 @@ impl<'a> SampledSource<'a> {
                     eprintln!(
                         "rustred replay bench: width {w}, jobs {c}, wall {wall:.3} s, per batch {mean:.3} s, \
                          {:.4} us/op, {:.3} ns/(op point), ok {ok}, anon {:.2} GiB, ops {}, mode {mode}, \
-                         io {}, prime bits {}, round {round}, identical {identical}",
+                         io {}, prime bits {}, round {round}, prefetch {}, hugepage {}, peak anon {:.2} GiB, \
+                         peak thp {:.2} GiB, identical {identical}",
                         1e6 * mean / ops,
                         1e9 * mean / ops / w as f64,
                         anon as f64 / 1048576.0,
                         self.trace.ops.len(),
                         io.name(),
                         64 - prime.leading_zeros(),
+                        super::replay::prefetch_distance(),
+                        super::replay::hugepage(),
+                        rss.into_inner() as f64 / 1048576.0,
+                        thp.into_inner() as f64 / 1048576.0,
                     );
                 }
+               }
+              }
             }
         }
+        super::replay::PREFETCH_OVERRIDE.store(usize::MAX, std::sync::atomic::Ordering::Relaxed);
+        super::replay::HUGEPAGE_OVERRIDE.store(0, std::sync::atomic::Ordering::Relaxed);
         if std::env::var("RUSTRED_REPLAY_WIDTH_BENCH_EXIT").is_ok_and(|v| v == "1") {
             return Err(error(
                 "stopped after the replay width bench (RUSTRED_REPLAY_WIDTH_BENCH_EXIT)",
@@ -2223,6 +2399,107 @@ impl<'a> SampledSource<'a> {
             }
             Err(failure) => failure,
         }
+    }
+
+    /// Option E: run as a prime-1 point shard (see [`Prime1Shard`]). Always
+    /// an error: its summary when it ended as asked (it never lifts), else
+    /// the failure.
+    pub(super) fn prime1_shard(
+        &mut self,
+        shard: &Prime1Shard,
+        executor: &Executor,
+        statistics: &mut ModularStatistics,
+    ) -> ReductionError {
+        match self.run_prime1_shard(shard, executor, statistics) {
+            Ok(summary) => {
+                eprintln!("rustred replay: {summary}");
+                error(summary)
+            }
+            Err(failure) => failure,
+        }
+    }
+
+    fn run_prime1_shard(
+        &mut self,
+        shard: &Prime1Shard,
+        executor: &Executor,
+        statistics: &mut ModularStatistics,
+    ) -> Result<String, ReductionError> {
+        if let Err(refusal) = &self.known_mode {
+            return Err(error(refusal.clone()));
+        }
+        let name = format!("sampled prime-1 shard {}/{}", shard.index, shard.count);
+        let path = match &self.store {
+            Some(store) => store
+                .lock()
+                .map_err(|_| error("sample store poisoned"))?
+                .path
+                .clone(),
+            None => {
+                return Err(error(format!(
+                    "{name} refused: the request has no resume directory holding its saved state \
+                     (RUSTRED_RESUME_DIR); a shard starts from a copy of the main job's"
+                )));
+            }
+        };
+        let prime = super::lift::reconstruction_primes(self.seed, 1)?[0];
+        let mut samples = self.prime_samples(prime);
+        if samples.unusable {
+            return Ok(format!(
+                "{name}: the first prime {prime} (stream index 0) is unusable (a composition \
+                 coefficient's denominator vanishes): nothing replayed; no row"
+            ));
+        }
+        self.points_budget(&samples, shard.points)?;
+        let mut points = samples.fresh_points(shard.points);
+        let (from, to) = shard.range();
+        let mut mine: Vec<Fe> = points.drain(from..to).collect();
+        let count = mine.len();
+        let schedule = self.schedule(executor.threads());
+        let width = schedule.width(count, schedule.batches(count, 1), 1).max(1);
+        let mut jobs = vec![];
+        while !mine.is_empty() {
+            let rest = mine.split_off(width.min(mine.len()));
+            jobs.push(Job {
+                owner: 0,
+                field: samples.field.clone(),
+                points: std::mem::replace(&mut mine, rest),
+                program: samples.program.clone(),
+            });
+        }
+        let batches = jobs.len();
+        // A resubmitted shard: the batches already stored are read back.
+        let mut read_back = 0;
+        if let Some(store) = &self.store {
+            let mut store = store.lock().map_err(|_| error("sample store poisoned"))?;
+            let columns = self.columns();
+            jobs.retain(|job| {
+                let stored = store.lookup(&job.field, &job.points, columns).is_some();
+                read_back += usize::from(stored);
+                !stored
+            });
+        }
+        let replayed = self.replay(jobs, executor, statistics, self.store.as_ref())?;
+        let unusable = replayed.iter().any(|(_, _, batch)| batch.is_none());
+        let bad: usize = replayed
+            .iter()
+            .filter_map(|(_, _, batch)| batch.as_ref())
+            .map(|batch| batch.good.iter().filter(|good| !**good).count())
+            .sum();
+        Ok(format!(
+            "{name}: points {from}..{to} of the first {} drawn at the first prime {prime} (stream \
+             index 0): {} of {batches} batches replayed and stored, {read_back} read back from {} \
+             (stored before), {bad} bad points{}; no row: a shard never lifts (append its \
+             samples.jsonl to the main resume directory's and resume there)",
+            shard.points,
+            replayed.len(),
+            path.display(),
+            if unusable {
+                "; the prime divides a constant's denominator (unusable): nothing stored"
+            } else {
+                ""
+            }
+        ))
     }
 
     fn run_shard(
@@ -3084,5 +3361,170 @@ mod tests {
                 stop: None,
             }))
         );
+    }
+
+    /// Option E: the settings: unset is off; `k/N` needs a total of at least
+    /// N points; malformed values, `k >= N` and both shard kinds are refused,
+    /// each naming the variable; the slices of N shards cover the total.
+    #[test]
+    fn a_prime1_shard_setting_is_k_of_n_with_a_total_or_refused() {
+        assert_eq!(Prime1Shard::from_values(None, None, None), Ok(None));
+        assert_eq!(Prime1Shard::from_values(Some(" "), Some("5"), None), Ok(None));
+        let shard = Prime1Shard::from_values(Some("1/3"), Some(" 10 "), None).unwrap().unwrap();
+        assert_eq!((shard.index, shard.count, shard.points), (1, 3, 10));
+        let mut covered = vec![];
+        for index in 0..3 {
+            let (from, to) = Prime1Shard { index, ..shard.clone() }.range();
+            covered.extend(from..to);
+        }
+        assert_eq!(covered, (0..10).collect::<Vec<_>>());
+        for (value, points, other) in [
+            ("3/3", Some("10"), None),
+            ("1", Some("10"), None),
+            ("a/3", Some("10"), None),
+            ("1/3", None, None),
+            ("1/3", Some("2"), None),
+            ("1/3", Some("ten"), None),
+            ("1/3", Some("10"), Some("0/2")),
+        ] {
+            let refused = Prime1Shard::from_values(Some(value), points, other).unwrap_err();
+            assert!(refused.starts_with("RUSTRED_SAMPLED_PRIME1_SHARD="), "{value}: {refused}");
+        }
+    }
+
+    /// Option E end to end at the source: two prime-1 shards, each from its
+    /// own store, replay and store exactly their slice of the first `total`
+    /// points of the first stream prime (bit for bit the default replay's
+    /// values); the merged stores give every batch of those points to a
+    /// main job's lookup (the same binding); a resubmitted shard replays
+    /// nothing; without a store a shard is refused.
+    #[test]
+    fn prime1_shards_store_their_slices_and_the_merged_store_serves_the_main_job() {
+        use super::super::field::DenseRational;
+        use super::super::{CONSTANT_FLAG, CoefRef, Op, OpTag};
+        use symbolica::prelude::Integer;
+        let count = 60usize;
+        let polynomials: Vec<DenseRational> = (0..count)
+            .map(|k| DenseRational {
+                numerator: vec![Integer::from(k as i64 + 1), Integer::one()],
+                denominator: vec![Integer::from(-(k as i64) - 2), Integer::from(3)],
+            })
+            .collect();
+        let mut ops = vec![
+            Op::new(OpTag::Init, 0, CoefRef(CONSTANT_FLAG)),
+            Op::new(OpTag::Pop, 0, CoefRef(CONSTANT_FLAG)),
+        ];
+        for k in 0..count as u32 {
+            ops.push(Op::new(OpTag::TermAdd, k % 2, CoefRef(k)));
+        }
+        let trace = Trace {
+            ops: ops.into(),
+            constants: vec![(Integer::from(5), Integer::from(7))],
+            polynomials: polynomials.into(),
+            slots: 1,
+            terminal_slots: 2,
+            phase_starts: vec![],
+            window: Default::default(),
+        };
+        let slots = [0usize, 1];
+        let seed = 11;
+        let total = 40;
+        let executor = Executor::new(2).unwrap();
+        let binding = [7u8; 32];
+        let prime = super::super::lift::reconstruction_primes(seed, 1).unwrap()[0];
+        let field = Zp64::new(prime);
+        let expected: Vec<u64> = first_points(seed, prime, total);
+        let run = |dir: &std::path::Path, index: usize| -> String {
+            let store = PointStore::open(dir, binding, None).unwrap();
+            let mut source = SampledSource::new(
+                &trace,
+                &slots,
+                SampledOptions::default(),
+                seed,
+                None,
+                Some(store),
+                None,
+            );
+            let shard = Prime1Shard {
+                index,
+                count: 2,
+                points: total,
+            };
+            let mut statistics = ModularStatistics::default();
+            source
+                .prime1_shard(&shard, &executor, &mut statistics)
+                .to_string()
+        };
+        let lines = |dir: &std::path::Path| -> Vec<String> {
+            std::fs::read_to_string(dir.join("samples.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        };
+        let mut merged = vec![];
+        for index in 0..2 {
+            let dir = store_dir(&format!("prime1-{index}"));
+            let summary = run(&dir, index);
+            let (from, to) = (index * total / 2, (index + 1) * total / 2);
+            assert!(
+                summary.contains(&format!("sampled prime-1 shard {index}/2: points {from}..{to} of the first {total}"))
+                    && summary.contains("0 read back"),
+                "{summary}"
+            );
+            let own = lines(&dir);
+            assert!(!own.is_empty(), "{summary}");
+            // its slice exactly: every stored point is one of its slice
+            let store = PointStore::open(&dir, binding, None).unwrap();
+            let mut stored: Vec<u64> = store.points.keys().map(|&(p, x)| {
+                assert_eq!(p, prime);
+                x
+            }).collect();
+            stored.sort_unstable();
+            let mut slice = expected[from..to].to_vec();
+            slice.sort_unstable();
+            assert_eq!(stored, slice, "shard {index}: its slice");
+            // resubmitted: everything read back, nothing appended
+            let again = run(&dir, index);
+            assert!(again.contains(" 0 of ") && !again.contains(" 0 read back"), "{again}");
+            assert_eq!(lines(&dir), own, "a resubmitted shard appends nothing");
+            merged.extend(own);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let main = store_dir("prime1-main");
+        let text: String = merged.iter().map(|line| format!("{line}\n")).collect();
+        std::fs::write(main.join("samples.jsonl"), text).unwrap();
+        let mut store = PointStore::open(&main, binding, None).unwrap();
+        let points: Vec<Fe> = expected.iter().map(|&x| field.to_element(x)).collect();
+        let reference = super::super::replay::replay_default(&trace, &field, &points)
+            .ok()
+            .expect("a clean replay");
+        for (from, to) in [(0, total), (0, 8), (13, 29), (32, 40)] {
+            let batch = store
+                .lookup(&field, &points[from..to], &slots)
+                .expect("every first-prime point of the shards is stored");
+            let width = to - from;
+            for t in 0..2 {
+                assert_eq!(
+                    batch.values[t * width..(t + 1) * width],
+                    reference.values[t * total + from..t * total + to],
+                    "terminal {t}, points {from}..{to}"
+                );
+            }
+            assert_eq!(batch.good, reference.good[from..to]);
+        }
+        let beyond: Vec<Fe> = first_points(seed, prime, total + 1)[total..]
+            .iter()
+            .map(|&x| field.to_element(x))
+            .collect();
+        assert!(store.lookup(&field, &beyond, &slots).is_none(), "only the first {total} points");
+        let _ = std::fs::remove_dir_all(&main);
+        // no store: refused
+        let mut source = SampledSource::new(&trace, &slots, SampledOptions::default(), seed, None, None, None);
+        let shard = Prime1Shard { index: 0, count: 2, points: total };
+        let refused = source
+            .prime1_shard(&shard, &executor, &mut ModularStatistics::default())
+            .to_string();
+        assert!(refused.contains("refused") && refused.contains("RUSTRED_RESUME_DIR"), "{refused}");
     }
 }

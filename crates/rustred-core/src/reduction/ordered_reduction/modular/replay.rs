@@ -125,7 +125,7 @@ impl<'t> Polynomials<'t> {
         Self {
             trace,
             window,
-            values: vec![field.zero(); window.row_count() * width],
+            values: filled(window.row_count() * width, field.zero()),
             evaluated: 0,
             reduced: Vec::new(),
             ends: Vec::new(),
@@ -326,6 +326,10 @@ impl Progress {
 /// -4 % on an EPYC 7742. A prefetch is only a hint: values and rows are
 /// unchanged.
 pub(super) fn prefetch_distance() -> usize {
+    let forced = PREFETCH_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed);
+    if forced != usize::MAX {
+        return forced;
+    }
     static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *N.get_or_init(|| {
         std::env::var("RUSTRED_REPLAY_PREFETCH")
@@ -337,6 +341,59 @@ pub(super) fn prefetch_distance() -> usize {
 
 /// The default prefetch distance (ops ahead).
 const PREFETCH_DEFAULT: usize = 8;
+
+/// replay-io-simd-u32 width bench: the prefetch distance of the next
+/// batches (`usize::MAX`: the setting), alternated in one process.
+pub(super) static PREFETCH_OVERRIDE: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(usize::MAX);
+
+/// replay-io-simd-u32 (coordinator 2026-12-13): `RUSTRED_REPLAY_HUGEPAGE=1`
+/// (off by default) advises a batch's frontier weights and coefficient
+/// window for transparent huge pages (`madvise(MADV_HUGEPAGE)` before their
+/// pages are first touched): the replay touches their rows at random, and
+/// 2 MiB pages cut the dTLB misses of a frontier of many GiB. It needs THP
+/// allowed for the process: the host's mode `madvise` (or `always`), and
+/// under mimalloc `MIMALLOC_ALLOW_THP=1` (`MIMALLOC_ALLOW_THP=0` disables
+/// THP for the whole process with `prctl(PR_SET_THP_DISABLE)`, and the hint
+/// is then ignored). A page-size hint: values unchanged.
+pub(super) fn hugepage() -> bool {
+    match HUGEPAGE_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        1 => return false,
+        2 => return true,
+        _ => {}
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("RUSTRED_REPLAY_HUGEPAGE").as_deref().map(str::trim),
+            Ok("1" | "on" | "true")
+        )
+    })
+}
+
+/// The width bench's hugepage arm (0: the setting, 1: off, 2: on).
+pub(super) static HUGEPAGE_OVERRIDE: std::sync::atomic::AtomicU8 =
+    std::sync::atomic::AtomicU8::new(0);
+
+/// `n` copies of `value`; with [`hugepage`] the buffer is advised for huge
+/// pages before its pages are first written.
+pub(super) fn filled<E: Copy>(n: usize, value: E) -> Vec<E> {
+    if !hugepage() {
+        return vec![value; n];
+    }
+    let mut values = Vec::with_capacity(n);
+    let bytes = n * std::mem::size_of::<E>();
+    let page = 4096usize;
+    let start = (values.as_ptr() as usize).div_ceil(page) * page;
+    let end = (values.as_ptr() as usize + bytes) / page * page;
+    if end > start {
+        // SAFETY: the range lies inside the vector's own allocation; the
+        // advice changes only the page size backing it.
+        unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_HUGEPAGE) };
+    }
+    values.resize(n, value);
+    values
+}
 
 /// Ask the CPU to bring every cache line of `row` towards L1.
 #[inline(always)]
@@ -431,7 +488,7 @@ pub(super) fn replay_default(
     let mut references = 0u64;
     let zero = field.zero();
     let one = field.one();
-    let mut weights = vec![zero; trace.slots * width];
+    let mut weights = filled(trace.slots * width, zero);
     let mut terminals = vec![zero; trace.terminal_slots * width];
     let mut active = vec![zero; width];
     let unit = vec![one; width];

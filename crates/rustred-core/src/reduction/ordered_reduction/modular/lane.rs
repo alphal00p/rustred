@@ -285,7 +285,7 @@ impl<'t, A: Arith> Table<'t, A> {
         Self {
             trace,
             window,
-            values: vec![arith.zero(); window.row_count() * width],
+            values: replay::filled(window.row_count() * width, arith.zero()),
             evaluated: 0,
             reduced: Vec::new(),
             ends: Vec::new(),
@@ -469,7 +469,7 @@ impl<'t, A: Arith> Lane<'t, A> {
             nonzero: vec![false; width],
             constants,
             table,
-            weights: vec![zero; trace.slots * width],
+            weights: replay::filled(trace.slots * width, zero),
             terminals: vec![zero; trace.terminal_slots * width],
             active: vec![zero; width],
             unit: vec![one; width],
@@ -975,14 +975,17 @@ mod tests {
         let _ = prime;
         let slots = 12u32;
         let terminals = 3u32;
-        let mut ops = vec![
-            Op::new(OpTag::Init, 0, CoefRef(CONSTANT_FLAG)),
+        // every working slot initialised (nonzero values everywhere)
+        let mut ops: Vec<Op> = (0..slots - 1)
+            .map(|slot| Op::new(OpTag::Init, slot, CoefRef(CONSTANT_FLAG | (slot % 2))))
+            .collect();
+        ops.extend([
             Op::new(OpTag::Pop, 0, CoefRef(CONSTANT_FLAG)),
-            // w11 = 1 - 1 = 0 exactly: a valid Cancel
+            // w11 = 3/2 w0 - 3/2 w0 = 0 exactly: a valid Cancel
             Op::new(OpTag::New, 11, CoefRef(CONSTANT_FLAG)),
             Op::new(OpTag::Add, 11, CoefRef(CONSTANT_FLAG | 2)),
             Op::new(OpTag::Cancel, 11, CoefRef(CONSTANT_FLAG)),
-        ];
+        ]);
         let referenced = count - count / 10;
         for step in 0..6 * count {
             let index = ((step / 6 + rng.random_range(0..3)).min(referenced - 1)) as u32;
@@ -1022,6 +1025,11 @@ mod tests {
     fn same(a: &Result<ReplayBatch, ReplayError>, b: &Result<ReplayBatch, ReplayError>) -> &'static str {
         match (a, b) {
             (Ok(a), Ok(b)) => {
+                // the values at good points are not all zero (a test that
+                // compares zeros compares nothing)
+                if b.good.iter().any(|g| *g) {
+                    assert!(b.values.iter().any(fe_nonzero), "the reference values are all zero");
+                }
                 assert_eq!(a.values, b.values);
                 assert_eq!(a.good, b.good);
                 assert_eq!(a.cancel_checks, b.cancel_checks);
@@ -1031,6 +1039,10 @@ mod tests {
             (Err(ReplayError::BadPrime), Err(ReplayError::BadPrime)) => "bad prime",
             _ => panic!("the replays disagree"),
         }
+    }
+
+    fn fe_nonzero(v: &Fe) -> bool {
+        super::super::simd::fe_bits(*v) != 0
     }
 
     fn run_blocks(lane: &mut AnyLane<'_>, ops: &[Op], block: usize) {
