@@ -72,6 +72,11 @@ impl Arith {
         }
     }
 
+    /// The prime of the field.
+    pub(crate) fn prime(&self) -> u64 {
+        self.prime
+    }
+
     #[inline(always)]
     pub(crate) fn zero(&self) -> Fe {
         Ring::zero(&self.field)

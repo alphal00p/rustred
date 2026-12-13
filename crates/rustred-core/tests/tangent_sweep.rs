@@ -928,6 +928,42 @@ fn three_loop_sectors() -> Vec<Sector> {
 
 const PRIME_2: u64 = 2_305_843_009_213_693_921;
 
+/// Fields of one prime and a point of another: learn and replay refuse them as
+/// invalid input before any arithmetic mixes the two fields. At `PRIME` the
+/// Montgomery residue of `-1` is `PRIME - 8`, above `PRIME_2`, so negating it
+/// modulo `PRIME_2` overflowed in a debug build before the check came first.
+#[test]
+fn fields_and_a_point_of_different_primes_are_refused() {
+    let different = |result: Result<LearnedSector, SolverError>| match result {
+        Err(SolverError::InvalidInput(message)) => message.contains("different primes"),
+        _ => false,
+    };
+    let sector = Sector::new(&LA, &[0, 1, 2, 3, 4, 5, 7], &[(0, 2)], 3, 2);
+    let point = sector.point(PRIME, d_value());
+    let other_point = sector.point(PRIME_2, 7);
+    let fields = sector.fields(&point);
+    let other_fields = sector.fields(&other_point);
+    let structure = sector.learn(&point, &fields).structure();
+    for (fields, point) in [(&fields, &other_point), (&other_fields, &point)] {
+        assert!(different(LearnedSector::learn(
+            fields,
+            point,
+            &sector.bx,
+            &[],
+            &LearnOptions::default()
+        )));
+        assert!(different(LearnedSector::replay(
+            &structure,
+            fields,
+            point,
+            &sector.bx,
+            &[],
+            &LearnOptions::default(),
+            10,
+        )));
+    }
+}
+
 #[test]
 fn a_replay_equals_the_learn_at_its_point_and_holds_at_others() {
     for sector in three_loop_sectors() {

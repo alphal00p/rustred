@@ -498,7 +498,8 @@ impl LearnedSector {
     ///
     /// `cut` lists lines whose pinching terms are dropped (the maximal cut is
     /// the list of all lines). Without a cut every term that pinches a line is
-    /// kept.
+    /// kept. Fields of another prime than the point's are refused before any
+    /// arithmetic (in `Templates::new`).
     pub fn learn(
         fields: &TangentFields,
         point: &SweepPoint,
@@ -571,6 +572,9 @@ impl LearnedSector {
         let input = |message: &str| SolverError::InvalidInput(message.into());
         if fields.prime() != point.prime() {
             return Err(input("the fields and the point have different primes"));
+        }
+        if templates.prime() != point.prime() {
+            return Err(input("the templates and the point have different primes"));
         }
         let arith = point.arith().clone();
         if fields.actions.is_empty() {

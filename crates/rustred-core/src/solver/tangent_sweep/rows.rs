@@ -82,6 +82,8 @@ pub(crate) type IsZero<'a> = &'a dyn Fn(u64) -> Result<bool, SolverError>;
 
 /// The d-independent templates of all fields on one box.
 pub(crate) struct Templates {
+    /// The prime of the coefficients (that of the fields and of the point).
+    prime: u64,
     pub(crate) degree: usize,
     pub(crate) shifts: Arc<Vec<Shift>>,
     pub(crate) pinches: Arc<Vec<Pinch>>,
@@ -142,6 +144,10 @@ impl Templates {
     /// The fields must be tangent to the lines of the box
     /// ([`TangentFields::generate`] with its lines): the generator checks it,
     /// and a field that is not is refused here as well.
+    ///
+    /// The fields must be of the prime of `arith` (the point's): their
+    /// coefficients are combined in `arith`, so another prime is refused before
+    /// any arithmetic.
     pub(crate) fn new(
         arith: &Arith,
         fields: &TangentFields,
@@ -150,6 +156,9 @@ impl Templates {
         zero: Option<IsZero<'_>>,
     ) -> Result<Self, SolverError> {
         let input = |message: &str| SolverError::InvalidInput(message.into());
+        if fields.prime() != arith.prime() {
+            return Err(input("the fields and the point have different primes"));
+        }
         if fields.lines() != bx.lines() || fields.denominators() != bx.slots() {
             return Err(input("the fields and the box are of different sectors"));
         }
@@ -406,6 +415,7 @@ impl Templates {
             cut_dotted[position] = is_cut[line];
         }
         Ok(Self {
+            prime: arith.prime(),
             degree,
             shifts: Arc::new(shifts),
             pinches: Arc::new(pinches),
@@ -414,8 +424,14 @@ impl Templates {
         })
     }
 
+    /// The prime of the coefficients.
+    pub(crate) fn prime(&self) -> u64 {
+        self.prime
+    }
+
     /// The rows at the value `d` of the dimension.
     pub(crate) fn at(&self, arith: &Arith, d: Fe) -> Rows {
+        debug_assert_eq!(arith.prime(), self.prime, "templates of another prime");
         let fields: Vec<RowField> = self
             .fields
             .iter()
@@ -469,6 +485,7 @@ impl Templates {
     /// rows are `row'`: the dimension parts of the in-sector and of the pinching
     /// terms without a factor, nothing else.
     pub(crate) fn dimension_rows(&self, arith: &Arith) -> Rows {
+        debug_assert_eq!(arith.prime(), self.prime, "templates of another prime");
         let fields: Vec<RowField> = self
             .fields
             .iter()
