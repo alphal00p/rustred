@@ -12,8 +12,12 @@
 //! quotient to be the only one of its degree. [`series_quotient`] and [`taylor_shift`] make the series of a known
 //! rational function (a demand's coefficients, a check).
 
+use std::sync::Arc;
+
 use symbolica::domains::finite_field::Zp64;
 use symbolica::domains::{Field, RingOps};
+use symbolica::poly::PolyVariable;
+use symbolica::poly::univariate::UnivariatePolynomial;
 use symbolica::prelude::Ring;
 
 use super::Zp;
@@ -128,30 +132,22 @@ pub fn pade(field: &Zp64, series: &[Zp]) -> Option<Pade> {
     if orders == 0 {
         return None;
     }
-    let mut s = series.to_vec();
-    poly::trim(field, &mut s);
-    if poly::is_zero(field, &s) {
-        return Some(Pade {
-            numerator: vec![field.zero()],
-            denominator: vec![field.one()],
-            surplus: orders - 1,
-        });
-    }
-    // The pair after the largest quotient has the most orders to spare; the
-    // first of them with t_i(0) != 0.
-    let mut best: Option<(Vec<Zp>, Vec<Zp>, usize)> = None;
-    euclid(field, s, orders, |r, t, quotient| {
-        if best.as_ref().is_none_or(|(_, _, best)| quotient > *best) && !field.is_zero(&t[0]) {
-            best = Some((r.to_vec(), t.to_vec(), quotient));
-        }
-    });
-    let (numerator, denominator, _) = best?;
-    let (numerator, denominator) = poly::normalise(field, &numerator, &denominator)?;
-    let used = poly::degree(&numerator) + poly::degree(&denominator) + 1;
+    // Symbolica's maximal-quotient Pade (community 2f09f455) applies the same
+    // rule: the greatest surplus, ties to the smaller denominator degree,
+    // `t_i(0) != 0`, denominator one at `t = 0`. Its pairs are coprime (a common
+    // factor divides `t^N` and `t_i(0) != 0`), so no gcd is needed.
+    let variable: Arc<PolyVariable> = PolyVariable::Temporary(0).into();
+    let found = UnivariatePolynomial::from_coefficients(field, series.to_vec(), variable)
+        .rational_reconstruct_mod_pow(orders)?;
+    let coefficients = |polynomial: &UnivariatePolynomial<Zp64>| {
+        let mut out = polynomial.coefficients().to_vec();
+        poly::trim(field, &mut out);
+        out
+    };
     Some(Pade {
-        numerator,
-        denominator,
-        surplus: orders.saturating_sub(used),
+        numerator: coefficients(&found.numerator),
+        denominator: coefficients(&found.denominator),
+        surplus: found.surplus,
     })
 }
 
