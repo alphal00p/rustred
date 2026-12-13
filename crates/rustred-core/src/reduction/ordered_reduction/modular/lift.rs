@@ -337,20 +337,46 @@ pub(super) struct Lifted<S> {
     pub coefficients: Vec<Coefficient>,
 }
 
-/// Deterministic stream of distinct 64-bit primes.
-struct PrimeStream(PrimeIteratorU64);
+/// Deterministic stream of distinct 64-bit primes; a reconstruction stream
+/// may start with 31-bit primes (replay-io-simd-u32 Option C:
+/// `RUSTRED_REPLAY_U32=first|all`, the leading primes drawn above
+/// `2^30 + (random >> 35)`, below 2^31, and how many are left).
+struct PrimeStream(PrimeIteratorU64, Option<(PrimeIteratorU64, usize)>);
 
 impl PrimeStream {
     /// Primes above `base + (random >> shift)`; the streams below use
     /// disjoint ranges below 2^63.
     fn new(seed: u64, salt: u64, base: u64, shift: u32) -> Self {
         let mut rng = StdRng::seed_from_u64(seed ^ salt);
-        Self(PrimeIteratorU64::new(base + (rng.random::<u64>() >> shift)))
+        Self(PrimeIteratorU64::new(base + (rng.random::<u64>() >> shift)), None)
+    }
+
+    /// The reconstruction stream of a lift with `seed`: the leading
+    /// `RUSTRED_REPLAY_U32` primes below 2^31 (none by default), then the
+    /// 62-bit ones. The verification stream never changes.
+    fn reconstruction(seed: u64) -> Self {
+        let mut stream = Self::new(seed, LIFT_SALT, 1 << 62, 3);
+        let small = super::lane::u32_mode().small_primes();
+        if small > 0 {
+            let mut rng = StdRng::seed_from_u64(seed ^ LIFT_SALT ^ SMALL_SALT);
+            let start = (1u64 << 30) + (rng.random::<u64>() >> 35);
+            stream.1 = Some((PrimeIteratorU64::new(start), small));
+        }
+        stream
     }
 
     fn take(&mut self, count: usize) -> Result<Vec<u64>, ReductionError> {
         (0..count)
             .map(|_| {
+                if let Some((small, left)) = &mut self.1
+                    && *left > 0
+                {
+                    *left -= 1;
+                    return small
+                        .next()
+                        .filter(|&p| p < super::simd::U32_PRIME_BOUND)
+                        .ok_or_else(|| error("exhausted 31-bit primes"));
+                }
                 self.0
                     .next()
                     .ok_or_else(|| error("exhausted 64-bit primes"))
@@ -363,7 +389,7 @@ impl PrimeStream {
 /// `seed`, in the order [`lift`] consumes them (a sampled shard replays its
 /// share of them).
 pub(super) fn reconstruction_primes(seed: u64, count: usize) -> Result<Vec<u64>, ReductionError> {
-    PrimeStream::new(seed, LIFT_SALT, 1 << 62, 3).take(count)
+    PrimeStream::reconstruction(seed).take(count)
 }
 
 /// The first `count` primes of the reconstruction (or verification) stream of
@@ -373,7 +399,7 @@ pub(super) fn first_primes(seed: u64, verification: bool, count: usize) -> Vec<u
     let mut stream = if verification {
         PrimeStream::new(seed, VERIFICATION_SALT, (1 << 62) + (1 << 61), 5)
     } else {
-        PrimeStream::new(seed, LIFT_SALT, 1 << 62, 3)
+        PrimeStream::reconstruction(seed)
     };
     stream.take(count).expect("64-bit primes")
 }
@@ -382,6 +408,9 @@ pub(super) fn first_primes(seed: u64, verification: bool, count: usize) -> Vec<u
 const LIFT_SALT: u64 = 0x6c69_6674;
 /// Verification primes: `[2^62 + 2^61, 2^62 + 2^61 + 2^59)`.
 const VERIFICATION_SALT: u64 = 0x7665_7269_6679;
+/// Option C: the 31-bit reconstruction primes: `[2^30, 2^30 + 2^29)` plus
+/// the primes consumed (about 2.5e7 primes below 2^31 above that range).
+const SMALL_SALT: u64 = 0x7533_32;
 
 struct Driver<'a, S> {
     context: &'a CoefficientContext,
@@ -586,7 +615,7 @@ pub(super) fn lift<I: ImageSource>(
     executor: &Executor,
     statistics: &mut ModularStatistics,
 ) -> Result<Lifted<I::Structure>, I::Error> {
-    let mut lift_primes = PrimeStream::new(common.seed, LIFT_SALT, 1 << 62, 3);
+    let mut lift_primes = PrimeStream::reconstruction(common.seed);
     let mut verification_primes =
         PrimeStream::new(common.seed, VERIFICATION_SALT, (1 << 62) + (1 << 61), 5);
     let mut driver = Driver {
@@ -1062,5 +1091,29 @@ mod tests {
         );
         assert_eq!(*plain.requests.last().unwrap(), 2);
         assert!(ahead.requests.len() <= plain.requests.len());
+    }
+
+    /// replay-io-simd-u32 Option C: by default the reconstruction stream is
+    /// unchanged; `first` replaces its first prime by a 31-bit prime and
+    /// `all` every prime, all distinct, below 2^31 and above 2^30; the
+    /// verification stream never changes.
+    #[test]
+    fn the_u32_modes_draw_leading_31_bit_reconstruction_primes() {
+        use super::super::lane::{U32_TEST, U32Mode};
+        let seed = 0x5eed;
+        let default = first_primes(seed, false, 6);
+        let verification = first_primes(seed, true, 3);
+        assert!(default.iter().all(|&p| p >= 1 << 62));
+        for (mode, small) in [(U32Mode::First, 1), (U32Mode::All, 6), (U32Mode::Mutate, 6)] {
+            U32_TEST.with(|m| m.set(Some(mode)));
+            let primes = first_primes(seed, false, 6);
+            assert_eq!(reconstruction_primes(seed, 6).unwrap(), primes);
+            assert_eq!(first_primes(seed, true, 3), verification);
+            U32_TEST.with(|m| m.set(None));
+            assert!(primes[..small].iter().all(|&p| p > 1 << 30 && p < 1 << 31), "{primes:?}");
+            assert!(primes[..small].windows(2).all(|w| w[0] < w[1]));
+            assert_eq!(&primes[small..], &default[..6 - small]);
+        }
+        assert_eq!(first_primes(seed, false, 6), default);
     }
 }
