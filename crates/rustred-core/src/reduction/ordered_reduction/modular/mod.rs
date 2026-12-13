@@ -452,6 +452,21 @@ fn statistics_requested() -> bool {
     std::env::var_os("RUSTRED_ORDERED_MODULAR_STATS").is_some()
 }
 
+/// replay-io-simd-u32 (2026-12-13): the statistics' trace digest, and the
+/// `recorded` stage line and coefficient-table profile reported with it, cost
+/// one single-threaded SipHash pass over every op and two over the whole
+/// coefficient table before the replay (about 110 s of every T271n19 restart:
+/// 2.0e9 ops, 9.8e6 polynomials). `RUSTRED_ORDERED_MODULAR_STATS_DIGEST=0`
+/// (or `off`, `false`) keeps the statistics line and skips them
+/// (`trace_digest` null); unset or on: unchanged.
+fn statistics_digest() -> bool {
+    statistics_requested()
+        && !matches!(
+            std::env::var("RUSTRED_ORDERED_MODULAR_STATS_DIGEST").as_deref().map(str::trim),
+            Ok("0" | "off" | "false")
+        )
+}
+
 /// EN-3 (batch 5): the CPU clock a replay job is timed with
 /// (`replay_cpu_seconds`, `composition_cpu_seconds`,
 /// `replay_phase_cpu_seconds`): its own thread's for a job that runs on one
@@ -2195,7 +2210,7 @@ impl ModularRecorder {
         }
         let mut statistics = ModularStatistics {
             arithmetic: lifter.name(),
-            trace_digest: statistics_requested().then(|| trace.digest()),
+            trace_digest: statistics_digest().then(|| trace.digest()),
             ops: trace.ops.len(),
             constants: constant_total,
             polynomials: polynomial_total,

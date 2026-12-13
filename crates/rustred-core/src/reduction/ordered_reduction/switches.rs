@@ -42,8 +42,8 @@
 //! replay-io-simd-u32 (2026-12-13; every one off by default, surrounding
 //! spaces allowed):
 //! - `RUSTRED_REPLAY_SHARED_STREAM`, `RUSTRED_RESUME_WINDOW_CACHE`,
-//!   `RUSTRED_REPLAY_HUGEPAGE`: `0`,
-//!   `off`, `false` or `1`, `on`, `true`.
+//!   `RUSTRED_REPLAY_HUGEPAGE`, `RUSTRED_ORDERED_MODULAR_STATS_DIGEST` (on
+//!   by default): `0`, `off`, `false` or `1`, `on`, `true`.
 //! - `RUSTRED_REPLAY_OPS_IO`: `mmap` (the default), `dontneed` or `stream`.
 //! - `RUSTRED_REPLAY_U32`: empty, `0`, `off`, `first`, `all` or `mutate`.
 //! - `RUSTRED_RESUME_VERIFY_THREADS`, `RUSTRED_REPLAY_BLOCK_OPS`: a number
@@ -67,7 +67,7 @@ pub(crate) fn check() -> Result<(), String> {
 }
 
 /// Every switch [`check`] reads.
-const CHECKED_NAMES: [&str; 25] = [
+const CHECKED_NAMES: [&str; 26] = [
     "RUSTRED_ORDERED_JOURNAL_WINDOW_BYTES",
     "RUSTRED_ORDERED_JOURNAL_CLOSURE_ORDER",
     "RUSTRED_REPLAY_PREFETCH",
@@ -93,6 +93,7 @@ const CHECKED_NAMES: [&str; 25] = [
     "RUSTRED_REPLAY_BLOCK_OPS",
     "RUSTRED_REPLAY_RING_BLOCKS",
     "RUSTRED_REPLAY_HUGEPAGE",
+    "RUSTRED_ORDERED_MODULAR_STATS_DIGEST",
 ];
 
 /// [`check`]: a checked switch whose value (`get`, `None`: unset) is not
@@ -205,6 +206,7 @@ fn check_values(get: impl Fn(&str) -> Option<String>) -> Result<(), String> {
         "RUSTRED_REPLAY_SHARED_STREAM",
         "RUSTRED_RESUME_WINDOW_CACHE",
         "RUSTRED_REPLAY_HUGEPAGE",
+        "RUSTRED_ORDERED_MODULAR_STATS_DIGEST",
     ] {
         if let Some(text) = get(name)
             && !on_off(text.trim())
@@ -327,6 +329,8 @@ mod tests {
             ("RUSTRED_REPLAY_RING_BLOCKS", "2"),
             ("RUSTRED_REPLAY_HUGEPAGE", "1"),
             ("RUSTRED_REPLAY_HUGEPAGE", "off"),
+            ("RUSTRED_ORDERED_MODULAR_STATS_DIGEST", "0"),
+            ("RUSTRED_ORDERED_MODULAR_STATS_DIGEST", " on "),
         ] {
             assert_eq!(with(&[(name, value)]), Ok(()), "{name}={value:?}");
         }
@@ -403,6 +407,7 @@ mod tests {
             ("RUSTRED_REPLAY_BLOCK_OPS", "1M"),
             ("RUSTRED_REPLAY_RING_BLOCKS", "1"),
             ("RUSTRED_REPLAY_HUGEPAGE", "huge"),
+            ("RUSTRED_ORDERED_MODULAR_STATS_DIGEST", "skip"),
         ] {
             let refused = with(&[(name, value)]).unwrap_err();
             assert!(refused.starts_with(name), "{name}={value:?}: {refused}");
