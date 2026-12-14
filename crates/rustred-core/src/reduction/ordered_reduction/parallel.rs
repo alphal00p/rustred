@@ -6731,6 +6731,380 @@ mod tests {
         assert_eq!(refuted_mutated, used_mutated, "every corrupted freeze must be refuted");
     }
 
+    /// sym-c140553d-recon Option B (`RUSTRED_SAMPLED_FACTOR_REST`) with the
+    /// sample store: shards and the assembly resume, and a store written
+    /// without the switch. The initial coefficients carry a denominator with
+    /// a small root, a small irreducible quadratic and a large root, so every
+    /// output's first-prime denominator has a non-split rest (B1 learns the
+    /// quadratic, B2 interpolates with the known part while the large root
+    /// lifts, B3 lifts `f K_int` with `lc(K_int) = 7`).
+    mod factor_rest_store {
+        use super::super::super::{modular, resume};
+        use super::*;
+        use std::path::{Path, PathBuf};
+
+        type Switches = (
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        /// S1 + T3 + T2 (`set_recon_switches` order: known, freeze, early).
+        const FREEZE: Switches = (Some("1"), Some("1"), Some("1"));
+        const OFF: Switches = (Some("0"), Some("0"), Some("0"));
+        const PRIMES: usize = 12;
+
+        fn base(name: &str) -> PathBuf {
+            let base = std::env::temp_dir().join(format!(
+                "rustred-factor-rest-{name}-{}-{:?}",
+                std::process::id(),
+                std::thread::current().id()
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            base
+        }
+
+        fn sampled() -> OrderedWeightArithmetic {
+            recorded()
+                .into_iter()
+                .find(|a| matches!(a, OrderedWeightArithmetic::ModularSampled(..)))
+                .expect("a sampled arithmetic")
+        }
+
+        fn initial(lattice: &Lattice) -> BTreeMap<IntegralKey, Coefficient> {
+            lattice
+                .initial()
+                .into_keys()
+                .enumerate()
+                .map(|(i, key)| {
+                    let text = format!(
+                        "({}+{})/({}*(7*d+3)*(d^2+d+11)*(d-{}))",
+                        "1237940039285380274899124224",
+                        1_000_003 * i + 17,
+                        "12157665459056928801",
+                        "604462909807314587353111"
+                    );
+                    (key, lattice.context.coefficient_fixture(&text))
+                })
+                .collect()
+        }
+
+        fn terminals(record: &Record) -> String {
+            let output = &record.output.as_ref().expect("an output").0;
+            format!(
+                "{:?}",
+                (&output.terms, &output.composed, &output.nonzero_conditions)
+            )
+        }
+
+        fn error(record: &Record) -> String {
+            match &record.output {
+                Ok(_) => "an output".to_owned(),
+                Err(error) => error.clone(),
+            }
+        }
+
+        fn request(root: &Path) -> Option<PathBuf> {
+            std::fs::read_dir(root)
+                .ok()?
+                .flatten()
+                .map(|entry| entry.path())
+                .find(|path| path.join("state.bin").exists())
+        }
+
+        fn copy_tree(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap().flatten() {
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_tree(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        fn store(dir: &Path) -> Vec<String> {
+            std::fs::read_to_string(dir.join("samples.jsonl"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn write_store(dir: &Path, lines: &[String]) {
+            let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+            std::fs::write(dir.join("samples.jsonl"), text).unwrap();
+        }
+
+        /// The prime and the number of points of a store line.
+        fn batch(line: &str) -> (u64, usize) {
+            let body = line.rsplit_once('\t').expect("a line digest").0;
+            let record: serde_json::Value = serde_json::from_str(body).unwrap();
+            (
+                record["prime"].as_u64().expect("a prime"),
+                record["points"].as_array().expect("points").len(),
+            )
+        }
+
+        /// One run of `lattice` on this thread with the switches, Option B's
+        /// setting and a shard, resumable in `root`.
+        fn run(
+            lattice: &Lattice,
+            initial: &BTreeMap<IntegralKey, Coefficient>,
+            root: Option<&Path>,
+            switches: Switches,
+            rest: Option<&'static str>,
+            shard: Option<Result<modular::SampledShard, String>>,
+        ) -> Record {
+            resume::set_caller_commit(true);
+            resume::TEST_DIR.with(|dir| *dir.borrow_mut() = root.map(Path::to_path_buf));
+            modular::SAMPLED_SHARD_TEST.with(|s| *s.borrow_mut() = shard);
+            modular::test_hooks::set_recon_switches(switches.0, switches.1, switches.2);
+            modular::test_hooks::set_factor_rest(rest);
+            let (record, _, _) = run_journal(
+                lattice,
+                initial,
+                sampled(),
+                p_tuned(4, 5),
+                (true, 0, 0),
+                None,
+            );
+            modular::test_hooks::set_factor_rest(None);
+            modular::test_hooks::set_recon_switches(None, None, None);
+            modular::SAMPLED_SHARD_TEST.with(|s| *s.borrow_mut() = None);
+            resume::TEST_DIR.with(|dir| *dir.borrow_mut() = None);
+            record
+        }
+
+        fn finish(base: &Path) {
+            resume::set_caller_commit(false);
+            let _ = resume::commit();
+            let _ = std::fs::remove_dir_all(base);
+        }
+
+        /// The row without any switch (no store).
+        fn reference(lattice: &Lattice, initial: &BTreeMap<IntegralKey, Coefficient>) -> String {
+            let record = run(lattice, initial, None, OFF, None, None);
+            let _ = modular::test_hooks::take_recon_counts();
+            let _ = modular::test_hooks::take_factor_counts();
+            terminals(&record)
+        }
+
+        /// Option B with `RUSTRED_SAMPLED_SHARD=k/3` and the replay-only
+        /// assembly resume: the whole run with `FACTOR_REST=1` gives the
+        /// reference row; the first prime closed by one job, three shards
+        /// (copies of that directory, the switches on: shards learn nothing)
+        /// appended to the main store, and one resume of the main directory
+        /// with `FACTOR_REST=1` give the same row byte for byte with every
+        /// point imported (the store does not grow). Learned factors were used
+        /// and none was refuted; with `mutate` the row is the same and every
+        /// use is refuted (more primes may be replayed: a wrong `K_int` makes
+        /// `f K_int` larger).
+        #[test]
+        fn b_shards_and_the_assembly_resume_give_the_unsharded_row() {
+            let _serial = resume::CALLER_COMMIT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let base = base("shards");
+            let shard = |index: usize| {
+                Some(Ok(modular::SampledShard {
+                    index,
+                    count: 3,
+                    primes: PRIMES,
+                    stop: None,
+                }))
+            };
+            let mut assembled = BTreeMap::<&str, usize>::new();
+            let mut counts = BTreeMap::<&str, (usize, usize)>::new();
+            for seed in 0..3 {
+                let lattice = Lattice::new(60, seed);
+                let initial = initial(&lattice);
+                let reference = reference(&lattice, &initial);
+                for rest in ["1", "mutate"] {
+                    let context = format!("seed {seed} FACTOR_REST={rest}");
+                    let main = base.join("main");
+                    let whole = run(&lattice, &initial, Some(&main), FREEZE, Some(rest), None);
+                    assert_eq!(terminals(&whole), reference, "{context}: whole");
+                    let _ = modular::test_hooks::take_factor_counts();
+                    let lines = request(&main).map(|dir| store(&dir)).unwrap_or_default();
+                    let first = lines.first().map(|line| batch(line).0);
+                    let first_lines = lines
+                        .iter()
+                        .take_while(|line| Some(batch(line).0) == first)
+                        .count();
+                    assert!(first_lines < lines.len(), "{context}: one prime only");
+                    let dir = request(&main).expect("the main request directory");
+                    let name = dir.file_name().expect("a request name").to_owned();
+                    write_store(&dir, &lines[..first_lines]);
+                    let mut merged = store(&dir);
+                    for k in 0..3 {
+                        let root = base.join(format!("shard{k}"));
+                        copy_tree(&main, &root);
+                        let ended = run(
+                            &lattice,
+                            &initial,
+                            Some(&root),
+                            FREEZE,
+                            Some(rest),
+                            shard(k),
+                        );
+                        let message = error(&ended);
+                        assert!(
+                            message.contains(&format!("sampled shard {k}/3: first prime"))
+                                && message.contains(&format!(
+                                    "{PRIMES} of the shard's {PRIMES} primes done"
+                                )),
+                            "{context} shard {k}: {message}"
+                        );
+                        let own = store(&root.join(&name));
+                        assert!(
+                            own.len() > first_lines,
+                            "{context} shard {k}: stored nothing"
+                        );
+                        merged.extend(own);
+                    }
+                    assert_eq!(
+                        modular::test_hooks::take_factor_counts(),
+                        (0, 0),
+                        "{context}: a shard learned factors"
+                    );
+                    write_store(&dir, &merged);
+                    let resumed = run(&lattice, &initial, Some(&main), FREEZE, Some(rest), None);
+                    assert_eq!(
+                        terminals(&resumed),
+                        reference,
+                        "{context}: the row from the shards"
+                    );
+                    if rest == "1" {
+                        assert_eq!(
+                            store(&dir).len(),
+                            merged.len(),
+                            "{context}: every point imported, none replayed"
+                        );
+                    }
+                    let (used, refuted) = modular::test_hooks::take_factor_counts();
+                    let _ = modular::test_hooks::take_recon_counts();
+                    eprintln!(
+                        "{context}: assembled from {} stored batches (store now {}); learned factors used {used}, \
+                         refuted {refuted}",
+                        merged.len(),
+                        store(&dir).len()
+                    );
+                    let total = counts.entry(rest).or_default();
+                    *total = (total.0 + used, total.1 + refuted);
+                    *assembled.entry(rest).or_default() += 1;
+                    finish(&base);
+                }
+            }
+            finish(&base);
+            eprintln!("FACTOR_REST shards: assembled {assembled:?}; used / refuted {counts:?}");
+            assert_eq!(assembled.get("1"), Some(&3));
+            assert_eq!(assembled.get("mutate"), Some(&3));
+            let (used, refuted) = counts["1"];
+            assert!(used > 0, "no learned factor used in an assembly resume");
+            assert_eq!(refuted, 0, "an honest learned factor was refuted");
+            let (used, refuted) = counts["mutate"];
+            assert!(
+                used > 0,
+                "mutate: no learned factor used in an assembly resume"
+            );
+            assert_eq!(
+                refuted, used,
+                "mutate: every wrong learned factor must be refuted"
+            );
+        }
+
+        /// A store written without Option B (S1 + T2 + T3, `FACTOR_REST`
+        /// unset, as 1dff91caf writes it), cut after its first two primes,
+        /// resumes with `FACTOR_REST=1`: the reference row, no batch of the two
+        /// stored primes replayed again (the stored lines stay the store's
+        /// prefix, no new line is theirs), and fewer new points on the later
+        /// primes than the same resume without the switch.
+        #[test]
+        fn b_resumes_a_store_written_without_it() {
+            let _serial = resume::CALLER_COMMIT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let base = base("store");
+            let (mut with, mut without) = (0, 0);
+            for seed in 0..3 {
+                let lattice = Lattice::new(60, seed);
+                let initial = initial(&lattice);
+                let reference = reference(&lattice, &initial);
+                let context = format!("seed {seed}");
+                let main = base.join("main");
+                let whole = run(&lattice, &initial, Some(&main), FREEZE, None, None);
+                assert_eq!(terminals(&whole), reference, "{context}: the store's run");
+                let dir = request(&main).expect("the main request directory");
+                let name = dir.file_name().expect("a request name").to_owned();
+                let lines = store(&dir);
+                let mut primes: Vec<u64> = vec![];
+                for line in &lines {
+                    let (prime, _) = batch(line);
+                    if !primes.contains(&prime) {
+                        primes.push(prime);
+                    }
+                }
+                assert!(
+                    primes.len() > 2,
+                    "{context}: {} primes stored",
+                    primes.len()
+                );
+                let stored = &primes[..2];
+                let kept: Vec<String> = lines
+                    .iter()
+                    .filter(|line| stored.contains(&batch(line).0))
+                    .cloned()
+                    .collect();
+                write_store(&dir, &kept);
+                let control = base.join("control");
+                copy_tree(&main, &control);
+                let new_points = |root: &Path, rest: Option<&'static str>| -> usize {
+                    let resumed = run(&lattice, &initial, Some(root), FREEZE, rest, None);
+                    assert_eq!(
+                        terminals(&resumed),
+                        reference,
+                        "{context} {rest:?}: the resumed row"
+                    );
+                    let after = store(&root.join(&name));
+                    assert_eq!(
+                        after[..kept.len()],
+                        kept[..],
+                        "{context} {rest:?}: the stored lines"
+                    );
+                    let added: Vec<(u64, usize)> =
+                        after[kept.len()..].iter().map(|line| batch(line)).collect();
+                    assert!(
+                        added.iter().all(|(prime, _)| !stored.contains(prime)),
+                        "{context} {rest:?}: a stored prime replayed again"
+                    );
+                    added.iter().map(|(_, points)| points).sum()
+                };
+                let fewer = new_points(&main, Some("1"));
+                let (used, refuted) = modular::test_hooks::take_factor_counts();
+                assert!(used > 0, "{context}: no learned factor used");
+                assert_eq!(refuted, 0, "{context}: an honest learned factor refuted");
+                let plain = new_points(&control, None);
+                assert_eq!(modular::test_hooks::take_factor_counts(), (0, 0));
+                let _ = modular::test_hooks::take_recon_counts();
+                eprintln!(
+                    "{context}: {} stored batches of primes 1-2; new points on later primes: FACTOR_REST=1 \
+                     {fewer}, unset {plain}; learned factors used {used}",
+                    kept.len()
+                );
+                assert!(fewer <= plain, "{context}: {fewer} > {plain}");
+                (with, without) = (with + fewer, without + plain);
+                finish(&base);
+            }
+            finish(&base);
+            eprintln!("FACTOR_REST store resume: new later-prime points {with} vs {without} unset");
+            assert!(
+                with < without,
+                "Option B drew no fewer points: {with} vs {without}"
+            );
+        }
+    }
+
     /// memlow2: with the workers' shared table writing every value to its
     /// file (digests for equality, values read back by the recorder's
     /// finish), the journaled pass still records the sequential trace byte
