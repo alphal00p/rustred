@@ -2652,6 +2652,16 @@ pub(crate) mod test_hooks {
         super::sampled::FACTOR_COUNTS_TEST.with(|c| c.replace((0, 0)))
     }
 
+    /// sym-5a9c-b4b5: of those, B4's frozen solves holding reused values and
+    /// B5's shifted solves, used and refuted (output-primes), since the last
+    /// call.
+    pub(crate) fn take_reuse_counts() -> ((usize, usize), (usize, usize)) {
+        (
+            super::sampled::REUSE_SOURCE_COUNTS_TEST.with(|c| c.replace((0, 0))),
+            super::sampled::TAYLOR_SOURCE_COUNTS_TEST.with(|c| c.replace((0, 0))),
+        )
+    }
+
     /// The first `count` reconstruction primes of a lift with `seed`.
     pub(crate) fn lift_primes(seed: u64, count: usize) -> Vec<u64> {
         super::lift::first_primes(seed, false, count)

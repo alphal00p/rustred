@@ -6770,6 +6770,23 @@ mod tests {
                 .expect("a sampled arithmetic")
         }
 
+        /// The sampled arithmetic with replay batches of at most `width`
+        /// points (the recorded one: 4).
+        fn sampled_width(width: usize) -> OrderedWeightArithmetic {
+            match sampled() {
+                OrderedWeightArithmetic::ModularSampled(common, options) => {
+                    OrderedWeightArithmetic::ModularSampled(
+                        common,
+                        SampledOptions {
+                            batch_points: width,
+                            ..options
+                        },
+                    )
+                }
+                _ => unreachable!("a sampled arithmetic"),
+            }
+        }
+
         fn initial(lattice: &Lattice) -> BTreeMap<IntegralKey, Coefficient> {
             lattice
                 .initial()
@@ -6836,6 +6853,19 @@ mod tests {
             std::fs::write(dir.join("samples.jsonl"), text).unwrap();
         }
 
+        /// The `(prime, point)` pairs of a store line.
+        fn points(line: &str) -> Vec<(u64, u64)> {
+            let body = line.rsplit_once('\t').expect("a line digest").0;
+            let record: serde_json::Value = serde_json::from_str(body).unwrap();
+            let prime = record["prime"].as_u64().expect("a prime");
+            record["points"]
+                .as_array()
+                .expect("points")
+                .iter()
+                .map(|x| (prime, x.as_u64().expect("a point")))
+                .collect()
+        }
+
         /// The prime and the number of points of a store line.
         fn batch(line: &str) -> (u64, usize) {
             let body = line.rsplit_once('\t').expect("a line digest").0;
@@ -6856,6 +6886,19 @@ mod tests {
             rest: Option<&'static str>,
             shard: Option<Result<modular::SampledShard, String>>,
         ) -> Record {
+            run_with(lattice, initial, root, switches, rest, shard, sampled())
+        }
+
+        /// [`run`] with another sampled arithmetic (batch width).
+        fn run_with(
+            lattice: &Lattice,
+            initial: &BTreeMap<IntegralKey, Coefficient>,
+            root: Option<&Path>,
+            switches: Switches,
+            rest: Option<&'static str>,
+            shard: Option<Result<modular::SampledShard, String>>,
+            arithmetic: OrderedWeightArithmetic,
+        ) -> Record {
             resume::set_caller_commit(true);
             resume::TEST_DIR.with(|dir| *dir.borrow_mut() = root.map(Path::to_path_buf));
             modular::SAMPLED_SHARD_TEST.with(|s| *s.borrow_mut() = shard);
@@ -6864,7 +6907,7 @@ mod tests {
             let (record, _, _) = run_journal(
                 lattice,
                 initial,
-                sampled(),
+                arithmetic,
                 p_tuned(4, 5),
                 (true, 0, 0),
                 None,
@@ -6983,13 +7026,19 @@ mod tests {
                         );
                     }
                     let (used, refuted) = modular::test_hooks::take_factor_counts();
+                    let (b4, b5) = modular::test_hooks::take_reuse_counts();
                     let _ = modular::test_hooks::take_recon_counts();
                     eprintln!(
                         "{context}: assembled from {} stored batches (store now {}); learned factors used {used}, \
-                         refuted {refuted}",
+                         refuted {refuted} (B4 solves used / refuted {b4:?}, B5 {b5:?})",
                         merged.len(),
                         store(&dir).len()
                     );
+                    if rest == "mutate" {
+                        assert_eq!((b4.1, b5.1), (b4.0, b5.0), "{context}: a wrong B4 / B5 use not refuted");
+                    } else {
+                        assert_eq!((b4.1, b5.1), (0, 0), "{context}: an honest B4 / B5 use refuted");
+                    }
                     let total = counts.entry(rest).or_default();
                     *total = (total.0 + used, total.1 + refuted);
                     *assembled.entry(rest).or_default() += 1;
@@ -7102,6 +7151,184 @@ mod tests {
                 with < without,
                 "Option B drew no fewer points: {with} vs {without}"
             );
+        }
+
+        /// The stored lines of `kept` stay the prefix of the store `after`;
+        /// the points of the lines appended since: how many were stored
+        /// already, and whether a whole appended line was (a fully covered
+        /// batch replayed).
+        fn appended(kept: &[String], after: &[String], context: &str) -> (usize, usize, bool) {
+            assert!(after.len() >= kept.len(), "{context}: the store shrank");
+            assert_eq!(after[..kept.len()], kept[..], "{context}: the stored lines");
+            let stored: std::collections::HashSet<(u64, u64)> =
+                kept.iter().flat_map(|line| points(line)).collect();
+            let mut again = 0;
+            let mut whole = false;
+            let mut total = 0;
+            for line in &after[kept.len()..] {
+                let line_points = points(line);
+                let hits = line_points.iter().filter(|p| stored.contains(p)).count();
+                again += hits;
+                total += line_points.len();
+                whole |= hits == line_points.len();
+            }
+            (total, again, whole)
+        }
+
+        /// sym-5a9c-b4b5: stores written without Option B (S1 + T2 + T3,
+        /// `FACTOR_REST` unset, as 1dff91caf and the live jobs write them) cut
+        /// after the first prime, and in the middle of the second prime's
+        /// batches (a job stopped during prime 2), resume with
+        /// `FACTOR_REST=1` (every stage, B4 and B5 included): the reference
+        /// row, the stored lines stay the store's prefix, no line of the first
+        /// prime is appended again and no appended batch is one the store
+        /// already held (a batch partly covered by the stored points of the
+        /// second prime may replay those: counted).
+        #[test]
+        fn b_resumes_prime_one_and_mid_prime_two_stores_written_without_it() {
+            let _serial = resume::CALLER_COMMIT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let base = base("cut");
+            let mut resumed = BTreeMap::<&str, (usize, usize, usize)>::new();
+            for seed in 0..3 {
+                let lattice = Lattice::new(60, seed);
+                let initial = initial(&lattice);
+                let reference = reference(&lattice, &initial);
+                let main = base.join("main");
+                let whole = run(&lattice, &initial, Some(&main), FREEZE, None, None);
+                assert_eq!(terminals(&whole), reference, "seed {seed}: the store's run");
+                let dir = request(&main).expect("the main request directory");
+                let name = dir.file_name().expect("a request name").to_owned();
+                let lines = store(&dir);
+                let mut primes: Vec<u64> = vec![];
+                for line in &lines {
+                    let (prime, _) = batch(line);
+                    if !primes.contains(&prime) {
+                        primes.push(prime);
+                    }
+                }
+                assert!(primes.len() > 2, "seed {seed}: {} primes stored", primes.len());
+                let of = |prime: u64| -> Vec<String> {
+                    lines.iter().filter(|line| batch(line).0 == prime).cloned().collect()
+                };
+                let (first, second) = (of(primes[0]), of(primes[1]));
+                assert!(second.len() >= 2, "seed {seed}: the second prime in {} batch", second.len());
+                let mid: Vec<String> = first.iter().chain(&second[..second.len() / 2]).cloned().collect();
+                for (cut, kept) in [("prime 1", first.clone()), ("mid prime 2", mid)] {
+                    let context = format!("seed {seed}, {cut} ({} stored batches)", kept.len());
+                    let root = base.join(cut.replace(' ', "-"));
+                    copy_tree(&main, &root);
+                    let target = root.join(&name);
+                    write_store(&target, &kept);
+                    let _ = modular::test_hooks::take_factor_counts();
+                    let record = run(&lattice, &initial, Some(&root), FREEZE, Some("1"), None);
+                    assert_eq!(terminals(&record), reference, "{context}: the resumed row");
+                    let after = store(&target);
+                    let (total, again, whole) = appended(&kept, &after, &context);
+                    assert!(!whole, "{context}: a stored batch replayed again");
+                    assert!(
+                        after[kept.len()..].iter().all(|line| batch(line).0 != primes[0]),
+                        "{context}: a batch of the stored first prime replayed again"
+                    );
+                    let (used, refuted) = modular::test_hooks::take_factor_counts();
+                    let (b4, b5) = modular::test_hooks::take_reuse_counts();
+                    let _ = modular::test_hooks::take_recon_counts();
+                    assert!(used > 0, "{context}: no learned factor used");
+                    assert_eq!(refuted, 0, "{context}: an honest Option B use refuted");
+                    eprintln!(
+                        "{context}: resumed; {total} new points ({again} of them stored, in partly covered \
+                         batches); Option B used {used} (B4 {b4:?}, B5 {b5:?})"
+                    );
+                    let entry = resumed.entry(cut).or_default();
+                    *entry = (entry.0 + 1, entry.1 + total, entry.2 + again);
+                }
+                finish(&base);
+            }
+            finish(&base);
+            eprintln!("FACTOR_REST cut stores (resumes, new points, stored points replayed): {resumed:?}");
+            assert_eq!(resumed.get("prime 1").map(|r| r.0), Some(3));
+            assert_eq!(resumed.get("mid prime 2").map(|r| r.0), Some(3));
+            assert_eq!(resumed["prime 1"].2, 0, "prime 1 stores: a stored point replayed");
+        }
+
+        /// sym-5a9c-b4b5: a store written without Option B with batches of 4
+        /// points resumes with `FACTOR_REST=1` and batches of 16, and one
+        /// written with batches of 16 resumes with batches of 4 (both cut
+        /// after their first two primes): the reference row, the stored lines
+        /// stay the prefix, no stored batch is replayed again and no stored
+        /// point either (the resume needs no more points at the stored
+        /// primes).
+        #[test]
+        fn b_resumes_stores_of_other_batch_widths() {
+            let _serial = resume::CALLER_COMMIT_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let base = base("width");
+            let mut resumed = 0;
+            for seed in 0..3 {
+                let lattice = Lattice::new(60, seed);
+                let initial = initial(&lattice);
+                let reference = reference(&lattice, &initial);
+                for (written, read) in [(4, 16), (16, 4)] {
+                    let context = format!("seed {seed}, batches {written} -> {read}");
+                    let main = base.join("main");
+                    let whole = run_with(
+                        &lattice,
+                        &initial,
+                        Some(&main),
+                        FREEZE,
+                        None,
+                        None,
+                        sampled_width(written),
+                    );
+                    assert_eq!(terminals(&whole), reference, "{context}: the store's run");
+                    let dir = request(&main).expect("the main request directory");
+                    let lines = store(&dir);
+                    let mut primes: Vec<u64> = vec![];
+                    for line in &lines {
+                        let (prime, _) = batch(line);
+                        if !primes.contains(&prime) {
+                            primes.push(prime);
+                        }
+                    }
+                    assert!(primes.len() > 2, "{context}: {} primes stored", primes.len());
+                    let kept: Vec<String> = lines
+                        .iter()
+                        .filter(|line| primes[..2].contains(&batch(line).0))
+                        .cloned()
+                        .collect();
+                    write_store(&dir, &kept);
+                    let _ = modular::test_hooks::take_factor_counts();
+                    let record = run_with(
+                        &lattice,
+                        &initial,
+                        Some(&main),
+                        FREEZE,
+                        Some("1"),
+                        None,
+                        sampled_width(read),
+                    );
+                    assert_eq!(terminals(&record), reference, "{context}: the resumed row");
+                    let after = store(&dir);
+                    let (total, again, whole) = appended(&kept, &after, &context);
+                    assert!(!whole && again == 0, "{context}: {again} stored points replayed again");
+                    assert!(
+                        after[kept.len()..].iter().all(|line| !primes[..2].contains(&batch(line).0)),
+                        "{context}: a batch of a stored prime replayed again"
+                    );
+                    let (used, refuted) = modular::test_hooks::take_factor_counts();
+                    let _ = modular::test_hooks::take_reuse_counts();
+                    let _ = modular::test_hooks::take_recon_counts();
+                    assert!(used > 0, "{context}: no learned factor used");
+                    assert_eq!(refuted, 0, "{context}: an honest Option B use refuted");
+                    eprintln!("{context}: {} stored batches, {total} new points, Option B used {used}", kept.len());
+                    resumed += 1;
+                    finish(&base);
+                }
+            }
+            finish(&base);
+            assert_eq!(resumed, 6);
         }
     }
 
