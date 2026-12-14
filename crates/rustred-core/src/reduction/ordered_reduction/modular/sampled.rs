@@ -64,6 +64,7 @@ use super::compose::{PrimeProgram, Program};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use symbolica::domains::finite_field::{FiniteFieldCore, Zp64};
 use symbolica::domains::{Field, Ring, RingOps};
+use symbolica::interpolation::{ThieleInterpolator, ThieleStatus};
 
 use symbolica::prelude::{Integer, Rational};
 
@@ -75,102 +76,67 @@ use super::{ModularStatistics, Trace, error};
 use crate::reduction::ReductionError;
 use crate::reduction::ordered_reduction::arithmetic::SampledOptions;
 
-/// Incremental univariate Thiele interpolation over one prime field.
+/// Incremental univariate Thiele interpolation over one prime field: Symbolica's
+/// streaming [`ThieleInterpolator`] (division-free continued-fraction updates
+/// over the prime, one inversion at the end), fed with the samples of a prime
+/// in order.
+///
+/// A sample that agrees with the current convergent counts as a check; after
+/// `required` consecutive agreeing fresh samples the interpolator also checks
+/// every earlier sample (no pole of the candidate at an earlier point, every
+/// earlier agreement still holds) and returns the coprime numerator over the
+/// monic denominator. A disagreeing sample extends the continued fraction (a
+/// node); a singular update is skipped (as the reciprocal differences skipped
+/// a zero denominator) and resets the checks.
 pub(super) struct Thiele {
-    nodes: Vec<Fe>,
-    differences: Vec<Fe>,
-    p_prev: Poly,
-    q_prev: Poly,
-    p: Poly,
-    q: Poly,
-    checks: usize,
+    interpolator: Option<ThieleInterpolator<Zp64>>,
+    /// The samples that extended the continued fraction (the need of the
+    /// function at a later prime is these plus the checks).
+    nodes: usize,
     consumed: usize,
     pub(super) result: Option<(Poly, Poly)>,
 }
 
 impl Thiele {
-    pub(super) fn new(f: &Zp64) -> Self {
+    pub(super) fn new(_f: &Zp64) -> Self {
         Self {
-            nodes: vec![],
-            differences: vec![],
-            p_prev: vec![f.one()],
-            q_prev: vec![],
-            p: vec![],
-            q: vec![f.one()],
-            checks: 0,
+            interpolator: None,
+            nodes: 0,
             consumed: 0,
             result: None,
         }
     }
 
     /// Consume new samples; true once `required` consecutive fresh samples
-    /// agree with the current convergent.
+    /// agree with the current convergent (and it passes the final check).
     pub(super) fn feed(&mut self, f: &Zp64, xs: &[Fe], ys: &[Fe], required: usize) -> bool {
         if self.result.is_some() {
             return true;
         }
+        // At least one agreement, as before (a check counted before the test).
+        let required = required.max(1);
+        let interpolator = self
+            .interpolator
+            .get_or_insert_with(|| ThieleInterpolator::with_verification_points(f, required));
         while self.consumed < xs.len() {
-            let t = xs[self.consumed];
-            let y = ys[self.consumed];
+            let (x, y) = (xs[self.consumed], ys[self.consumed]);
             self.consumed += 1;
-            if !self.nodes.is_empty() {
-                let dv = field::eval(f, &self.q, t);
-                if !f.is_zero(&dv) && f.mul(&y, &dv) == field::eval(f, &self.p, t) {
-                    self.checks += 1;
-                    if self.checks >= required {
-                        self.result = Some(self.reduced(f));
-                        return true;
-                    }
-                    continue;
+            match interpolator.try_push(x, y) {
+                Ok(ThieleStatus::Done) => {
+                    let (numerator, denominator) =
+                        interpolator.result().expect("a verified result");
+                    self.result = Some((numerator.to_vec(), denominator.to_vec()));
+                    return true;
                 }
+                // An update resets the checks: a new node.
+                Ok(_) if interpolator.samples_needed() == required => self.nodes += 1,
+                // An agreement short of `required`, or an unlucky sample (a
+                // repeated point cannot occur: the points of a prime are
+                // distinct; a singular update or a failed final check).
+                Ok(_) | Err(_) => {}
             }
-            self.checks = 0;
-            let mut numerator = y;
-            let mut denominator = f.one();
-            let mut valid = true;
-            for (x, a) in self.nodes.iter().zip(&self.differences) {
-                let den = f.sub(&numerator, &f.mul(a, &denominator));
-                if f.is_zero(&den) {
-                    valid = false;
-                    break;
-                }
-                numerator = f.mul(&f.sub(&t, x), &denominator);
-                denominator = den;
-            }
-            if !valid {
-                continue;
-            }
-            let b = f.div(&numerator, &denominator);
-            if self.nodes.is_empty() {
-                self.p = vec![b];
-                field::trim(f, &mut self.p);
-            } else {
-                let c = *self.nodes.last().unwrap();
-                let next_p = field::thiele_step(f, &self.p, b, c, &self.p_prev);
-                let next_q = field::thiele_step(f, &self.q, b, c, &self.q_prev);
-                self.p_prev = std::mem::replace(&mut self.p, next_p);
-                self.q_prev = std::mem::replace(&mut self.q, next_q);
-            }
-            self.nodes.push(t);
-            self.differences.push(b);
         }
         false
-    }
-
-    /// The converged convergent as coprime numerator and monic denominator.
-    fn reduced(&self, f: &Zp64) -> (Poly, Poly) {
-        if self.p.is_empty() {
-            return (vec![], vec![f.one()]);
-        }
-        let g = field::gcd(f, &self.p, &self.q);
-        let (mut numerator, _) = field::quot_rem(f, &self.p, &g);
-        let (mut denominator, _) = field::quot_rem(f, &self.q, &g);
-        let lead = f.inv(denominator.last().expect("nonzero Thiele denominator"));
-        for c in numerator.iter_mut().chain(denominator.iter_mut()) {
-            *c = f.mul(&*c, &lead);
-        }
-        field::trim(f, &mut numerator);
-        (numerator, denominator)
     }
 }
 
@@ -1047,7 +1013,7 @@ impl Interpolation {
 
     fn nodes(&self) -> usize {
         match self {
-            Self::Thiele(state) | Self::FellBack(state) => state.nodes.len(),
+            Self::Thiele(state) | Self::FellBack(state) => state.nodes,
             Self::Known { newton, .. } => newton.nodes.len(),
             Self::Frozen { solve, .. } => solve.rows.len(),
         }
@@ -1075,7 +1041,8 @@ impl Interpolation {
     }
 }
 
-/// `numerator / denominator` reduced as [`Thiele::reduced`] does.
+/// `numerator / denominator` reduced as a Thiele result: coprime, monic
+/// denominator.
 fn reduced_known(f: &Zp64, numerator: &Poly, denominator: &Poly) -> (Poly, Poly) {
     if numerator.is_empty() {
         return (vec![], vec![f.one()]);
@@ -3887,6 +3854,161 @@ mod tests {
     }
 
     const S1_ROOTS: [(i64, u64, usize); 4] = [(7, 2, 2), (-1, 1, 1), (3, 5, 1), (10, 3, 1)];
+
+    /// The former RustRed Thiele (reciprocal differences over the prime,
+    /// convergents updated by `a s + (x - c) b`, coprime monic result), the
+    /// reference of the A/B test of the upstream interpolator.
+    struct ReferenceThiele {
+        nodes: Vec<Fe>,
+        differences: Vec<Fe>,
+        p_prev: Poly,
+        q_prev: Poly,
+        p: Poly,
+        q: Poly,
+        checks: usize,
+    }
+
+    impl ReferenceThiele {
+        fn new(f: &Zp64) -> Self {
+            Self {
+                nodes: vec![],
+                differences: vec![],
+                p_prev: vec![f.one()],
+                q_prev: vec![],
+                p: vec![],
+                q: vec![f.one()],
+                checks: 0,
+            }
+        }
+
+        /// `a * s + (x - c) * b`
+        fn step(f: &Zp64, a: &Poly, s: Fe, c: Fe, b: &Poly) -> Poly {
+            let mut result = vec![f.zero(); a.len().max(b.len() + 1)];
+            for (index, coefficient) in a.iter().enumerate() {
+                result[index] = f.mul(coefficient, &s);
+            }
+            for (index, coefficient) in b.iter().enumerate() {
+                result[index + 1] = f.add(&result[index + 1], coefficient);
+                result[index] = f.sub(&result[index], &f.mul(coefficient, &c));
+            }
+            field::trim(f, &mut result);
+            result
+        }
+
+        /// One sample; the coprime monic result once `required` consecutive
+        /// samples agree.
+        fn push(&mut self, f: &Zp64, t: Fe, y: Fe, required: usize) -> Option<(Poly, Poly)> {
+            if !self.nodes.is_empty() {
+                let dv = field::horner(f, &self.q, t);
+                if !f.is_zero(&dv) && f.mul(&y, &dv) == field::horner(f, &self.p, t) {
+                    self.checks += 1;
+                    return (self.checks >= required).then(|| self.reduced(f));
+                }
+            }
+            self.checks = 0;
+            let (mut numerator, mut denominator) = (y, f.one());
+            for (x, a) in self.nodes.iter().zip(&self.differences) {
+                let den = f.sub(&numerator, &f.mul(a, &denominator));
+                if f.is_zero(&den) {
+                    return None;
+                }
+                numerator = f.mul(&f.sub(&t, x), &denominator);
+                denominator = den;
+            }
+            let b = f.div(&numerator, &denominator);
+            if self.nodes.is_empty() {
+                self.p = vec![b];
+                field::trim(f, &mut self.p);
+            } else {
+                let c = *self.nodes.last().unwrap();
+                let next_p = Self::step(f, &self.p, b, c, &self.p_prev);
+                let next_q = Self::step(f, &self.q, b, c, &self.q_prev);
+                self.p_prev = std::mem::replace(&mut self.p, next_p);
+                self.q_prev = std::mem::replace(&mut self.q, next_q);
+            }
+            self.nodes.push(t);
+            self.differences.push(b);
+            None
+        }
+
+        fn reduced(&self, f: &Zp64) -> (Poly, Poly) {
+            if self.p.is_empty() {
+                return (vec![], vec![f.one()]);
+            }
+            let g = field::gcd(f, &self.p, &self.q);
+            let (mut numerator, _) = field::quot_rem(f, &self.p, &g);
+            let (mut denominator, _) = field::quot_rem(f, &self.q, &g);
+            let lead = f.inv(denominator.last().unwrap());
+            for c in numerator.iter_mut().chain(denominator.iter_mut()) {
+                *c = f.mul(&*c, &lead);
+            }
+            field::trim(f, &mut numerator);
+            (numerator, denominator)
+        }
+    }
+
+    /// A/B of the upstream streaming interpolator against the former RustRed
+    /// Thiele, fed one sample at a time (as a prime's batches arrive): on
+    /// 6,000 random rational functions (numerator and denominator degrees
+    /// 0..=12, a common factor of degree 0..=2, the zero function, constants)
+    /// with 0..=3 required checks, both converge on the same sample, with the
+    /// same node count (a later prime's need) and the same reduced image.
+    #[test]
+    fn upstream_thiele_takes_the_samples_nodes_and_image_of_the_former_one() {
+        let f = Zp64::new(S1_PRIME);
+        let mut rng = StdRng::seed_from_u64(0x7417);
+        let random_poly = |degree: usize, rng: &mut StdRng| -> Poly {
+            let mut poly: Poly = (0..=degree)
+                .map(|_| f.to_element(rng.random_range(0..f.get_prime())))
+                .collect();
+            if let Some(last) = poly.last_mut()
+                && f.is_zero(last)
+            {
+                *last = f.one();
+            }
+            poly
+        };
+        let mut converged_at = vec![];
+        for case in 0..6_000usize {
+            let required = case % 4;
+            let (a, b, common) = (case / 4 % 13, case / 52 % 13, case / 676 % 3);
+            let shared = random_poly(common, &mut rng);
+            let mut numerator = if case % 97 == 0 {
+                vec![]
+            } else {
+                random_poly(a, &mut rng)
+            };
+            let mut denominator = random_poly(b, &mut rng);
+            numerator = poly_mul(&f, &numerator, &shared);
+            denominator = poly_mul(&f, &denominator, &shared);
+            field::trim(&f, &mut numerator);
+            let (xs, ys) = s1_samples(&f, &numerator, &denominator, 2 * (a + b) + 12);
+            let mut reference = ReferenceThiele::new(&f);
+            let mut expected = None;
+            for (index, (x, y)) in xs.iter().zip(&ys).enumerate() {
+                if let Some(image) = reference.push(&f, *x, *y, required.max(1)) {
+                    expected = Some((index + 1, reference.nodes.len(), image));
+                    break;
+                }
+            }
+            let (count, nodes, image) = expected.expect("the reference converges");
+            let mut thiele = Thiele::new(&f);
+            let mut got = None;
+            for index in 1..=xs.len() {
+                if thiele.feed(&f, &xs[..index], &ys[..index], required) {
+                    got = Some((index, thiele.nodes, thiele.result.clone().unwrap()));
+                    break;
+                }
+            }
+            assert_eq!(got, Some((count, nodes, image)), "case {case}");
+            // One batch of all the samples: the same image and nodes.
+            let mut batch = Interpolation::Thiele(Thiele::new(&f));
+            assert!(batch.feed(&f, &xs, &ys, required));
+            assert_eq!(batch.nodes(), nodes, "case {case}");
+            converged_at.push(count);
+        }
+        assert_eq!(converged_at.len(), 6_000);
+    }
 
     /// S1: monic denominators split into their small rational roots (earlier
     /// roots first), and are refused with an irreducible factor or a root

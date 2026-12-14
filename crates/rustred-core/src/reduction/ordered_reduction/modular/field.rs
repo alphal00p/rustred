@@ -108,25 +108,6 @@ pub(super) fn trim(field: &Zp64, polynomial: &mut Poly) {
     }
 }
 
-pub(super) fn eval(field: &Zp64, polynomial: &Poly, x: Fe) -> Fe {
-    horner(field, polynomial, x)
-}
-
-/// `a * s + (x - c) * b`
-pub(super) fn thiele_step(field: &Zp64, a: &Poly, s: Fe, c: Fe, b: &Poly) -> Poly {
-    let length = a.len().max(b.len() + 1);
-    let mut result = vec![field.zero(); length];
-    for (index, coefficient) in a.iter().enumerate() {
-        result[index] = field.mul(coefficient, &s);
-    }
-    for (index, coefficient) in b.iter().enumerate() {
-        result[index + 1] = field.add(&result[index + 1], coefficient);
-        result[index] = field.sub(&result[index], &field.mul(coefficient, &c));
-    }
-    trim(field, &mut result);
-    result
-}
-
 /// Remainder and quotient of `a / b` for nonzero `b`.
 pub(super) fn quot_rem(field: &Zp64, a: &Poly, b: &Poly) -> (Poly, Poly) {
     let mut remainder = a.clone();

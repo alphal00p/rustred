@@ -36,6 +36,7 @@ use symbolica::domains::finite_field::{FiniteFieldCore, ToFiniteField, Zp64};
 use symbolica::domains::integer::Integer;
 use symbolica::domains::rational::Rational;
 use symbolica::domains::{Field, Ring, RingOps, Set};
+use symbolica::interpolation::{ThieleError, ThieleInterpolator};
 use symbolica::poly::PolyVariable;
 use symbolica::poly::univariate::UnivariatePolynomial;
 use symbolica::tensors::matrix::{Matrix, VandermondeMatrix};
@@ -101,83 +102,38 @@ fn standard(f: &Zp64, values: &[E]) -> Vec<u64> {
     values.iter().map(|c| f.from_element(c)).collect()
 }
 
-/// Incremental Thiele interpolation; `confirmed` counts consecutive fresh points already reproduced.
+/// Incremental Thiele interpolation along a line: Symbolica's streaming [`ThieleInterpolator`], done after 3 consecutive
+/// fresh confirmations (and its final check of every earlier sample); a singular update (an unlucky point) fails the
+/// column, as the reciprocal differences did.
 #[derive(Clone)]
 struct Thiele {
-    xs: Vec<E>,
-    a: Vec<E>,
-    confirmed: usize,
+    interpolator: ThieleInterpolator<Zp64>,
     failed: bool,
 }
 
 impl Thiele {
-    fn new() -> Self {
+    fn new(f: &Zp64) -> Self {
         Thiele {
-            xs: vec![],
-            a: vec![],
-            confirmed: 0,
+            interpolator: ThieleInterpolator::with_verification_points(f, 3),
             failed: false,
         }
     }
-    fn matches(&self, f: &Zp64, x: E, y: E) -> bool {
-        let Some(&a0) = self.a.first() else {
-            return false;
-        };
-        let (mut pm2, mut qm2, mut pm1, mut qm1) = (f.one(), f.zero(), a0, f.one());
-        for j in 1..self.a.len() {
-            let l = f.sub(&x, &self.xs[j - 1]);
-            let p = f.add(&f.mul(&self.a[j], &pm1), &f.mul(&l, &pm2));
-            let q = f.add(&f.mul(&self.a[j], &qm1), &f.mul(&l, &qm2));
-            (pm2, qm2, pm1, qm1) = (pm1, qm1, p, q);
-        }
-        !f.is_zero(&qm1) && pm1 == f.mul(&y, &qm1)
+    /// Neither confirmed nor failed.
+    fn open(&self) -> bool {
+        !self.failed && !self.interpolator.is_done()
     }
-    fn push(&mut self, f: &Zp64, x: E, y: E) {
-        if self.failed || self.confirmed >= 3 {
+    fn push(&mut self, x: E, y: E) {
+        if !self.open() {
             return;
         }
-        if self.matches(f, x, y) {
-            self.confirmed += 1;
-            return;
+        if let Err(ThieleError::SingularUpdate) = self.interpolator.try_push(x, y) {
+            self.failed = true;
         }
-        self.confirmed = 0;
-        let (mut vn, mut vd) = (y, f.one());
-        for j in 0..self.a.len() {
-            let dd = f.sub(&vn, &f.mul(&self.a[j], &vd));
-            if f.is_zero(&dd) {
-                self.failed = true;
-                return;
-            }
-            vn = f.mul(&f.sub(&x, &self.xs[j]), &vd);
-            vd = dd;
-        }
-        self.xs.push(x);
-        self.a.push(f.div(&vn, &vd));
     }
-    /// Degrees (numerator, denominator) of the reduced interpolant.
-    fn degrees(&self, f: &Zp64) -> (usize, usize) {
-        let variable: Arc<PolyVariable> = PolyVariable::Temporary(0).into();
-        let poly = |c: Vec<E>| UnivariatePolynomial::from_coefficients(f, c, variable.clone());
-        // a zero factor would leave untrimmed zero coefficients in `mul_coeff`
-        let times = |p: &UnivariatePolynomial<Zp64>, c: &E| {
-            if f.is_zero(c) {
-                p.zero()
-            } else {
-                p.clone().mul_coeff(c)
-            }
-        };
-        // convergents p_j / q_j with p_j = a_j p_(j-1) + (x - x_(j-1)) p_(j-2), and likewise q_j
-        let (mut pm2, mut qm2) = (poly(vec![f.one()]), poly(vec![]));
-        let (mut pm1, mut qm1) = (poly(vec![self.a[0]]), poly(vec![f.one()]));
-        for j in 1..self.a.len() {
-            let lin = poly(vec![f.neg(&self.xs[j - 1]), f.one()]);
-            let p = times(&pm1, &self.a[j]) + &lin * &pm2;
-            let q = times(&qm1, &self.a[j]) + &lin * &qm2;
-            pm2 = std::mem::replace(&mut pm1, p);
-            qm2 = std::mem::replace(&mut qm1, q);
-        }
-        let g = pm1.gcd_euclidean(&qm1);
-        (pm1.degree() - g.degree(), qm1.degree() - g.degree())
+    /// Degrees (numerator, denominator) of the confirmed interpolant (coprime; zero has degrees (0, 0)).
+    fn degrees(&self) -> (usize, usize) {
+        let (p, q) = self.interpolator.result().expect("a confirmed column");
+        (p.len().saturating_sub(1), q.len() - 1)
     }
 }
 
@@ -211,10 +167,10 @@ pub fn probe_line<O: Oracle>(
     let p = f.get_prime();
     let s = oracle.ncols();
     let (base, dir, weights) = (residues(f, base), residues(f, dir), residues(f, weights));
-    let mut th = vec![Thiele::new(); s + 1];
+    let mut th = vec![Thiele::new(f); s + 1];
     let mut batch = (2 * threads).max(8);
     let mut local = 0usize;
-    while th.iter().any(|x| !x.failed && x.confirmed < 3) {
+    while th.iter().any(Thiele::open) {
         if local >= max_points {
             return Err(format!(
                 "degree probe: line not converged after {local} points"
@@ -241,17 +197,17 @@ pub fn probe_line<O: Oracle>(
             let mut fv = f.zero();
             for (k, x) in th.iter_mut().take(s).enumerate() {
                 let y = f.to_element(v[k]);
-                x.push(f, t, y);
+                x.push(t, y);
                 f.add_mul_assign(&mut fv, &weights[k], &y);
             }
-            th[s].push(f, t, fv);
+            th[s].push(t, fv);
         }
         batch = (batch * 2).min(256);
     }
     if th.iter().any(|x| x.failed) {
         return Err("degree probe: Thiele breakdown (unlucky point)".into());
     }
-    let mut out: Vec<(usize, usize)> = th.iter().map(|x| x.degrees(f)).collect();
+    let mut out: Vec<(usize, usize)> = th.iter().map(Thiele::degrees).collect();
     let fd = out.pop().unwrap();
     Ok((out, fd))
 }
