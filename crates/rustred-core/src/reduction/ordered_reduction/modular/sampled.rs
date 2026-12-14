@@ -317,8 +317,9 @@ impl FreezeMode {
 /// an output's non-split rest `R` (T3c) is factored modulo the prime. A
 /// modular factor is lifted over Q from that prime alone when every
 /// coefficient of the monic factor reconstructs (maximal quotient) with
-/// `|num| * den < 2^32`; the factors left are recombined in pairs, then
-/// triples, up to degree 8 (a factor over Q can split modulo the prime). The
+/// `|num| * den < 2^32`; the factors left are recombined in subsets of 2 to
+/// 8 factors (pairs first; sym-5a9c-b4b5, Symbolica 7c2d58a22's budgeted
+/// search) up to degree 8 (a factor over Q can split modulo the prime). The
 /// monic product `K_j` of the lifted ones is kept over Q, and T3c lifts only
 /// `s_j / K_j` across the primes (a part whose factors all lift is known
 /// after the first prime). At a later prime, a part that `K_j` does not
@@ -984,9 +985,73 @@ struct PendingRest {
 /// reconstructs from the one prime with `|num| * den` below this bound (as
 /// Symbolica 3376c46db's `lift_small_factor`).
 const SMALL_FACTOR_BOUND: u64 = 1 << 32;
-/// Option B (B1): modular factors of at most this degree are recombined in
-/// pairs and triples (a factor over Q can split modulo the prime).
+/// Option B (B1): modular factors are recombined into products of at most
+/// this degree (a factor over Q can split modulo the prime), in subsets of
+/// 2 to this many factors (sym-5a9c-b4b5, Symbolica 7c2d58a22).
 const MAX_RECOMBINED_DEGREE: usize = 8;
+
+/// Option B (B1): the steps of the subset search (partial products counted)
+/// per square-free part (Symbolica 7c2d58a22's `RECOMBINATION_BUDGET`).
+const RECOMBINATION_BUDGET: usize = 32_768;
+
+/// Option B (B1): whether a monic product with this constant term can lift
+/// (Symbolica 7c2d58a22's `promising`): a reconstruction within
+/// [`SMALL_FACTOR_BOUND`] needs a large Euclidean quotient. A screen only:
+/// the product is then lifted (and later checked) as any learned factor.
+fn promising(f: &Zp64, constant: &Fe) -> bool {
+    let mut a = f.get_prime();
+    let mut b = field::to_u64(f, constant);
+    let threshold = (a / SMALL_FACTOR_BOUND).saturating_sub(2);
+    while b != 0 {
+        if a / b >= threshold {
+            return true;
+        }
+        (a, b) = (b, a % b);
+    }
+    false
+}
+
+/// Option B (B1): extend `selected` (indices into `pending`, decreasing) by
+/// `left` more factors of total degree at most `degree_left` whose product
+/// with them lifts ([`lift_small_factor`]); every candidate counts against
+/// `budget` (Symbolica 7c2d58a22's `match_product`).
+fn match_product(
+    f: &Zp64,
+    pending: &[Poly],
+    selected: &mut Vec<usize>,
+    left: usize,
+    degree_left: usize,
+    constant: Fe,
+    budget: &mut usize,
+) -> Option<Vec<Rational>> {
+    let last = *selected.last().expect("a selected factor");
+    for i in left - 1..last {
+        if *budget == 0 {
+            break;
+        }
+        *budget -= 1;
+        let degree = pending[i].len() - 1;
+        if degree + (left - 1) > degree_left {
+            continue;
+        }
+        let c = f.mul(&constant, &pending[i][0]);
+        selected.push(i);
+        if left > 1 {
+            if let Some(product) = match_product(f, pending, selected, left - 1, degree_left - degree, c, budget) {
+                return Some(product);
+            }
+        } else if promising(f, &c) {
+            let product = selected
+                .iter()
+                .fold(vec![f.one()], |acc, &j| poly_mul(f, &acc, &pending[j]));
+            if let Some(lifted) = lift_small_factor(f, &product) {
+                return Some(lifted);
+            }
+        }
+        selected.pop();
+    }
+    None
+}
 
 /// Option B (B1): the monic rational polynomial (ascending, leading 1) whose
 /// reduction is the monic modular `factor`, if every coefficient is small.
@@ -1023,8 +1088,8 @@ fn q_mul(a: &[Rational], b: &[Rational]) -> Vec<Rational> {
 
 /// Option B (B1): split the monic square-free `part` (modulo the first
 /// prime) into `K` (monic over Q: the product of its small irreducible
-/// factors, lifted from this prime alone, single or recombined in pairs and
-/// triples up to [`MAX_RECOMBINED_DEGREE`]) and the monic quotient `part /
+/// factors, lifted from this prime alone, single or recombined in subsets of
+/// up to [`MAX_RECOMBINED_DEGREE`] factors and degree) and the monic quotient `part /
 /// K` modulo the prime (the factors that did not lift).
 fn small_factors(f: &Zp64, part: &Poly) -> (Vec<Rational>, Poly) {
     use symbolica::poly::PolyVariable;
@@ -1058,46 +1123,37 @@ fn small_factors(f: &Zp64, part: &Poly) -> (Vec<Rational>, Poly) {
             None => pending.push(factor),
         }
     }
-    // Recombine pairs, then triples, of the small modular factors left.
-    for size in [2usize, 3] {
-        let mut changed = true;
-        while changed {
-            changed = false;
-            let small: Vec<usize> = (0..pending.len())
-                .filter(|&i| pending[i].len() - 1 < MAX_RECOMBINED_DEGREE)
-                .take(if size == 2 { 64 } else { 32 })
-                .collect();
-            'search: for a in 0..small.len() {
-                for b in a + 1..small.len() {
-                    let (i, j) = (small[a], small[b]);
-                    let ij = poly_mul(f, &pending[i], &pending[j]);
-                    if size == 2 {
-                        if ij.len() - 1 <= MAX_RECOMBINED_DEGREE
-                            && let Some(lifted) = lift_small_factor(f, &ij)
-                        {
-                            known = q_mul(&known, &lifted);
-                            pending.remove(j);
-                            pending.remove(i);
-                            changed = true;
-                            break 'search;
-                        }
-                        continue;
-                    }
-                    for c in b + 1..small.len() {
-                        let k = small[c];
-                        let ijk = poly_mul(f, &ij, &pending[k]);
-                        if ijk.len() - 1 <= MAX_RECOMBINED_DEGREE
-                            && let Some(lifted) = lift_small_factor(f, &ijk)
-                        {
-                            known = q_mul(&known, &lifted);
-                            pending.remove(k);
-                            pending.remove(j);
-                            pending.remove(i);
-                            changed = true;
-                            break 'search;
-                        }
-                    }
+    // Recombine subsets of 2 up to MAX_RECOMBINED_DEGREE of the modular
+    // factors left (pairs first), within the budget: a match removes its
+    // factors (Symbolica 7c2d58a22's `recombine`).
+    let mut budget = RECOMBINATION_BUDGET;
+    let mut selected = Vec::with_capacity(MAX_RECOMBINED_DEGREE);
+    for size in 2..=MAX_RECOMBINED_DEGREE {
+        let mut remaining = pending.len();
+        while remaining >= size && budget > 0 {
+            remaining -= 1;
+            let degree = pending[remaining].len() - 1;
+            if degree + size - 1 > MAX_RECOMBINED_DEGREE {
+                continue;
+            }
+            selected.clear();
+            selected.push(remaining);
+            let constant = pending[remaining][0];
+            if let Some(lifted) = match_product(
+                f,
+                &pending,
+                &mut selected,
+                size - 1,
+                MAX_RECOMBINED_DEGREE - degree,
+                constant,
+                &mut budget,
+            ) {
+                known = q_mul(&known, &lifted);
+                // `selected` is decreasing: each removal keeps the next index.
+                for &i in &selected {
+                    pending.remove(i);
                 }
+                remaining -= size - 1;
             }
         }
     }
@@ -5569,6 +5625,34 @@ mod tests {
     /// A dense polynomial over Q modulo `f` (test helper).
     fn b1_reduce(f: &Zp64, poly: &[Rational]) -> Poly {
         reduce_rational_poly(f, poly).expect("no denominator divisible by the prime")
+    }
+
+    /// sym-5a9c-b4b5 (Symbolica 7c2d58a22's recombination): an irreducible
+    /// quartic over Q splitting into four linear factors modulo the first
+    /// prime (the minimal polynomial of `sqrt(a) + sqrt(b)`: `a`, `b` and `ab`
+    /// no squares, `a` and `b` squares modulo the prime; no pair or triple of
+    /// its modular factors lifts) is learned as one four-factor product; the
+    /// large factor beside it is left to the CRT.
+    #[test]
+    fn b1_a_quartic_split_into_four_modular_factors_is_recombined() {
+        let primes = super::super::lift::first_primes(1, false, 4);
+        let f = Zp64::new(primes[0]);
+        let q = |v: i64| Rational::from(v);
+        let half = (f.get_prime() - 1) / 2;
+        let square = |v: i64| ((v as f64).sqrt() as i64).pow(2) == v;
+        let residues: Vec<i64> = (2..200i64)
+            .filter(|&v| !square(v) && f.is_one(&f.pow(&f.to_element(v as u64), half)))
+            .collect();
+        let a = residues[0];
+        let b = *residues[1..].iter().find(|&&b| !square(a * b)).expect("a second residue");
+        // x^4 - 2 (a + b) x^2 + (a - b)^2
+        let quartic = vec![q((a - b) * (a - b)), q(0), q(-2 * (a + b)), q(0), q(1)];
+        let big = Integer::from(2u64).pow(70) + Integer::from(11u64);
+        let x_big = vec![Rational::from(big), q(1)];
+        let part = b1_reduce(&f, &q_mul(&quartic, &x_big));
+        let (k, quotient) = small_factors(&f, &part);
+        assert_eq!(k, quartic, "the quartic (a = {a}, b = {b}) recombined from four factors");
+        assert_eq!(quotient, b1_reduce(&f, &x_big));
     }
 
     /// Option B (B1): the small irreducible factors of a non-split part are
