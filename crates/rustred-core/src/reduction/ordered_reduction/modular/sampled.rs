@@ -31,7 +31,9 @@
 //!   degrees, and every output with a known denominator part is lifted in
 //!   the reduced normalization `f x K_int` (see [`FactorRestMode`]); the
 //!   lift also freezes the numerator values a common scalar denominator of
-//!   the frozen ones clears (B4, `numerator.rs`);
+//!   the frozen ones clears (B4, `numerator.rs`) and hands the source Taylor
+//!   forms of dense numerators, so that only their unknown middle is
+//!   interpolated (B5);
 //! - points are split into replay batches of at most `batch_points` (and at
 //!   least `MIN_BATCH_POINTS`) so that the batches of a round fill whole
 //!   waves of the threads; several primes share a round only when one prime's
@@ -82,6 +84,7 @@ use super::field::{self, Fe, Poly};
 use super::lift::{
     Candidate, Frozen, ImageSource, NumeratorReuse, PrimeImages, Verification, image_from,
 };
+use super::numerator::Taylor;
 use super::replay::{ReplayBatch, ReplayError, replay};
 use super::{ModularStatistics, Trace, error};
 use crate::reduction::ReductionError;
@@ -365,13 +368,25 @@ impl FreezeMode {
 /// again), and a lift whose candidate a verification prime refutes reuses
 /// nothing again.
 ///
+/// B5, a Taylor-shifted dense numerator (Symbolica 5a9c11487's `Taylor`;
+/// `numerator.rs`): for an output with a kept denominator whose lifted
+/// numerator (of `g`, or of `f` without denominator) is dense of degree 16
+/// to 512 the lift may hand over a [`Taylor`] form `N(x) = x^power sum_k b_k
+/// (x - c)^k` with the low and high runs of `b_k` known: a later prime then
+/// interpolates only the middle (`(value x D - offset) / factor` by Newton,
+/// see [`ShiftedSolve`]) when it is shorter than the unfrozen coefficients of
+/// T3's solve, and checks the numerator at the check points. A refuted form
+/// falls back to S1's Newton on all the prime's points and the output gets
+/// no form again.
+///
 /// `mutate` (test hook): as `1`, with every learned product `K_j` made wrong
 /// (its constant coefficient moved by one), every known part `K` of B2,
-/// every `K_int` of B3 and every value B4 supplies too: every use must be
-/// refuted (a part it does not divide, a kept denominator refuted, a partly
-/// known interpolation refuted, a `K_int` not dividing a prime's
-/// denominator, a frozen solve holding a B4 value refuted at the check
-/// points) and the rows stay the same. Shards never learn factors (they
+/// every `K_int` of B3, every value B4 supplies and the constant `b_0` of
+/// every Taylor form of B5 too: every use must be refuted (a part it does
+/// not divide, a kept denominator refuted, a partly known interpolation
+/// refuted, a `K_int` not dividing a prime's denominator, a frozen solve
+/// holding a B4 value or a shifted solve refuted at the check points) and
+/// the rows stay the same. Shards never learn factors (they
 /// never freeze).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FactorRestMode {
@@ -440,14 +455,14 @@ impl FactorRestMode {
 
 /// Option B: the stages a setting other than `0` runs (1: B1's learned
 /// factors, 2: and B2's partly known denominators, 3: and B3's reduced
-/// normalization, 4: and B4's frozen scalar denominators); tests may stop at
-/// an earlier stage.
+/// normalization, 4: and B4's frozen scalar denominators, 5: and B5's Taylor
+/// forms); tests may stop at an earlier stage.
 fn factor_stages() -> u8 {
     #[cfg(test)]
     if let Some(stages) = FACTOR_STAGES_TEST.with(std::cell::Cell::get) {
         return stages;
     }
-    4
+    5
 }
 
 /// Option B: the first stage `mutate` corrupts (1 = every stage); tests may
@@ -580,6 +595,9 @@ thread_local! {
     /// Tests: B4's frozen solves holding values a frozen scalar denominator
     /// supplied, used and refuted (output-primes).
     pub(crate) static REUSE_SOURCE_COUNTS_TEST: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+    /// Tests: B5's shifted solves used and refuted (output-primes).
+    pub(crate) static TAYLOR_SOURCE_COUNTS_TEST: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
     /// Tests: Option B's learned factors used and refuted (output-primes) by
     /// the sources of this thread (every stage).
@@ -1396,6 +1414,9 @@ const FROM_SOLVE: u8 = 1;
 /// T3b/T3c: an interpolation started as S1's Newton on a frozen or lifted
 /// denominator (refuted when it ends in Thiele: the denominator was wrong).
 const FROM_DENOMINATOR: u8 = 2;
+/// B5: an interpolation started as a shifted solve (refuted when it ends in
+/// any other state: the Taylor form was wrong).
+const FROM_TAYLOR: u8 = 3;
 
 /// Outcome of feeding samples to a [`Newton`] interpolation.
 enum Fed {
@@ -1494,6 +1515,164 @@ impl Newton {
         }
         field::trim(f, &mut poly);
         poly
+    }
+}
+
+/// B5: a Taylor form of the lift modulo one prime (see [`ShiftedSolve`]).
+struct ShiftedForm {
+    center: Fe,
+    power: usize,
+    /// `b_k` modulo the prime (zero in the unknown interval).
+    known: Poly,
+    start: usize,
+}
+
+impl ShiftedForm {
+    /// `None` when the prime divides a known coefficient's denominator.
+    fn new(f: &Zp64, taylor: &Taylor) -> Option<Self> {
+        let known: Poly = taylor
+            .known
+            .iter()
+            .map(|r| {
+                let d = field::reduce(f, r.denominator_ref());
+                (!f.is_zero(&d)).then(|| f.div(&field::reduce(f, r.numerator_ref()), &d))
+            })
+            .collect::<Option<Poly>>()?;
+        Some(Self {
+            center: field::reduce(f, &Integer::from(taylor.center)),
+            power: taylor.power,
+            known,
+            start: taylor.start,
+        })
+    }
+
+    /// `(offset(x), factor(x))`.
+    fn at(&self, f: &Zp64, x: Fe) -> (Fe, Fe) {
+        let t = f.sub(&x, &self.center);
+        let monomial = power_of(f, x, self.power);
+        (
+            f.mul(&monomial, &field::horner(f, &self.known, t)),
+            f.mul(&monomial, &power_of(f, t, self.start)),
+        )
+    }
+
+    /// `offset + factor U` in ascending monomial coefficients, trimmed.
+    fn numerator(&self, f: &Zp64, u: &Poly) -> Poly {
+        // sum_k b_k (x - c)^k: the Taylor shift by -c (Ruffini-Horner).
+        let mut inner = self.known.clone();
+        let shift = f.neg(&self.center);
+        let n = inner.len();
+        for i in 0..n.saturating_sub(1) {
+            for j in (i..n - 1).rev() {
+                let carry = f.mul(&inner[j + 1], &shift);
+                inner[j] = f.add(&inner[j], &carry);
+            }
+        }
+        if !u.is_empty() {
+            let mut factor: Poly = vec![f.one()];
+            for _ in 0..self.start {
+                factor = times_linear(f, &factor, self.center);
+            }
+            let product = poly_mul(f, &factor, u);
+            if inner.len() < product.len() {
+                inner.resize(product.len(), f.zero());
+            }
+            for (c, p) in inner.iter_mut().zip(&product) {
+                *c = f.add(&*c, p);
+            }
+        }
+        let mut poly = vec![f.zero(); self.power];
+        poly.extend(inner);
+        field::trim(f, &mut poly);
+        poly
+    }
+}
+
+/// `x^e` over the prime.
+fn power_of(f: &Zp64, x: Fe, e: usize) -> Fe {
+    let mut value = f.one();
+    for _ in 0..e {
+        value = f.mul(&value, &x);
+    }
+    value
+}
+
+/// B5: the numerator of an output with a kept denominator from a Taylor form
+/// of the lift (`numerator.rs`): `N(x) = offset(x) + factor(x) U(x)` with
+/// `offset = x^power sum_{known k} b_k (x - c)^k`, `factor = x^power (x -
+/// c)^start` and `U` of degree below the unknowns, interpolated by S1's
+/// Newton (at most `unknowns` nodes) from `(value x D - offset) / factor` at
+/// the prime's points and checked at `verification_points` further ones (no
+/// unknown: the offset alone, checked). Any disagreement refutes the form:
+/// S1's Newton on all the prime's points, and no Taylor form for the output
+/// again (see [`FactorRestMode`]).
+struct ShiftedSolve {
+    form: ShiftedForm,
+    unknowns: usize,
+    newton: Newton,
+    checks: usize,
+    consumed: usize,
+    result: Option<Poly>,
+}
+
+impl ShiftedSolve {
+    /// `None` when the prime divides a known coefficient's denominator.
+    fn new(f: &Zp64, taylor: &Taylor) -> Option<Self> {
+        Some(Self {
+            form: ShiftedForm::new(f, taylor)?,
+            unknowns: taylor.unknowns(),
+            newton: Newton::new(),
+            checks: 0,
+            consumed: 0,
+            result: None,
+        })
+    }
+
+    /// The points of the solve so far (Newton's nodes).
+    fn nodes(&self) -> usize {
+        self.newton.nodes.len()
+    }
+
+    fn feed(
+        &mut self,
+        f: &Zp64,
+        xs: &[Fe],
+        values: impl Fn(usize) -> Option<Fe>,
+        required: usize,
+    ) -> Fed {
+        if self.result.is_some() {
+            return Fed::Done;
+        }
+        if self.unknowns == 0 {
+            while self.consumed < xs.len() {
+                let i = self.consumed;
+                self.consumed += 1;
+                let Some(y) = values(i) else {
+                    continue;
+                };
+                if y != self.form.at(f, xs[i]).0 {
+                    return Fed::Refuted;
+                }
+                self.checks += 1;
+                if self.checks >= required {
+                    self.result = Some(self.form.numerator(f, &vec![]));
+                    return Fed::Done;
+                }
+            }
+            return Fed::Open;
+        }
+        let form = &self.form;
+        let reduced = |i: usize| {
+            let y = values(i)?;
+            let (offset, factor) = form.at(f, xs[i]);
+            (!f.is_zero(&factor)).then(|| f.div(&f.sub(&y, &offset), &factor))
+        };
+        let fed = self.newton.feed(f, xs, reduced, required, self.unknowns);
+        if let Fed::Done = fed {
+            let u = self.newton.result.clone().unwrap_or_default();
+            self.result = Some(self.form.numerator(f, &u));
+        }
+        fed
     }
 }
 
@@ -1605,13 +1784,20 @@ enum Interpolation {
         known: Poly,
         limit: usize,
     },
+    /// B5: S1 with a Taylor form of the numerator (the kept denominator
+    /// modulo this prime and S1's node limit, for the fallback).
+    Shifted {
+        solve: ShiftedSolve,
+        denominator: Poly,
+        limit: usize,
+    },
 }
 
 /// What [`Interpolation::feed`] does after a refutation.
 enum Refutation {
     /// A kept denominator: Thiele on all the points.
     Known,
-    /// Frozen values: S1's Newton on all the points.
+    /// Frozen values or a Taylor form: S1's Newton on all the points.
     Frozen(Poly, usize),
 }
 
@@ -1662,6 +1848,22 @@ impl Interpolation {
                     Fed::Refuted => Refutation::Frozen(std::mem::take(denominator), *limit),
                 }
             }
+            Self::Shifted {
+                solve,
+                denominator,
+                limit,
+            } => {
+                let kept = &*denominator;
+                let values = |i: usize| {
+                    let d = field::horner(f, kept, xs[i]);
+                    (!f.is_zero(&d)).then(|| f.mul(&ys[i], &d))
+                };
+                match solve.feed(f, xs, values, required) {
+                    Fed::Done => return true,
+                    Fed::Open => return false,
+                    Fed::Refuted => Refutation::Frozen(std::mem::take(denominator), *limit),
+                }
+            }
         };
         match refutation {
             Refutation::Known => {
@@ -1687,6 +1889,7 @@ impl Interpolation {
             Self::Partial { solve, .. } => solve.points(),
             Self::Known { newton, .. } => newton.nodes.len(),
             Self::Frozen { solve, .. } => solve.rows.len(),
+            Self::Shifted { solve, .. } => solve.nodes(),
         }
     }
 
@@ -1708,6 +1911,12 @@ impl Interpolation {
                 .as_ref()
                 .map(|numerator| reduced_known(f, numerator, denominator)),
             Self::Frozen {
+                solve, denominator, ..
+            } => solve
+                .result
+                .as_ref()
+                .map(|numerator| reduced_known(f, numerator, denominator)),
+            Self::Shifted {
                 solve, denominator, ..
             } => solve
                 .result
@@ -2734,6 +2943,11 @@ pub(super) struct SampledSource<'a> {
     /// B4: per output, whether its frozen values hold some a frozen scalar
     /// denominator supplied (learned with them).
     reused: Vec<bool>,
+    /// B5: per output, the Taylor form of its numerator learned from the
+    /// lift (in `f`'s normalization), and whether one was refuted (none
+    /// again).
+    taylor: Vec<Option<Taylor>>,
+    no_taylor: Vec<bool>,
     /// T3: outputs whose frozen numerator values were refuted (never frozen
     /// again), and whose frozen denominator was refuted (T3b never again).
     unfreezable: Vec<bool>,
@@ -2788,6 +3002,8 @@ impl<'a> SampledSource<'a> {
             no_partial: vec![],
             scales: vec![],
             reused: vec![],
+            taylor: vec![],
+            no_taylor: vec![],
             unfreezable: vec![],
             no_frozen_denominator: vec![],
             #[cfg(test)]
@@ -2810,6 +3026,7 @@ impl<'a> SampledSource<'a> {
     fn need_of(&self, t: usize, state: &Interpolation) -> usize {
         match state {
             Interpolation::Frozen { solve, .. } => solve.unknown.len(),
+            Interpolation::Shifted { solve, .. } => solve.unknowns,
             Interpolation::Known { limit, .. } | Interpolation::Partial { limit, .. } => *limit,
             Interpolation::Thiele(_) | Interpolation::FellBack(_) => {
                 self.first_nodes.get(t).copied().unwrap_or(0)
@@ -2826,10 +3043,26 @@ impl<'a> SampledSource<'a> {
                 };
                 let limit = known.numerator_degree + 1;
                 // T3: frozen numerator coefficients (learned from the lift).
-                if let Some(Some(values)) = self.frozen.get(t)
-                    && let Some(solve) =
+                let frozen = match self.frozen.get(t) {
+                    Some(Some(values)) => {
                         FrozenSolve::new(f, values, self.freeze_mode == Ok(FreezeMode::Mutate))
+                    }
+                    _ => None,
+                };
+                // B5: a Taylor form leaving fewer unknowns than the frozen
+                // solve (or S1).
+                let unfrozen = frozen.as_ref().map_or(limit, |solve| solve.unknown.len());
+                if let Some(Some(taylor)) = self.taylor.get(t)
+                    && taylor.unknowns() < unfrozen
+                    && let Some(solve) = ShiftedSolve::new(f, taylor)
                 {
+                    return Interpolation::Shifted {
+                        solve,
+                        denominator,
+                        limit,
+                    };
+                }
+                if let Some(solve) = frozen {
                     return Interpolation::Frozen {
                         solve,
                         denominator,
@@ -3063,10 +3296,12 @@ impl<'a> SampledSource<'a> {
 
     /// T3: how `state` (of output `t`) starts from frozen values:
     /// [`FROM_SOLVE`] (a frozen solve), [`FROM_DENOMINATOR`] (S1's Newton on
-    /// a frozen denominator, T3b, or on a lifted non-split part, T3c) or 0.
+    /// a frozen denominator, T3b, or on a lifted non-split part, T3c),
+    /// [`FROM_TAYLOR`] (B5's shifted solve) or 0.
     fn frozen_kind(&self, t: usize, state: &Interpolation) -> u8 {
         match state {
             Interpolation::Frozen { .. } => FROM_SOLVE,
+            Interpolation::Shifted { .. } => FROM_TAYLOR,
             Interpolation::Known { .. }
                 if self.known.get(t).is_some_and(Option::is_none)
                     || self.rests.get(t).is_some_and(Option::is_some) =>
@@ -4181,6 +4416,8 @@ impl<'a> SampledSource<'a> {
         // B4: frozen solves holding values a frozen scalar denominator
         // supplied.
         let (mut reuse_used, mut reuse_refuted) = (0, 0);
+        // B5: shifted solves.
+        let (mut taylor_used, mut taylor_refuted) = (0, 0);
         for (index, state) in states.iter().enumerate() {
             let kind = frozen_at[index];
             if kind == 0 {
@@ -4195,8 +4432,22 @@ impl<'a> SampledSource<'a> {
             // one already).
             let numerator_refuted = kind == FROM_SOLVE && !matches!(state, Interpolation::Frozen { .. });
             let denominator_refuted = matches!(state, Interpolation::FellBack(_));
-            if numerator_refuted || denominator_refuted {
+            // B5: a wrong Taylor form: the shifted solve fell back.
+            let form_refuted = kind == FROM_TAYLOR && !matches!(state, Interpolation::Shifted { .. });
+            if numerator_refuted || denominator_refuted || form_refuted {
                 refuted += 1;
+            }
+            if kind == FROM_TAYLOR {
+                taylor_used += 1;
+                if form_refuted {
+                    taylor_refuted += 1;
+                    if let Some(slot) = self.no_taylor.get_mut(t) {
+                        *slot = true;
+                    }
+                    if let Some(slot) = self.taylor.get_mut(t) {
+                        *slot = None;
+                    }
+                }
             }
             if reusing {
                 reuse_used += 1;
@@ -4255,6 +4506,23 @@ impl<'a> SampledSource<'a> {
                 }
             );
         }
+        if self.numerator_reuse().taylor {
+            self.factor_count(taylor_used, taylor_refuted);
+            #[cfg(test)]
+            TAYLOR_SOURCE_COUNTS_TEST.with(|c| {
+                let (u, r) = c.get();
+                c.set((u + taylor_used, r + taylor_refuted));
+            });
+            eprintln!(
+                "rustred sampled: Taylor-shifted numerators (B5{}): shifted solves refuted at {taylor_refuted} \
+                 of {taylor_used} output-primes",
+                if self.factor_mode().mutates(5) {
+                    ", MUTATED"
+                } else {
+                    ""
+                }
+            );
+        }
         // The frozen state of the call (first prime's view).
         let unfrozen: Vec<usize> = states
             .iter()
@@ -4263,6 +4531,7 @@ impl<'a> SampledSource<'a> {
             .filter(|&(t, _)| frozen_at[t] != 0)
             .map(|(t, state)| match state {
                 Interpolation::Frozen { solve, .. } => solve.unknown.len(),
+                Interpolation::Shifted { solve, .. } => solve.unknowns,
                 // refuted at the first prime: S1's or Thiele's need
                 other => self.need_of(t, other),
             })
@@ -4612,12 +4881,14 @@ impl<'a> ImageSource for SampledSource<'a> {
         self.freezing()
     }
 
-    /// B4 (stage 4 of Option B, with T3).
+    /// B4 and B5 (stages 4 and 5 of Option B, with T3).
     fn numerator_reuse(&self) -> NumeratorReuse {
         let mode = self.factor_mode();
         NumeratorReuse {
             denominator: mode.on() && factor_stages() >= 4 && self.freezing(),
             mutate_denominator: mode.mutates(4),
+            taylor: mode.on() && factor_stages() >= 5 && self.freezing(),
+            mutate_taylor: mode.mutates(5),
         }
     }
 
@@ -4642,6 +4913,8 @@ impl<'a> ImageSource for SampledSource<'a> {
         if !self.freezing() || frozen.len() != outputs || self.known.len() != outputs {
             return;
         }
+        // B5: the lift's forms (those of `g` under B3).
+        let lifted = frozen;
         // B3: the lift froze the values of `g = f K_int`; S1 / T3 / T3b use
         // `f`'s.
         let unscaled: Vec<(Option<(usize, usize)>, Vec<Option<Rational>>)>;
@@ -4660,6 +4933,7 @@ impl<'a> ImageSource for SampledSource<'a> {
                     degrees: *degrees,
                     values,
                     reused: original.reused,
+                    taylor: original.taylor,
                 })
                 .collect();
             &converted[..]
@@ -4707,6 +4981,28 @@ impl<'a> ImageSource for SampledSource<'a> {
             .collect();
         self.reused = (0..outputs)
             .map(|t| self.frozen[t].is_some() && frozen[t].reused > 0)
+            .collect();
+        // B5: the Taylor forms of the outputs with a kept denominator whose
+        // degrees in the lift are S1's, in `f`'s normalization (B3: divided
+        // by `lc(K_int)`), unless one was refuted before.
+        self.no_taylor.resize(outputs, false);
+        self.taylor = (0..outputs)
+            .map(|t| {
+                let known = self.known[t].as_ref()?;
+                let form = lifted[t].taylor?;
+                let (numerator, denominator) = frozen[t].degrees?;
+                if self.no_taylor[t]
+                    || numerator != known.numerator_degree
+                    || denominator != self.kept_degree(t, known)
+                    || form.power + form.known.len() != numerator + 1
+                {
+                    return None;
+                }
+                Some(match self.scales.get(t).and_then(Option::as_ref) {
+                    Some(scale) => form.times(&(&Rational::one() / &scale.lead())),
+                    None => form.clone(),
+                })
+            })
             .collect();
     }
 
@@ -5591,6 +5887,7 @@ mod tests {
                 degrees: Some((1, 1)),
                 values: &values,
                 reused: 0,
+                taylor: None,
             },
         );
         assert_eq!(degrees, Some((1, 3)));
@@ -5605,6 +5902,7 @@ mod tests {
                 degrees: Some((1, 1)),
                 values: &values,
                 reused: 0,
+                taylor: None,
             },
         );
         assert_eq!(unscaled, vec![None, Some(q(3, 1)), None, None, None]);
@@ -5614,6 +5912,7 @@ mod tests {
                 degrees: None,
                 values: &[],
                 reused: 0,
+                taylor: None,
             },
         );
         assert_eq!((degrees, unscaled), (None, vec![]));
@@ -6382,6 +6681,85 @@ mod tests {
             .prime1_shard(&shard, &executor, &mut ModularStatistics::default())
             .to_string();
         assert!(refused.contains("refused") && refused.contains("RUSTRED_RESUME_DIR"), "{refused}");
+    }
+
+    /// B5 (sym-5a9c-b4b5): a shifted solve interpolates only the middle of a
+    /// Taylor form (as many nodes as unknowns, then the checks) and returns
+    /// the numerator; a form without unknowns only checks; a wrong form (its
+    /// constant moved by one) is refuted, and as an [`Interpolation`] falls
+    /// back to S1's Newton with the same result; points at zero or at the
+    /// center are skipped; a prime dividing a known denominator gives no
+    /// solve.
+    #[test]
+    fn b5_a_shifted_solve_interpolates_the_middle_and_a_wrong_form_is_refuted() {
+        let f = Zp64::new(S1_PRIME);
+        let q = |v: i64| Rational::from(v);
+        // N(x) = x (sum_{k <= 18} b_k (x - 2)^k), b_k = k + 1 except b_7..b_11.
+        let b: Vec<Rational> = (0..=18i64)
+            .map(|k| q(if (7..12).contains(&k) { 1000 + k } else { k + 1 }))
+            .collect();
+        let mut known = b.clone();
+        for value in &mut known[7..12] {
+            *value = Rational::zero();
+        }
+        let form = Taylor {
+            center: 2,
+            power: 1,
+            known,
+            start: 7,
+            end: 12,
+        };
+        let full = Taylor {
+            known: b.clone(),
+            start: 19,
+            end: 19,
+            ..form.clone()
+        };
+        let numerator: Poly = full
+            .expand()
+            .unwrap()
+            .iter()
+            .map(|r| field::reduce(&f, r.numerator_ref()))
+            .collect();
+        let denominator: Poly = vec![f.to_element(3), f.one()]; // x + 3
+        let xs: Vec<Fe> = (10..60u64).map(|x| f.to_element(x)).collect();
+        let ys: Vec<Fe> = xs
+            .iter()
+            .map(|&x| f.div(&field::horner(&f, &numerator, x), &field::horner(&f, &denominator, x)))
+            .collect();
+        let values = |i: usize| Some(f.mul(&ys[i], &field::horner(&f, &denominator, xs[i])));
+        let mut solve = ShiftedSolve::new(&f, &form).unwrap();
+        assert!(matches!(solve.feed(&f, &xs[..5], values, 2), Fed::Open));
+        assert!(matches!(solve.feed(&f, &xs[..7], values, 2), Fed::Done));
+        assert_eq!(solve.nodes(), 5);
+        assert_eq!(solve.result.as_ref(), Some(&numerator));
+        // points at zero and at the center (factor zero) solve nothing: skipped
+        let singular: Vec<Fe> = [0u64, 2].into_iter().map(|x| f.to_element(x)).chain(xs.iter().copied()).collect();
+        let at_singular = |i: usize| Some(field::horner(&f, &numerator, singular[i]));
+        let mut solve = ShiftedSolve::new(&f, &form).unwrap();
+        assert!(matches!(solve.feed(&f, &singular[..8], at_singular, 2), Fed::Open));
+        assert!(matches!(solve.feed(&f, &singular[..9], at_singular, 2), Fed::Done));
+        assert_eq!((solve.nodes(), solve.result.as_ref()), (5, Some(&numerator)));
+        let mut solve = ShiftedSolve::new(&f, &full).unwrap();
+        assert!(matches!(solve.feed(&f, &xs, values, 2), Fed::Done));
+        assert_eq!((solve.nodes(), solve.result.as_ref()), (0, Some(&numerator)));
+        for wrong in [&form, &full] {
+            let mut wrong = wrong.clone();
+            wrong.known[0] = &wrong.known[0] + &Rational::one();
+            let mut solve = ShiftedSolve::new(&f, &wrong).unwrap();
+            assert!(matches!(solve.feed(&f, &xs, values, 2), Fed::Refuted));
+            let mut state = Interpolation::Shifted {
+                solve: ShiftedSolve::new(&f, &wrong).unwrap(),
+                denominator: denominator.clone(),
+                limit: numerator.len(),
+            };
+            assert!(state.feed(&f, &xs, &ys, 2));
+            assert!(matches!(state, Interpolation::Known { .. }));
+            assert_eq!(state.result(&f), Some(reduced_known(&f, &numerator, &denominator)));
+        }
+        let mut divided = form.clone();
+        divided.known[0] = Rational::from((Integer::one(), Integer::from(S1_PRIME)));
+        assert!(ShiftedSolve::new(&f, &divided).is_none());
     }
 }
 

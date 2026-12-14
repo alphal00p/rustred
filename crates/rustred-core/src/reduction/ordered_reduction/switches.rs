@@ -62,7 +62,7 @@
 //!   (`RUSTRED_SAMPLED_FREEZE_COEFFS=1` or `mutate`, and
 //!   `RUSTRED_SAMPLED_KNOWN_DENOMINATOR=1` or `mutate`), else refused.
 //!   sym-5a9c-b4b5: `1` and `mutate` also run B4 (frozen scalar
-//!   denominators); same values.
+//!   denominators) and B5 (Taylor-shifted dense numerators); same values.
 //!
 //! A value that is not UTF-8 is refused for every checked switch. Unset is
 //! always valid (the default).

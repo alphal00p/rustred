@@ -50,13 +50,15 @@
 //! returns `g / K` in the coefficient context's normal form, the same
 //! function as `f` for any `K`.
 //!
-//! sym-5a9c-b4b5 Option B4 (`RUSTRED_SAMPLED_FACTOR_REST`, with T3): a source
-//! may ask the lift ([`ImageSource::numerator_reuse`]) to freeze the
+//! sym-5a9c-b4b5 Options B4 and B5 (`RUSTRED_SAMPLED_FACTOR_REST`, with T3): a
+//! source may ask the lift ([`ImageSource::numerator_reuse`]) to freeze the
 //! numerator values that a common scalar denominator of the frozen ones
-//! clears within the margin (`numerator.rs`, Symbolica 5a9c11487's
-//! `reuse_denominator`): they reach the source and the candidates earlier.
-//! A lift whose candidate a verification prime refutes reuses nothing
-//! again.
+//! clears within the margin (B4, Symbolica 5a9c11487's `reuse_denominator`):
+//! they reach the source and the candidates earlier; and, for a dense
+//! numerator without denominator, to hand the source a Taylor form in powers
+//! of `x - c` with its low and high runs known (B5, `Taylor`; a form without
+//! unknowns gives the candidate). See `numerator.rs`. A lift whose candidate
+//! a verification prime refutes reuses nothing again.
 //!
 //! The driver checks the caller's resource budgets before every round and
 //! every consumed prime, and the executor before every job (see
@@ -419,6 +421,9 @@ pub(super) struct Frozen<'a> {
     /// sym-5a9c-b4b5 B4: how many of `values` a frozen scalar denominator
     /// supplied at the last image (unconfirmed hypotheses; 0 without B4).
     pub reused: usize,
+    /// B5: a Taylor form of the numerator at the last image (a hypothesis:
+    /// every image built from it must be checked).
+    pub taylor: Option<&'a numerator::Taylor>,
 }
 
 /// sym-5a9c-b4b5 Option B4: the numerator lifts a source asks the lift for
@@ -430,15 +435,44 @@ pub(super) struct NumeratorReuse {
     pub denominator: bool,
     /// Test hook (`mutate`): every value B4 accepts is moved by one.
     pub mutate_denominator: bool,
+    /// B5: Taylor forms of dense numerators without denominator.
+    pub taylor: bool,
+    /// Test hook (`mutate`): the constant of every Taylor form moved by one.
+    pub mutate_taylor: bool,
+}
+
+/// sym-5a9c-b4b5 B4 / B5: what the numerator lifts of one lift did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ReuseCounts {
+    /// B4: values a frozen scalar denominator supplied (summed over the
+    /// images), candidates holding such values that reached a verification
+    /// prime, and those refuted there.
+    pub values: usize,
+    pub verified: usize,
+    pub refuted: usize,
+    /// B5: Taylor forms handed to the source and candidates expanded from a
+    /// form without unknowns (summed over the images), expanded candidates
+    /// that reached a verification prime, and those refuted there.
+    pub forms: usize,
+    pub expanded: usize,
+    pub expanded_verified: usize,
+    pub expanded_refuted: usize,
 }
 
 #[cfg(test)]
 thread_local! {
-    /// Tests: B4 of the lifts run on this thread: values a frozen scalar
-    /// denominator supplied, candidates holding such values that reached the
-    /// verification primes, and those refuted there.
-    pub(crate) static REUSE_COUNTS_TEST: std::cell::Cell<(usize, usize, usize)> =
-        const { std::cell::Cell::new((0, 0, 0)) };
+    /// Tests: the numerator lifts (B4, B5) of the lifts run on this thread.
+    pub(crate) static REUSE_COUNTS_TEST: std::cell::Cell<ReuseCounts> = const {
+        std::cell::Cell::new(ReuseCounts {
+            values: 0,
+            verified: 0,
+            refuted: 0,
+            forms: 0,
+            expanded: 0,
+            expanded_verified: 0,
+            expanded_refuted: 0,
+        })
+    };
 }
 
 /// How the lift decides stability (read once per lift).
@@ -447,7 +481,7 @@ struct LiftSettings {
     early: EarlyVerify,
     /// T3: track frozen rationals for the source.
     freeze: bool,
-    /// B4 (with `freeze` only).
+    /// B4 / B5 (with `freeze` only).
     numerator: NumeratorReuse,
 }
 
@@ -467,17 +501,23 @@ struct Lift {
     early: bool,
     /// B4: the values a frozen scalar denominator supplied at the last image,
     /// whether the candidate holds such values, and whether a verification
-    /// prime refuted a candidate of this lift (no reuse from then on).
+    /// prime refuted a candidate of this lift (no reuse from then on, B5
+    /// included).
     reused: usize,
     reuse_candidate: bool,
     no_reuse: bool,
+    /// B5: the Taylor form of the last image, and whether the candidate is
+    /// the expansion of one.
+    taylor: Option<numerator::Taylor>,
+    expanded: bool,
 }
 
 impl Lift {
-    /// B4: a verification prime refuted this lift's candidate: no reuse from
-    /// then on, and every hypothesis derived so far (the frozen and reused
-    /// values, the last guesses, the candidate) dropped, so that none reaches
-    /// the source or a later candidate; the CRT residues stay.
+    /// B4 / B5: a verification prime refuted this lift's candidate: no reuse
+    /// from then on, and every hypothesis derived so far (the frozen and
+    /// reused values, the last guesses, the Taylor form, the candidate)
+    /// dropped, so that none reaches the source or a later candidate; the CRT
+    /// residues stay.
     fn invalidate(&mut self) {
         self.no_reuse = true;
         self.frozen.clear();
@@ -487,6 +527,8 @@ impl Lift {
         self.early = false;
         self.reused = 0;
         self.reuse_candidate = false;
+        self.taylor = None;
+        self.expanded = false;
     }
 
     fn new(degrees: Option<(usize, usize)>) -> Self {
@@ -503,6 +545,8 @@ impl Lift {
             reused: 0,
             reuse_candidate: false,
             no_reuse: false,
+            taylor: None,
+            expanded: false,
         }
     }
 
@@ -536,6 +580,7 @@ impl Lift {
         }
         self.images += 1;
         self.reused = 0;
+        self.taylor = None;
         if confirmed {
             self.stable = true;
             self.early = false;
@@ -584,6 +629,33 @@ impl Lift {
                 );
             }
             self.previous_guesses = guesses.clone();
+            // B5: a Taylor form of a dense numerator without denominator when
+            // it leaves fewer unknowns than ordinary freezing (some value is
+            // unfrozen); one without unknowns gives the candidate.
+            self.expanded = false;
+            if settings.numerator.taylor
+                && !self.no_reuse
+                && let Some((numerator, 0)) = self.degrees
+                && self.residues.len() == numerator + 1
+            {
+                let budget = self.frozen.iter().filter(|value| value.is_none()).count();
+                self.taylor = numerator::Taylor::predict(
+                    &self.residues,
+                    &image.numerator,
+                    prime,
+                    &self.frozen,
+                    &self.modulus,
+                    &bound,
+                    budget,
+                    settings.numerator.mutate_taylor,
+                );
+                if let Some(values) = self.taylor.as_ref().and_then(numerator::Taylor::expand)
+                    && values.len() == guesses.len()
+                {
+                    guesses = values.into_iter().map(Some).collect();
+                    self.expanded = true;
+                }
+            }
             guesses.into_iter().collect::<Option<Vec<_>>>()
         } else {
             self.residues.iter().map(reconstruct).collect::<Option<Vec<_>>>()
@@ -607,7 +679,8 @@ impl Lift {
         };
         self.stable = repeated || early;
         self.early = early && !repeated;
-        self.reuse_candidate = candidate.is_some() && self.reused > 0;
+        self.expanded &= candidate.is_some();
+        self.reuse_candidate = candidate.is_some() && self.reused > 0 && !self.expanded;
         self.candidate = candidate;
     }
 }
@@ -724,9 +797,8 @@ struct Driver<'a, S> {
     usable: usize,
     /// Primes consumed so far (bounded by `max_primes`).
     consumed: usize,
-    /// B4: values a frozen scalar denominator supplied, candidates holding
-    /// such values verified, and refuted.
-    reuse: (usize, usize, usize),
+    /// B4 / B5: what the numerator lifts did.
+    reuse: ReuseCounts,
 }
 
 impl<S: PartialEq + Send + Sync> Driver<'_, S> {
@@ -797,7 +869,11 @@ impl<S: PartialEq + Send + Sync> Driver<'_, S> {
         self.executor.map_mut(&mut group.lifts, |t, lift| {
             lift.add(prime, &terminals[t], context, &settings)
         })?;
-        self.reuse.0 += group.lifts.iter().map(|lift| lift.reused).sum::<usize>();
+        for lift in &group.lifts {
+            self.reuse.values += lift.reused;
+            self.reuse.forms += usize::from(lift.taylor.is_some());
+            self.reuse.expanded += usize::from(lift.expanded);
+        }
         statistics.lift_seconds += started.elapsed().as_secs_f64();
         self.usable += 1;
         Ok(index)
@@ -835,19 +911,22 @@ impl<S: PartialEq + Send + Sync> Driver<'_, S> {
         prefetched: &mut VecDeque<(u64, Option<PrimeImages<S>>)>,
         statistics: &mut ModularStatistics,
     ) -> Result<bool, I::Error> {
-        // B4: the candidates holding reused values checked by this
-        // verification, and the lifts it refutes (no reuse from then on).
-        let reusing: Vec<bool> = self.groups[leader]
+        // B4 / B5: the candidates holding reused values or expanded from a
+        // Taylor form checked by this verification, and the lifts it refutes
+        // (no reuse from then on).
+        let reusing: Vec<(bool, bool)> = self.groups[leader]
             .lifts
             .iter()
-            .map(|lift| lift.reuse_candidate)
+            .map(|lift| (lift.reuse_candidate, lift.expanded))
             .collect();
-        self.reuse.1 += reusing.iter().filter(|&&r| r).count();
+        self.reuse.verified += reusing.iter().filter(|r| r.0).count();
+        self.reuse.expanded_verified += reusing.iter().filter(|r| r.1).count();
         let mut refuted = vec![false; reusing.len()];
         let result = self.verify_rounds(leader, source, primes, prefetched, statistics, &mut refuted);
-        // With B4 a refuted lift drops what it derived (none of it reaches
-        // the next `learn`); without, it only reuses nothing (T3 as before).
-        let invalidate = self.settings.numerator.denominator;
+        // With B4 or B5 a refuted lift drops what it derived (none of it
+        // reaches the next `learn`); without, it only reuses nothing (T3 as
+        // before).
+        let invalidate = self.settings.numerator.denominator || self.settings.numerator.taylor;
         for (t, refuted) in refuted.into_iter().enumerate() {
             if refuted {
                 let lift = &mut self.groups[leader].lifts[t];
@@ -855,9 +934,8 @@ impl<S: PartialEq + Send + Sync> Driver<'_, S> {
                 if invalidate {
                     lift.invalidate();
                 }
-                if reusing[t] {
-                    self.reuse.2 += 1;
-                }
+                self.reuse.refuted += usize::from(reusing[t].0);
+                self.reuse.expanded_refuted += usize::from(reusing[t].1);
             }
         }
         result
@@ -1010,7 +1088,7 @@ pub(super) fn lift<I: ImageSource>(
         groups: vec![],
         usable: 0,
         consumed: 0,
-        reuse: (0, 0, 0),
+        reuse: ReuseCounts::default(),
     };
     // Images computed ahead of need, consumed strictly in prime order, and
     // verification images computed ahead (`prefetch_verification`).
@@ -1068,6 +1146,7 @@ pub(super) fn lift<I: ImageSource>(
                         degrees: lift.degrees,
                         values: &lift.frozen,
                         reused: lift.reused,
+                        taylor: lift.taylor.as_ref(),
                     })
                     .collect();
                 source.learn(&frozen);
@@ -1114,21 +1193,42 @@ pub(super) fn lift<I: ImageSource>(
             statistics.primes, statistics.verification_primes, statistics.verification_failures
         );
     }
-    if driver.settings.numerator.denominator {
-        let (values, verified, refuted) = driver.reuse;
+    let numerator_reuse = driver.settings.numerator;
+    let counts = driver.reuse;
+    let mutated = |on: bool| if on { ", MUTATED" } else { "" };
+    if numerator_reuse.denominator {
         eprintln!(
-            "rustred lift: frozen scalar denominators (B4{}): {values} numerator values supplied; {verified} \
-             candidates holding such values verified, {refuted} refuted (no reuse for those from then on)",
-            if driver.settings.numerator.mutate_denominator {
-                ", MUTATED"
-            } else {
-                ""
-            }
+            "rustred lift: frozen scalar denominators (B4{}): {} numerator values supplied; {} candidates \
+             holding such values verified, {} refuted (no reuse for those from then on)",
+            mutated(numerator_reuse.mutate_denominator),
+            counts.values,
+            counts.verified,
+            counts.refuted
         );
-        #[cfg(test)]
+    }
+    if numerator_reuse.taylor {
+        eprintln!(
+            "rustred lift: Taylor-shifted numerators (B5{}): {} forms handed to the source, {} candidates \
+             expanded from one; {} expanded candidates verified, {} refuted (no reuse for those from then on)",
+            mutated(numerator_reuse.mutate_taylor),
+            counts.forms,
+            counts.expanded,
+            counts.expanded_verified,
+            counts.expanded_refuted
+        );
+    }
+    #[cfg(test)]
+    if numerator_reuse.denominator || numerator_reuse.taylor {
         REUSE_COUNTS_TEST.with(|c| {
-            let (v, u, r) = c.get();
-            c.set((v + values, u + verified, r + refuted));
+            let mut total = c.get();
+            total.values += counts.values;
+            total.verified += counts.verified;
+            total.refuted += counts.refuted;
+            total.forms += counts.forms;
+            total.expanded += counts.expanded;
+            total.expanded_verified += counts.expanded_verified;
+            total.expanded_refuted += counts.expanded_refuted;
+            c.set(total);
         });
     }
     let Driver { groups, usable, .. } = driver;
@@ -1225,10 +1325,11 @@ mod tests {
         /// T3: ask for the frozen rationals, and what was learned per round.
         wants: bool,
         learned: Vec<Vec<(Option<(usize, usize)>, Vec<Option<Rational>>)>>,
-        /// B4: the numerator lifts asked for, and the reused values learned
-        /// per round.
+        /// B4 / B5: the numerator lifts asked for, and the reused values and
+        /// the Taylor forms learned per round.
         reuse: NumeratorReuse,
         reused: Vec<usize>,
+        forms: Vec<Vec<bool>>,
         /// Verify as the sampled source does (`Checked`: the refuting
         /// prime is not a reconstruction image) instead of full images.
         checked: bool,
@@ -1257,6 +1358,7 @@ mod tests {
                 learned: vec![],
                 reuse: NumeratorReuse::default(),
                 reused: vec![],
+                forms: vec![],
                 checked: false,
                 rejected: vec![],
             }
@@ -1333,6 +1435,7 @@ mod tests {
                     .collect(),
             );
             self.reused.push(frozen.iter().map(|f| f.reused).sum());
+            self.forms.push(frozen.iter().map(|f| f.taylor.is_some()).collect());
         }
 
         fn numerator_reuse(&self) -> NumeratorReuse {
@@ -1878,9 +1981,14 @@ mod tests {
         let mut source = Scripted::new(&context, &SCALAR);
         source.wants = true;
         source.reuse.denominator = true;
-        REUSE_COUNTS_TEST.with(|c| c.set((0, 0, 0)));
+        REUSE_COUNTS_TEST.with(|c| c.set(ReuseCounts::default()));
         let (lifted, statistics) = run(&mut source, ModularCommon::default()).unwrap();
-        let (values, verified, refuted) = REUSE_COUNTS_TEST.with(|c| c.replace((0, 0, 0)));
+        let ReuseCounts {
+            values,
+            verified,
+            refuted,
+            ..
+        } = REUSE_COUNTS_TEST.with(|c| c.replace(ReuseCounts::default()));
         assert_eq!(lifted.coefficients, reference.coefficients);
         assert!(
             statistics.primes < plain_statistics.primes,
@@ -1907,9 +2015,15 @@ mod tests {
         mutated.reuse = NumeratorReuse {
             denominator: true,
             mutate_denominator: true,
+            ..NumeratorReuse::default()
         };
         let (lifted, statistics) = run(&mut mutated, ModularCommon::default()).unwrap();
-        let (values, verified_mutated, refuted) = REUSE_COUNTS_TEST.with(|c| c.replace((0, 0, 0)));
+        let ReuseCounts {
+            values,
+            verified: verified_mutated,
+            refuted,
+            ..
+        } = REUSE_COUNTS_TEST.with(|c| c.replace(ReuseCounts::default()));
         assert_eq!(lifted.coefficients, reference.coefficients);
         assert!(values > 0);
         assert!(verified_mutated > 0 && refuted == verified_mutated, "{verified_mutated} {refuted}");
@@ -1921,13 +2035,67 @@ mod tests {
         );
     }
 
+    /// B5 (sym-5a9c-b4b5): a dense polynomial of degree 40 with short Taylor
+    /// coefficients around -6 (long monomial ones) gets a form without
+    /// unknowns at the first image, so its candidate is the expansion,
+    /// confirmed by the next image: fewer reconstruction primes than T3, the
+    /// same values, every learned form handed on; the rational function
+    /// beside it gets none. With the constant of every form moved by one
+    /// (`mutate`) the values are the same and no expanded candidate survives
+    /// a verification prime.
+    #[test]
+    fn b5_a_taylor_form_without_unknowns_saves_primes_and_a_wrong_one_is_refuted() {
+        let shifted: Vec<String> = (0..=40).map(|k| format!("{}*(d+6)^{k}", k % 9 + 1)).collect();
+        let dense = shifted.join("+");
+        let functions = [dense.as_str(), "d^2/(7*d+5)", "0"];
+        let context = CoefficientContext::try_new(["d"]).unwrap();
+        let mut plain = Scripted::new(&context, &functions);
+        plain.wants = true;
+        let (reference, plain_statistics) = run(&mut plain, ModularCommon::default()).unwrap();
+        assert!(!plain.forms.iter().flatten().any(|&f| f));
+        let mut source = Scripted::new(&context, &functions);
+        source.wants = true;
+        source.reuse.taylor = true;
+        REUSE_COUNTS_TEST.with(|c| c.set(ReuseCounts::default()));
+        let (lifted, statistics) = run(&mut source, ModularCommon::default()).unwrap();
+        let counts = REUSE_COUNTS_TEST.with(|c| c.replace(ReuseCounts::default()));
+        assert_eq!(lifted.coefficients, reference.coefficients);
+        assert!(
+            statistics.primes < plain_statistics.primes,
+            "B5 {} vs T3 {} reconstruction primes",
+            statistics.primes,
+            plain_statistics.primes
+        );
+        assert!(counts.forms > 0 && counts.expanded > 0, "{counts:?}");
+        assert_eq!(source.forms.iter().flatten().filter(|&&f| f).count(), counts.forms, "{counts:?}");
+        assert_eq!((counts.refuted, counts.expanded_refuted, statistics.verification_failures), (0, 0, 0));
+        let mut mutated = Scripted::new(&context, &functions);
+        mutated.wants = true;
+        mutated.reuse = NumeratorReuse {
+            taylor: true,
+            mutate_taylor: true,
+            ..NumeratorReuse::default()
+        };
+        let (lifted, mutated_statistics) = run(&mut mutated, ModularCommon::default()).unwrap();
+        let wrong = REUSE_COUNTS_TEST.with(|c| c.replace(ReuseCounts::default()));
+        assert_eq!(lifted.coefficients, reference.coefficients);
+        assert!(wrong.expanded > 0, "{wrong:?}");
+        assert_eq!(wrong.expanded_refuted, wrong.expanded_verified, "{wrong:?}");
+        eprintln!(
+            "b5: reconstruction primes {} (T3 {}), {counts:?}; mutated: {wrong:?}, {} reconstruction primes",
+            statistics.primes, plain_statistics.primes, mutated_statistics.primes
+        );
+    }
+
     /// sym-5a9c-b4b5 (review steer): a candidate a verification prime rejects
-    /// with B4 on is not reused: the next round hands the source nothing the
-    /// rejected lift derived (no frozen value), no later round a wrong value
-    /// of it, and the rows are exact. For wrong reused values (`mutate`, the
-    /// candidate stable by repetition) and for a perturbed early candidate
-    /// (T2), both rejected at a `Checked` verification (the sampled
-    /// source's: the refuting prime is no reconstruction image).
+    /// with B4 or B5 on is not reused: the next round hands the source
+    /// nothing the rejected lift derived (no frozen value, no Taylor form),
+    /// no later round a wrong value or a form of it, and the rows are exact.
+    /// For wrong reused values (`mutate`, the candidate stable by
+    /// repetition), for a perturbed early candidate (T2) and for wrong Taylor
+    /// forms (`mutate`: the same wrong expansion at the next image), all
+    /// rejected at a `Checked` verification (the sampled source's: the
+    /// refuting prime is no reconstruction image).
     #[test]
     fn b4_a_rejected_hypothesis_is_not_handed_on() {
         let context = CoefficientContext::try_new(["d"]).unwrap();
@@ -1941,9 +2109,16 @@ mod tests {
             reuse.mutate_denominator = mutate;
             reuse
         };
-        let cases: [(&str, &[&str], NumeratorReuse, Option<&'static str>, usize); 2] = [
+        let shifted: Vec<String> = (0..=40).map(|k| format!("{}*(d+6)^{k}", k % 9 + 1)).collect();
+        let dense = shifted.join("+");
+        let taylor = [dense.as_str(), "d^2/(7*d+5)", "0"];
+        let mut wrong_forms = NumeratorReuse::default();
+        wrong_forms.taylor = true;
+        wrong_forms.mutate_taylor = true;
+        let cases: [(&str, &[&str], NumeratorReuse, Option<&'static str>, usize); 3] = [
             ("b4 mutate", &B4_SCALAR, reuse(true), None, 0),
             ("b4 early perturbed", &FUNCTIONS, reuse(false), Some("1"), 1),
+            ("b5 mutate", &taylor, wrong_forms, None, 0),
         ];
         for (case, functions, reuse, early, perturb) in cases {
             let exact: Vec<Vec<Rational>> = functions.iter().map(|t| exact_values(&context, t)).collect();
@@ -1962,6 +2137,10 @@ mod tests {
             let next = source.learned.get(round).expect("a round after the rejection");
             for &t in &rejected {
                 assert!(next[t].1.iter().all(Option::is_none), "{case}: terminal {t} handed on {:?}", next[t]);
+                assert!(
+                    source.forms[round..].iter().all(|forms| !forms[t]),
+                    "{case}: a Taylor form of terminal {t} handed on"
+                );
                 for (k, learned) in source.learned[round..].iter().enumerate() {
                     for (value, exact) in learned[t].1.iter().zip(&exact[t]) {
                         assert!(value.as_ref().is_none_or(|v| v == exact), "{case}: round {k}, terminal {t}");

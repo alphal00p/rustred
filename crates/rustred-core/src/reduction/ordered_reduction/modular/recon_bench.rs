@@ -48,7 +48,7 @@ use super::super::{ModularStatistics, Trace};
 use super::{
     FACTOR_COUNTS_TEST, FACTOR_MUTATE_FROM_TEST, FACTOR_REST_TEST, FACTOR_STAGES_TEST,
     FREEZE_LOG_TEST, FREEZE_TEST, KNOWN_TEST, PARTIAL_COUNTS_TEST, RECON_COUNTS_TEST,
-    REUSE_SOURCE_COUNTS_TEST, SCALE_COUNTS_TEST, SampledSource,
+    REUSE_SOURCE_COUNTS_TEST, SCALE_COUNTS_TEST, SampledSource, TAYLOR_SOURCE_COUNTS_TEST,
 };
 use crate::algebra::{Coefficient, CoefficientContext};
 use crate::reduction::ordered_reduction::arithmetic::{ModularCommon, SampledOptions};
@@ -245,7 +245,7 @@ const fn arm(
 
 const ON: Option<&str> = Some("1");
 
-const ARMS: [Arm; 19] = [
+const ARMS: [Arm; 22] = [
     arm("thiele", None, None, None),
     arm("s1", ON, None, None),
     arm("s1+ev", ON, ON, None),
@@ -306,6 +306,24 @@ const ARMS: [Arm; 19] = [
         mutate_from: Some(4),
         ..arm("b1+b2+b3+b4:mutate4", ON, ON, ON)
     },
+    // and Taylor-shifted dense numerators (B5); `:mutate5` corrupts B5's
+    // forms only (B1 to B4 honest).
+    Arm {
+        rest: ON,
+        stages: Some(5),
+        ..arm("b1+b2+b3+b4+b5", ON, ON, ON)
+    },
+    Arm {
+        rest: Some("mutate"),
+        stages: Some(5),
+        ..arm("b1+b2+b3+b4+b5:mutate", ON, ON, ON)
+    },
+    Arm {
+        rest: Some("mutate"),
+        stages: Some(5),
+        mutate_from: Some(5),
+        ..arm("b1+b2+b3+b4+b5:mutate5", ON, ON, ON)
+    },
 ];
 
 fn mismatches(lifted: &[Coefficient], row: &Row) -> usize {
@@ -327,7 +345,8 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
     FACTOR_MUTATE_FROM_TEST.with(|v| v.set(arm.mutate_from));
     FACTOR_COUNTS_TEST.with(|c| c.set((0, 0)));
     REUSE_SOURCE_COUNTS_TEST.with(|c| c.set((0, 0)));
-    lift::REUSE_COUNTS_TEST.with(|c| c.set((0, 0, 0)));
+    TAYLOR_SOURCE_COUNTS_TEST.with(|c| c.set((0, 0)));
+    lift::REUSE_COUNTS_TEST.with(|c| c.set(lift::ReuseCounts::default()));
     PARTIAL_COUNTS_TEST.with(|c| c.set((0, 0)));
     SCALE_COUNTS_TEST.with(|c| c.set((0, 0)));
     lift::EARLY_VERIFY_TEST.with(|v| v.set(arm.early));
@@ -372,8 +391,8 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
     let (partial_used, partial_refuted) = PARTIAL_COUNTS_TEST.with(|c| c.replace((0, 0)));
     let (scale_used, scale_refuted) = SCALE_COUNTS_TEST.with(|c| c.replace((0, 0)));
     let (b4_used, b4_refuted) = REUSE_SOURCE_COUNTS_TEST.with(|c| c.replace((0, 0)));
-    let (reuse_values, reuse_verified, reuse_refuted) =
-        lift::REUSE_COUNTS_TEST.with(|c| c.replace((0, 0, 0)));
+    let (b5_used, b5_refuted) = TAYLOR_SOURCE_COUNTS_TEST.with(|c| c.replace((0, 0)));
+    let reuse = lift::REUSE_COUNTS_TEST.with(|c| c.replace(lift::ReuseCounts::default()));
     let log = FREEZE_LOG_TEST.with(|log| std::mem::take(&mut *log.borrow_mut()));
     let (reconstruction, verification) = oracle.split();
     let total: usize = reconstruction.iter().chain(&verification).map(|(_, n)| n).sum();
@@ -426,9 +445,15 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
         ("mutate_from", json!(arm.mutate_from)),
         ("b4_used", json!(b4_used)),
         ("b4_refuted", json!(b4_refuted)),
-        ("reuse_values", json!(reuse_values)),
-        ("reuse_verified", json!(reuse_verified)),
-        ("reuse_refuted", json!(reuse_refuted)),
+        ("reuse_values", json!(reuse.values)),
+        ("reuse_verified", json!(reuse.verified)),
+        ("reuse_refuted", json!(reuse.refuted)),
+        ("b5_used", json!(b5_used)),
+        ("b5_refuted", json!(b5_refuted)),
+        ("taylor_forms", json!(reuse.forms)),
+        ("taylor_expanded", json!(reuse.expanded)),
+        ("expanded_verified", json!(reuse.expanded_verified)),
+        ("expanded_refuted", json!(reuse.expanded_refuted)),
     ] {
         result[key] = value;
     }
@@ -1259,6 +1284,101 @@ fn b4_frozen_scalar_denominators_keep_the_rows_and_wrong_ones_are_refuted() {
         count(&b4, "reuse_values"),
         count(&b4, "b4_used"),
         count(&b4, "reuse_verified")
+    );
+}
+
+/// sym-5a9c-b4b5 B5: dense numerators of degree 24 and 19 with short Taylor
+/// coefficients around 2 and -5 over kept denominators: the first with a
+/// long middle `b_8 .. b_16` (~2^200), the second all short.
+fn taylor_texts() -> Vec<String> {
+    let h = "1606938044258990275541962092341162602522202993782792835301376"; // 2^200
+    let first: Vec<String> = (0..=24)
+        .map(|k| {
+            if (8..=16).contains(&k) {
+                format!("({h}+{})*(d-2)^{k}", 1000 + k)
+            } else {
+                format!("{}*(d-2)^{k}", k + 1)
+            }
+        })
+        .collect();
+    let second: Vec<String> = (0..=19).map(|k| format!("{}*(d+5)^{k}", k % 7 + 1)).collect();
+    vec![
+        format!("({})/((d-3)^2*(2*d+1))", first.join("+")),
+        format!("({})/(7*(d+1)*(d-7))", second.join("+")),
+        "0".to_owned(),
+    ]
+}
+
+/// sym-5a9c-b4b5 B5 (not ignored): with Taylor forms the dense row is exact
+/// with fewer points than B1 + B2 + B3 + B4, no form, reused value or
+/// learned object refuted; with B5's forms made wrong (`:mutate5`, B1 to B4
+/// honest) and with every stage made wrong (`:mutate`) the row is still
+/// exact, every shifted solve is refuted at the check points and every
+/// expanded candidate that reached a verification prime was refuted there.
+#[test]
+fn b5_taylor_forms_keep_the_rows_and_wrong_ones_are_refuted() {
+    let context = CoefficientContext::try_new(["d"]).unwrap();
+    let texts = taylor_texts();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let row = Row::from_texts("b5", &texts, &context);
+    let arm = |name: &str| ARMS.iter().find(|arm| arm.name == name).unwrap();
+    let count = |result: &Value, key: &str| result[key].as_u64().unwrap();
+    let b4 = run_rustred(&row, arm("b1+b2+b3+b4"), &context);
+    assert_eq!(b4["exact"], true, "{b4}");
+    assert_eq!(count(&b4, "b5_used") + count(&b4, "taylor_forms"), 0, "{b4}");
+    let b5 = run_rustred(&row, arm("b1+b2+b3+b4+b5"), &context);
+    assert_eq!(b5["exact"], true, "{b5}");
+    assert!(count(&b5, "b5_used") > 0 && count(&b5, "taylor_forms") > 0, "{b5}");
+    for key in [
+        "b5_refuted",
+        "expanded_refuted",
+        "b4_refuted",
+        "reuse_refuted",
+        "factor_refuted",
+        "frozen_refuted",
+    ] {
+        assert_eq!(count(&b5, key), 0, "{key}: {b5}");
+    }
+    assert!(
+        count(&b5, "oracle_points") < count(&b4, "oracle_points"),
+        "{b5} vs {b4}"
+    );
+    for name in ["b1+b2+b3+b4+b5:mutate5", "b1+b2+b3+b4+b5:mutate"] {
+        let result = run_rustred(&row, arm(name), &context);
+        assert_eq!(result["exact"], true, "{name}: {result}");
+        let (used, refuted) = (count(&result, "b5_used"), count(&result, "b5_refuted"));
+        assert_eq!(refuted, used, "{name}: {result}");
+        let verified = count(&result, "expanded_verified");
+        assert_eq!(count(&result, "expanded_refuted"), verified, "{name}: {result}");
+        if name.ends_with(":mutate5") {
+            assert!(used > 0, "{name}: {result}");
+            assert_eq!(count(&result, "b4_refuted"), 0, "{name}: {result}");
+        } else {
+            assert_eq!(
+                count(&result, "factor_refuted"),
+                count(&result, "factor_used"),
+                "{name}: {result}"
+            );
+        }
+        eprintln!(
+            "{name}: points {} (b1+b2+b3+b4+b5 {}), B5 solves {used} / {refuted} refuted, expanded candidates \
+             {verified} / {} refuted",
+            count(&result, "oracle_points"),
+            count(&b5, "oracle_points"),
+            count(&result, "expanded_refuted")
+        );
+    }
+    eprintln!(
+        "b5: points {} (b1+b2+b3+b4 {}), primes {}+{} ({}+{}), forms {}, expanded {}, B5 solves {}",
+        count(&b5, "oracle_points"),
+        count(&b4, "oracle_points"),
+        count(&b5, "reconstruction_primes"),
+        count(&b5, "verification_primes"),
+        count(&b4, "reconstruction_primes"),
+        count(&b4, "verification_primes"),
+        count(&b5, "taylor_forms"),
+        count(&b5, "taylor_expanded"),
+        count(&b5, "b5_used")
     );
 }
 
