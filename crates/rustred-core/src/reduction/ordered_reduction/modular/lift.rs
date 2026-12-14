@@ -43,6 +43,13 @@
 //!   (reconstructed twice alike, or within the margin) and may use them to
 //!   sample fewer points; it must check every image it builds from them.
 //!
+//! sym-c140553d-recon Option B (B3, `RUSTRED_SAMPLED_FACTOR_REST`): a source
+//! may hand the lift the images of `g = f K` for a fixed primitive integer
+//! polynomial `K` per terminal ([`ImageSource::scaled`]); the lift
+//! reconstructs and verifies `g` (verification is the source's, on `g`) and
+//! returns `g / K` in the coefficient context's normal form, the same
+//! function as `f` for any `K`.
+//!
 //! The driver checks the caller's resource budgets before every round and
 //! every consumed prime, and the executor before every job (see
 //! `executor.rs`): a refused budget (e.g. a cancelled request) returns its
@@ -161,6 +168,15 @@ pub(super) trait ImageSource {
     /// never a fact): the lift trusts its images.
     fn learn(&mut self, _frozen: &[Frozen<'_>]) {}
 
+    /// sym-c140553d-recon Option B (B3): per terminal, the primitive integer
+    /// polynomial `K` (ascending coefficients) by which this source
+    /// multiplies every image of the terminal (`g = f K`, from the first
+    /// image on), so that the lift reconstructs `g` and returns `g / K`.
+    /// `None` (the default): no terminal is scaled.
+    fn scaled(&self) -> Option<Vec<Option<Vec<Integer>>>> {
+        None
+    }
+
     /// Check `candidates` (one per terminal of `structure`) at fresh primes.
     /// The default computes full images, which the driver compares.
     fn verify(
@@ -265,6 +281,25 @@ impl Candidate {
             !field.is_zero(&d) && n == field.mul(&field.to_element(v), &d)
         })
     }
+}
+
+/// sym-c140553d-recon Option B (B3): `g / K` (`K` ascending integer
+/// coefficients) in the coefficient context's normal form; `None` when the
+/// context has no variable for `K`'s degree.
+fn unscale(context: &CoefficientContext, g: Coefficient, k: &[Integer]) -> Option<Coefficient> {
+    let mut polynomial = context.thread_template().zero();
+    for (degree, c) in k.iter().enumerate() {
+        if !c.is_zero() {
+            polynomial.append_monomial(c.clone(), &exponent(context, degree)?);
+        }
+    }
+    let denominator = &g.denominator * &polynomial;
+    Some(Coefficient::from_num_den(
+        g.numerator,
+        denominator,
+        &Z,
+        true,
+    ))
 }
 
 fn exponent(context: &CoefficientContext, degree: usize) -> Option<Vec<u16>> {
@@ -945,8 +980,11 @@ pub(super) fn lift<I: ImageSource>(
     let Driver { groups, usable, .. } = driver;
     let group = groups.into_iter().nth(leader).expect("leading group");
     statistics.unlucky_images += usable - group.images;
+    // B3: the terminals the source scaled (the statistics below are those of
+    // the lifted `g`).
+    let scales = source.scaled();
     let mut coefficients = Vec::with_capacity(group.lifts.len());
-    for lift in group.lifts {
+    for (t, lift) in group.lifts.into_iter().enumerate() {
         let candidate = lift.candidate.expect("verified candidate");
         if let Some((n, d)) = candidate.degrees {
             statistics.max_numerator_degree = statistics.max_numerator_degree.max(n);
@@ -963,7 +1001,13 @@ pub(super) fn lift<I: ImageSource>(
                 .max_coefficient_bits
                 .max(c.abs().significant_bits() as usize);
         }
-        coefficients.push(candidate.coefficient);
+        let coefficient = match scales.as_ref().and_then(|scales| scales.get(t)) {
+            Some(Some(k)) => unscale(context, candidate.coefficient, k).ok_or_else(|| {
+                error("a scaled terminal has a factor of positive degree in a context without a variable")
+            })?,
+            _ => candidate.coefficient,
+        };
+        coefficients.push(coefficient);
     }
     Ok(Lifted {
         structure: group.structure,
@@ -986,6 +1030,25 @@ pub(super) fn image_from(field: &Zp64, numerator: &[Fe], denominator: &[Fe]) -> 
 mod tests {
     use super::*;
     use crate::reduction::ordered_reduction::modular::field::DenseRational;
+
+    /// sym-c140553d-recon Option B (B3): `g / K` in normal form is the
+    /// function the scaled images came from, for the true `K` and any other.
+    #[test]
+    fn b3_unscale_returns_the_function_of_the_scaled_images() {
+        let context = CoefficientContext::try_new(["d"]).unwrap();
+        let int = |values: &[i64]| values.iter().map(|&v| Integer::from(v)).collect::<Vec<_>>();
+        let f = context.coefficient_fixture("(3*d^2-7)/((2*d-3)*(5*d+1)*(d^2+11))");
+        // K_int = (2 d - 3)(5 d + 1) = 10 d^2 - 13 d - 3: g = (3 d^2 - 7) / (d^2 + 11).
+        let g = context.coefficient_fixture("(3*d^2-7)/(d^2+11)");
+        assert_eq!(unscale(&context, g, &int(&[-3, -13, 10])), Some(f.clone()));
+        // Another K: g = f (d + 2).
+        let g = context.coefficient_fixture("(3*d^2-7)*(d+2)/((2*d-3)*(5*d+1)*(d^2+11))");
+        assert_eq!(unscale(&context, g, &int(&[2, 1])), Some(f));
+        assert_eq!(
+            unscale(&context, context.zero(), &int(&[-3, -13, 10])),
+            Some(context.zero())
+        );
+    }
 
     /// Images of fixed rational functions, with scripted bad behaviour by
     /// image index (in the order the driver requests them).

@@ -28,7 +28,8 @@
 //!   and S1): the small irreducible factors of the non-split denominator
 //!   parts are learned from the first prime, and while a part still lifts
 //!   the later primes interpolate `value x` its known part with prescribed
-//!   degrees (see [`FactorRestMode`]);
+//!   degrees, and every output with a known denominator part is lifted in
+//!   the reduced normalization `f x K_int` (see [`FactorRestMode`]);
 //! - points are split into replay batches of at most `batch_points` (and at
 //!   least `MIN_BATCH_POINTS`) so that the batches of a round fill whole
 //!   waves of the threads; several primes share a round only when one prime's
@@ -334,11 +335,27 @@ impl FreezeMode {
 /// the prime's points, as a refuted kept denominator; `K` is not used again
 /// for that output); the image is `N / (R' K)` reduced as Thiele's.
 ///
+/// B3, reduced normalization (as Symbolica's `remove_factors`): every output
+/// whose first-prime denominator has a known part `K` (the kept denominator
+/// of S1 or T3c, or S1's roots times the learned `K_j^j` of a rest still
+/// lifting) is lifted as `g = f K_int`, `K_int` the primitive integer
+/// multiple of `K` fixed at the first prime: the source hands the lift
+/// `reduce(N K_int / D)` at every prime (and checks `value x K_int x den =
+/// num` at the verification points), the lift reconstructs `g` (its
+/// numerator `lc(K_int) N`, its denominator the unknown part only: far
+/// smaller coefficients than the monic `f`) and returns `g / K_int`, the same
+/// function in normal form. This is exact for any `K`; a `K` that does not
+/// divide a prime's denominator counts as refuted there (its outputs then
+/// just need more primes). The frozen values of `g` reach S1 / T3 / T3b in
+/// `f`'s normalization (numerator divided by `lc(K_int)`, denominator times
+/// the monic `K`); a prime dividing `lc(K_int)` is unusable.
+///
 /// `mutate` (test hook): as `1`, with every learned product `K_j` made wrong
-/// (its constant coefficient moved by one), and every known part `K` of B2
-/// too: every use must be refuted (a part it does not divide, a kept
-/// denominator refuted, a partly known interpolation refuted) and the rows
-/// stay the same. Shards never learn factors (they never freeze).
+/// (its constant coefficient moved by one), every known part `K` of B2 and
+/// every `K_int` of B3 too: every use must be refuted (a part it does not
+/// divide, a kept denominator refuted, a partly known interpolation refuted,
+/// a `K_int` not dividing a prime's denominator) and the rows stay the same.
+/// Shards never learn factors (they never freeze).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FactorRestMode {
     /// Unset, empty or `0`.
@@ -399,14 +416,111 @@ impl FactorRestMode {
 }
 
 /// Option B: the stages a setting other than `0` runs (1: B1's learned
-/// factors, 2: and B2's partly known denominators); tests may stop at an
-/// earlier stage.
+/// factors, 2: and B2's partly known denominators, 3: and B3's reduced
+/// normalization); tests may stop at an earlier stage.
 fn factor_stages() -> u8 {
     #[cfg(test)]
     if let Some(stages) = FACTOR_STAGES_TEST.with(std::cell::Cell::get) {
         return stages;
     }
-    2
+    3
+}
+
+/// Option B (B3): the normalization of an output's images, fixed at the
+/// first prime: `K_int`, a primitive polynomial over Z (ascending, positive
+/// leading coefficient) of positive degree; the lift reconstructs `f K_int`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Scale {
+    k: Vec<Integer>,
+}
+
+impl Scale {
+    /// The primitive integer multiple of the monic `known` over Q (`None`
+    /// for a constant).
+    fn of(known: &[Rational]) -> Option<Self> {
+        if known.len() <= 1 {
+            return None;
+        }
+        let mut lcm = Integer::one();
+        for c in known {
+            lcm = lcm.lcm(c.denominator_ref());
+        }
+        let mut k: Vec<Integer> = known
+            .iter()
+            .map(|c| c.numerator_ref() * &lcm.quot_rem(c.denominator_ref()).0)
+            .collect();
+        let mut content = Integer::zero();
+        for c in &k {
+            content = content.gcd(c);
+        }
+        if !content.is_one() {
+            for c in k.iter_mut() {
+                *c = c.quot_rem(&content).0;
+            }
+        }
+        Some(Self { k })
+    }
+
+    /// `K_int` modulo `f`; `None` when the prime divides its leading
+    /// coefficient.
+    fn modulo(&self, f: &Zp64) -> Option<Poly> {
+        let k: Poly = self.k.iter().map(|c| field::reduce(f, c)).collect();
+        (!f.is_zero(k.last()?)).then_some(k)
+    }
+
+    fn lead(&self) -> Rational {
+        Rational::from(self.k.last().expect("a scale of positive degree").clone())
+    }
+
+    fn degree(&self) -> usize {
+        self.k.len() - 1
+    }
+
+    /// The monic `K` over Q.
+    fn monic(&self) -> Vec<Rational> {
+        let lead = self.lead();
+        self.k
+            .iter()
+            .map(|c| &Rational::from(c.clone()) / &lead)
+            .collect()
+    }
+}
+
+/// Option B (B3): the frozen values of an output in `f`'s normalization
+/// (`frozen` holds those of the lifted `g = f K_int`): numerator values
+/// divided by `lc(K_int)`, the frozen monic denominator `R'` (when whole)
+/// times the monic `K`; degrees `(n, d + deg K)`.
+fn unscale_frozen(
+    scale: &Scale,
+    frozen: &Frozen<'_>,
+) -> (Option<(usize, usize)>, Vec<Option<Rational>>) {
+    let Some((numerator, denominator)) = frozen.degrees else {
+        return (frozen.degrees, frozen.values.to_vec());
+    };
+    let degrees = Some((numerator, denominator + scale.degree()));
+    let length = numerator + 1 + denominator + scale.degree();
+    if frozen.values.len() != numerator + 1 + denominator {
+        return (degrees, vec![None; length]);
+    }
+    let lead = scale.lead();
+    let mut values: Vec<Option<Rational>> = frozen.values[..=numerator]
+        .iter()
+        .map(|value| value.as_ref().map(|r| r / &lead))
+        .collect();
+    match frozen.values[numerator + 1..]
+        .iter()
+        .cloned()
+        .collect::<Option<Vec<Rational>>>()
+    {
+        Some(mut lower) => {
+            lower.push(Rational::one());
+            let mut product = q_mul(&scale.monic(), &lower);
+            product.pop();
+            values.extend(product.into_iter().map(Some));
+        }
+        None => values.extend(std::iter::repeat_n(None, denominator + scale.degree())),
+    }
+    (degrees, values)
 }
 
 #[cfg(test)]
@@ -432,6 +546,10 @@ thread_local! {
         const { std::cell::Cell::new((0, 0)) };
     /// Tests: of those, B2's partly known denominators.
     pub(crate) static PARTIAL_COUNTS_TEST: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+    /// Tests: of those, B3's scaled images (refuted: `K_int` does not divide
+    /// the prime's denominator).
+    pub(crate) static SCALE_COUNTS_TEST: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
     /// Tests: denominators kept (S1), frozen outputs used and refuted (T3)
     /// by the sources of this thread.
@@ -668,6 +786,18 @@ impl KnownDenominator {
         let numerator = f.to_element(b.unsigned_abs());
         let numerator = if b < 0 { f.neg(&numerator) } else { numerator };
         f.div(&numerator, &f.to_element(a))
+    }
+
+    /// The monic denominator over Q (Option B, B3).
+    fn over_q(&self) -> Vec<Rational> {
+        let mut poly = vec![Rational::one()];
+        for &(b, a, m) in &self.roots {
+            let root = &Rational::from(b) / &Rational::from(a as i64);
+            for _ in 0..m {
+                poly = q_mul(&poly, &[-root.clone(), Rational::one()]);
+            }
+        }
+        poly
     }
 
     /// The monic denominator modulo `f`.
@@ -1010,6 +1140,24 @@ impl PendingRest {
     /// / K_j)^j`.
     fn unknown_degree(&self) -> usize {
         self.parts.iter().map(|(j, lower)| j * lower.len()).sum()
+    }
+
+    /// Option B (B3): the known part `K = roots x prod_j K_j^j` over Q
+    /// (monic).
+    fn known_over_q(&self) -> Vec<Rational> {
+        let mut product = KnownDenominator {
+            roots: self.roots.clone(),
+            numerator_degree: self.numerator_degree,
+        }
+        .over_q();
+        for ((j, _), known) in self.parts.iter().zip(&self.known) {
+            if known.len() > 1 {
+                for _ in 0..*j {
+                    product = q_mul(&product, known);
+                }
+            }
+        }
+        product
     }
 
     /// Option B (B2): the known part `K = roots x prod_j K_j^j` modulo `f`
@@ -2539,6 +2687,9 @@ pub(super) struct SampledSource<'a> {
     /// B2: outputs whose partly known denominator was refuted (not used
     /// again).
     no_partial: Vec<bool>,
+    /// B3: per output, the normalization of its images (fixed at the first
+    /// prime; `None`: the monic `f`).
+    scales: Vec<Option<Scale>>,
     /// T3: outputs whose frozen numerator values were refuted (never frozen
     /// again), and whose frozen denominator was refuted (T3b never again).
     unfreezable: Vec<bool>,
@@ -2591,6 +2742,7 @@ impl<'a> SampledSource<'a> {
             factor_rest,
             learned: vec![],
             no_partial: vec![],
+            scales: vec![],
             unfreezable: vec![],
             no_frozen_denominator: vec![],
             #[cfg(test)]
@@ -2676,6 +2828,36 @@ impl<'a> SampledSource<'a> {
             known,
             limit: n + m + 1,
         })
+    }
+
+    /// Option B (B3): the normalization of output `t` after the first prime:
+    /// its kept denominator (S1's roots times the lifted parts), or S1's
+    /// roots times the learned factors of a rest still lifting (`mutate`:
+    /// moved by one).
+    fn scale_of(&self, t: usize) -> Option<Scale> {
+        let known = match (self.known.get(t), self.pending.get(t)) {
+            (Some(Some(known)), _) => {
+                let mut product = known.over_q();
+                if let Some(Some(parts)) = self.rests.get(t) {
+                    for (j, lower) in parts {
+                        let mut part = lower.clone();
+                        part.push(Rational::one());
+                        for _ in 0..*j {
+                            product = q_mul(&product, &part);
+                        }
+                    }
+                }
+                product
+            }
+            (_, Some(Some(pending))) => pending.known_over_q(),
+            _ => return None,
+        };
+        let mut scale = Scale::of(&known)?;
+        if self.factor_mode() == FactorRestMode::Mutate {
+            // K + 1 does not divide the denominator.
+            scale.k[0] = &scale.k[0] + &Integer::one();
+        }
+        Some(scale)
     }
 
     /// The kept denominator of output `t` modulo `f`: S1's roots, times the
@@ -2941,6 +3123,27 @@ impl<'a> SampledSource<'a> {
             eprintln!(
                 "rustred sampled: non-split denominator parts (T3c): {pending_rests} outputs lift theirs; \
                  {promoted} reconstructed from the first prime"
+            );
+        }
+        // B3: the normalization of every output's images from this prime on.
+        self.scales = if factor.on() && factor_stages() >= 3 {
+            (0..self.known.len()).map(|t| self.scale_of(t)).collect()
+        } else {
+            vec![]
+        };
+        if !self.scales.is_empty() {
+            let scaled: Vec<&Scale> = self.scales.iter().flatten().collect();
+            eprintln!(
+                "rustred sampled: reduced normalization (B3{}): {} of {} outputs lifted as f K (K of degree \
+                 {} at most)",
+                if factor == FactorRestMode::Mutate {
+                    ", MUTATED"
+                } else {
+                    ""
+                },
+                scaled.len(),
+                self.scales.len(),
+                scaled.iter().map(|s| s.degree()).max().unwrap_or(0),
             );
         }
         let need: Vec<usize> = self
@@ -3338,25 +3541,59 @@ impl<'a> SampledSource<'a> {
     ) -> Vec<Option<PrimeImages<()>>> {
         let terminals = self.outputs();
         let mut states = states.into_iter();
-        samples
+        // B3: images of scaled outputs as `g = f K_int`; uses, and primes
+        // where `K` does not divide the denominator.
+        let (mut used, mut refuted) = (0, 0);
+        let images = samples
             .iter()
             .zip(usable)
             .map(|(sample, usable)| {
+                let f = &sample.field;
+                let mut unusable = false;
                 let images: Vec<_> = states
                     .by_ref()
                     .take(terminals)
-                    .map(|state| {
+                    .enumerate()
+                    .map(|(t, state)| {
+                        let (numerator, denominator) = state.result(f).unwrap_or_default();
+                        let Some(scale) = self.scales.get(t).and_then(Option::as_ref) else {
+                            return image_from(f, &numerator, &denominator);
+                        };
+                        if numerator.is_empty() || !usable {
+                            return image_from(f, &numerator, &denominator);
+                        }
+                        let Some(k) = scale.modulo(f) else {
+                            unusable = true;
+                            return image_from(f, &numerator, &denominator);
+                        };
+                        used += 1;
+                        if !field::quot_rem(f, &denominator, &k).1.is_empty() {
+                            refuted += 1;
+                        }
                         let (numerator, denominator) =
-                            state.result(&sample.field).unwrap_or_default();
-                        image_from(&sample.field, &numerator, &denominator)
+                            reduced_known(f, &poly_mul(f, &numerator, &k), &denominator);
+                        image_from(f, &numerator, &denominator)
                     })
                     .collect();
-                usable.then(|| PrimeImages {
+                (*usable && !unusable).then(|| PrimeImages {
                     structure: self.structure.clone(),
                     terminals: images,
                 })
             })
-            .collect()
+            .collect();
+        if !self.scales.is_empty() {
+            self.factor_count(used, refuted);
+            #[cfg(test)]
+            SCALE_COUNTS_TEST.with(|c| {
+                let (u, r) = c.get();
+                c.set((u + used, r + refuted));
+            });
+            eprintln!(
+                "rustred sampled: reduced normalization (B3): K does not divide the denominator at {refuted} \
+                 of {used} output-primes"
+            );
+        }
+        images
     }
 
     /// memlow3 (b), a measurement hook (off by default):
@@ -4303,6 +4540,15 @@ impl<'a> ImageSource for SampledSource<'a> {
         self.freezing()
     }
 
+    fn scaled(&self) -> Option<Vec<Option<Vec<Integer>>>> {
+        self.scales.iter().any(Option::is_some).then(|| {
+            self.scales
+                .iter()
+                .map(|s| s.as_ref().map(|s| s.k.clone()))
+                .collect()
+        })
+    }
+
     /// T3: keep the frozen numerator rationals of every output with a kept
     /// denominator whose degrees in the lift are S1's (the lift's numerator
     /// values are then the coefficients of `value x kept denominator`), unless
@@ -4315,6 +4561,28 @@ impl<'a> ImageSource for SampledSource<'a> {
         if !self.freezing() || frozen.len() != outputs || self.known.len() != outputs {
             return;
         }
+        // B3: the lift froze the values of `g = f K_int`; S1 / T3 / T3b use
+        // `f`'s.
+        let unscaled: Vec<(Option<(usize, usize)>, Vec<Option<Rational>>)>;
+        let converted: Vec<Frozen<'_>>;
+        let frozen = if self.scales.iter().any(Option::is_some) {
+            unscaled = (0..outputs)
+                .map(|t| match self.scales.get(t).and_then(Option::as_ref) {
+                    Some(scale) => unscale_frozen(scale, &frozen[t]),
+                    None => (frozen[t].degrees, frozen[t].values.to_vec()),
+                })
+                .collect();
+            converted = unscaled
+                .iter()
+                .map(|(degrees, values)| Frozen {
+                    degrees: *degrees,
+                    values,
+                })
+                .collect();
+            &converted[..]
+        } else {
+            frozen
+        };
         self.unfreezable.resize(outputs, false);
         self.no_frozen_denominator.resize(outputs, false);
         self.frozen_denominators = (0..outputs)
@@ -4431,15 +4699,24 @@ impl<'a> ImageSource for SampledSource<'a> {
             // Too few finite points, or the prime divides a lifted
             // denominator: draw another prime.
             let width = points.len();
+            let scales = &self.scales;
             let checked =
                 executor.map(candidates.iter().enumerate().collect(), |(t, candidate)| {
                     let (numerator, denominator) = candidate.reduce(&field)?;
+                    // B3: a scaled candidate is `g = f K_int`.
+                    let scale = match scales.get(t).and_then(Option::as_ref) {
+                        Some(scale) => Some(scale.modulo(&field)?),
+                        None => None,
+                    };
                     Some(good.iter().all(|&j| {
                         let x = points[j];
                         let den = field::horner(&field, &denominator, x);
+                        let mut value = batch.values[slots[t] * width + j];
+                        if let Some(k) = &scale {
+                            value = field.mul(&value, &field::horner(&field, k, x));
+                        }
                         !field.is_zero(&den)
-                            && field.mul(&batch.values[slots[t] * width + j], &den)
-                                == field::horner(&field, &numerator, x)
+                            && field.mul(&value, &den) == field::horner(&field, &numerator, x)
                     }))
                 })?;
             if good.len() < count || checked.iter().any(Option::is_none) {
@@ -5178,6 +5455,79 @@ mod tests {
         let mut state = partial(&known, 3, 2);
         assert!(state.feed(&f, &xs[..8], &zero[..8], checks));
         assert_eq!(state.result(&f), Some((vec![], vec![f.one()])));
+    }
+
+    /// Option B (B3): the normalization is the primitive integer multiple of
+    /// the monic known part (positive leading coefficient), unusable at a
+    /// prime dividing its leading coefficient, and the lift's frozen values
+    /// of `g = f K_int` give `f`'s (a partly frozen denominator: none of
+    /// `f`'s).
+    #[test]
+    fn b3_the_scale_is_primitive_and_frozen_values_return_to_f() {
+        let q = |a: i64, b: i64| &Rational::from(a) / &Rational::from(b);
+        let int = |values: &[i64]| values.iter().map(|&v| Integer::from(v)).collect::<Vec<_>>();
+        // K = (x - 3/2)(x + 1/5) = x^2 - 13/10 x - 3/10: K_int = 10 x^2 - 13 x - 3.
+        let known = KnownDenominator {
+            roots: vec![(3, 2, 1), (-1, 5, 1)],
+            numerator_degree: 0,
+        };
+        let monic = known.over_q();
+        assert_eq!(monic, vec![q(-3, 10), q(-13, 10), q(1, 1)]);
+        let scale = Scale::of(&monic).expect("positive degree");
+        assert_eq!(scale.k, int(&[-3, -13, 10]));
+        assert_eq!(
+            (scale.monic(), scale.degree(), scale.lead()),
+            (monic.clone(), 2, q(10, 1))
+        );
+        assert_eq!(Scale::of(&[q(1, 1)]), None);
+        assert_eq!(
+            Scale::of(&[q(1, 2), q(1, 1)]).map(|s| s.k),
+            Some(int(&[1, 2]))
+        );
+        assert_eq!(
+            Scale::of(&[q(4, 1), q(1, 1)]).map(|s| s.k),
+            Some(int(&[4, 1]))
+        );
+        // modulo: unusable where the prime divides 10.
+        assert_eq!(scale.modulo(&Zp64::new(5)), None);
+        let f = Zp64::new(S1_PRIME);
+        assert_eq!(
+            scale
+                .modulo(&f)
+                .map(|k| poly_mul(&f, &k, &vec![f.inv(&f.to_element(10))])),
+            Some(known.modulo(&f))
+        );
+        // f = (3 x - 1) / (K (x - 7)); g = f K_int = 10 (3 x - 1) / (x - 7).
+        let values = vec![Some(q(-10, 1)), Some(q(30, 1)), Some(q(-7, 1))];
+        let (degrees, unscaled) = unscale_frozen(
+            &scale,
+            &Frozen {
+                degrees: Some((1, 1)),
+                values: &values,
+            },
+        );
+        assert_eq!(degrees, Some((1, 3)));
+        let denominator = q_mul(&monic, &[q(-7, 1), q(1, 1)]);
+        let mut expected = vec![Some(q(-1, 1)), Some(q(3, 1))];
+        expected.extend(denominator[..3].iter().cloned().map(Some));
+        assert_eq!(unscaled, expected);
+        let values = vec![None, Some(q(30, 1)), None];
+        let (_, unscaled) = unscale_frozen(
+            &scale,
+            &Frozen {
+                degrees: Some((1, 1)),
+                values: &values,
+            },
+        );
+        assert_eq!(unscaled, vec![None, Some(q(3, 1)), None, None, None]);
+        let (degrees, unscaled) = unscale_frozen(
+            &scale,
+            &Frozen {
+                degrees: None,
+                values: &[],
+            },
+        );
+        assert_eq!((degrees, unscaled), (None, vec![]));
     }
 
     /// Option B: `RUSTRED_SAMPLED_FACTOR_REST` is `0`, `1` or `mutate`, and

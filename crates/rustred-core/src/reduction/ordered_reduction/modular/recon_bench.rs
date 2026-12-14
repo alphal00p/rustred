@@ -47,7 +47,7 @@ use super::super::spill::OpStore;
 use super::super::{ModularStatistics, Trace};
 use super::{
     FACTOR_COUNTS_TEST, FACTOR_REST_TEST, FACTOR_STAGES_TEST, FREEZE_LOG_TEST, FREEZE_TEST,
-    KNOWN_TEST, PARTIAL_COUNTS_TEST, RECON_COUNTS_TEST, SampledSource,
+    KNOWN_TEST, PARTIAL_COUNTS_TEST, RECON_COUNTS_TEST, SCALE_COUNTS_TEST, SampledSource,
 };
 use crate::algebra::{Coefficient, CoefficientContext};
 use crate::reduction::ordered_reduction::arithmetic::{ModularCommon, SampledOptions};
@@ -242,7 +242,7 @@ const fn arm(
 
 const ON: Option<&str> = Some("1");
 
-const ARMS: [Arm; 14] = [
+const ARMS: [Arm; 16] = [
     arm("thiele", None, None, None),
     arm("s1", ON, None, None),
     arm("s1+ev", ON, ON, None),
@@ -253,8 +253,8 @@ const ARMS: [Arm; 14] = [
     arm("s1+ev+freeze:mutate", ON, ON, Some("mutate")),
     arm("s1+ev:mutate", ON, Some("mutate"), None),
     arm("s1:mutate+ev+freeze", Some("mutate"), ON, ON),
-    // Option B: S1 + T2 + T3 with learned denominator factors (B1), and
-    // partly known denominators (B2).
+    // Option B: S1 + T2 + T3 with learned denominator factors (B1), partly
+    // known denominators (B2) and the reduced normalization (B3).
     Arm {
         rest: ON,
         stages: Some(1),
@@ -274,6 +274,16 @@ const ARMS: [Arm; 14] = [
         rest: Some("mutate"),
         stages: Some(2),
         ..arm("b1+b2:mutate", ON, ON, ON)
+    },
+    Arm {
+        rest: ON,
+        stages: Some(3),
+        ..arm("b1+b2+b3", ON, ON, ON)
+    },
+    Arm {
+        rest: Some("mutate"),
+        stages: Some(3),
+        ..arm("b1+b2+b3:mutate", ON, ON, ON)
     },
 ];
 
@@ -295,6 +305,7 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
     FACTOR_STAGES_TEST.with(|v| v.set(arm.stages));
     FACTOR_COUNTS_TEST.with(|c| c.set((0, 0)));
     PARTIAL_COUNTS_TEST.with(|c| c.set((0, 0)));
+    SCALE_COUNTS_TEST.with(|c| c.set((0, 0)));
     lift::EARLY_VERIFY_TEST.with(|v| v.set(arm.early));
     RECON_COUNTS_TEST.with(|c| c.set((0, 0, 0)));
     FREEZE_LOG_TEST.with(|log| log.borrow_mut().clear());
@@ -334,6 +345,7 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
     let (kept, used, refuted) = RECON_COUNTS_TEST.with(|c| c.replace((0, 0, 0)));
     let (factor_used, factor_refuted) = FACTOR_COUNTS_TEST.with(|c| c.replace((0, 0)));
     let (partial_used, partial_refuted) = PARTIAL_COUNTS_TEST.with(|c| c.replace((0, 0)));
+    let (scale_used, scale_refuted) = SCALE_COUNTS_TEST.with(|c| c.replace((0, 0)));
     let log = FREEZE_LOG_TEST.with(|log| std::mem::take(&mut *log.borrow_mut()));
     let (reconstruction, verification) = oracle.split();
     let total: usize = reconstruction.iter().chain(&verification).map(|(_, n)| n).sum();
@@ -369,6 +381,7 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
         "kept_denominators": kept, "frozen_used": used, "frozen_refuted": refuted,
         "factor_used": factor_used, "factor_refuted": factor_refuted,
         "partial_used": partial_used, "partial_refuted": partial_refuted,
+        "scale_used": scale_used, "scale_refuted": scale_refuted,
         "freeze_rounds": log.iter().map(|r| json!({
             "primes": r.primes.len(), "max_unfrozen": r.max_unfrozen, "total_unfrozen": r.total_unfrozen,
             "total_coefficients": r.total_coefficients, "frozen_outputs": r.frozen_outputs,
@@ -1030,11 +1043,12 @@ fn unsplit_texts() -> Vec<String> {
     texts.to_vec()
 }
 
-/// Option B (not ignored): with learned denominator factors (B1), and partly
-/// known denominators (B2), the unsplit row (plus an output whose denominator
-/// has a small root, a small quadratic and a large root) is exact, nothing
-/// learned is refuted and it needs no more points than S1 + T2 + T3 (B2: than
-/// B1); with every learned product and every known part made wrong
+/// Option B (not ignored): with learned denominator factors (B1), partly
+/// known denominators (B2) and the reduced normalization (B3), the unsplit
+/// row (plus an output whose denominator has a small root, a small quadratic
+/// and a large root) is exact, nothing learned is refuted and it needs no
+/// more points than S1 + T2 + T3 (each stage: than the one before); with
+/// every learned product, known part and normalization made wrong
 /// (`mutate`) the row is still exact and every use is refuted.
 #[test]
 fn b_learned_factors_keep_the_rows_and_wrong_ones_are_refuted() {
@@ -1050,7 +1064,15 @@ fn b_learned_factors_keep_the_rows_and_wrong_ones_are_refuted() {
     assert_eq!(frozen["exact"], true, "{frozen}");
     let points = |result: &Value| result["oracle_points"].as_u64().unwrap();
     let mut b1 = None;
-    for name in ["b1", "b1:mutate", "b1+b2", "b1+b2:mutate"] {
+    let mut b2 = None;
+    for name in [
+        "b1",
+        "b1:mutate",
+        "b1+b2",
+        "b1+b2:mutate",
+        "b1+b2+b3",
+        "b1+b2+b3:mutate",
+    ] {
         let result = run_rustred(&row, arm(name), &context);
         assert_eq!(result["exact"], true, "{name}: {result}");
         let used = result["factor_used"].as_u64().unwrap();
@@ -1072,8 +1094,23 @@ fn b_learned_factors_keep_the_rows_and_wrong_ones_are_refuted() {
         } else {
             assert_eq!(partial_used, 0, "{name}: {result}");
         }
-        if name == "b1" {
-            b1 = Some(points(&result));
+        let scale_used = result["scale_used"].as_u64().unwrap();
+        let scale_refuted = result["scale_refuted"].as_u64().unwrap();
+        if name.starts_with("b1+b2+b3") {
+            assert!(scale_used > 0, "{name}: no scaled image: {result}");
+            if name.ends_with(":mutate") {
+                assert_eq!(scale_refuted, scale_used, "{name}: {result}");
+            } else {
+                assert_eq!(scale_refuted, 0, "{name}: {result}");
+                assert!(points(&result) <= b2.unwrap(), "{name}: {result}");
+            }
+        } else {
+            assert_eq!(scale_used, 0, "{name}: {result}");
+        }
+        match name {
+            "b1" => b1 = Some(points(&result)),
+            "b1+b2" => b2 = Some(points(&result)),
+            _ => {}
         }
         if name.ends_with(":mutate") {
             assert_eq!(
@@ -1093,7 +1130,8 @@ fn b_learned_factors_keep_the_rows_and_wrong_ones_are_refuted() {
         }
         eprintln!(
             "{name}: points {} (s1+ev+freeze {}), learned factors used {used} refuted {refuted} \
-             (partly known denominators {partial_used} / {partial_refuted})",
+             (partly known denominators {partial_used} / {partial_refuted}, scaled images {scale_used} / \
+             {scale_refuted})",
             points(&result),
             points(&frozen)
         );
