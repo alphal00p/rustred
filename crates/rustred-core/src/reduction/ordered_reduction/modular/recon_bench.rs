@@ -414,7 +414,7 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
 /// (`lifting.rs`: `IMAGE_PRIME_START = 2^61`, `VERIFICATION_PRIME_START = 2^62`).
 const SYMBOLICA_VERIFICATION_BASE: u64 = 1 << 62;
 
-/// A Symbolica arm: the sample-saving `Reconstructor` settings (vendored `c140553d4`).
+/// A Symbolica arm: the sample-saving `Reconstructor` settings (vendored `5a9c11487`).
 /// The defaults (since `3376c46db`) are `reuse_coefficients`, `reuse_rational_factors`
 /// and `reuse_row_support` on, `adaptive_lifting` off, `verification_primes` 1.
 struct SymArm {
@@ -475,7 +475,7 @@ fn peak_rss_kib() -> u64 {
         .unwrap_or(0)
 }
 
-/// Symbolica (vendored `c140553d4`): `RationalPolynomial::reconstruct_multiple` on the
+/// Symbolica (vendored `5a9c11487`): `RationalPolynomial::reconstruct_multiple` on the
 /// same oracle (`Automatic`, i.e. `BalancedZippel` for rational outputs), with
 /// the settings of `arm`, with the exact denominators as output hints or not.
 fn run_symbolica(row: &Row, arm: &SymArm, context: &CoefficientContext) -> Value {
@@ -582,7 +582,7 @@ fn run_symbolica(row: &Row, arm: &SymArm, context: &CoefficientContext) -> Value
     let check_points: usize = check_primes.iter().map(|(_, n)| n).sum();
     let peak = peak_rss_kib();
     let result = json!({
-        "row": row.name, "arm": name, "engine": "symbolica c140553d4",
+        "row": row.name, "arm": name, "engine": "symbolica 5a9c11487",
         "settings": {
             "reuse_coefficients": arm.reuse_coefficients, "reuse_rational_factors": arm.rational_factors,
             "reuse_row_support": arm.row_support, "adaptive_lifting": arm.adaptive,
