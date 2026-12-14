@@ -15,8 +15,13 @@
 //! ```text
 //! RECON_BENCH_ROWS="T270=/path/masters.json,..." RECON_BENCH_OUT=/dir \
 //!   [RECON_BENCH_ARMS=thiele,s1,...] [RECON_BENCH_SYMBOLICA=T270,...] \
+//!   [RECON_BENCH_SYMBOLICA_ARMS=symbolica,symbolica_rf0,...] [RECON_BENCH_LIGHT=1] \
 //!   <lib test binary> recon_bench --ignored --nocapture --test-threads 1
 //! ```
+//!
+//! `RECON_BENCH_SYMBOLICA_ARMS` selects among the Symbolica settings of
+//! [`SYM_ARMS`] (default: all); `RECON_BENCH_LIGHT=1` skips the audit and
+//! the freezing curves and runs the arms only.
 //!
 //! One JSON file per row (`<out>/<row>.json`) and one per arm
 //! (`<out>/<row>.<arm>.json`).
@@ -334,14 +339,88 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
     result
 }
 
-/// Symbolica `b79ed1e55`: `RationalPolynomial::reconstruct_multiple` on the
-/// same oracle (`Automatic`, i.e. `BalancedZippel` for rational outputs,
-/// coefficient reuse on), with the exact denominators as output hints or not.
-fn run_symbolica(row: &Row, hints: bool, context: &CoefficientContext) -> Value {
+/// Symbolica's image primes lie below `2^62`, its verification primes above
+/// (`lifting.rs`: `IMAGE_PRIME_START = 2^61`, `VERIFICATION_PRIME_START = 2^62`).
+const SYMBOLICA_VERIFICATION_BASE: u64 = 1 << 62;
+
+/// A Symbolica arm: the sample-saving `Reconstructor` settings (vendored `c140553d4`).
+/// The defaults (since `3376c46db`) are `reuse_coefficients`, `reuse_rational_factors`
+/// and `reuse_row_support` on, `adaptive_lifting` off, `verification_primes` 1.
+struct SymArm {
+    name: &'static str,
+    reuse_coefficients: bool,
+    rational_factors: bool,
+    row_support: bool,
+    adaptive: bool,
+    verification_primes: usize,
+    hints: bool,
+    /// `Some(cores)`: a `BlackBox::batched` oracle on that many cores
+    /// (`Lookahead::Certain`), recording the batch sizes.
+    batched: Option<usize>,
+}
+
+const fn sym(name: &'static str, rc: bool, rf: bool, row: bool, ad: bool, vp: usize, hints: bool) -> SymArm {
+    SymArm {
+        name,
+        reuse_coefficients: rc,
+        rational_factors: rf,
+        row_support: row,
+        adaptive: ad,
+        verification_primes: vp,
+        hints,
+        batched: None,
+    }
+}
+
+const SYM_ARMS: [SymArm; 14] = [
+    // The prior b79/49b0 call `.reuse_coefficients(true)`: every default.
+    sym("symbolica", true, true, true, false, 1, false),
+    // The new univariate denominator lift of 3376c46db needs
+    // `reuse_coefficients && reuse_rational_factors`: off = 49b0 behaviour.
+    sym("symbolica_rf0", true, false, true, false, 1, false),
+    sym("symbolica_row0", true, true, false, false, 1, false),
+    sym("symbolica_rf0_row0", true, false, false, false, 1, false),
+    sym("symbolica_ad1", true, true, true, true, 1, false),
+    sym("symbolica_ad1_rf0", true, false, true, true, 1, false),
+    sym("symbolica_ad1_row0", true, true, false, true, 1, false),
+    sym("symbolica_rc0", false, false, false, false, 1, false),
+    sym("symbolica_vp2", true, true, true, false, 2, false),
+    sym("symbolica_hints", true, true, true, false, 1, true),
+    sym("symbolica_hints_rf0", true, false, true, false, 1, true),
+    sym("symbolica_hints_ad1", true, true, true, true, 1, true),
+    SymArm { batched: Some(1), ..sym("symbolica_batched", true, true, true, false, 1, false) },
+    SymArm { batched: Some(6), ..sym("symbolica_batched_c6", true, true, true, false, 1, false) },
+];
+
+/// The peak resident set of this process so far, in KiB (`VmHWM`).
+fn peak_rss_kib() -> u64 {
+    std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|s| {
+            s.lines()
+                .find(|l| l.starts_with("VmHWM:"))
+                .and_then(|l| l.split_whitespace().nth(1).and_then(|v| v.parse().ok()))
+        })
+        .unwrap_or(0)
+}
+
+/// Symbolica (vendored `c140553d4`): `RationalPolynomial::reconstruct_multiple` on the
+/// same oracle (`Automatic`, i.e. `BalancedZippel` for rational outputs), with
+/// the settings of `arm`, with the exact denominators as output hints or not.
+fn run_symbolica(row: &Row, arm: &SymArm, context: &CoefficientContext) -> Value {
+    use symbolica::poly::reconstruction::{Batch, BlackBox, Lookahead};
     let oracle = Arc::new(Oracle::new(row.dense.clone()));
+    let hints = arm.hints;
     let mut reconstructor =
         RationalPolynomial::<_, u16>::reconstructor(&Z, context.variables().clone())
-            .reuse_coefficients(true);
+            .reuse_coefficients(arm.reuse_coefficients)
+            .reuse_rational_factors(arm.rational_factors)
+            .reuse_row_support(arm.row_support)
+            .adaptive_lifting(arm.adaptive)
+            .verification_primes(arm.verification_primes);
+    if let Some(cores) = arm.batched {
+        reconstructor = reconstructor.cores(cores).lookahead(Lookahead::Certain);
+    }
     let mut hinted = 0;
     if hints {
         for (t, coefficient) in row.coefficients.iter().enumerate() {
@@ -353,15 +432,57 @@ fn run_symbolica(row: &Row, hints: bool, context: &CoefficientContext) -> Value 
         }
     }
     let handle = oracle.clone();
+    let batches: Arc<Mutex<Vec<(u64, usize)>>> = Arc::new(Mutex::new(Vec::new()));
     let started = Instant::now();
-    let results = reconstructor.reconstruct_multiple(move |f: &Zp64, point: &[Fe]| {
-        let begun = Instant::now();
-        let values = handle.values(f, point[0]);
-        handle.count(f, 1, begun);
-        Some(values)
-    });
+    let results = if arm.batched.is_some() {
+        let log = batches.clone();
+        reconstructor.reconstruct_multiple(BlackBox::batched(move |batch: &Batch<'_>| {
+            let begun = Instant::now();
+            let f = batch.field();
+            let values: Vec<Option<Vec<Option<Fe>>>> =
+                batch.points().map(|point| Some(handle.values(f, point[0]))).collect();
+            handle.count(f, batch.len(), begun);
+            log.lock().unwrap().push((batch.prime(), batch.len()));
+            values
+        }))
+    } else {
+        reconstructor.reconstruct_multiple(move |f: &Zp64, point: &[Fe]| {
+            let begun = Instant::now();
+            let values = handle.values(f, point[0]);
+            handle.count(f, 1, begun);
+            Some(values)
+        })
+    };
     let wall = started.elapsed().as_secs_f64();
     let stats = reconstructor.stats().clone();
+    let per_output = reconstructor.output_stats();
+    let outputs_with = |pick: &dyn Fn(&symbolica::poly::reconstruction::ReconstructionStats) -> usize| {
+        per_output.iter().filter(|s| pick(s) > 0).count()
+    };
+    let output_factor_hypotheses = outputs_with(&|s| s.factor_hypotheses);
+    let output_factor_reductions = outputs_with(&|s| s.factor_reductions);
+    let output_denominator_fallbacks = outputs_with(&|s| s.denominator_fallbacks);
+    let output_candidate_refutations = outputs_with(&|s| s.candidate_refutations);
+    let batches = std::mem::take(&mut *batches.lock().unwrap());
+    let batch_sizes: Vec<usize> = batches.iter().map(|(_, n)| *n).collect();
+    let batch_summary = if batch_sizes.is_empty() {
+        Value::Null
+    } else {
+        let mut sorted = batch_sizes.clone();
+        sorted.sort_unstable();
+        let mut per_prime: BTreeMap<u64, (usize, usize)> = BTreeMap::new();
+        for (p, n) in &batches {
+            let e = per_prime.entry(*p).or_default();
+            e.0 += 1;
+            e.1 += n;
+        }
+        json!({
+            "batches": sorted.len(), "points": sorted.iter().sum::<usize>(),
+            "min": sorted[0], "median": sorted[sorted.len() / 2], "max": sorted[sorted.len() - 1],
+            "singletons": sorted.iter().filter(|&&n| n == 1).count(),
+            "per_prime_batches_points": per_prime.values().map(|(b, n)| json!([b, n])).collect::<Vec<_>>(),
+        })
+    };
     let (exact, wrong, error) = match &results {
         Ok(results) => {
             let wrong = results
@@ -376,35 +497,77 @@ fn run_symbolica(row: &Row, hints: bool, context: &CoefficientContext) -> Value 
     };
     let counts = oracle.counts.lock().unwrap().clone();
     let total: usize = counts.values().sum();
-    let name = if hints { "symbolica+hints" } else { "symbolica" };
+    let name = arm.name;
     let per_prime: Vec<usize> = stats
         .used_primes
         .iter()
         .map(|p| counts.get(p).copied().unwrap_or(0))
         .collect();
+    let (image_primes, check_primes): (Vec<(u64, usize)>, Vec<(u64, usize)>) = counts
+        .iter()
+        .map(|(&p, &n)| (p, n))
+        .partition(|(p, _)| *p < SYMBOLICA_VERIFICATION_BASE);
+    let image_points: usize = image_primes.iter().map(|(_, n)| n).sum();
+    let check_points: usize = check_primes.iter().map(|(_, n)| n).sum();
+    let peak = peak_rss_kib();
     let result = json!({
-        "row": row.name, "arm": name, "engine": "symbolica b79ed1e55",
+        "row": row.name, "arm": name, "engine": "symbolica c140553d4",
+        "settings": {
+            "reuse_coefficients": arm.reuse_coefficients, "reuse_rational_factors": arm.rational_factors,
+            "reuse_row_support": arm.row_support, "adaptive_lifting": arm.adaptive,
+            "verification_primes": arm.verification_primes, "hints": arm.hints, "batched_cores": arm.batched,
+        },
         "hints": hinted, "exact": exact, "mismatches": wrong, "error": error,
         "oracle_points": total, "probes": stats.probes, "primes": stats.primes,
+        "image_primes": image_primes.len(), "check_primes": check_primes.len(),
+        "image_points": image_points, "check_points": check_points,
         "points_per_prime_in_order": per_prime,
+        "points_per_image_prime": image_primes.iter().map(|(_, n)| n).collect::<Vec<_>>(),
+        "points_per_check_prime": check_primes.iter().map(|(_, n)| n).collect::<Vec<_>>(),
         "support_reuses": stats.support_reuses, "support_fallbacks": stats.support_fallbacks,
+        "support_resets": stats.support_resets,
         "successful_images": stats.successful_images, "poles": stats.poles,
+        "attempts": stats.attempts, "unusable_primes": stats.unusable_primes,
         "univariate_interpolations": stats.univariate_interpolations,
         "degree_interpolations": stats.degree_interpolations,
         "factor_reductions": stats.factor_reductions,
+        "factor_hypotheses": stats.factor_hypotheses,
+        "denominator_fallbacks": stats.denominator_fallbacks,
+        "candidate_refutations": stats.candidate_refutations,
+        "unused_probes": stats.unused_probes, "batches_stat": stats.batches,
+        "replayed_probes": stats.replayed_probes,
+        "outputs_with": {
+            "factor_hypotheses": output_factor_hypotheses, "factor_reductions": output_factor_reductions,
+            "denominator_fallbacks": output_denominator_fallbacks,
+            "candidate_refutations": output_candidate_refutations,
+        },
+        "batch_shape": batch_summary,
         "wall_seconds": wall, "oracle_seconds": oracle.seconds(),
         "reconstruction_seconds": wall - oracle.seconds(),
+        "peak_rss_kib_process": peak,
     });
     eprintln!(
-        "recon_bench: {} {:<22} exact {} ({} wrong) points {:>6} primes {:>2} reuses {} recon {:.2} s",
+        "recon_bench: {} {:<22} exact {} ({} wrong) points {:>6} (img {} + chk {}) primes {}+{} reuses {} fallbacks {} \
+         fhyp {} fred {} dfall {} refut {} unused {} batches {} recon {:.2} s peak {} MiB",
         row.name,
         name,
         exact,
         wrong,
         total,
-        stats.primes,
+        image_points,
+        check_points,
+        image_primes.len(),
+        check_primes.len(),
         stats.support_reuses,
-        wall - oracle.seconds()
+        stats.support_fallbacks,
+        stats.factor_hypotheses,
+        stats.factor_reductions,
+        stats.denominator_fallbacks,
+        stats.candidate_refutations,
+        stats.unused_probes,
+        batches.len(),
+        wall - oracle.seconds(),
+        peak / 1024,
     );
     result
 }
@@ -820,10 +983,36 @@ fn recon_bench() {
     let symbolica: Vec<String> = std::env::var("RECON_BENCH_SYMBOLICA")
         .map(|v| v.split(',').map(str::to_owned).collect())
         .unwrap_or_default();
+    let symbolica_arms: Option<Vec<String>> = std::env::var("RECON_BENCH_SYMBOLICA_ARMS")
+        .ok()
+        .map(|v| v.split(',').map(str::to_owned).collect());
+    // Skip the audit and the freezing curves (arms only).
+    let light = std::env::var("RECON_BENCH_LIGHT").is_ok_and(|v| v == "1");
     let context = CoefficientContext::try_new(["d"]).unwrap();
     for item in rows.split(',') {
         let (name, path) = item.split_once('=').expect("name=path");
         let row = load(name, path, &context);
+        eprintln!("recon_bench: {name}: loaded, peak {} MiB", peak_rss_kib() / 1024);
+        if light {
+            for arm in &ARMS {
+                if arms.as_ref().is_some_and(|a| !a.iter().any(|x| x == arm.name)) {
+                    continue;
+                }
+                let result = run_rustred(&row, arm, &context);
+                write(&out.join(format!("{name}.{}.json", arm.name.replace([':', '+'], "_"))), &result);
+                eprintln!("recon_bench: {name}: after {}, peak {} MiB", arm.name, peak_rss_kib() / 1024);
+            }
+            if symbolica.iter().any(|s| s == name) {
+                for arm in &SYM_ARMS {
+                    if symbolica_arms.as_ref().is_some_and(|a| !a.iter().any(|x| x == arm.name)) {
+                        continue;
+                    }
+                    let result = run_symbolica(&row, arm, &context);
+                    write(&out.join(format!("{name}.{}.json", arm.name)), &result);
+                }
+            }
+            continue;
+        }
         let audit = audit(&row);
         let s1_outputs: Vec<bool> = audit["per_output"]
             .as_array()
@@ -862,10 +1051,12 @@ fn recon_bench() {
             write(&out.join(format!("{name}.{}.json", arm.name.replace([':', '+'], "_"))), &result);
         }
         if symbolica.iter().any(|s| s == name) {
-            for hints in [false, true] {
-                let result = run_symbolica(&row, hints, &context);
-                let arm = if hints { "symbolica_hints" } else { "symbolica" };
-                write(&out.join(format!("{name}.{arm}.json")), &result);
+            for arm in &SYM_ARMS {
+                if symbolica_arms.as_ref().is_some_and(|a| !a.iter().any(|x| x == arm.name)) {
+                    continue;
+                }
+                let result = run_symbolica(&row, arm, &context);
+                write(&out.join(format!("{name}.{}.json", arm.name)), &result);
             }
         }
     }
