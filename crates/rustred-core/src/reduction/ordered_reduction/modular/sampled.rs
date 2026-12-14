@@ -29,7 +29,9 @@
 //!   parts are learned from the first prime, and while a part still lifts
 //!   the later primes interpolate `value x` its known part with prescribed
 //!   degrees, and every output with a known denominator part is lifted in
-//!   the reduced normalization `f x K_int` (see [`FactorRestMode`]);
+//!   the reduced normalization `f x K_int` (see [`FactorRestMode`]); the
+//!   lift also freezes the numerator values a common scalar denominator of
+//!   the frozen ones clears (B4, `numerator.rs`);
 //! - points are split into replay batches of at most `batch_points` (and at
 //!   least `MIN_BATCH_POINTS`) so that the batches of a round fill whole
 //!   waves of the threads; several primes share a round only when one prime's
@@ -77,7 +79,9 @@ use symbolica::prelude::{Integer, Rational};
 
 use super::executor::Executor;
 use super::field::{self, Fe, Poly};
-use super::lift::{Candidate, Frozen, ImageSource, PrimeImages, Verification, image_from};
+use super::lift::{
+    Candidate, Frozen, ImageSource, NumeratorReuse, PrimeImages, Verification, image_from,
+};
 use super::replay::{ReplayBatch, ReplayError, replay};
 use super::{ModularStatistics, Trace, error};
 use crate::reduction::ReductionError;
@@ -350,12 +354,25 @@ impl FreezeMode {
 /// `f`'s normalization (numerator divided by `lc(K_int)`, denominator times
 /// the monic `K`); a prime dividing `lc(K_int)` is unusable.
 ///
+/// B4, a frozen scalar denominator (sym-5a9c-b4b5, Symbolica 5a9c11487's
+/// `reuse_denominator`; `numerator.rs`): the lift also freezes every
+/// numerator value that the lcm `L` of the frozen values' denominators
+/// clears within its margin (`|symmetric(r L mod M)| < M / 2^32`), long
+/// before maximal-quotient reconstruction of the value would: those values
+/// reach T3's solve (fewer unfrozen coefficients per prime) and the lift's
+/// candidates (fewer primes). A solve holding such values is checked at the
+/// check points as any frozen solve (refuted: the output is never frozen
+/// again), and a lift whose candidate a verification prime refutes reuses
+/// nothing again.
+///
 /// `mutate` (test hook): as `1`, with every learned product `K_j` made wrong
-/// (its constant coefficient moved by one), every known part `K` of B2 and
-/// every `K_int` of B3 too: every use must be refuted (a part it does not
-/// divide, a kept denominator refuted, a partly known interpolation refuted,
-/// a `K_int` not dividing a prime's denominator) and the rows stay the same.
-/// Shards never learn factors (they never freeze).
+/// (its constant coefficient moved by one), every known part `K` of B2,
+/// every `K_int` of B3 and every value B4 supplies too: every use must be
+/// refuted (a part it does not divide, a kept denominator refuted, a partly
+/// known interpolation refuted, a `K_int` not dividing a prime's
+/// denominator, a frozen solve holding a B4 value refuted at the check
+/// points) and the rows stay the same. Shards never learn factors (they
+/// never freeze).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FactorRestMode {
     /// Unset, empty or `0`.
@@ -413,17 +430,34 @@ impl FactorRestMode {
     fn on(self) -> bool {
         self != Self::Off
     }
+
+    /// `mutate` corrupts the objects of `stage` (tests may keep the stages
+    /// before one honest).
+    fn mutates(self, stage: u8) -> bool {
+        self == Self::Mutate && stage >= mutated_from()
+    }
 }
 
 /// Option B: the stages a setting other than `0` runs (1: B1's learned
 /// factors, 2: and B2's partly known denominators, 3: and B3's reduced
-/// normalization); tests may stop at an earlier stage.
+/// normalization, 4: and B4's frozen scalar denominators); tests may stop at
+/// an earlier stage.
 fn factor_stages() -> u8 {
     #[cfg(test)]
     if let Some(stages) = FACTOR_STAGES_TEST.with(std::cell::Cell::get) {
         return stages;
     }
-    3
+    4
+}
+
+/// Option B: the first stage `mutate` corrupts (1 = every stage); tests may
+/// keep the stages before one honest.
+fn mutated_from() -> u8 {
+    #[cfg(test)]
+    if let Some(stage) = FACTOR_MUTATE_FROM_TEST.with(std::cell::Cell::get) {
+        return stage;
+    }
+    1
 }
 
 /// Option B (B3): the normalization of an output's images, fixed at the
@@ -540,6 +574,13 @@ thread_local! {
     /// all of them).
     pub(crate) static FACTOR_STAGES_TEST: std::cell::Cell<Option<u8>> =
         const { std::cell::Cell::new(None) };
+    /// Tests: the first Option B stage `mutate` corrupts (`None`: 1, all).
+    pub(crate) static FACTOR_MUTATE_FROM_TEST: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
+    /// Tests: B4's frozen solves holding values a frozen scalar denominator
+    /// supplied, used and refuted (output-primes).
+    pub(crate) static REUSE_SOURCE_COUNTS_TEST: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
     /// Tests: Option B's learned factors used and refuted (output-primes) by
     /// the sources of this thread (every stage).
     pub(crate) static FACTOR_COUNTS_TEST: std::cell::Cell<(usize, usize)> =
@@ -1095,7 +1136,7 @@ impl PendingRest {
                 } else {
                     (vec![Rational::one()], part)
                 };
-                if factor == FactorRestMode::Mutate && k.len() > 1 {
+                if factor.mutates(1) && k.len() > 1 {
                     // K + 1 is coprime to K (and still monic).
                     k[0] = &k[0] + &Rational::one();
                 }
@@ -2690,6 +2731,9 @@ pub(super) struct SampledSource<'a> {
     /// B3: per output, the normalization of its images (fixed at the first
     /// prime; `None`: the monic `f`).
     scales: Vec<Option<Scale>>,
+    /// B4: per output, whether its frozen values hold some a frozen scalar
+    /// denominator supplied (learned with them).
+    reused: Vec<bool>,
     /// T3: outputs whose frozen numerator values were refuted (never frozen
     /// again), and whose frozen denominator was refuted (T3b never again).
     unfreezable: Vec<bool>,
@@ -2743,6 +2787,7 @@ impl<'a> SampledSource<'a> {
             learned: vec![],
             no_partial: vec![],
             scales: vec![],
+            reused: vec![],
             unfreezable: vec![],
             no_frozen_denominator: vec![],
             #[cfg(test)]
@@ -2818,7 +2863,7 @@ impl<'a> SampledSource<'a> {
         if known.len() <= 1 {
             return None;
         }
-        if mode == FactorRestMode::Mutate {
+        if mode.mutates(2) {
             // K + 1 is coprime to K: `value x (K + 1)` exceeds the bounds.
             known[0] = f.add(&known[0], &f.one());
         }
@@ -2853,7 +2898,7 @@ impl<'a> SampledSource<'a> {
             _ => return None,
         };
         let mut scale = Scale::of(&known)?;
-        if self.factor_mode() == FactorRestMode::Mutate {
+        if self.factor_mode().mutates(3) {
             // K + 1 does not divide the denominator.
             scale.k[0] = &scale.k[0] + &Integer::one();
         }
@@ -4133,6 +4178,9 @@ impl<'a> SampledSource<'a> {
         let terminals = self.outputs().max(1);
         let (mut used, mut refuted) = (0, 0);
         let (mut learned_used, mut learned_refuted) = (0, 0);
+        // B4: frozen solves holding values a frozen scalar denominator
+        // supplied.
+        let (mut reuse_used, mut reuse_refuted) = (0, 0);
         for (index, state) in states.iter().enumerate() {
             let kind = frozen_at[index];
             if kind == 0 {
@@ -4140,6 +4188,7 @@ impl<'a> SampledSource<'a> {
             }
             used += 1;
             let t = index % terminals;
+            let reusing = kind == FROM_SOLVE && self.reused.get(t).copied().unwrap_or(false);
             // A wrong frozen numerator value: the solve fell back (to S1's
             // Newton, which converged, or further). A wrong frozen or lifted
             // denominator: Thiele (S1's refutation loop has dropped a kept
@@ -4148,6 +4197,12 @@ impl<'a> SampledSource<'a> {
             let denominator_refuted = matches!(state, Interpolation::FellBack(_));
             if numerator_refuted || denominator_refuted {
                 refuted += 1;
+            }
+            if reusing {
+                reuse_used += 1;
+                if numerator_refuted {
+                    reuse_refuted += 1;
+                }
             }
             // B1: a kept denominator holding learned factors was used.
             if learned_at[index] {
@@ -4181,6 +4236,23 @@ impl<'a> SampledSource<'a> {
             eprintln!(
                 "rustred sampled: learned denominator factors (B1): kept denominators with learned factors \
                  refuted at {learned_refuted} of {learned_used} output-primes"
+            );
+        }
+        if self.numerator_reuse().denominator {
+            self.factor_count(reuse_used, reuse_refuted);
+            #[cfg(test)]
+            REUSE_SOURCE_COUNTS_TEST.with(|c| {
+                let (u, r) = c.get();
+                c.set((u + reuse_used, r + reuse_refuted));
+            });
+            eprintln!(
+                "rustred sampled: frozen scalar denominators (B4{}): frozen solves holding reused values \
+                 refuted at {reuse_refuted} of {reuse_used} output-primes",
+                if self.factor_mode().mutates(4) {
+                    ", MUTATED"
+                } else {
+                    ""
+                }
             );
         }
         // The frozen state of the call (first prime's view).
@@ -4540,6 +4612,15 @@ impl<'a> ImageSource for SampledSource<'a> {
         self.freezing()
     }
 
+    /// B4 (stage 4 of Option B, with T3).
+    fn numerator_reuse(&self) -> NumeratorReuse {
+        let mode = self.factor_mode();
+        NumeratorReuse {
+            denominator: mode.on() && factor_stages() >= 4 && self.freezing(),
+            mutate_denominator: mode.mutates(4),
+        }
+    }
+
     fn scaled(&self) -> Option<Vec<Option<Vec<Integer>>>> {
         self.scales.iter().any(Option::is_some).then(|| {
             self.scales
@@ -4574,9 +4655,11 @@ impl<'a> ImageSource for SampledSource<'a> {
                 .collect();
             converted = unscaled
                 .iter()
-                .map(|(degrees, values)| Frozen {
+                .zip(frozen)
+                .map(|((degrees, values), original)| Frozen {
                     degrees: *degrees,
                     values,
+                    reused: original.reused,
                 })
                 .collect();
             &converted[..]
@@ -4621,6 +4704,9 @@ impl<'a> ImageSource for SampledSource<'a> {
                 let values = frozen[t].values.get(..=numerator)?.to_vec();
                 values.iter().any(Option::is_some).then_some(values)
             })
+            .collect();
+        self.reused = (0..outputs)
+            .map(|t| self.frozen[t].is_some() && frozen[t].reused > 0)
             .collect();
     }
 
@@ -5504,6 +5590,7 @@ mod tests {
             &Frozen {
                 degrees: Some((1, 1)),
                 values: &values,
+                reused: 0,
             },
         );
         assert_eq!(degrees, Some((1, 3)));
@@ -5517,6 +5604,7 @@ mod tests {
             &Frozen {
                 degrees: Some((1, 1)),
                 values: &values,
+                reused: 0,
             },
         );
         assert_eq!(unscaled, vec![None, Some(q(3, 1)), None, None, None]);
@@ -5525,6 +5613,7 @@ mod tests {
             &Frozen {
                 degrees: None,
                 values: &[],
+                reused: 0,
             },
         );
         assert_eq!((degrees, unscaled), (None, vec![]));

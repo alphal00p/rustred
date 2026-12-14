@@ -46,8 +46,9 @@ use super::super::replay::ReplayBatch;
 use super::super::spill::OpStore;
 use super::super::{ModularStatistics, Trace};
 use super::{
-    FACTOR_COUNTS_TEST, FACTOR_REST_TEST, FACTOR_STAGES_TEST, FREEZE_LOG_TEST, FREEZE_TEST,
-    KNOWN_TEST, PARTIAL_COUNTS_TEST, RECON_COUNTS_TEST, SCALE_COUNTS_TEST, SampledSource,
+    FACTOR_COUNTS_TEST, FACTOR_MUTATE_FROM_TEST, FACTOR_REST_TEST, FACTOR_STAGES_TEST,
+    FREEZE_LOG_TEST, FREEZE_TEST, KNOWN_TEST, PARTIAL_COUNTS_TEST, RECON_COUNTS_TEST,
+    REUSE_SOURCE_COUNTS_TEST, SCALE_COUNTS_TEST, SampledSource,
 };
 use crate::algebra::{Coefficient, CoefficientContext};
 use crate::reduction::ordered_reduction::arithmetic::{ModularCommon, SampledOptions};
@@ -218,10 +219,11 @@ struct Arm {
     known: Option<&'static str>,
     early: Option<&'static str>,
     freeze: Option<&'static str>,
-    /// Option B: `RUSTRED_SAMPLED_FACTOR_REST`, and the stages run (`None`:
-    /// all).
+    /// Option B: `RUSTRED_SAMPLED_FACTOR_REST`, the stages run (`None`:
+    /// all), and the first stage `mutate` corrupts (`None`: all).
     rest: Option<&'static str>,
     stages: Option<u8>,
+    mutate_from: Option<u8>,
 }
 
 const fn arm(
@@ -237,12 +239,13 @@ const fn arm(
         freeze,
         rest: None,
         stages: None,
+        mutate_from: None,
     }
 }
 
 const ON: Option<&str> = Some("1");
 
-const ARMS: [Arm; 16] = [
+const ARMS: [Arm; 19] = [
     arm("thiele", None, None, None),
     arm("s1", ON, None, None),
     arm("s1+ev", ON, ON, None),
@@ -285,6 +288,24 @@ const ARMS: [Arm; 16] = [
         stages: Some(3),
         ..arm("b1+b2+b3:mutate", ON, ON, ON)
     },
+    // sym-5a9c-b4b5: and frozen scalar denominators (B4); `:mutate4`
+    // corrupts B4's values only (B1 to B3 honest).
+    Arm {
+        rest: ON,
+        stages: Some(4),
+        ..arm("b1+b2+b3+b4", ON, ON, ON)
+    },
+    Arm {
+        rest: Some("mutate"),
+        stages: Some(4),
+        ..arm("b1+b2+b3+b4:mutate", ON, ON, ON)
+    },
+    Arm {
+        rest: Some("mutate"),
+        stages: Some(4),
+        mutate_from: Some(4),
+        ..arm("b1+b2+b3+b4:mutate4", ON, ON, ON)
+    },
 ];
 
 fn mismatches(lifted: &[Coefficient], row: &Row) -> usize {
@@ -303,7 +324,10 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
     FREEZE_TEST.with(|v| v.set(arm.freeze));
     FACTOR_REST_TEST.with(|v| v.set(arm.rest));
     FACTOR_STAGES_TEST.with(|v| v.set(arm.stages));
+    FACTOR_MUTATE_FROM_TEST.with(|v| v.set(arm.mutate_from));
     FACTOR_COUNTS_TEST.with(|c| c.set((0, 0)));
+    REUSE_SOURCE_COUNTS_TEST.with(|c| c.set((0, 0)));
+    lift::REUSE_COUNTS_TEST.with(|c| c.set((0, 0, 0)));
     PARTIAL_COUNTS_TEST.with(|c| c.set((0, 0)));
     SCALE_COUNTS_TEST.with(|c| c.set((0, 0)));
     lift::EARLY_VERIFY_TEST.with(|v| v.set(arm.early));
@@ -341,11 +365,15 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
     FREEZE_TEST.with(|v| v.set(None));
     FACTOR_REST_TEST.with(|v| v.set(None));
     FACTOR_STAGES_TEST.with(|v| v.set(None));
+    FACTOR_MUTATE_FROM_TEST.with(|v| v.set(None));
     lift::EARLY_VERIFY_TEST.with(|v| v.set(None));
     let (kept, used, refuted) = RECON_COUNTS_TEST.with(|c| c.replace((0, 0, 0)));
     let (factor_used, factor_refuted) = FACTOR_COUNTS_TEST.with(|c| c.replace((0, 0)));
     let (partial_used, partial_refuted) = PARTIAL_COUNTS_TEST.with(|c| c.replace((0, 0)));
     let (scale_used, scale_refuted) = SCALE_COUNTS_TEST.with(|c| c.replace((0, 0)));
+    let (b4_used, b4_refuted) = REUSE_SOURCE_COUNTS_TEST.with(|c| c.replace((0, 0)));
+    let (reuse_values, reuse_verified, reuse_refuted) =
+        lift::REUSE_COUNTS_TEST.with(|c| c.replace((0, 0, 0)));
     let log = FREEZE_LOG_TEST.with(|log| std::mem::take(&mut *log.borrow_mut()));
     let (reconstruction, verification) = oracle.split();
     let total: usize = reconstruction.iter().chain(&verification).map(|(_, n)| n).sum();
@@ -392,6 +420,18 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
         "wall_seconds": wall, "oracle_seconds": oracle.seconds(),
         "reconstruction_seconds": wall - oracle.seconds(),
     });
+    // sym-5a9c-b4b5 (a second object: `json!`'s recursion limit).
+    let mut result = result;
+    for (key, value) in [
+        ("mutate_from", json!(arm.mutate_from)),
+        ("b4_used", json!(b4_used)),
+        ("b4_refuted", json!(b4_refuted)),
+        ("reuse_values", json!(reuse_values)),
+        ("reuse_verified", json!(reuse_verified)),
+        ("reuse_refuted", json!(reuse_refuted)),
+    ] {
+        result[key] = value;
+    }
     eprintln!(
         "recon_bench: {} {:<22} exact {} ({} wrong) points {:>6} primes {:>2}+{} (failures {}) kept {} frozen {}/{} recon {:.2} s",
         row.name,
@@ -1136,6 +1176,90 @@ fn b_learned_factors_keep_the_rows_and_wrong_ones_are_refuted() {
             points(&frozen)
         );
     }
+}
+
+/// sym-5a9c-b4b5 B4 test functions: numerator values far larger than
+/// their common scalar denominator (about 2^200 over 2^120), with a kept
+/// denominator of small roots (lifted as `g = f K_int` by B3), with a
+/// constant one, with an irreducible quadratic and a large root (B1, B2), and
+/// zero.
+fn scalar_texts() -> Vec<String> {
+    let a = "1606938044258990275541962092341162602522202993782792835301611";
+    let b = "1427247692705959881058285969449495136382746771";
+    let c = "1329227995784915872903807060280345027";
+    let e = "602400691612421918536387328824478011400331732";
+    vec![
+        format!("(7+{a}*d+{b}*d^3)/({c}*(d-3)^2*(2*d+1))"),
+        format!("(11*d^2-{a}*d+{b})/({c}*(d+5))"),
+        format!("({a}*d^3+{b}*d+7)/{c}"),
+        format!("({b}*d^2+7*d-{a})/({c}*(d^2+d+7)*(d-{e}))"),
+        "0".to_owned(),
+    ]
+}
+
+/// sym-5a9c-b4b5 B4 (not ignored): with frozen scalar denominators the
+/// scalar row is exact with fewer points than B1 + B2 + B3, no reused value
+/// or learned object refuted; with B4's values made wrong (`:mutate4`, B1 to
+/// B3 honest) and with every stage made wrong (`:mutate`) the row is still
+/// exact, every frozen solve holding a reused value is refuted at the check
+/// points and every candidate holding one that reached a verification prime
+/// was refuted there.
+#[test]
+fn b4_frozen_scalar_denominators_keep_the_rows_and_wrong_ones_are_refuted() {
+    let context = CoefficientContext::try_new(["d"]).unwrap();
+    let texts = scalar_texts();
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let row = Row::from_texts("b4", &texts, &context);
+    let arm = |name: &str| ARMS.iter().find(|arm| arm.name == name).unwrap();
+    let count = |result: &Value, key: &str| result[key].as_u64().unwrap();
+    let b3 = run_rustred(&row, arm("b1+b2+b3"), &context);
+    assert_eq!(b3["exact"], true, "{b3}");
+    assert_eq!(count(&b3, "b4_used") + count(&b3, "reuse_values"), 0, "{b3}");
+    let b4 = run_rustred(&row, arm("b1+b2+b3+b4"), &context);
+    assert_eq!(b4["exact"], true, "{b4}");
+    assert!(count(&b4, "b4_used") > 0 && count(&b4, "reuse_values") > 0, "{b4}");
+    for key in ["b4_refuted", "reuse_refuted", "factor_refuted", "frozen_refuted"] {
+        assert_eq!(count(&b4, key), 0, "{key}: {b4}");
+    }
+    assert!(
+        count(&b4, "oracle_points") < count(&b3, "oracle_points"),
+        "{b4} vs {b3}"
+    );
+    for name in ["b1+b2+b3+b4:mutate4", "b1+b2+b3+b4:mutate"] {
+        let result = run_rustred(&row, arm(name), &context);
+        assert_eq!(result["exact"], true, "{name}: {result}");
+        let (used, refuted) = (count(&result, "b4_used"), count(&result, "b4_refuted"));
+        assert!(used > 0 && refuted == used, "{name}: {result}");
+        let verified = count(&result, "reuse_verified");
+        assert_eq!(count(&result, "reuse_refuted"), verified, "{name}: {result}");
+        if name.ends_with(":mutate") {
+            assert_eq!(
+                count(&result, "factor_refuted"),
+                count(&result, "factor_used"),
+                "{name}: {result}"
+            );
+        }
+        eprintln!(
+            "{name}: points {} (b1+b2+b3+b4 {}), B4 solves {used} / {refuted} refuted, candidates with reuse \
+             {verified} / {} refuted",
+            count(&result, "oracle_points"),
+            count(&b4, "oracle_points"),
+            count(&result, "reuse_refuted")
+        );
+    }
+    eprintln!(
+        "b4: points {} (b1+b2+b3 {}), primes {}+{} ({}+{}), reused values {}, B4 solves {}, candidates with \
+         reuse verified {}",
+        count(&b4, "oracle_points"),
+        count(&b3, "oracle_points"),
+        count(&b4, "reconstruction_primes"),
+        count(&b4, "verification_primes"),
+        count(&b3, "reconstruction_primes"),
+        count(&b3, "verification_primes"),
+        count(&b4, "reuse_values"),
+        count(&b4, "b4_used"),
+        count(&b4, "reuse_verified")
+    );
 }
 
 fn write(path: &std::path::Path, value: &Value) {

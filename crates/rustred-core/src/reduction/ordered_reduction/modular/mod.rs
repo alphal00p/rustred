@@ -40,6 +40,7 @@ pub(super) use entries::parse_spill_threshold;
 mod field;
 mod lane;
 mod lift;
+mod numerator;
 mod polynomial;
 mod reorder;
 mod replay;

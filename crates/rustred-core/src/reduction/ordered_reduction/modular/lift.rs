@@ -50,6 +50,14 @@
 //! returns `g / K` in the coefficient context's normal form, the same
 //! function as `f` for any `K`.
 //!
+//! sym-5a9c-b4b5 Option B4 (`RUSTRED_SAMPLED_FACTOR_REST`, with T3): a source
+//! may ask the lift ([`ImageSource::numerator_reuse`]) to freeze the
+//! numerator values that a common scalar denominator of the frozen ones
+//! clears within the margin (`numerator.rs`, Symbolica 5a9c11487's
+//! `reuse_denominator`): they reach the source and the candidates earlier.
+//! A lift whose candidate a verification prime refutes reuses nothing
+//! again.
+//!
 //! The driver checks the caller's resource budgets before every round and
 //! every consumed prime, and the executor before every job (see
 //! `executor.rs`): a refused budget (e.g. a cancelled request) returns its
@@ -67,6 +75,7 @@ use symbolica::prelude::{Integer, Rational, Z};
 
 use super::executor::Executor;
 use super::field::{self, Fe, Poly};
+use super::numerator;
 use super::{ModularStatistics, error};
 use crate::algebra::{Coefficient, CoefficientContext};
 use crate::reduction::ReductionError;
@@ -175,6 +184,13 @@ pub(super) trait ImageSource {
     /// `None` (the default): no terminal is scaled.
     fn scaled(&self) -> Option<Vec<Option<Vec<Integer>>>> {
         None
+    }
+
+    /// sym-5a9c-b4b5 Option B4: the numerator lifts this source asks for (read
+    /// once per lift, with [`ImageSource::wants_frozen`] only). None by
+    /// default.
+    fn numerator_reuse(&self) -> NumeratorReuse {
+        NumeratorReuse::default()
     }
 
     /// Check `candidates` (one per terminal of `structure`) at fresh primes.
@@ -400,6 +416,29 @@ pub(super) struct Frozen<'a> {
     /// non-leading coefficients of the monic denominator): the rational once
     /// frozen (its reconstruction repeated, or within the margin).
     pub values: &'a [Option<Rational>],
+    /// sym-5a9c-b4b5 B4: how many of `values` a frozen scalar denominator
+    /// supplied at the last image (unconfirmed hypotheses; 0 without B4).
+    pub reused: usize,
+}
+
+/// sym-5a9c-b4b5 Option B4: the numerator lifts a source asks the lift for
+/// (see [`ImageSource::numerator_reuse`] and `numerator.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct NumeratorReuse {
+    /// B4: freeze the numerator values a common scalar denominator of the
+    /// frozen ones clears within the margin.
+    pub denominator: bool,
+    /// Test hook (`mutate`): every value B4 accepts is moved by one.
+    pub mutate_denominator: bool,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Tests: B4 of the lifts run on this thread: values a frozen scalar
+    /// denominator supplied, candidates holding such values that reached the
+    /// verification primes, and those refuted there.
+    pub(crate) static REUSE_COUNTS_TEST: std::cell::Cell<(usize, usize, usize)> =
+        const { std::cell::Cell::new((0, 0, 0)) };
 }
 
 /// How the lift decides stability (read once per lift).
@@ -408,6 +447,8 @@ struct LiftSettings {
     early: EarlyVerify,
     /// T3: track frozen rationals for the source.
     freeze: bool,
+    /// B4 (with `freeze` only).
+    numerator: NumeratorReuse,
 }
 
 /// CRT accumulation of one terminal coefficient within one signature group.
@@ -424,9 +465,30 @@ struct Lift {
     frozen: Vec<Option<Rational>>,
     /// T2: stable through the margin alone (not yet confirmed).
     early: bool,
+    /// B4: the values a frozen scalar denominator supplied at the last image,
+    /// whether the candidate holds such values, and whether a verification
+    /// prime refuted a candidate of this lift (no reuse from then on).
+    reused: usize,
+    reuse_candidate: bool,
+    no_reuse: bool,
 }
 
 impl Lift {
+    /// B4: a verification prime refuted this lift's candidate: no reuse from
+    /// then on, and every hypothesis derived so far (the frozen and reused
+    /// values, the last guesses, the candidate) dropped, so that none reaches
+    /// the source or a later candidate; the CRT residues stay.
+    fn invalidate(&mut self) {
+        self.no_reuse = true;
+        self.frozen.clear();
+        self.previous_guesses.clear();
+        self.candidate = None;
+        self.stable = false;
+        self.early = false;
+        self.reused = 0;
+        self.reuse_candidate = false;
+    }
+
     fn new(degrees: Option<(usize, usize)>) -> Self {
         Self {
             degrees,
@@ -438,6 +500,9 @@ impl Lift {
             previous_guesses: vec![],
             frozen: vec![],
             early: false,
+            reused: 0,
+            reuse_candidate: false,
+            no_reuse: false,
         }
     }
 
@@ -470,6 +535,7 @@ impl Lift {
             self.modulus = &self.modulus * &modulus;
         }
         self.images += 1;
+        self.reused = 0;
         if confirmed {
             self.stable = true;
             self.early = false;
@@ -485,7 +551,7 @@ impl Lift {
         let candidate = if settings.freeze {
             // T3: every value is reconstructed (not only up to the first
             // failure); frozen once it repeats or lies within the margin.
-            let guesses: Vec<Option<Rational>> = self.residues.iter().map(reconstruct).collect();
+            let mut guesses: Vec<Option<Rational>> = self.residues.iter().map(reconstruct).collect();
             let bound = margin_bound(&self.modulus, GUESS_MARGIN_BITS);
             self.frozen = guesses
                 .iter()
@@ -502,6 +568,21 @@ impl Lift {
                         .cloned()
                 })
                 .collect();
+            // B4: the numerator values a frozen scalar denominator clears.
+            if settings.numerator.denominator
+                && !self.no_reuse
+                && let Some((numerator, _)) = self.degrees
+            {
+                let count = (numerator + 1).min(self.residues.len());
+                self.reused = numerator::reuse_denominator(
+                    &self.residues[..count],
+                    &mut self.frozen[..count],
+                    &mut guesses[..count],
+                    &self.modulus,
+                    &bound,
+                    settings.numerator.mutate_denominator,
+                );
+            }
             self.previous_guesses = guesses.clone();
             guesses.into_iter().collect::<Option<Vec<_>>>()
         } else {
@@ -526,6 +607,7 @@ impl Lift {
         };
         self.stable = repeated || early;
         self.early = early && !repeated;
+        self.reuse_candidate = candidate.is_some() && self.reused > 0;
         self.candidate = candidate;
     }
 }
@@ -642,6 +724,9 @@ struct Driver<'a, S> {
     usable: usize,
     /// Primes consumed so far (bounded by `max_primes`).
     consumed: usize,
+    /// B4: values a frozen scalar denominator supplied, candidates holding
+    /// such values verified, and refuted.
+    reuse: (usize, usize, usize),
 }
 
 impl<S: PartialEq + Send + Sync> Driver<'_, S> {
@@ -712,6 +797,7 @@ impl<S: PartialEq + Send + Sync> Driver<'_, S> {
         self.executor.map_mut(&mut group.lifts, |t, lift| {
             lift.add(prime, &terminals[t], context, &settings)
         })?;
+        self.reuse.0 += group.lifts.iter().map(|lift| lift.reused).sum::<usize>();
         statistics.lift_seconds += started.elapsed().as_secs_f64();
         self.usable += 1;
         Ok(index)
@@ -748,6 +834,45 @@ impl<S: PartialEq + Send + Sync> Driver<'_, S> {
         primes: &mut PrimeStream,
         prefetched: &mut VecDeque<(u64, Option<PrimeImages<S>>)>,
         statistics: &mut ModularStatistics,
+    ) -> Result<bool, I::Error> {
+        // B4: the candidates holding reused values checked by this
+        // verification, and the lifts it refutes (no reuse from then on).
+        let reusing: Vec<bool> = self.groups[leader]
+            .lifts
+            .iter()
+            .map(|lift| lift.reuse_candidate)
+            .collect();
+        self.reuse.1 += reusing.iter().filter(|&&r| r).count();
+        let mut refuted = vec![false; reusing.len()];
+        let result = self.verify_rounds(leader, source, primes, prefetched, statistics, &mut refuted);
+        // With B4 a refuted lift drops what it derived (none of it reaches
+        // the next `learn`); without, it only reuses nothing (T3 as before).
+        let invalidate = self.settings.numerator.denominator;
+        for (t, refuted) in refuted.into_iter().enumerate() {
+            if refuted {
+                let lift = &mut self.groups[leader].lifts[t];
+                lift.no_reuse = true;
+                if invalidate {
+                    lift.invalidate();
+                }
+                if reusing[t] {
+                    self.reuse.2 += 1;
+                }
+            }
+        }
+        result
+    }
+
+    /// The rounds of [`Driver::verify`]; `refuted` marks the leader's lifts a
+    /// verification prime disagreed with.
+    fn verify_rounds<I: ImageSource<Structure = S>>(
+        &mut self,
+        leader: usize,
+        source: &mut I,
+        primes: &mut PrimeStream,
+        prefetched: &mut VecDeque<(u64, Option<PrimeImages<S>>)>,
+        statistics: &mut ModularStatistics,
+        refuted: &mut [bool],
     ) -> Result<bool, I::Error> {
         let mut agreed = 0;
         while agreed < self.common.verification_primes {
@@ -821,6 +946,9 @@ impl<S: PartialEq + Send + Sync> Driver<'_, S> {
                             vec![]
                         };
                         if !same || !disagreeing.is_empty() {
+                            for &t in &disagreeing {
+                                refuted[t] = true;
+                            }
                             // A usable fresh image that refutes the leader is
                             // also a further reconstruction image (or vote).
                             let index = self.absorb(prime, image, statistics)?;
@@ -839,6 +967,7 @@ impl<S: PartialEq + Send + Sync> Driver<'_, S> {
                 } else {
                     statistics.verification_failures += disagreeing.len();
                     for t in disagreeing {
+                        refuted[t] = true;
                         self.groups[leader].lifts[t].stable = false;
                     }
                     rejected = true;
@@ -863,9 +992,15 @@ pub(super) fn lift<I: ImageSource>(
     let mut lift_primes = PrimeStream::reconstruction(common.seed);
     let mut verification_primes =
         PrimeStream::new(common.seed, VERIFICATION_SALT, (1 << 62) + (1 << 61), 5);
+    let freeze = source.wants_frozen();
     let settings = LiftSettings {
         early: early_verify_setting().map_err(error)?,
-        freeze: source.wants_frozen(),
+        freeze,
+        numerator: if freeze {
+            source.numerator_reuse()
+        } else {
+            NumeratorReuse::default()
+        },
     };
     let mut driver = Driver {
         context,
@@ -875,6 +1010,7 @@ pub(super) fn lift<I: ImageSource>(
         groups: vec![],
         usable: 0,
         consumed: 0,
+        reuse: (0, 0, 0),
     };
     // Images computed ahead of need, consumed strictly in prime order, and
     // verification images computed ahead (`prefetch_verification`).
@@ -931,6 +1067,7 @@ pub(super) fn lift<I: ImageSource>(
                     .map(|lift| Frozen {
                         degrees: lift.degrees,
                         values: &lift.frozen,
+                        reused: lift.reused,
                     })
                     .collect();
                 source.learn(&frozen);
@@ -976,6 +1113,23 @@ pub(super) fn lift<I: ImageSource>(
              {} verification failures; {early} coefficients verified unconfirmed (margin only)",
             statistics.primes, statistics.verification_primes, statistics.verification_failures
         );
+    }
+    if driver.settings.numerator.denominator {
+        let (values, verified, refuted) = driver.reuse;
+        eprintln!(
+            "rustred lift: frozen scalar denominators (B4{}): {values} numerator values supplied; {verified} \
+             candidates holding such values verified, {refuted} refuted (no reuse for those from then on)",
+            if driver.settings.numerator.mutate_denominator {
+                ", MUTATED"
+            } else {
+                ""
+            }
+        );
+        #[cfg(test)]
+        REUSE_COUNTS_TEST.with(|c| {
+            let (v, u, r) = c.get();
+            c.set((v + values, u + verified, r + refuted));
+        });
     }
     let Driver { groups, usable, .. } = driver;
     let group = groups.into_iter().nth(leader).expect("leading group");
@@ -1071,9 +1225,16 @@ mod tests {
         /// T3: ask for the frozen rationals, and what was learned per round.
         wants: bool,
         learned: Vec<Vec<(Option<(usize, usize)>, Vec<Option<Rational>>)>>,
+        /// B4: the numerator lifts asked for, and the reused values learned
+        /// per round.
+        reuse: NumeratorReuse,
+        reused: Vec<usize>,
         /// Verify as the sampled source does (`Checked`: the refuting
         /// prime is not a reconstruction image) instead of full images.
         checked: bool,
+        /// `Checked` rejections: the learned rounds before each, and the
+        /// rejected terminals.
+        rejected: Vec<(usize, Vec<usize>)>,
     }
 
     impl Scripted {
@@ -1094,7 +1255,10 @@ mod tests {
                 requests: vec![],
                 wants: false,
                 learned: vec![],
+                reuse: NumeratorReuse::default(),
+                reused: vec![],
                 checked: false,
+                rejected: vec![],
             }
         }
 
@@ -1168,6 +1332,11 @@ mod tests {
                     .map(|f| (f.degrees, f.values.to_vec()))
                     .collect(),
             );
+            self.reused.push(frozen.iter().map(|f| f.reused).sum());
+        }
+
+        fn numerator_reuse(&self) -> NumeratorReuse {
+            self.reuse
         }
 
         fn verify(
@@ -1180,7 +1349,7 @@ mod tests {
         ) -> Result<Vec<Verification<u8>>, ReductionError> {
             self.verifications += primes.len();
             let checked = self.checked;
-            Ok(self
+            let verifications: Vec<Verification<u8>> = self
                 .images(primes, executor, statistics)?
                 .into_iter()
                 .zip(primes)
@@ -1197,7 +1366,15 @@ mod tests {
                     },
                     Some(image) => Verification::Image(image),
                 })
-                .collect())
+                .collect();
+            for verification in &verifications {
+                if let Verification::Checked { disagreeing } = verification
+                    && !disagreeing.is_empty()
+                {
+                    self.rejected.push((self.learned.len(), disagreeing.clone()));
+                }
+            }
+            Ok(verifications)
         }
     }
 
@@ -1671,5 +1848,133 @@ mod tests {
         assert!(first[0].1[0].is_none());
         let last = source.learned.last().unwrap();
         assert!(last[0].1.iter().all(Option::is_some));
+    }
+
+    /// sym-5a9c-b4b5 B4: values sharing a large scalar denominator (about
+    /// 2^120; the numerators about 2^150).
+    const B4_SCALAR: [&str; 3] = [
+        "(7+1427247692705959881058285969449495136382746771*d\
+         +1427247692705959881058285969449495136382746773*d^2)/1329227995784915872903807060280345027",
+        "d^2/(7*d+5)",
+        "0",
+    ];
+
+    /// sym-5a9c-b4b5 B4: numerator values sharing a large scalar denominator
+    /// (about 2^120; the numerators about 2^150): with B4 the lift needs
+    /// fewer reconstruction primes and gives the same rows, the reused values
+    /// reach the source and are exact; with every reused value moved by one
+    /// (`mutate`) the rows are the same and the wrong candidates (stable by
+    /// repetition: the same wrong values are reused at the next image) are
+    /// refuted at a verification prime.
+    #[test]
+    fn b4_a_frozen_scalar_denominator_saves_primes_and_wrong_reuse_is_refuted() {
+        const SCALAR: [&str; 3] = B4_SCALAR;
+        let context = CoefficientContext::try_new(["d"]).unwrap();
+        let exact: Vec<Vec<Rational>> = SCALAR.iter().map(|t| exact_values(&context, t)).collect();
+        let mut plain = Scripted::new(&context, &SCALAR);
+        plain.wants = true;
+        let (reference, plain_statistics) = run(&mut plain, ModularCommon::default()).unwrap();
+        assert_eq!(plain.reused.iter().sum::<usize>(), 0);
+        let mut source = Scripted::new(&context, &SCALAR);
+        source.wants = true;
+        source.reuse.denominator = true;
+        REUSE_COUNTS_TEST.with(|c| c.set((0, 0, 0)));
+        let (lifted, statistics) = run(&mut source, ModularCommon::default()).unwrap();
+        let (values, verified, refuted) = REUSE_COUNTS_TEST.with(|c| c.replace((0, 0, 0)));
+        assert_eq!(lifted.coefficients, reference.coefficients);
+        assert!(
+            statistics.primes < plain_statistics.primes,
+            "B4 {} vs T3 {} reconstruction primes",
+            statistics.primes,
+            plain_statistics.primes
+        );
+        assert!(values > 0 && source.reused.iter().sum::<usize>() > 0, "{values} {:?}", source.reused);
+        assert_eq!(refuted, 0);
+        assert_eq!(statistics.verification_failures, 0);
+        let b4_primes = statistics.primes;
+        for round in &source.learned {
+            for ((_, values), exact) in round.iter().zip(&exact) {
+                for (value, exact) in values.iter().zip(exact) {
+                    if let Some(value) = value {
+                        assert_eq!(value, exact);
+                    }
+                }
+            }
+        }
+        // mutate: every reused value moved by one
+        let mut mutated = Scripted::new(&context, &SCALAR);
+        mutated.wants = true;
+        mutated.reuse = NumeratorReuse {
+            denominator: true,
+            mutate_denominator: true,
+        };
+        let (lifted, statistics) = run(&mut mutated, ModularCommon::default()).unwrap();
+        let (values, verified_mutated, refuted) = REUSE_COUNTS_TEST.with(|c| c.replace((0, 0, 0)));
+        assert_eq!(lifted.coefficients, reference.coefficients);
+        assert!(values > 0);
+        assert!(verified_mutated > 0 && refuted == verified_mutated, "{verified_mutated} {refuted}");
+        assert!(statistics.verification_failures > 0);
+        eprintln!(
+            "b4: reconstruction primes {b4_primes} (T3 {}), candidates with reuse verified {verified}; \
+             mutated: {values} reused values, {refuted} of {verified_mutated} refuted, {} reconstruction primes",
+            plain_statistics.primes, statistics.primes
+        );
+    }
+
+    /// sym-5a9c-b4b5 (review steer): a candidate a verification prime rejects
+    /// with B4 on is not reused: the next round hands the source nothing the
+    /// rejected lift derived (no frozen value), no later round a wrong value
+    /// of it, and the rows are exact. For wrong reused values (`mutate`, the
+    /// candidate stable by repetition) and for a perturbed early candidate
+    /// (T2), both rejected at a `Checked` verification (the sampled
+    /// source's: the refuting prime is no reconstruction image).
+    #[test]
+    fn b4_a_rejected_hypothesis_is_not_handed_on() {
+        let context = CoefficientContext::try_new(["d"]).unwrap();
+        let common = ModularCommon {
+            threads: 1,
+            ..Default::default()
+        };
+        let reuse = |mutate: bool| {
+            let mut reuse = NumeratorReuse::default();
+            reuse.denominator = true;
+            reuse.mutate_denominator = mutate;
+            reuse
+        };
+        let cases: [(&str, &[&str], NumeratorReuse, Option<&'static str>, usize); 2] = [
+            ("b4 mutate", &B4_SCALAR, reuse(true), None, 0),
+            ("b4 early perturbed", &FUNCTIONS, reuse(false), Some("1"), 1),
+        ];
+        for (case, functions, reuse, early, perturb) in cases {
+            let exact: Vec<Vec<Rational>> = functions.iter().map(|t| exact_values(&context, t)).collect();
+            let mut plain = Scripted::new(&context, functions);
+            let (reference, _) = with_early(early, || run(&mut plain, common)).unwrap();
+            let mut source = Scripted::new(&context, functions);
+            source.wants = true;
+            source.checked = true;
+            source.reuse = reuse;
+            PERTURB_EARLY_TEST.with(|n| n.set(perturb));
+            let (lifted, statistics) = with_early(early, || run(&mut source, common)).unwrap();
+            assert_eq!(PERTURB_EARLY_TEST.with(|n| n.replace(0)), 0, "{case}: perturbed");
+            assert_eq!(lifted.coefficients, reference.coefficients, "{case}");
+            assert!(statistics.verification_failures > 0, "{case}");
+            let (round, rejected) = source.rejected.first().cloned().expect("a rejection");
+            let next = source.learned.get(round).expect("a round after the rejection");
+            for &t in &rejected {
+                assert!(next[t].1.iter().all(Option::is_none), "{case}: terminal {t} handed on {:?}", next[t]);
+                for (k, learned) in source.learned[round..].iter().enumerate() {
+                    for (value, exact) in learned[t].1.iter().zip(&exact[t]) {
+                        assert!(value.as_ref().is_none_or(|v| v == exact), "{case}: round {k}, terminal {t}");
+                    }
+                }
+            }
+            eprintln!(
+                "{case}: {} rejections (first after round {round}: terminals {rejected:?}), {} verification \
+                 failures, {} rounds learned",
+                source.rejected.len(),
+                statistics.verification_failures,
+                source.learned.len()
+            );
+        }
     }
 }
