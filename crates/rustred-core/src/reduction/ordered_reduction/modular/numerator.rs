@@ -1,7 +1,7 @@
 //! sym-5a9c-b4b5 Options B4 and B5 (`RUSTRED_SAMPLED_FACTOR_REST`, the
 //! sampled replay with T3 only): the numerator lifts of Symbolica community
-//! 5a9c11487 (`lifting/numerator.rs`: `reuse_denominator` and `Taylor`) in
-//! RustRed's lift.
+//! 5a9c11487 (`lifting/numerator.rs`: `reuse_denominator` and `Taylor`, with
+//! 7c2d58a22's mixed Newton centers, `Expansion`) in RustRed's lift.
 //!
 //! B4, a frozen scalar denominator: the numerator values of a lifted
 //! function share a scalar denominator. With B3's `g = f K_int` and a fully
@@ -30,7 +30,11 @@
 //! image the lift shifts the CRT residues of `M` (a change of basis only: the
 //! CRT and the samples stay in `x`), keeps the low and the high runs of
 //! shifted coefficients that guess within the margin (B4's scaled guess, else
-//! maximal-quotient reconstruction) and hands the source this [`Taylor`] form
+//! maximal-quotient reconstruction); when that leaves unknowns, the low run
+//! may instead be Newton steps at up to four small centers (7c2d58a22: each
+//! step divides by `x - c` for the center whose value has the smallest guess,
+//! the rest is read in powers of `x - c` from the high end). The lift hands
+//! the source this [`Taylor`] form
 //! when its unknown middle interval is shorter than the unfrozen values of
 //! ordinary freezing: the source then interpolates only the middle at the
 //! next prime (Newton, at most that many nodes) and checks the whole
@@ -104,17 +108,20 @@ pub(super) fn reuse_denominator(
     count
 }
 
-/// B5: a Taylor form of a dense numerator `N(x) = x^power M(x)` (`deg M =
-/// m`, every coefficient of `M` nonzero): `M(x) = sum_k b_k (x - c)^k` with
-/// the low run `b_0 .. b_{start - 1}` and the high run `b_end .. b_m` known
-/// and the middle `start .. end` unknown (`known` holds zero there).
+/// B5: a Newton expansion of a dense numerator `N(x) = x^power M(x)` (`deg M
+/// = m`, every coefficient of `M` nonzero), Symbolica 7c2d58a22's
+/// `Expansion`: `M(x) = a_0 + (x - c_0) (a_1 + (x - c_1) (a_2 + ...))` with
+/// the steps `(c_k, a_k)`. The first `low` steps are known, at centers chosen
+/// step by step (5a9c11487's Taylor form: all at `center`); the others are at
+/// `center` (the Taylor coefficients of the quotient left), the `unknowns`
+/// after the low ones unknown (zero here), the rest known.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Taylor {
     pub center: i64,
     pub power: usize,
-    pub known: Vec<Rational>,
-    pub start: usize,
-    pub end: usize,
+    pub steps: Vec<(i64, Rational)>,
+    pub low: usize,
+    pub unknowns: usize,
 }
 
 /// The degrees of `M` worth a Taylor form (Symbolica's bounds: a shorter one
@@ -126,6 +133,10 @@ const TAYLOR_CENTERS: std::ops::RangeInclusive<i64> = -6..=6;
 
 /// Largest `|c|` of a root mean used as a center.
 const TAYLOR_MEAN_BOUND: u64 = 64;
+
+/// The centers kept for the Newton steps: those with the smallest guesses
+/// of `M(c)` (Symbolica 7c2d58a22's `MAX_CENTERS`).
+const TAYLOR_MAX_CENTERS: usize = 4;
 
 /// `P(t + c)` from `P` (ascending coefficients), in place (Ruffini-Horner).
 fn shift(coefficients: &mut [Integer], c: &Integer) {
@@ -147,10 +158,49 @@ fn evaluate(coefficients: &[Integer], c: &Integer) -> Integer {
     value
 }
 
+/// `P <- a + (x - c) P` (ascending coefficients), in place.
+fn nest(poly: &mut Vec<Integer>, c: &Integer, mut a: Integer) {
+    for v in poly.iter_mut() {
+        a = &a - &(c * &*v);
+        std::mem::swap(&mut a, v);
+    }
+    poly.push(a);
+}
+
+/// The guesses of shifted or Newton coefficients: B4's scaled value with the
+/// common denominator learned so far, else maximal-quotient reconstruction
+/// within the margin (Symbolica 7c2d58a22's `Coefficients`).
+#[derive(Clone)]
+struct Guesses<'a> {
+    modulus: &'a Integer,
+    bound: &'a Integer,
+    scale: Integer,
+}
+
+impl Guesses<'_> {
+    /// `(height, guess)` of the CRT value `value`.
+    fn guess(&self, value: &Integer) -> Option<(Integer, Rational)> {
+        if let Some(q) = scaled(value, &self.scale, self.modulus, self.bound) {
+            return Some((q.numerator_ref().abs() * q.denominator_ref(), q));
+        }
+        let residue = value % self.modulus;
+        let q = Rational::maximal_quotient_reconstruction(&residue, self.modulus, None).ok()?;
+        let height = q.numerator_ref().abs() * q.denominator_ref();
+        (&height < self.bound).then_some((height, q))
+    }
+
+    /// A guessed denominator joins the common one (while below the modulus).
+    fn learn(&mut self, q: &Rational) {
+        if !q.denominator_ref().is_one() && self.scale < *self.modulus {
+            self.scale = self.scale.lcm(q.denominator_ref());
+        }
+    }
+}
+
 impl Taylor {
     /// The unknown middle coefficients.
     pub(super) fn unknowns(&self) -> usize {
-        self.end - self.start
+        self.unknowns
     }
 
     /// The shift cancelling the next-to-leading coefficient of `M` modulo the
@@ -174,18 +224,20 @@ impl Taylor {
         }
     }
 
-    /// The Taylor form of the numerator values `residues` (ascending, CRT
-    /// residues modulo `modulus`; `image` the numerator of the last image,
-    /// modulo `prime`) when it leaves fewer than `budget` unknowns (the
-    /// unfrozen values of ordinary freezing), Symbolica 5a9c11487's
-    /// `Taylor::predict`: of the root mean and the centers `-6..=6`, the one
-    /// whose value `M(c)` has the smallest guess (a nonzero center; no oracle
-    /// value at it is needed, so it may be a pole), then the longest low and
-    /// high runs of guessed shifted coefficients. A guess is the scaled value
-    /// of [`scaled`] with the common denominator of the frozen values (grown
-    /// by the denominators of the low run), else a maximal-quotient
-    /// reconstruction within the margin. `mutate` (test hook): the constant
-    /// `b_0` moved by one.
+    /// The Newton expansion of the numerator values `residues` (ascending,
+    /// CRT residues modulo `modulus`; `image` the numerator of the last
+    /// image, modulo `prime`) when it leaves fewer than `budget` unknowns
+    /// (the unfrozen values of ordinary freezing), Symbolica 7c2d58a22's
+    /// `Expansion::predict`: of the root mean and the centers `-6..=6`, the
+    /// four whose values `M(c)` have the smallest guesses (no oracle value at
+    /// a center is needed, so it may be a pole; center 0 only beside others);
+    /// at the best one the low and high runs of guessed Taylor coefficients,
+    /// and, when that leaves unknowns, the low steps at mixed centers (each
+    /// step the smallest guess, [`Self::newton`]) if they leave fewer. A
+    /// guess is B4's scaled value with the common denominator of the frozen
+    /// values (grown by the denominators of the low steps), else a
+    /// maximal-quotient reconstruction within the margin. `mutate` (test
+    /// hook): the first known step moved by one.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn predict(
         residues: &[Integer],
@@ -206,78 +258,148 @@ impl Taylor {
             return None;
         }
         let poly = &residues[power..];
-        let mut scale = common_denominator(frozen, modulus);
-        let guess = |value: &Integer, scale: &Integer| -> Option<(Integer, Rational)> {
-            if let Some(q) = scaled(value, scale, modulus, bound) {
-                return Some((q.numerator_ref().abs() * q.denominator_ref(), q));
-            }
-            let residue = value % modulus;
-            let q = Rational::maximal_quotient_reconstruction(&residue, modulus, None).ok()?;
-            let height = q.numerator_ref().abs() * q.denominator_ref();
-            (&height < bound).then_some((height, q))
+        let guesses = Guesses {
+            modulus,
+            bound,
+            scale: common_denominator(frozen, modulus),
         };
         let mean = Self::root_mean(image, prime, m);
-        let (_, center, constant) = mean
+        let mut choices: Vec<(Integer, i64, Integer)> = mean
             .into_iter()
             .chain(TAYLOR_CENTERS.filter(|&c| Some(c) != mean))
-            .filter_map(|c| guess(&evaluate(poly, &Integer::from(c)), &scale).map(|(height, q)| (height, c, q)))
-            .min_by(|a, b| a.0.cmp(&b.0))?;
-        if center == 0 {
+            .filter_map(|c| {
+                let value = evaluate(poly, &Integer::from(c));
+                guesses.guess(&value).map(|(height, _)| (height, c, value))
+            })
+            .collect();
+        choices.sort_by(|a, b| a.0.cmp(&b.0));
+        choices.truncate(TAYLOR_MAX_CENTERS);
+        let center = choices.first()?.1;
+        if center == 0 && choices.len() == 1 {
             return None;
         }
         let mut shifted = poly.to_vec();
         shift(&mut shifted, &Integer::from(center));
-        let mut known = vec![Rational::zero(); m + 1];
-        scale = scale.lcm(constant.denominator_ref());
-        known[0] = constant;
-        let mut start = 1;
-        let mut end = m + 1;
-        for c in &shifted[1..] {
-            let Some((_, q)) = guess(c, &scale) else {
+        let mut single = guesses.clone();
+        let mut steps = Vec::with_capacity(m + 1);
+        for c in &shifted {
+            let Some((_, q)) = single.guess(c) else {
                 break;
             };
-            if !q.denominator_ref().is_one() && scale < *modulus {
-                scale = scale.lcm(q.denominator_ref());
-            }
-            known[start] = q;
-            start += 1;
+            single.learn(&q);
+            steps.push((center, q));
         }
-        while end > start {
-            let Some((_, q)) = guess(&shifted[end - 1], &scale) else {
-                break;
-            };
-            end -= 1;
-            known[end] = q;
+        let low = steps.len();
+        let mut best = Self::finish(power, center, steps, &shifted[low..], &single);
+        if choices.len() > 1 && best.unknowns != 0 {
+            let mixed = Self::newton(power, poly.to_vec(), choices, guesses);
+            if mixed.unknowns < best.unknowns {
+                best = mixed;
+            }
         }
         if mutate {
-            known[0] = &known[0] + &Rational::one();
+            // The first known step (a moved unknown one would be absorbed).
+            let k = if best.low > 0 { 0 } else { best.unknowns };
+            if let Some(step) = best.steps.get_mut(k) {
+                step.1 = &step.1 + &Rational::one();
+            }
         }
-        (end - start < budget).then_some(Self {
+        (best.unknowns < budget).then_some(best)
+    }
+
+    /// After the low steps, the quotient left in powers of `x - center`
+    /// (`tail`, ascending) read from its high end (Symbolica's `finish`).
+    fn finish(
+        power: usize,
+        center: i64,
+        mut steps: Vec<(i64, Rational)>,
+        tail: &[Integer],
+        guesses: &Guesses<'_>,
+    ) -> Self {
+        let low = steps.len();
+        steps.resize(low + tail.len(), (center, Rational::zero()));
+        let mut unknowns = tail.len();
+        for c in tail.iter().rev() {
+            let Some((_, q)) = guesses.guess(c) else {
+                break;
+            };
+            unknowns -= 1;
+            steps[low + unknowns].1 = q;
+        }
+        Self {
             center,
             power,
-            known,
-            start,
-            end,
-        })
+            steps,
+            low,
+            unknowns,
+        }
+    }
+
+    /// The low steps at mixed centers: divide by `x - c` for the center `c`
+    /// (of `choices`) whose value has the smallest guess, as long as one has
+    /// a guess; the divisions use the integer representatives of the CRT
+    /// residues (the values at the other centers are divided differences,
+    /// exact), the guesses enter only the steps (Symbolica 7c2d58a22's
+    /// `newton`).
+    fn newton(
+        power: usize,
+        mut coefficients: Vec<Integer>,
+        choices: Vec<(Integer, i64, Integer)>,
+        mut guesses: Guesses<'_>,
+    ) -> Self {
+        let center = choices[0].1;
+        let mut values: Vec<(i64, Integer)> = choices.into_iter().map(|(_, c, value)| (c, value)).collect();
+        let mut steps: Vec<(i64, Rational)> = Vec::with_capacity(coefficients.len());
+        while steps.len() < coefficients.len() {
+            let next = values
+                .iter()
+                .enumerate()
+                .filter_map(|(i, (_, value))| guesses.guess(value).map(|(height, q)| (height, i, q)))
+                .min_by(|a, b| a.0.cmp(&b.0));
+            let Some((_, i, q)) = next else {
+                break;
+            };
+            let c = values[i].0;
+            guesses.learn(&q);
+            let x = Integer::from(c);
+            let tail = &mut coefficients[steps.len()..];
+            steps.push((c, q));
+            // Synthetic division by x - c: P(c) in tail[0], the quotient in
+            // tail[1..].
+            for j in (1..tail.len()).rev() {
+                let carry = &tail[j] * &x;
+                tail[j - 1] += carry;
+            }
+            for (y, value) in values.iter_mut() {
+                *value = if *y == c {
+                    evaluate(&tail[1..], &x)
+                } else {
+                    (&*value - &tail[0]).quot_rem(&Integer::from(*y - c)).0
+                };
+            }
+        }
+        let low = steps.len();
+        let mut rest = coefficients.split_off(low);
+        shift(&mut rest, &Integer::from(center));
+        Self::finish(power, center, steps, &rest, &guesses)
     }
 
     /// The numerator's coefficients (ascending, degree `power + m`) when
-    /// every shifted one is known; `None` otherwise or for a zero leading
+    /// every step is known; `None` otherwise or for a zero leading
     /// coefficient.
     pub(super) fn expand(&self) -> Option<Vec<Rational>> {
-        if self.unknowns() != 0 {
+        if self.unknowns != 0 {
             return None;
         }
         let mut lcm = Integer::one();
-        for q in &self.known {
+        for (_, q) in &self.steps {
             lcm = lcm.lcm(q.denominator_ref());
         }
-        let mut integral: Vec<Integer> = self
-            .known
-            .iter()
-            .map(|q| q.numerator_ref() * &lcm.quot_rem(q.denominator_ref()).0)
-            .collect();
-        shift(&mut integral, &Integer::from(-self.center));
+        let mut integral: Vec<Integer> = Vec::with_capacity(self.steps.len());
+        for (c, q) in self.steps.iter().rev() {
+            let a = q.numerator_ref() * &lcm.quot_rem(q.denominator_ref()).0;
+            nest(&mut integral, &Integer::from(*c), a);
+        }
         if integral.last()?.is_zero() {
             return None;
         }
@@ -290,7 +412,7 @@ impl Taylor {
     /// normalization).
     pub(super) fn times(&self, factor: &Rational) -> Self {
         Self {
-            known: self.known.iter().map(|q| q * factor).collect(),
+            steps: self.steps.iter().map(|(c, q)| (*c, q * factor)).collect(),
             ..self.clone()
         }
     }
@@ -378,6 +500,16 @@ mod tests {
         a
     }
 
+    /// `a_0 + (x - c_0) (a_1 + (x - c_1) (...))` in ascending monomial
+    /// coefficients.
+    fn from_newton(steps: &[(i64, Integer)]) -> Vec<Integer> {
+        let mut poly = vec![];
+        for (c, a) in steps.iter().rev() {
+            nest(&mut poly, &Integer::from(*c), a.clone());
+        }
+        poly
+    }
+
     /// The residues (symmetric) of `x^power M` modulo `modulus` and its image
     /// modulo `prime`.
     fn lifted(monomials: &[Integer], power: usize, modulus: &Integer, prime: u64) -> (Vec<Integer>, Vec<u64>) {
@@ -390,11 +522,14 @@ mod tests {
 
     /// B5: a dense numerator with short Taylor coefficients around 3 except a
     /// long middle gets the form with both runs exact and only the middle
-    /// unknown (the fixed centers: its root mean is no small integer); a form
-    /// without unknowns expands to the numerator; `mutate` moves the
-    /// constant; short monomial coefficients (center 0 best), a zero
-    /// coefficient, a degree below 16 or a budget the middle does not beat
-    /// give none.
+    /// unknown (the fixed centers: its root mean is no small integer, and no
+    /// mixed centers do better); a form without unknowns expands to the
+    /// numerator; `mutate` moves the first step; short monomial coefficients
+    /// give center 0 beside others (Symbolica 7c2d58a22: the monomials), but
+    /// not alone; a zero coefficient, a degree below 16 or a budget the
+    /// middle does not beat give none. Newton steps alternating between the
+    /// centers 1 and -2 with short coefficients (no single center has short
+    /// Taylor coefficients) give a form without unknowns at mixed centers.
     #[test]
     fn b5_a_taylor_form_keeps_the_short_runs_and_leaves_the_middle() {
         let primes = ["4611686018427387847", "4611686018427388039", "4611686018427388073"];
@@ -420,10 +555,10 @@ mod tests {
         let frozen = vec![None; residues.len()];
         let form = Taylor::predict(&residues, &image, prime, &frozen, &modulus, &bound, 23, false)
             .expect("a Taylor form");
-        assert_eq!((form.center, form.power, form.start, form.end), (3, 2, 6, 15));
-        assert_eq!(form.unknowns(), 9);
+        assert_eq!((form.center, form.power, form.low, form.unknowns()), (3, 2, 6, 9));
+        assert!(form.steps.iter().all(|(c, _)| *c == 3));
         for k in (0..6).chain(15..=20) {
-            assert_eq!(form.known[k], Rational::from(b[k].clone()), "b_{k}");
+            assert_eq!(form.steps[k].1, Rational::from(b[k].clone()), "b_{k}");
         }
         assert!(form.expand().is_none());
         // the middle must beat the budget
@@ -442,14 +577,24 @@ mod tests {
         let half = Rational::from((Integer::one(), Integer::from(2)));
         let halved: Vec<Rational> = expected.iter().map(|q| q * &half).collect();
         assert_eq!(form.times(&half).expand(), Some(halved));
-        // mutate: the constant moved by one
+        // mutate: the first step moved by one
         let mutated = Taylor::predict(&residues, &image, prime, &frozen, &modulus, &bound, 22, true).unwrap();
-        assert_eq!(mutated.known[0], &form.known[0] + &Rational::one());
+        assert_eq!(mutated.steps[0].1, &form.steps[0].1 + &Rational::one());
         assert_ne!(mutated.expand(), Some(expected));
-        // short monomial coefficients: center 0 is best, no form
+        // short monomial coefficients: center 0 beside others gives the
+        // monomials; center 0 alone (every other value beyond the margin, no
+        // small root mean) gives none
         let plain: Vec<Integer> = (0..=20i64).map(|k| Integer::from(k + 1)).collect();
         let (residues, image) = lifted(&plain, 0, &modulus, prime);
-        assert!(Taylor::predict(&residues, &image, prime, &frozen[1..], &modulus, &bound, 21, false).is_none());
+        let form = Taylor::predict(&residues, &image, prime, &frozen[1..], &modulus, &bound, 21, false)
+            .expect("center 0 beside others");
+        assert_eq!((form.center, form.unknowns()), (0, 0));
+        assert_eq!(form.expand(), Some(plain.iter().cloned().map(Rational::from).collect()));
+        // (degree 21: at -1 an even count of h would cancel)
+        let mut lonely = vec![h.clone(); 22];
+        lonely[0] = Integer::one();
+        let (residues, image) = lifted(&lonely, 0, &modulus, prime);
+        assert!(Taylor::predict(&residues, &image, prime, &frozen, &modulus, &bound, 22, false).is_none());
         // a zero coefficient (not dense), or a degree below 16: none
         let mut sparse = monomials.clone();
         sparse[4] = Integer::zero();
@@ -458,5 +603,22 @@ mod tests {
         let short = from_taylor(&small[..15], -5);
         let (residues, image) = lifted(&short, 1, &modulus, prime);
         assert!(Taylor::predict(&residues, &image, prime, &frozen[..16], &modulus, &bound, 16, false).is_none());
+        // mixed centers: steps alternating at 1 and -2, of degree 200
+        let steps: Vec<(i64, Integer)> =
+            (0..=200i64).map(|k| (if k % 2 == 0 { 1 } else { -2 }, Integer::from(k % 5 + 1))).collect();
+        let mixed = from_newton(&steps);
+        assert!(mixed.iter().all(|a| !a.is_zero()));
+        for c in [1i64, -2] {
+            let mut taylor = mixed.clone();
+            shift(&mut taylor, &Integer::from(c));
+            assert!(taylor.iter().any(|v| v.abs() >= bound), "center {c}: short Taylor coefficients");
+        }
+        let (residues, image) = lifted(&mixed, 0, &modulus, prime);
+        let frozen = vec![None; residues.len()];
+        let form = Taylor::predict(&residues, &image, prime, &frozen, &modulus, &bound, 201, false)
+            .expect("a form at mixed centers");
+        assert_eq!(form.unknowns(), 0);
+        assert!(form.steps.iter().any(|(c, _)| *c != form.steps[0].0), "one center only");
+        assert_eq!(form.expand(), Some(mixed.iter().cloned().map(Rational::from).collect()));
     }
 }

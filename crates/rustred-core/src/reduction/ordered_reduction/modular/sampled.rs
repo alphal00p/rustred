@@ -369,11 +369,13 @@ impl FreezeMode {
 /// again), and a lift whose candidate a verification prime refutes reuses
 /// nothing again.
 ///
-/// B5, a Taylor-shifted dense numerator (Symbolica 5a9c11487's `Taylor`;
-/// `numerator.rs`): for an output with a kept denominator whose lifted
-/// numerator (of `g`, over its monic remaining denominator if any) is dense of degree 16
-/// to 512 the lift may hand over a [`Taylor`] form `N(x) = x^power sum_k b_k
-/// (x - c)^k` with the low and high runs of `b_k` known: a later prime then
+/// B5, a Taylor-shifted dense numerator (Symbolica 5a9c11487's `Taylor`, with
+/// 7c2d58a22's mixed Newton centers; `numerator.rs`): for an output with a
+/// kept denominator whose lifted numerator (of `g`, over its monic remaining
+/// denominator if any) is dense of degree 16 to 512 the lift may hand over a
+/// [`Taylor`] form `N(x) = x^power (a_0 + (x - c_0) (a_1 + (x - c_1) (...)))`
+/// with the low steps (at small centers) and the high ones (at one center)
+/// known: a later prime then
 /// interpolates only the middle (`(value x D - offset) / factor` by Newton,
 /// see [`ShiftedSolve`]) when it is shorter than the unfrozen coefficients of
 /// T3's solve, and checks the numerator at the check points. A refuted form
@@ -1576,58 +1578,64 @@ impl Newton {
 
 /// B5: a Taylor form of the lift modulo one prime (see [`ShiftedSolve`]).
 struct ShiftedForm {
-    center: Fe,
     power: usize,
-    /// `b_k` modulo the prime (zero in the unknown interval).
-    known: Poly,
-    start: usize,
+    /// The steps `(c_k, a_k)` modulo the prime (`a_k` zero in the unknown
+    /// interval).
+    steps: Vec<(Fe, Fe)>,
+    low: usize,
 }
 
 impl ShiftedForm {
     /// `None` when the prime divides a known coefficient's denominator.
     fn new(f: &Zp64, taylor: &Taylor) -> Option<Self> {
-        let known: Poly = taylor
-            .known
+        let steps = taylor
+            .steps
             .iter()
-            .map(|r| {
+            .map(|(c, r)| {
                 let d = field::reduce(f, r.denominator_ref());
-                (!f.is_zero(&d)).then(|| f.div(&field::reduce(f, r.numerator_ref()), &d))
+                (!f.is_zero(&d)).then(|| {
+                    (field::reduce(f, &Integer::from(*c)), f.div(&field::reduce(f, r.numerator_ref()), &d))
+                })
             })
-            .collect::<Option<Poly>>()?;
+            .collect::<Option<Vec<(Fe, Fe)>>>()?;
         Some(Self {
-            center: field::reduce(f, &Integer::from(taylor.center)),
             power: taylor.power,
-            known,
-            start: taylor.start,
+            steps,
+            low: taylor.low,
         })
     }
 
     /// `(offset(x), factor(x))`.
     fn at(&self, f: &Zp64, x: Fe) -> (Fe, Fe) {
-        let t = f.sub(&x, &self.center);
         let monomial = power_of(f, x, self.power);
-        (
-            f.mul(&monomial, &field::horner(f, &self.known, t)),
-            f.mul(&monomial, &power_of(f, t, self.start)),
-        )
+        let mut offset = f.zero();
+        for (c, a) in self.steps.iter().rev() {
+            offset = f.add(a, &f.mul(&f.sub(&x, c), &offset));
+        }
+        let mut factor = monomial;
+        for (c, _) in &self.steps[..self.low] {
+            factor = f.mul(&factor, &f.sub(&x, c));
+        }
+        (f.mul(&monomial, &offset), factor)
     }
 
     /// `offset + factor U` in ascending monomial coefficients, trimmed.
     fn numerator(&self, f: &Zp64, u: &Poly) -> Poly {
-        // sum_k b_k (x - c)^k: the Taylor shift by -c (Ruffini-Horner).
-        let mut inner = self.known.clone();
-        let shift = f.neg(&self.center);
-        let n = inner.len();
-        for i in 0..n.saturating_sub(1) {
-            for j in (i..n - 1).rev() {
-                let carry = f.mul(&inner[j + 1], &shift);
-                inner[j] = f.add(&inner[j], &carry);
+        // a_0 + (x - c_0) (a_1 + ...), from the last step (nested in place).
+        let mut inner: Poly = vec![];
+        for (c, a) in self.steps.iter().rev() {
+            let mut carry = *a;
+            for v in inner.iter_mut() {
+                let next = f.sub(&carry, &f.mul(c, &*v));
+                carry = *v;
+                *v = next;
             }
+            inner.push(carry);
         }
         if !u.is_empty() {
             let mut factor: Poly = vec![f.one()];
-            for _ in 0..self.start {
-                factor = times_linear(f, &factor, self.center);
+            for (c, _) in &self.steps[..self.low] {
+                factor = times_linear(f, &factor, *c);
             }
             let product = poly_mul(f, &factor, u);
             if inner.len() < product.len() {
@@ -1655,8 +1663,9 @@ fn power_of(f: &Zp64, x: Fe, e: usize) -> Fe {
 
 /// B5: the numerator of an output with a kept denominator from a Taylor form
 /// of the lift (`numerator.rs`): `N(x) = offset(x) + factor(x) U(x)` with
-/// `offset = x^power sum_{known k} b_k (x - c)^k`, `factor = x^power (x -
-/// c)^start` and `U` of degree below the unknowns, interpolated by S1's
+/// `offset = x^power (a_0 + (x - c_0) (a_1 + ...))` (the unknown steps zero),
+/// `factor = x^power prod_{k < low} (x - c_k)` and `U` of degree below the
+/// unknowns, interpolated by S1's
 /// Newton (at most `unknowns` nodes) from `(value x D - offset) / factor` at
 /// the prime's points and checked at `verification_points` further ones (no
 /// unknown: the offset alone, checked). Any disagreement refutes the form:
@@ -5050,7 +5059,7 @@ impl<'a> ImageSource for SampledSource<'a> {
                 if self.no_taylor[t]
                     || numerator != known.numerator_degree
                     || denominator != self.kept_degree(t, known)
-                    || form.power + form.known.len() != numerator + 1
+                    || form.power + form.steps.len() != numerator + 1
                 {
                     return None;
                 }
@@ -6772,8 +6781,8 @@ mod tests {
     /// the numerator; a form without unknowns only checks; a wrong form (its
     /// constant moved by one) is refuted, and as an [`Interpolation`] falls
     /// back to S1's Newton with the same result; points at zero or at the
-    /// center are skipped; a prime dividing a known denominator gives no
-    /// solve.
+    /// center are skipped; low steps at mixed centers (7c2d58a22) solve the
+    /// same way; a prime dividing a known denominator gives no solve.
     #[test]
     fn b5_a_shifted_solve_interpolates_the_middle_and_a_wrong_form_is_refuted() {
         let f = Zp64::new(S1_PRIME);
@@ -6782,21 +6791,21 @@ mod tests {
         let b: Vec<Rational> = (0..=18i64)
             .map(|k| q(if (7..12).contains(&k) { 1000 + k } else { k + 1 }))
             .collect();
-        let mut known = b.clone();
-        for value in &mut known[7..12] {
-            *value = Rational::zero();
+        let mut steps: Vec<(i64, Rational)> = b.iter().map(|value| (2, value.clone())).collect();
+        for step in &mut steps[7..12] {
+            step.1 = Rational::zero();
         }
         let form = Taylor {
             center: 2,
             power: 1,
-            known,
-            start: 7,
-            end: 12,
+            steps,
+            low: 7,
+            unknowns: 5,
         };
         let full = Taylor {
-            known: b.clone(),
-            start: 19,
-            end: 19,
+            steps: b.iter().map(|value| (2, value.clone())).collect(),
+            low: 19,
+            unknowns: 0,
             ..form.clone()
         };
         let numerator: Poly = full
@@ -6824,12 +6833,38 @@ mod tests {
         assert!(matches!(solve.feed(&f, &singular[..8], at_singular, 2), Fed::Open));
         assert!(matches!(solve.feed(&f, &singular[..9], at_singular, 2), Fed::Done));
         assert_eq!((solve.nodes(), solve.result.as_ref()), (5, Some(&numerator)));
+        // mixed centers (7c2d58a22): the low steps alternating at 2 and -1;
+        // the middle interpolated, a point at a low center skipped
+        let mixed_full = Taylor {
+            steps: b.iter().enumerate().map(|(k, v)| (if k < 7 && k % 2 == 1 { -1 } else { 2 }, v.clone())).collect(),
+            low: 19,
+            unknowns: 0,
+            ..form.clone()
+        };
+        let mut mixed = mixed_full.clone();
+        for step in &mut mixed.steps[7..12] {
+            step.1 = Rational::zero();
+        }
+        mixed.low = 7;
+        mixed.unknowns = 5;
+        let mixed_numerator: Poly = mixed_full
+            .expand()
+            .unwrap()
+            .iter()
+            .map(|r| field::reduce(&f, r.numerator_ref()))
+            .collect();
+        assert_ne!(mixed_numerator, numerator);
+        let at_mixed = |xs: &[Fe], i: usize| Some(field::horner(&f, &mixed_numerator, xs[i]));
+        let minus_one: Vec<Fe> = std::iter::once(f.neg(&f.one())).chain(xs.iter().copied()).collect();
+        let mut solve = ShiftedSolve::new(&f, &mixed).unwrap();
+        assert!(matches!(solve.feed(&f, &minus_one[..8], |i| at_mixed(&minus_one, i), 2), Fed::Done));
+        assert_eq!((solve.nodes(), solve.result.as_ref()), (5, Some(&mixed_numerator)));
         let mut solve = ShiftedSolve::new(&f, &full).unwrap();
         assert!(matches!(solve.feed(&f, &xs, values, 2), Fed::Done));
         assert_eq!((solve.nodes(), solve.result.as_ref()), (0, Some(&numerator)));
-        for wrong in [&form, &full] {
+        for wrong in [&form, &full, &mixed] {
             let mut wrong = wrong.clone();
-            wrong.known[0] = &wrong.known[0] + &Rational::one();
+            wrong.steps[0].1 = &wrong.steps[0].1 + &Rational::one();
             let mut solve = ShiftedSolve::new(&f, &wrong).unwrap();
             assert!(matches!(solve.feed(&f, &xs, values, 2), Fed::Refuted));
             let mut state = Interpolation::Shifted {
@@ -6842,7 +6877,7 @@ mod tests {
             assert_eq!(state.result(&f), Some(reduced_known(&f, &numerator, &denominator)));
         }
         let mut divided = form.clone();
-        divided.known[0] = Rational::from((Integer::one(), Integer::from(S1_PRIME)));
+        divided.steps[0].1 = Rational::from((Integer::one(), Integer::from(S1_PRIME)));
         assert!(ShiftedSolve::new(&f, &divided).is_none());
     }
 }
