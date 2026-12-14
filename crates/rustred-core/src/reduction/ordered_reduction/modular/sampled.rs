@@ -26,7 +26,9 @@
 //!   draws the most unfrozen coefficients of any output plus the checks;
 //! - Option B (`RUSTRED_SAMPLED_FACTOR_REST=1`, off by default, only with T3
 //!   and S1): the small irreducible factors of the non-split denominator
-//!   parts are learned from the first prime (see [`FactorRestMode`]);
+//!   parts are learned from the first prime, and while a part still lifts
+//!   the later primes interpolate `value x` its known part with prescribed
+//!   degrees (see [`FactorRestMode`]);
 //! - points are split into replay batches of at most `batch_points` (and at
 //!   least `MIN_BATCH_POINTS`) so that the batches of a round fill whole
 //!   waves of the threads; several primes share a round only when one prime's
@@ -67,7 +69,8 @@ use super::compose::{PrimeProgram, Program};
 use rand::{Rng, SeedableRng, rngs::StdRng};
 use symbolica::domains::finite_field::{FiniteFieldCore, Zp64};
 use symbolica::domains::{Field, Ring, RingOps};
-use symbolica::interpolation::{ThieleInterpolator, ThieleStatus};
+use symbolica::interpolation::{NewtonInterpolator, ThieleInterpolator, ThieleStatus};
+use symbolica::poly::univariate::UnivariatePolynomial;
 
 use symbolica::prelude::{Integer, Rational};
 
@@ -318,10 +321,24 @@ impl FreezeMode {
 /// Thiele from then on); the images and rows are the same, only the points
 /// per prime change.
 ///
+/// B2, partly known denominators: while an output's rest still lifts, a
+/// later prime interpolates `value x K`, with `K` its known part (S1's roots
+/// times every `K_j^j`; positive degree), as `N / R'` (`R'` the part still
+/// lifting) with the first prime's degree bounds `(n, m')` prescribed
+/// ([`Cauchy`]: Symbolica's Newton interpolant on `n + m' + 1` points and its
+/// Cauchy reconstruction `rational_reconstruct_mod_coefficients`, then
+/// Thiele's stopping rule). Thiele needs `max(2n, 2m + 1)` nodes for the
+/// output and still `max(2n, 2m' + 1)` for `value x K`, so only the
+/// prescribed degrees save the `deg K` points. No reconstruction within the
+/// bounds, or a disagreeing check, refutes `K` at that prime (Thiele on all
+/// the prime's points, as a refuted kept denominator; `K` is not used again
+/// for that output); the image is `N / (R' K)` reduced as Thiele's.
+///
 /// `mutate` (test hook): as `1`, with every learned product `K_j` made wrong
-/// (its constant coefficient moved by one): every use must be refuted (a part
-/// it does not divide, or a kept denominator refuted) and the rows stay the
-/// same. Shards never learn factors (they never freeze).
+/// (its constant coefficient moved by one), and every known part `K` of B2
+/// too: every use must be refuted (a part it does not divide, a kept
+/// denominator refuted, a partly known interpolation refuted) and the rows
+/// stay the same. Shards never learn factors (they never freeze).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FactorRestMode {
     /// Unset, empty or `0`.
@@ -381,6 +398,17 @@ impl FactorRestMode {
     }
 }
 
+/// Option B: the stages a setting other than `0` runs (1: B1's learned
+/// factors, 2: and B2's partly known denominators); tests may stop at an
+/// earlier stage.
+fn factor_stages() -> u8 {
+    #[cfg(test)]
+    if let Some(stages) = FACTOR_STAGES_TEST.with(std::cell::Cell::get) {
+        return stages;
+    }
+    2
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: `RUSTRED_SAMPLED_KNOWN_DENOMINATOR` and
@@ -394,9 +422,16 @@ thread_local! {
     /// thread (Option B).
     pub(crate) static FACTOR_REST_TEST: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
+    /// Tests: the Option B stages of the sources made on this thread (`None`:
+    /// all of them).
+    pub(crate) static FACTOR_STAGES_TEST: std::cell::Cell<Option<u8>> =
+        const { std::cell::Cell::new(None) };
     /// Tests: Option B's learned factors used and refuted (output-primes) by
-    /// the sources of this thread.
+    /// the sources of this thread (every stage).
     pub(crate) static FACTOR_COUNTS_TEST: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
+    /// Tests: of those, B2's partly known denominators.
+    pub(crate) static PARTIAL_COUNTS_TEST: std::cell::Cell<(usize, usize)> =
         const { std::cell::Cell::new((0, 0)) };
     /// Tests: denominators kept (S1), frozen outputs used and refuted (T3)
     /// by the sources of this thread.
@@ -971,6 +1006,32 @@ impl PendingRest {
             .sum()
     }
 
+    /// Option B (B2): the degree of the part still lifting, `R' = prod_j (s_j
+    /// / K_j)^j`.
+    fn unknown_degree(&self) -> usize {
+        self.parts.iter().map(|(j, lower)| j * lower.len()).sum()
+    }
+
+    /// Option B (B2): the known part `K = roots x prod_j K_j^j` modulo `f`
+    /// (monic; `None` when the prime divides a learned coefficient's
+    /// denominator).
+    fn known_modulo(&self, f: &Zp64) -> Option<Poly> {
+        let mut product = KnownDenominator {
+            roots: self.roots.clone(),
+            numerator_degree: self.numerator_degree,
+        }
+        .modulo(f);
+        for ((j, _), known) in self.parts.iter().zip(&self.known) {
+            if known.len() > 1 {
+                let k = reduce_rational_poly(f, known)?;
+                for _ in 0..*j {
+                    product = poly_mul(f, &product, &k);
+                }
+            }
+        }
+        Some(product)
+    }
+
     /// The square-free parts of `R` modulo the prime of an image `numerator /
     /// denominator` (monic), each divided by its learned factors `K_j`
     /// (B1), non-leading coefficients; refused when the image's degrees, a
@@ -1247,6 +1308,87 @@ impl Newton {
     }
 }
 
+/// Option B (B2): rational interpolation over one prime with prescribed
+/// degree bounds `(n, m)`: Symbolica's [`NewtonInterpolator`] on the first `n
+/// + m + 1` samples, then its Cauchy reconstruction (the extended Euclidean
+/// algorithm on the interpolant and `prod (x - x_i)`: the unique reduced
+/// `numerator / denominator`, monic denominator, with `deg numerator <= n`,
+/// `deg denominator <= m` and the samples' values), checked at the next
+/// `required` fresh samples (Thiele's stopping rule). No such pair (none
+/// within the bounds, or a denominator vanishing at a sample) or a
+/// disagreeing check refutes.
+struct Cauchy {
+    n: usize,
+    m: usize,
+    newton: NewtonInterpolator<Zp64>,
+    candidate: Option<(Poly, Poly)>,
+    checks: usize,
+    consumed: usize,
+    result: Option<(Poly, Poly)>,
+}
+
+impl Cauchy {
+    fn new(f: &Zp64, n: usize, m: usize) -> Self {
+        Self {
+            n,
+            m,
+            newton: NewtonInterpolator::with_capacity(f, n + m + 1),
+            candidate: None,
+            checks: 0,
+            consumed: 0,
+            result: None,
+        }
+    }
+
+    /// The samples of the reconstruction so far.
+    fn points(&self) -> usize {
+        self.newton.len()
+    }
+
+    /// Consume the samples `xs[i]` with values `values(i)`.
+    fn feed(&mut self, f: &Zp64, xs: &[Fe], values: impl Fn(usize) -> Fe, required: usize) -> Fed {
+        if self.result.is_some() {
+            return Fed::Done;
+        }
+        // At least one agreement, as Thiele.
+        let required = required.max(1);
+        while self.consumed < xs.len() {
+            let i = self.consumed;
+            self.consumed += 1;
+            let (x, value) = (xs[i], values(i));
+            let Some((numerator, denominator)) = &self.candidate else {
+                // A repeated point cannot occur (the points of a prime are
+                // distinct); refuted all the same.
+                if self.newton.push(x, value).is_none() {
+                    return Fed::Refuted;
+                }
+                if self.newton.len() == self.n + self.m + 1 {
+                    let Some(found) = UnivariatePolynomial::rational_reconstruct_mod_coefficients(
+                        f,
+                        self.newton.coefficients(),
+                        self.newton.master_polynomial(),
+                        self.n,
+                        self.m,
+                    ) else {
+                        return Fed::Refuted;
+                    };
+                    self.candidate = Some((found.numerator, found.denominator));
+                }
+                continue;
+            };
+            if f.mul(&value, &field::horner(f, denominator, x)) != field::horner(f, numerator, x) {
+                return Fed::Refuted;
+            }
+            self.checks += 1;
+            if self.checks >= required {
+                self.result = self.candidate.take();
+                return Fed::Done;
+            }
+        }
+        Fed::Open
+    }
+}
+
 /// The interpolation of one output at one prime.
 enum Interpolation {
     Thiele(Thiele),
@@ -1266,6 +1408,14 @@ enum Interpolation {
         denominator: Poly,
         limit: usize,
     },
+    /// Option B (B2): `value x known` (the known part of the denominator
+    /// modulo this prime) with prescribed degree bounds, on `limit` points
+    /// plus the checks.
+    Partial {
+        solve: Cauchy,
+        known: Poly,
+        limit: usize,
+    },
 }
 
 /// What [`Interpolation::feed`] does after a refutation.
@@ -1281,6 +1431,15 @@ impl Interpolation {
         let refutation = match self {
             Self::Thiele(state) | Self::FellBack(state) => {
                 return state.feed(f, xs, ys, required);
+            }
+            Self::Partial { solve, known, .. } => {
+                let known = &*known;
+                let values = |i: usize| f.mul(&ys[i], &field::horner(f, known, xs[i]));
+                match solve.feed(f, xs, values, required) {
+                    Fed::Done => return true,
+                    Fed::Open => return false,
+                    Fed::Refuted => Refutation::Known,
+                }
             }
             Self::Known {
                 newton,
@@ -1336,6 +1495,7 @@ impl Interpolation {
     fn nodes(&self) -> usize {
         match self {
             Self::Thiele(state) | Self::FellBack(state) => state.nodes,
+            Self::Partial { solve, .. } => solve.points(),
             Self::Known { newton, .. } => newton.nodes.len(),
             Self::Frozen { solve, .. } => solve.rows.len(),
         }
@@ -1345,6 +1505,11 @@ impl Interpolation {
     fn result(&self, f: &Zp64) -> Option<(Poly, Poly)> {
         match self {
             Self::Thiele(state) | Self::FellBack(state) => state.result.clone(),
+            Self::Partial { solve, known, .. } => {
+                solve.result.as_ref().map(|(numerator, denominator)| {
+                    reduced_known(f, numerator, &poly_mul(f, denominator, known))
+                })
+            }
             Self::Known {
                 newton,
                 denominator,
@@ -2371,6 +2536,9 @@ pub(super) struct SampledSource<'a> {
     /// per output whether its kept denominator holds learned factors (B1).
     factor_rest: Result<FactorRestMode, String>,
     learned: Vec<bool>,
+    /// B2: outputs whose partly known denominator was refuted (not used
+    /// again).
+    no_partial: Vec<bool>,
     /// T3: outputs whose frozen numerator values were refuted (never frozen
     /// again), and whose frozen denominator was refuted (T3b never again).
     unfreezable: Vec<bool>,
@@ -2422,6 +2590,7 @@ impl<'a> SampledSource<'a> {
             pending: vec![],
             factor_rest,
             learned: vec![],
+            no_partial: vec![],
             unfreezable: vec![],
             no_frozen_denominator: vec![],
             #[cfg(test)]
@@ -2444,7 +2613,7 @@ impl<'a> SampledSource<'a> {
     fn need_of(&self, t: usize, state: &Interpolation) -> usize {
         match state {
             Interpolation::Frozen { solve, .. } => solve.unknown.len(),
-            Interpolation::Known { limit, .. } => *limit,
+            Interpolation::Known { limit, .. } | Interpolation::Partial { limit, .. } => *limit,
             Interpolation::Thiele(_) | Interpolation::FellBack(_) => {
                 self.first_nodes.get(t).copied().unwrap_or(0)
             }
@@ -2478,8 +2647,35 @@ impl<'a> SampledSource<'a> {
             }
             _ => self
                 .frozen_interpolation(t, f)
+                .or_else(|| self.partial_interpolation(t, f))
                 .unwrap_or_else(|| Interpolation::Thiele(Thiele::new(f))),
         }
+    }
+
+    /// Option B (B2): the interpolation of `value x K` for output `t`, whose
+    /// rest still lifts, with a known part `K` of positive degree (`None`
+    /// otherwise, or when the prime divides a learned coefficient's
+    /// denominator; `K` moved by one with `mutate`).
+    fn partial_interpolation(&self, t: usize, f: &Zp64) -> Option<Interpolation> {
+        let mode = self.factor_mode();
+        if !mode.on() || factor_stages() < 2 || self.no_partial.get(t).copied().unwrap_or(false) {
+            return None;
+        }
+        let pending = self.pending.get(t)?.as_ref()?;
+        let mut known = pending.known_modulo(f)?;
+        if known.len() <= 1 {
+            return None;
+        }
+        if mode == FactorRestMode::Mutate {
+            // K + 1 is coprime to K: `value x (K + 1)` exceeds the bounds.
+            known[0] = f.add(&known[0], &f.one());
+        }
+        let (n, m) = (pending.numerator_degree, pending.unknown_degree());
+        Some(Interpolation::Partial {
+            solve: Cauchy::new(f, n, m),
+            known,
+            limit: n + m + 1,
+        })
     }
 
     /// The kept denominator of output `t` modulo `f`: S1's roots, times the
@@ -2712,6 +2908,7 @@ impl<'a> SampledSource<'a> {
         // T3c: a non-split part may reconstruct from the first prime alone.
         self.rests = vec![None; self.known.len()];
         self.learned = vec![false; self.known.len()];
+        self.no_partial = vec![false; self.known.len()];
         self.pending = pending;
         let pending_rests = self.pending.iter().flatten().count();
         if factor.on() {
@@ -3534,6 +3731,11 @@ impl<'a> SampledSource<'a> {
             .enumerate()
             .map(|(index, state)| self.frozen_kind(index % terminals.max(1), state))
             .collect();
+        // B2: the outputs interpolated with a partly known denominator.
+        let partial_at: Vec<bool> = states
+            .iter()
+            .map(|state| matches!(state, Interpolation::Partial { .. }))
+            .collect();
         // B1: the outputs interpolated with a kept denominator holding learned
         // factors (refuted when they end in Thiele).
         let learned_at: Vec<bool> = frozen_at
@@ -3632,6 +3834,11 @@ impl<'a> SampledSource<'a> {
                 );
             }
         }
+        // B2: a partly known denominator refuted at a prime is not used again
+        // (from the next call on).
+        if partial_at.contains(&true) {
+            self.partial_report(&states, &partial_at);
+        }
         // T3: frozen values refuted at a prime are not used again (from the
         // next call on, as a refuted kept denominator).
         if freezing {
@@ -3644,6 +3851,36 @@ impl<'a> SampledSource<'a> {
             statistics.points_per_prime = statistics.points_per_prime.max(nodes + self.checks());
         }
         Ok(self.images_of(&samples, states, &usable))
+    }
+
+    /// B2: drop the refuted known parts for good and report the call.
+    fn partial_report(&mut self, states: &[Interpolation], partial_at: &[bool]) {
+        let terminals = self.outputs().max(1);
+        let used = partial_at.iter().filter(|&&p| p).count();
+        let mut refuted = 0;
+        for (index, state) in states.iter().enumerate() {
+            if partial_at[index] && matches!(state, Interpolation::FellBack(_)) {
+                refuted += 1;
+                if let Some(slot) = self.no_partial.get_mut(index % terminals) {
+                    *slot = true;
+                }
+            }
+        }
+        self.factor_count(used, refuted);
+        #[cfg(test)]
+        PARTIAL_COUNTS_TEST.with(|c| {
+            let (u, r) = c.get();
+            c.set((u + used, r + refuted));
+        });
+        eprintln!(
+            "rustred sampled: partly known denominators (B2{}): {used} output-primes interpolated value x K \
+             with prescribed degrees, {refuted} refuted",
+            if self.factor_mode() == FactorRestMode::Mutate {
+                ", MUTATED"
+            } else {
+                ""
+            }
+        );
     }
 
     /// T3: drop the refuted frozen values for good and report the call.
@@ -4791,6 +5028,156 @@ mod tests {
         );
         assert_eq!(plain.learned(), (false, false));
         assert_eq!(plain.known, vec![vec![q(1)], vec![q(1)]]);
+    }
+
+    /// Option B (B2): the known part of a pending rest at a later prime is
+    /// S1's roots times every learned `K_j^j`, and the part still lifting
+    /// has the rest's other degree.
+    #[test]
+    fn b2_the_known_part_of_a_pending_rest_is_the_roots_and_the_learned_factors() {
+        let primes = super::super::lift::first_primes(1, false, 2);
+        let (f, g) = (Zp64::new(primes[0]), Zp64::new(primes[1]));
+        let q = |v: i64| Rational::from(v);
+        let x2_x_7 = vec![q(7), q(1), q(1)];
+        let big = Integer::from(2u64).pow(70) + Integer::from(11u64);
+        let x_big = vec![Rational::from(big), q(1)];
+        // s_1 = (x^2 + x + 7)(x + big), s_2 = x^2 + 3 + big x.
+        let s2 = vec![q(3), Rational::from(Integer::from(2u64).pow(66) + 5), q(1)];
+        let rest = q_mul(&q_mul(&x2_x_7, &x_big), &q_mul(&s2, &s2));
+        let roots = vec![(7, 2, 2), (-1, 1, 1)];
+        let pending = PendingRest::new_factored(
+            &f,
+            roots.clone(),
+            6,
+            &b1_reduce(&f, &rest),
+            FactorRestMode::On,
+        );
+        assert_eq!(pending.learned(), (true, false));
+        assert_eq!(pending.unknown_degree(), 1 + 2 * 2);
+        // K = the roots (degree 3) times x^2 + x + 7.
+        let expected = poly_mul(&g, &s1_product(&g, &roots), &b1_reduce(&g, &x2_x_7));
+        assert_eq!(
+            expected.len() - 1 + pending.unknown_degree(),
+            pending.roots_degree() + pending.rest_degree()
+        );
+        assert_eq!(pending.known_modulo(&g), Some(expected));
+        // Nothing learned: K is the roots alone.
+        let plain = PendingRest::new_factored(
+            &f,
+            roots.clone(),
+            6,
+            &b1_reduce(&f, &rest),
+            FactorRestMode::Off,
+        );
+        assert_eq!(plain.unknown_degree(), 3 + 2 * 2);
+        assert_eq!(plain.known_modulo(&g), Some(s1_product(&g, &roots)));
+    }
+
+    /// Option B (B2): with the first prime's degree bounds `(n, m')`
+    /// prescribed, `value x K` converges on `n + m' + 1` points plus the
+    /// checks to Thiele's image (Thiele needs `max(2n, 2m + 1)` nodes, `m =
+    /// deg K + m'`); a wrong `K` (moved by one, as `mutate`) or a bound too
+    /// small is refuted within that budget, and the output then falls back
+    /// to Thiele's image on all its points.
+    #[test]
+    fn b2_prescribed_degrees_give_the_thiele_image_on_n_plus_m_prime_plus_one_points() {
+        let f = Zp64::new(S1_PRIME);
+        let checks = 2;
+        let mut rng = StdRng::seed_from_u64(29);
+        let mut random = |degree: usize, monic: bool| -> Poly {
+            let mut poly: Poly = (0..=degree)
+                .map(|_| f.to_element(rng.random_range(0..f.get_prime())))
+                .collect();
+            if monic {
+                poly[degree] = f.one();
+            } else if f.is_zero(&poly[degree]) {
+                poly[degree] = f.one();
+            }
+            poly
+        };
+        let partial = |known: &Poly, n: usize, m: usize| Interpolation::Partial {
+            solve: Cauchy::new(&f, n, m),
+            known: known.clone(),
+            limit: n + m + 1,
+        };
+        let (mut thiele_nodes, mut partial_nodes) = (0, 0);
+        for case in 0..450 {
+            let n = case % 9;
+            let known_degree = 1 + case / 9 % 5;
+            let m = case / 45 % 5;
+            let numerator = random(n, false);
+            let known = random(known_degree, true);
+            let unknown = random(m, true);
+            let denominator = poly_mul(&f, &known, &unknown);
+            let (xs, ys) = s1_samples(&f, &numerator, &denominator, 60);
+            let mut thiele = Interpolation::Thiele(Thiele::new(&f));
+            assert!(thiele.feed(&f, &xs, &ys, checks), "case {case}");
+            let reference = thiele.result(&f).expect("converged");
+            assert_eq!(
+                reference.1.len(),
+                known_degree + m + 1,
+                "case {case}: coprime"
+            );
+            let budget = n + m + 1 + checks;
+            let mut state = partial(&known, n, m);
+            assert!(
+                state.feed(&f, &xs[..budget], &ys[..budget], checks),
+                "case {case}"
+            );
+            assert_eq!(state.nodes(), n + m + 1, "case {case}");
+            assert_eq!(state.result(&f), Some(reference.clone()), "case {case}");
+            assert_eq!(
+                thiele.nodes(),
+                (2 * n).max(2 * (known_degree + m) + 1),
+                "case {case}"
+            );
+            thiele_nodes += thiele.nodes();
+            partial_nodes += state.nodes();
+            // Thiele on value x K needs max(2n, 2m' + 1) nodes.
+            let scaled: Vec<Fe> = xs
+                .iter()
+                .zip(&ys)
+                .map(|(x, y)| f.mul(y, &field::horner(&f, &known, *x)))
+                .collect();
+            let mut on_scaled = Interpolation::Thiele(Thiele::new(&f));
+            assert!(on_scaled.feed(&f, &xs, &scaled, checks), "case {case}");
+            assert_eq!(on_scaled.nodes(), (2 * n).max(2 * m + 1), "case {case}");
+            // Refuted within the budget, then Thiele's image.
+            let mut moved = known.clone();
+            moved[0] = f.add(&moved[0], &f.one());
+            let mut wrong = vec![(moved, n, m)];
+            if n > 0 {
+                wrong.push((known.clone(), n - 1, m));
+            }
+            if m > 0 {
+                wrong.push((known.clone(), n, m - 1));
+            }
+            for (k, n_bound, m_bound) in wrong {
+                let mut state = partial(&k, n_bound, m_bound);
+                let budget = n_bound + m_bound + 1 + checks;
+                assert!(
+                    !state.feed(&f, &xs[..budget], &ys[..budget], checks),
+                    "case {case}"
+                );
+                assert!(
+                    matches!(state, Interpolation::FellBack(_)),
+                    "case {case} ({n_bound}, {m_bound}): not refuted within the budget"
+                );
+                assert!(state.feed(&f, &xs, &ys, checks), "case {case}");
+                assert_eq!(state.result(&f), Some(reference.clone()), "case {case}");
+            }
+        }
+        eprintln!(
+            "b2: Thiele {thiele_nodes} nodes, prescribed degrees {partial_nodes} points (450 cases)"
+        );
+        assert!(partial_nodes < thiele_nodes);
+        // Zero: 0 / 1 on n + m + 1 points.
+        let known = vec![f.one(), f.one()];
+        let xs: Vec<Fe> = (2..12).map(|v| f.to_element(v)).collect();
+        let zero = vec![f.zero(); xs.len()];
+        let mut state = partial(&known, 3, 2);
+        assert!(state.feed(&f, &xs[..8], &zero[..8], checks));
+        assert_eq!(state.result(&f), Some((vec![], vec![f.one()])));
     }
 
     /// Option B: `RUSTRED_SAMPLED_FACTOR_REST` is `0`, `1` or `mutate`, and
