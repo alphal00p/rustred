@@ -55,9 +55,10 @@
 //! numerator values that a common scalar denominator of the frozen ones
 //! clears within the margin (B4, Symbolica 5a9c11487's `reuse_denominator`):
 //! they reach the source and the candidates earlier; and, for a dense
-//! numerator without denominator, to hand the source a Taylor form in powers
-//! of `x - c` with its low and high runs known (B5, `Taylor`; a form without
-//! unknowns gives the candidate). See `numerator.rs`. A lift whose candidate
+//! numerator (over a monic remaining denominator, if any), to hand the source
+//! a Taylor form in powers of `x - c` with its low and high runs known (B5,
+//! `Taylor`; a form without unknowns gives the candidate's numerator). See
+//! `numerator.rs`. A lift whose candidate
 //! a verification prime refutes reuses nothing again.
 //!
 //! The driver checks the caller's resource budgets before every round and
@@ -435,7 +436,7 @@ pub(super) struct NumeratorReuse {
     pub denominator: bool,
     /// Test hook (`mutate`): every value B4 accepts is moved by one.
     pub mutate_denominator: bool,
-    /// B5: Taylor forms of dense numerators without denominator.
+    /// B5: Taylor forms of dense numerators.
     pub taylor: bool,
     /// Test hook (`mutate`): the constant of every Taylor form moved by one.
     pub mutate_taylor: bool,
@@ -629,30 +630,37 @@ impl Lift {
                 );
             }
             self.previous_guesses = guesses.clone();
-            // B5: a Taylor form of a dense numerator without denominator when
-            // it leaves fewer unknowns than ordinary freezing (some value is
-            // unfrozen); one without unknowns gives the candidate.
+            // B5: a Taylor form of the dense numerator when it leaves fewer
+            // unknowns than ordinary freezing of the numerator values (some
+            // is unfrozen); one without unknowns gives the candidate's
+            // numerator. A monic remaining denominator (B3's lifted rests:
+            // `K_int` is fixed at the first prime, the rest the source keeps
+            // from the second one on) keeps ordinary freezing, as in the
+            // source, whose numerator is this one divided by `lc(K_int)`.
             self.expanded = false;
             if settings.numerator.taylor
                 && !self.no_reuse
-                && let Some((numerator, 0)) = self.degrees
-                && self.residues.len() == numerator + 1
+                && let Some((numerator, denominator)) = self.degrees
+                && self.residues.len() == numerator + 1 + denominator
             {
-                let budget = self.frozen.iter().filter(|value| value.is_none()).count();
+                let count = numerator + 1;
+                let budget = self.frozen[..count].iter().filter(|value| value.is_none()).count();
                 self.taylor = numerator::Taylor::predict(
-                    &self.residues,
+                    &self.residues[..count],
                     &image.numerator,
                     prime,
-                    &self.frozen,
+                    &self.frozen[..count],
                     &self.modulus,
                     &bound,
                     budget,
                     settings.numerator.mutate_taylor,
                 );
                 if let Some(values) = self.taylor.as_ref().and_then(numerator::Taylor::expand)
-                    && values.len() == guesses.len()
+                    && values.len() == count
                 {
-                    guesses = values.into_iter().map(Some).collect();
+                    for (guess, value) in guesses.iter_mut().zip(values) {
+                        *guess = Some(value);
+                    }
                     self.expanded = true;
                 }
             }
@@ -2039,15 +2047,18 @@ mod tests {
     /// coefficients around -6 (long monomial ones) gets a form without
     /// unknowns at the first image, so its candidate is the expansion,
     /// confirmed by the next image: fewer reconstruction primes than T3, the
-    /// same values, every learned form handed on; the rational function
-    /// beside it gets none. With the constant of every form moved by one
+    /// same values, every learned form handed on; the same numerator over a
+    /// monic quadratic gets forms too (the numerator part of its values); the
+    /// low-degree rational function beside them gets none. With the constant
+    /// of every form moved by one
     /// (`mutate`) the values are the same and no expanded candidate survives
     /// a verification prime.
     #[test]
     fn b5_a_taylor_form_without_unknowns_saves_primes_and_a_wrong_one_is_refuted() {
         let shifted: Vec<String> = (0..=40).map(|k| format!("{}*(d+6)^{k}", k % 9 + 1)).collect();
         let dense = shifted.join("+");
-        let functions = [dense.as_str(), "d^2/(7*d+5)", "0"];
+        let over = format!("({dense})/(d^2+3*d+5)");
+        let functions = [dense.as_str(), "d^2/(7*d+5)", "0", over.as_str()];
         let context = CoefficientContext::try_new(["d"]).unwrap();
         let mut plain = Scripted::new(&context, &functions);
         plain.wants = true;
@@ -2068,6 +2079,8 @@ mod tests {
         );
         assert!(counts.forms > 0 && counts.expanded > 0, "{counts:?}");
         assert_eq!(source.forms.iter().flatten().filter(|&&f| f).count(), counts.forms, "{counts:?}");
+        assert!(source.forms.iter().any(|round| round.get(3) == Some(&true)), "no form over the denominator");
+        assert!(!source.forms.iter().any(|round| round.get(1) == Some(&true)));
         assert_eq!((counts.refuted, counts.expanded_refuted, statistics.verification_failures), (0, 0, 0));
         let mut mutated = Scripted::new(&context, &functions);
         mutated.wants = true;

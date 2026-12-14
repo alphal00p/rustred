@@ -370,7 +370,7 @@ impl FreezeMode {
 ///
 /// B5, a Taylor-shifted dense numerator (Symbolica 5a9c11487's `Taylor`;
 /// `numerator.rs`): for an output with a kept denominator whose lifted
-/// numerator (of `g`, or of `f` without denominator) is dense of degree 16
+/// numerator (of `g`, over its monic remaining denominator if any) is dense of degree 16
 /// to 512 the lift may hand over a [`Taylor`] form `N(x) = x^power sum_k b_k
 /// (x - c)^k` with the low and high runs of `b_k` known: a later prime then
 /// interpolates only the middle (`(value x D - offset) / factor` by Newton,
