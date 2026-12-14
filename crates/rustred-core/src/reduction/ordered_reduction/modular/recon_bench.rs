@@ -45,7 +45,10 @@ use super::super::lift;
 use super::super::replay::ReplayBatch;
 use super::super::spill::OpStore;
 use super::super::{ModularStatistics, Trace};
-use super::{FREEZE_LOG_TEST, FREEZE_TEST, KNOWN_TEST, RECON_COUNTS_TEST, SampledSource};
+use super::{
+    FACTOR_COUNTS_TEST, FACTOR_REST_TEST, FREEZE_LOG_TEST, FREEZE_TEST, KNOWN_TEST,
+    RECON_COUNTS_TEST, SampledSource,
+};
 use crate::algebra::{Coefficient, CoefficientContext};
 use crate::reduction::ordered_reduction::arithmetic::{ModularCommon, SampledOptions};
 
@@ -215,19 +218,47 @@ struct Arm {
     known: Option<&'static str>,
     early: Option<&'static str>,
     freeze: Option<&'static str>,
+    /// Option B: `RUSTRED_SAMPLED_FACTOR_REST`.
+    rest: Option<&'static str>,
 }
 
-const ARMS: [Arm; 10] = [
-    Arm { name: "thiele", known: None, early: None, freeze: None },
-    Arm { name: "s1", known: Some("1"), early: None, freeze: None },
-    Arm { name: "s1+ev", known: Some("1"), early: Some("1"), freeze: None },
-    Arm { name: "s1+ev+freeze", known: Some("1"), early: Some("1"), freeze: Some("1") },
-    Arm { name: "ev", known: None, early: Some("1"), freeze: None },
-    Arm { name: "s1+ev2", known: Some("1"), early: Some("2"), freeze: None },
-    Arm { name: "s1+freeze", known: Some("1"), early: None, freeze: Some("1") },
-    Arm { name: "s1+ev+freeze:mutate", known: Some("1"), early: Some("1"), freeze: Some("mutate") },
-    Arm { name: "s1+ev:mutate", known: Some("1"), early: Some("mutate"), freeze: None },
-    Arm { name: "s1:mutate+ev+freeze", known: Some("mutate"), early: Some("1"), freeze: Some("1") },
+const fn arm(
+    name: &'static str,
+    known: Option<&'static str>,
+    early: Option<&'static str>,
+    freeze: Option<&'static str>,
+) -> Arm {
+    Arm {
+        name,
+        known,
+        early,
+        freeze,
+        rest: None,
+    }
+}
+
+const ON: Option<&str> = Some("1");
+
+const ARMS: [Arm; 12] = [
+    arm("thiele", None, None, None),
+    arm("s1", ON, None, None),
+    arm("s1+ev", ON, ON, None),
+    arm("s1+ev+freeze", ON, ON, ON),
+    arm("ev", None, ON, None),
+    arm("s1+ev2", ON, Some("2"), None),
+    arm("s1+freeze", ON, None, ON),
+    arm("s1+ev+freeze:mutate", ON, ON, Some("mutate")),
+    arm("s1+ev:mutate", ON, Some("mutate"), None),
+    arm("s1:mutate+ev+freeze", Some("mutate"), ON, ON),
+    // Option B: S1 + T2 + T3 with learned denominator factors.
+    Arm {
+        rest: ON,
+        ..arm("b1", ON, ON, ON)
+    },
+    Arm {
+        rest: Some("mutate"),
+        ..arm("b1:mutate", ON, ON, ON)
+    },
 ];
 
 fn mismatches(lifted: &[Coefficient], row: &Row) -> usize {
@@ -244,6 +275,8 @@ fn mismatches(lifted: &[Coefficient], row: &Row) -> usize {
 fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
     KNOWN_TEST.with(|v| v.set(arm.known));
     FREEZE_TEST.with(|v| v.set(arm.freeze));
+    FACTOR_REST_TEST.with(|v| v.set(arm.rest));
+    FACTOR_COUNTS_TEST.with(|c| c.set((0, 0)));
     lift::EARLY_VERIFY_TEST.with(|v| v.set(arm.early));
     RECON_COUNTS_TEST.with(|c| c.set((0, 0, 0)));
     FREEZE_LOG_TEST.with(|log| log.borrow_mut().clear());
@@ -277,8 +310,10 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
     let wall = started.elapsed().as_secs_f64();
     KNOWN_TEST.with(|v| v.set(None));
     FREEZE_TEST.with(|v| v.set(None));
+    FACTOR_REST_TEST.with(|v| v.set(None));
     lift::EARLY_VERIFY_TEST.with(|v| v.set(None));
     let (kept, used, refuted) = RECON_COUNTS_TEST.with(|c| c.replace((0, 0, 0)));
+    let (factor_used, factor_refuted) = FACTOR_COUNTS_TEST.with(|c| c.replace((0, 0)));
     let log = FREEZE_LOG_TEST.with(|log| std::mem::take(&mut *log.borrow_mut()));
     let (reconstruction, verification) = oracle.split();
     let total: usize = reconstruction.iter().chain(&verification).map(|(_, n)| n).sum();
@@ -291,7 +326,7 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
         .map_or(row.coefficients.len(), |l| mismatches(&l.coefficients, row));
     let result = json!({
         "row": row.name, "arm": arm.name, "engine": "rustred",
-        "known": arm.known, "early": arm.early, "freeze": arm.freeze,
+        "known": arm.known, "early": arm.early, "freeze": arm.freeze, "factor_rest": arm.rest,
         "exact": exact, "mismatches": wrong, "error": error,
         "oracle_points": total,
         "reconstruction_primes": reconstruction.len(),
@@ -311,6 +346,7 @@ fn run_rustred(row: &Row, arm: &Arm, context: &CoefficientContext) -> Value {
             "lift_seconds": statistics.lift_seconds,
         },
         "kept_denominators": kept, "frozen_used": used, "frozen_refuted": refuted,
+        "factor_used": factor_used, "factor_refuted": factor_refuted,
         "freeze_rounds": log.iter().map(|r| json!({
             "primes": r.primes.len(), "max_unfrozen": r.max_unfrozen, "total_unfrozen": r.total_unfrozen,
             "total_coefficients": r.total_coefficients, "frozen_outputs": r.frozen_outputs,
@@ -907,20 +943,7 @@ fn curves(row: &Row, count: usize, s1_outputs: &[bool]) -> Value {
 #[test]
 fn t3b_frozen_denominators_cut_the_points_of_unsplit_outputs() {
     let context = CoefficientContext::try_new(["d"]).unwrap();
-    let a = "1427247692705959881058285969449495136382758969";
-    let b = "2120895147045314119491609587512844743630072114";
-    let c = "542101086242752217003726400434970855712890636";
-    let e = "602400691612421918536387328824478011400331732";
-    // ~300-bit numerator coefficients: six primes or so.
-    let texts = [
-        format!("({a}*{b}*d^5+{b}*{c}*d^2-{c}*{e})/((d^2+d+7)*(d-3)^2)"),
-        format!("({b}*{e}*d^4-{e}*{a}*d+7)/((2*d^2-3*d+5)^2*(d+1))"),
-        format!("({c}*{a}*d^3+{a}*{e})/((d-2)*(3*d+5))"),
-        format!("({e}*d^2-{b}*d+{c})/(d-{e})"),
-        format!("{a}*{c}*d^4+{c}/7"),
-        "0".to_owned(),
-        "(d+1)/(d^2-2)".to_owned(),
-    ];
+    let texts = unsplit_texts();
     let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
     let row = Row::from_texts("t3b", &texts, &context);
     let arm = |name: &str| ARMS.iter().find(|arm| arm.name == name).unwrap();
@@ -961,6 +984,76 @@ fn t3b_frozen_denominators_cut_the_points_of_unsplit_outputs() {
     assert!(mutated["frozen_used"].as_u64().unwrap() > 0, "{mutated}");
     assert_eq!(mutated["frozen_used"], mutated["frozen_refuted"], "{mutated}");
     assert!(rests(&mutated) + denominators(&mutated) >= 1, "{mutated}");
+}
+
+/// The unsplit test functions of
+/// [`t3b_frozen_denominators_cut_the_points_of_unsplit_outputs`]: irreducible
+/// quadratics (one squared, one irreducible over Q that may split modulo a
+/// prime), a large root, a polynomial and zero.
+fn unsplit_texts() -> Vec<String> {
+    let a = "1427247692705959881058285969449495136382758969";
+    let b = "2120895147045314119491609587512844743630072114";
+    let c = "542101086242752217003726400434970855712890636";
+    let e = "602400691612421918536387328824478011400331732";
+    // ~300-bit numerator coefficients: six primes or so.
+    let texts = [
+        format!("({a}*{b}*d^5+{b}*{c}*d^2-{c}*{e})/((d^2+d+7)*(d-3)^2)"),
+        format!("({b}*{e}*d^4-{e}*{a}*d+7)/((2*d^2-3*d+5)^2*(d+1))"),
+        format!("({c}*{a}*d^3+{a}*{e})/((d-2)*(3*d+5))"),
+        format!("({e}*d^2-{b}*d+{c})/(d-{e})"),
+        format!("{a}*{c}*d^4+{c}/7"),
+        "0".to_owned(),
+        "(d+1)/(d^2-2)".to_owned(),
+    ];
+    texts.to_vec()
+}
+
+/// Option B (not ignored): with learned denominator factors (B1) the unsplit
+/// row (plus a shared quadratic with a large and a small root) is exact, no
+/// learned factor is refuted and it needs no more points than S1 + T2 + T3;
+/// with every learned product made wrong (`mutate`) the row is still exact
+/// and every use of a learned factor is refuted.
+#[test]
+fn b_learned_factors_keep_the_rows_and_wrong_ones_are_refuted() {
+    let context = CoefficientContext::try_new(["d"]).unwrap();
+    let a = "1427247692705959881058285969449495136382758969";
+    let e = "602400691612421918536387328824478011400331732";
+    let mut texts = unsplit_texts();
+    texts.push(format!("({a}*d^3-{e})/((d^2+d+7)*(d-{e})*(5*d-1))"));
+    let texts: Vec<&str> = texts.iter().map(String::as_str).collect();
+    let row = Row::from_texts("b1", &texts, &context);
+    let arm = |name: &str| ARMS.iter().find(|arm| arm.name == name).unwrap();
+    let frozen = run_rustred(&row, arm("s1+ev+freeze"), &context);
+    assert_eq!(frozen["exact"], true, "{frozen}");
+    let points = |result: &Value| result["oracle_points"].as_u64().unwrap();
+    for name in ["b1", "b1:mutate"] {
+        let result = run_rustred(&row, arm(name), &context);
+        assert_eq!(result["exact"], true, "{name}: {result}");
+        let used = result["factor_used"].as_u64().unwrap();
+        let refuted = result["factor_refuted"].as_u64().unwrap();
+        assert!(used > 0, "{name}: no learned factor used: {result}");
+        if name.ends_with(":mutate") {
+            assert_eq!(
+                refuted, used,
+                "{name}: every wrong learned factor refuted: {result}"
+            );
+        } else {
+            assert_eq!(
+                refuted, 0,
+                "{name}: an honest learned factor refuted: {result}"
+            );
+            assert_eq!(result["frozen_refuted"], 0, "{name}: {result}");
+            assert!(
+                points(&result) <= points(&frozen),
+                "{name}: {result} vs {frozen}"
+            );
+        }
+        eprintln!(
+            "{name}: points {} (s1+ev+freeze {}), learned factors used {used} refuted {refuted}",
+            points(&result),
+            points(&frozen)
+        );
+    }
 }
 
 fn write(path: &std::path::Path, value: &Value) {

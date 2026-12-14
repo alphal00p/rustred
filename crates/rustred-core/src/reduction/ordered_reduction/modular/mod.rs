@@ -2638,6 +2638,19 @@ pub(crate) mod test_hooks {
         super::sampled::RECON_COUNTS_TEST.with(|c| c.replace((0, 0, 0)))
     }
 
+    /// sym-c140553d-recon Option B: `RUSTRED_SAMPLED_FACTOR_REST` of the
+    /// sampled replays made on this thread (`None`: as the environment says).
+    pub(crate) fn set_factor_rest(value: Option<&'static str>) {
+        super::sampled::FACTOR_REST_TEST.with(|v| v.set(value));
+    }
+
+    /// sym-c140553d-recon Option B: learned factors used and refuted
+    /// (output-primes) by the sampled replays of this thread since the last
+    /// call.
+    pub(crate) fn take_factor_counts() -> (usize, usize) {
+        super::sampled::FACTOR_COUNTS_TEST.with(|c| c.replace((0, 0)))
+    }
+
     /// The first `count` reconstruction primes of a lift with `seed`.
     pub(crate) fn lift_primes(seed: u64, count: usize) -> Vec<u64> {
         super::lift::first_primes(seed, false, count)

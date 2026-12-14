@@ -24,6 +24,9 @@
 //!   solves only its other coefficients and checks the result at
 //!   `verification_points` further points (see [`FreezeMode`]), so a prime
 //!   draws the most unfrozen coefficients of any output plus the checks;
+//! - Option B (`RUSTRED_SAMPLED_FACTOR_REST=1`, off by default, only with T3
+//!   and S1): the small irreducible factors of the non-split denominator
+//!   parts are learned from the first prime (see [`FactorRestMode`]);
 //! - points are split into replay batches of at most `batch_points` (and at
 //!   least `MIN_BATCH_POINTS`) so that the batches of a round fill whole
 //!   waves of the threads; several primes share a round only when one prime's
@@ -293,6 +296,91 @@ impl FreezeMode {
     }
 }
 
+/// Option B (sym-c140553d-recon): `RUSTRED_SAMPLED_FACTOR_REST` (off by
+/// default; needs T3 and S1, `RUSTRED_SAMPLED_FREEZE_COEFFS=1` and
+/// `RUSTRED_SAMPLED_KNOWN_DENOMINATOR=1`, else refused). Symbolica's lift of
+/// univariate denominator factors (community 3376c46db, `lift_small_factor`)
+/// in RustRed's S1 / T3c.
+///
+/// B1, learned factors: at the first prime every square-free part `s_j` of
+/// an output's non-split rest `R` (T3c) is factored modulo the prime. A
+/// modular factor is lifted over Q from that prime alone when every
+/// coefficient of the monic factor reconstructs (maximal quotient) with
+/// `|num| * den < 2^32`; the factors left are recombined in pairs, then
+/// triples, up to degree 8 (a factor over Q can split modulo the prime). The
+/// monic product `K_j` of the lifted ones is kept over Q, and T3c lifts only
+/// `s_j / K_j` across the primes (a part whose factors all lift is known
+/// after the first prime). At a later prime, a part that `K_j` does not
+/// divide refuses that prime's image of the output (it is not absorbed: the
+/// output's denominator is then never kept from it). A learned factor is a
+/// hypothesis: once `s_j` is complete the output is kept as with S1, and a
+/// wrong factor is refuted as a wrong kept denominator (the check points;
+/// Thiele from then on); the images and rows are the same, only the points
+/// per prime change.
+///
+/// `mutate` (test hook): as `1`, with every learned product `K_j` made wrong
+/// (its constant coefficient moved by one): every use must be refuted (a part
+/// it does not divide, or a kept denominator refuted) and the rows stay the
+/// same. Shards never learn factors (they never freeze).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FactorRestMode {
+    /// Unset, empty or `0`.
+    Off,
+    /// `1`.
+    On,
+    /// `mutate` (test hook).
+    Mutate,
+}
+
+impl FactorRestMode {
+    fn from_env() -> Result<Self, String> {
+        #[cfg(test)]
+        if let Some(value) = FACTOR_REST_TEST.with(std::cell::Cell::get) {
+            return Self::parse(Some(value));
+        }
+        Self::parse(std::env::var("RUSTRED_SAMPLED_FACTOR_REST").ok().as_deref())
+    }
+
+    fn parse(value: Option<&str>) -> Result<Self, String> {
+        match value {
+            None | Some("" | "0") => Ok(Self::Off),
+            Some("1") => Ok(Self::On),
+            Some("mutate") => Ok(Self::Mutate),
+            Some(other) => Err(format!(
+                "RUSTRED_SAMPLED_FACTOR_REST={other:?}: expected 0, 1 or mutate"
+            )),
+        }
+    }
+
+    /// The setting given T3's and S1's: learned factors without freezing (or
+    /// without kept denominators) are refused.
+    fn with_freeze(
+        rest: Result<Self, String>,
+        freeze: &Result<FreezeMode, String>,
+        known: &Result<KnownMode, String>,
+    ) -> Result<Self, String> {
+        match rest? {
+            Self::Off => Ok(Self::Off),
+            mode => match (freeze, known) {
+                (
+                    Ok(FreezeMode::On | FreezeMode::Mutate),
+                    Ok(KnownMode::On | KnownMode::Mutate),
+                ) => Ok(mode),
+                _ => Err(
+                    "RUSTRED_SAMPLED_FACTOR_REST needs RUSTRED_SAMPLED_FREEZE_COEFFS=1 and \
+                     RUSTRED_SAMPLED_KNOWN_DENOMINATOR=1: learned denominator factors extend the \
+                     lifted non-split parts (T3c) and the kept denominators (S1)"
+                        .to_owned(),
+                ),
+            },
+        }
+    }
+
+    fn on(self) -> bool {
+        self != Self::Off
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: `RUSTRED_SAMPLED_KNOWN_DENOMINATOR` and
@@ -302,6 +390,14 @@ thread_local! {
         const { std::cell::Cell::new(None) };
     pub(crate) static FREEZE_TEST: std::cell::Cell<Option<&'static str>> =
         const { std::cell::Cell::new(None) };
+    /// Tests: `RUSTRED_SAMPLED_FACTOR_REST` of the sources made on this
+    /// thread (Option B).
+    pub(crate) static FACTOR_REST_TEST: std::cell::Cell<Option<&'static str>> =
+        const { std::cell::Cell::new(None) };
+    /// Tests: Option B's learned factors used and refuted (output-primes) by
+    /// the sources of this thread.
+    pub(crate) static FACTOR_COUNTS_TEST: std::cell::Cell<(usize, usize)> =
+        const { std::cell::Cell::new((0, 0)) };
     /// Tests: denominators kept (S1), frozen outputs used and refuted (T3)
     /// by the sources of this thread.
     pub(crate) static RECON_COUNTS_TEST: std::cell::Cell<(usize, usize, usize)> =
@@ -650,29 +746,217 @@ struct PendingRest {
     /// The small rational roots of the first-prime denominator (as S1's).
     roots: Vec<(i64, u64, usize)>,
     numerator_degree: usize,
-    /// Per square-free part `s_j` (multiplicity `j`): the CRT residues of its
-    /// non-leading coefficients; their common modulus.
+    /// Per square-free part `s_j` (multiplicity `j`): the CRT residues of the
+    /// non-leading coefficients of `s_j / K_j`; their common modulus.
     parts: Vec<(usize, Vec<Integer>)>,
     modulus: Integer,
+    /// Option B (B1): per part, the monic product `K_j` over Q of the small
+    /// irreducible factors learned from the first prime (ascending, leading
+    /// 1; `[1]`: none learned).
+    known: Vec<Vec<Rational>>,
+}
+
+/// Option B (B1): a modular factor lifts when every monic coefficient
+/// reconstructs from the one prime with `|num| * den` below this bound (as
+/// Symbolica 3376c46db's `lift_small_factor`).
+const SMALL_FACTOR_BOUND: u64 = 1 << 32;
+/// Option B (B1): modular factors of at most this degree are recombined in
+/// pairs and triples (a factor over Q can split modulo the prime).
+const MAX_RECOMBINED_DEGREE: usize = 8;
+
+/// Option B (B1): the monic rational polynomial (ascending, leading 1) whose
+/// reduction is the monic modular `factor`, if every coefficient is small.
+fn lift_small_factor(f: &Zp64, factor: &Poly) -> Option<Vec<Rational>> {
+    let modulus = Integer::from(f.get_prime());
+    let bound = Integer::from(SMALL_FACTOR_BOUND);
+    let mut out = Vec::with_capacity(factor.len());
+    for c in &factor[..factor.len() - 1] {
+        let q = Rational::maximal_quotient_reconstruction(
+            &Integer::from(field::to_u64(f, c)),
+            &modulus,
+            None,
+        )
+        .ok()?;
+        if q.numerator_ref().abs() * q.denominator_ref() >= bound {
+            return None;
+        }
+        out.push(q);
+    }
+    out.push(Rational::one());
+    Some(out)
+}
+
+/// `a * b` over Q (dense ascending).
+fn q_mul(a: &[Rational], b: &[Rational]) -> Vec<Rational> {
+    let mut out = vec![Rational::zero(); a.len() + b.len() - 1];
+    for (i, x) in a.iter().enumerate() {
+        for (j, y) in b.iter().enumerate() {
+            out[i + j] = &out[i + j] + &(x * y);
+        }
+    }
+    out
+}
+
+/// Option B (B1): split the monic square-free `part` (modulo the first
+/// prime) into `K` (monic over Q: the product of its small irreducible
+/// factors, lifted from this prime alone, single or recombined in pairs and
+/// triples up to [`MAX_RECOMBINED_DEGREE`]) and the monic quotient `part /
+/// K` modulo the prime (the factors that did not lift).
+fn small_factors(f: &Zp64, part: &Poly) -> (Vec<Rational>, Poly) {
+    use symbolica::poly::PolyVariable;
+    use symbolica::poly::factor::Factorize;
+    use symbolica::poly::polynomial::MultivariatePolynomial;
+    let variables = Arc::new(vec![PolyVariable::Temporary(0)]);
+    let mut p: MultivariatePolynomial<Zp64, u16> =
+        MultivariatePolynomial::new(f, Some(part.len()), variables);
+    for (i, c) in part.iter().enumerate() {
+        if !f.is_zero(c) {
+            p.append_monomial(*c, &[i as u16]);
+        }
+    }
+    let dense = |q: &MultivariatePolynomial<Zp64, u16>| -> Poly {
+        let mut out = vec![f.zero(); q.degree(0) as usize + 1];
+        for t in q.into_iter() {
+            out[t.exponents[0] as usize] = *t.coefficient;
+        }
+        field::make_monic(f, &mut out);
+        out
+    };
+    let mut pending: Vec<Poly> = vec![];
+    let mut known = vec![Rational::one()];
+    for (factor, _) in p.factor() {
+        if factor.is_constant() {
+            continue;
+        }
+        let factor = dense(&factor);
+        match lift_small_factor(f, &factor) {
+            Some(lifted) => known = q_mul(&known, &lifted),
+            None => pending.push(factor),
+        }
+    }
+    // Recombine pairs, then triples, of the small modular factors left.
+    for size in [2usize, 3] {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            let small: Vec<usize> = (0..pending.len())
+                .filter(|&i| pending[i].len() - 1 < MAX_RECOMBINED_DEGREE)
+                .take(if size == 2 { 64 } else { 32 })
+                .collect();
+            'search: for a in 0..small.len() {
+                for b in a + 1..small.len() {
+                    let (i, j) = (small[a], small[b]);
+                    let ij = poly_mul(f, &pending[i], &pending[j]);
+                    if size == 2 {
+                        if ij.len() - 1 <= MAX_RECOMBINED_DEGREE
+                            && let Some(lifted) = lift_small_factor(f, &ij)
+                        {
+                            known = q_mul(&known, &lifted);
+                            pending.remove(j);
+                            pending.remove(i);
+                            changed = true;
+                            break 'search;
+                        }
+                        continue;
+                    }
+                    for c in b + 1..small.len() {
+                        let k = small[c];
+                        let ijk = poly_mul(f, &ij, &pending[k]);
+                        if ijk.len() - 1 <= MAX_RECOMBINED_DEGREE
+                            && let Some(lifted) = lift_small_factor(f, &ijk)
+                        {
+                            known = q_mul(&known, &lifted);
+                            pending.remove(k);
+                            pending.remove(j);
+                            pending.remove(i);
+                            changed = true;
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let quotient = pending
+        .iter()
+        .fold(vec![f.one()], |acc, factor| poly_mul(f, &acc, factor));
+    (known, quotient)
+}
+
+/// A polynomial over Q modulo the prime of `f` (`None` when the prime
+/// divides a coefficient's denominator).
+fn reduce_rational_poly(f: &Zp64, poly: &[Rational]) -> Option<Poly> {
+    poly.iter()
+        .map(|c| {
+            let den = field::reduce(f, c.denominator_ref());
+            (!f.is_zero(&den)).then(|| f.div(&field::reduce(f, c.numerator_ref()), &den))
+        })
+        .collect()
+}
+
+/// Why [`PendingRest::rest_of`] did not absorb an image.
+#[derive(Debug, PartialEq, Eq)]
+enum RestRefusal {
+    /// The image's degrees, a small root or the multiplicity pattern differ
+    /// from the first prime's (an unlucky prime or another denominator).
+    Pattern,
+    /// Option B (B1): a learned factor `K_j` does not divide its part
+    /// modulo this prime (or the prime divides one of its denominators).
+    Factor,
 }
 
 impl PendingRest {
+    #[cfg(test)]
     fn new(f: &Zp64, roots: Vec<(i64, u64, usize)>, numerator_degree: usize, rest: &Poly) -> Self {
+        Self::new_factored(f, roots, numerator_degree, rest, FactorRestMode::Off)
+    }
+
+    /// With `factor` on (Option B, B1): learn each part's small irreducible
+    /// factors at this first prime and lift only the quotient across the
+    /// primes (`mutate`: every nontrivial learned product made wrong).
+    fn new_factored(
+        f: &Zp64,
+        roots: Vec<(i64, u64, usize)>,
+        numerator_degree: usize,
+        rest: &Poly,
+        factor: FactorRestMode,
+    ) -> Self {
+        let mut known = vec![];
+        let parts = square_free(f, rest)
+            .into_iter()
+            .map(|(j, part)| {
+                let (mut k, quotient) = if factor.on() {
+                    small_factors(f, &part)
+                } else {
+                    (vec![Rational::one()], part)
+                };
+                if factor == FactorRestMode::Mutate && k.len() > 1 {
+                    // K + 1 is coprime to K (and still monic).
+                    k[0] = &k[0] + &Rational::one();
+                }
+                known.push(k);
+                let lower = quotient[..quotient.len() - 1]
+                    .iter()
+                    .map(|c| Integer::from(field::to_u64(f, c)))
+                    .collect();
+                (j, lower)
+            })
+            .collect();
         Self {
             roots,
             numerator_degree,
-            parts: square_free(f, rest)
-                .into_iter()
-                .map(|(j, part)| {
-                    let lower = part[..part.len() - 1]
-                        .iter()
-                        .map(|c| Integer::from(field::to_u64(f, c)))
-                        .collect();
-                    (j, lower)
-                })
-                .collect(),
+            parts,
             modulus: Integer::from(f.get_prime()),
+            known,
         }
+    }
+
+    /// Option B (B1): whether any part has learned factors, and whether every
+    /// part is known from the first prime alone.
+    fn learned(&self) -> (bool, bool) {
+        let any = self.known.iter().any(|k| k.len() > 1);
+        let all = self.parts.iter().all(|(_, lower)| lower.is_empty());
+        (any, all)
     }
 
     fn roots_degree(&self) -> usize {
@@ -680,44 +964,75 @@ impl PendingRest {
     }
 
     fn rest_degree(&self) -> usize {
-        self.parts.iter().map(|(j, lower)| j * lower.len()).sum()
+        self.parts
+            .iter()
+            .zip(&self.known)
+            .map(|((j, lower), k)| j * (lower.len() + k.len() - 1))
+            .sum()
     }
 
     /// The square-free parts of `R` modulo the prime of an image `numerator /
-    /// denominator` (monic), non-leading coefficients; `None` when the
-    /// image's degrees, a small root or the multiplicity pattern differ from
-    /// the first prime's.
-    fn rest_of(&self, f: &Zp64, numerator: &Poly, denominator: &Poly) -> Option<Vec<Vec<u64>>> {
+    /// denominator` (monic), each divided by its learned factors `K_j`
+    /// (B1), non-leading coefficients; refused when the image's degrees, a
+    /// small root or the multiplicity pattern differ from the first prime's,
+    /// or (B1) when a learned `K_j` does not divide its part.
+    fn rest_of(
+        &self,
+        f: &Zp64,
+        numerator: &Poly,
+        denominator: &Poly,
+    ) -> Result<Vec<Vec<u64>>, RestRefusal> {
         if numerator.len() != self.numerator_degree + 1
             || denominator.len() != self.roots_degree() + self.rest_degree() + 1
         {
-            return None;
+            return Err(RestRefusal::Pattern);
         }
         let mut rest = denominator.clone();
         for &(b, a, m) in &self.roots {
             let r = KnownDenominator::root(f, b, a);
             for _ in 0..m {
                 if !f.is_zero(&field::horner(f, &rest, r)) {
-                    return None;
+                    return Err(RestRefusal::Pattern);
                 }
                 rest = divide_linear(f, &rest, r);
             }
         }
         if rest.last() != Some(&f.one()) {
-            return None;
+            return Err(RestRefusal::Pattern);
         }
         let parts = square_free(f, &rest);
         let same = parts.len() == self.parts.len()
-            && parts
-                .iter()
-                .zip(&self.parts)
-                .all(|((j, part), (k, lower))| j == k && part.len() == lower.len() + 1);
-        same.then(|| {
-            parts
-                .iter()
-                .map(|(_, part)| part[..part.len() - 1].iter().map(|c| field::to_u64(f, c)).collect())
-                .collect()
-        })
+            && parts.iter().zip(self.parts.iter().zip(&self.known)).all(
+                |((j, part), ((k, lower), known))| {
+                    j == k && part.len() == lower.len() + known.len()
+                },
+            );
+        if !same {
+            return Err(RestRefusal::Pattern);
+        }
+        // B1: divide each part by its learned K_j modulo this prime; a
+        // remainder (or a prime dividing K_j) refuses the image, so a wrong
+        // factor stops this output's lift (fail closed: no denominator kept).
+        parts
+            .iter()
+            .zip(&self.known)
+            .map(|((_, part), known)| {
+                let quotient = if known.len() > 1 {
+                    let k = reduce_rational_poly(f, known).ok_or(RestRefusal::Factor)?;
+                    let (q, r) = field::quot_rem(f, part, &k);
+                    if !r.is_empty() {
+                        return Err(RestRefusal::Factor);
+                    }
+                    q
+                } else {
+                    part.clone()
+                };
+                Ok(quotient[..quotient.len() - 1]
+                    .iter()
+                    .map(|c| field::to_u64(f, c))
+                    .collect())
+            })
+            .collect()
     }
 
     /// Absorb the parts modulo `prime`; their rationals once every
@@ -742,8 +1057,9 @@ impl PendingRest {
         let bound = super::lift::margin_bound(&self.modulus, super::lift::GUESS_MARGIN_BITS);
         self.parts
             .iter()
-            .map(|(j, residues)| {
-                let rationals = residues
+            .zip(&self.known)
+            .map(|((j, residues), known)| {
+                let mut rationals = residues
                     .iter()
                     .map(|residue| {
                         let q = Rational::maximal_quotient_reconstruction(residue, &self.modulus, None)
@@ -751,6 +1067,12 @@ impl PendingRest {
                         super::lift::within_margin(&q, &bound).then_some(q)
                     })
                     .collect::<Option<Vec<Rational>>>()?;
+                if known.len() > 1 {
+                    // B1: s_j = K_j * (s_j / K_j), both monic.
+                    rationals.push(Rational::one());
+                    rationals = q_mul(known, &rationals);
+                    rationals.pop();
+                }
                 Some((*j, rationals))
             })
             .collect()
@@ -2045,6 +2367,10 @@ pub(super) struct SampledSource<'a> {
     /// parts still lifting.
     rests: Vec<Option<Vec<(usize, Vec<Rational>)>>>,
     pending: Vec<Option<PendingRest>>,
+    /// Option B (see [`FactorRestMode`]): the switch (or its refusal), and
+    /// per output whether its kept denominator holds learned factors (B1).
+    factor_rest: Result<FactorRestMode, String>,
+    learned: Vec<bool>,
     /// T3: outputs whose frozen numerator values were refuted (never frozen
     /// again), and whose frozen denominator was refuted (T3b never again).
     unfreezable: Vec<bool>,
@@ -2071,6 +2397,8 @@ impl<'a> SampledSource<'a> {
     ) -> Self {
         let known_mode = KnownMode::from_env();
         let freeze_mode = FreezeMode::with_known(FreezeMode::from_env(), &known_mode);
+        let factor_rest =
+            FactorRestMode::with_freeze(FactorRestMode::from_env(), &freeze_mode, &known_mode);
         Self {
             store: store.map(std::sync::Mutex::new),
             trace,
@@ -2092,11 +2420,19 @@ impl<'a> SampledSource<'a> {
             frozen_denominators: vec![],
             rests: vec![],
             pending: vec![],
+            factor_rest,
+            learned: vec![],
             unfreezable: vec![],
             no_frozen_denominator: vec![],
             #[cfg(test)]
             oracle: None,
         }
+    }
+
+    /// Option B: the switch's setting (off when refused: a refusal stops the
+    /// request in [`ImageSource::images`] first).
+    fn factor_mode(&self) -> FactorRestMode {
+        self.factor_rest.clone().unwrap_or(FactorRestMode::Off)
     }
 
     /// T3: frozen coefficients are learned and used.
@@ -2189,6 +2525,9 @@ impl<'a> SampledSource<'a> {
         let Some(pending) = self.pending.get_mut(t).and_then(Option::take) else {
             return;
         };
+        if let Some(slot) = self.learned.get_mut(t) {
+            *slot = pending.learned().0;
+        }
         self.known[t] = Some(KnownDenominator {
             roots: pending.roots,
             numerator_degree: pending.numerator_degree,
@@ -2201,6 +2540,8 @@ impl<'a> SampledSource<'a> {
     fn absorb_rests(&mut self, samples: &[PrimeSamples<'a>], states: &[Interpolation], usable: &[bool]) -> usize {
         let terminals = self.outputs();
         let mut promoted = 0;
+        // B1: images divided by learned factors, and refused by one.
+        let (mut divided, mut refused) = (0, 0);
         for (i, sample) in samples.iter().enumerate() {
             if !usable.get(i).copied().unwrap_or(false) {
                 continue;
@@ -2213,16 +2554,49 @@ impl<'a> SampledSource<'a> {
                 let Some((numerator, denominator)) = states[i * terminals + t].result(f) else {
                     continue;
                 };
-                let Some(rest) = pending.rest_of(f, &numerator, &denominator) else {
-                    continue;
+                let factored = pending.learned().0;
+                let rest = match pending.rest_of(f, &numerator, &denominator) {
+                    Ok(rest) => rest,
+                    Err(refusal) => {
+                        if factored && refusal == RestRefusal::Factor {
+                            divided += 1;
+                            refused += 1;
+                        }
+                        continue;
+                    }
                 };
+                if factored {
+                    divided += 1;
+                }
                 if let Some(rationals) = pending.absorb(f.get_prime(), &rest) {
                     self.promote(t, rationals);
                     promoted += 1;
                 }
             }
         }
+        if self.factor_mode().on() {
+            self.factor_count(divided, refused);
+            eprintln!(
+                "rustred sampled: learned denominator factors (B1{}): {refused} of {divided} images \
+                 refused by a learned factor",
+                if self.factor_mode() == FactorRestMode::Mutate {
+                    ", MUTATED"
+                } else {
+                    ""
+                }
+            );
+        }
         promoted
+    }
+
+    /// Option B: count learned-factor uses and refutations (tests).
+    fn factor_count(&self, used: usize, refuted: usize) {
+        #[cfg(test)]
+        FACTOR_COUNTS_TEST.with(|c| {
+            let (u, r) = c.get();
+            c.set((u + used, r + refuted));
+        });
+        let _ = (used, refuted);
     }
 
     /// T3b: the interpolation of output `t` (no kept denominator) with its
@@ -2289,8 +2663,10 @@ impl<'a> SampledSource<'a> {
         mode: KnownMode,
     ) -> Vec<usize> {
         let mut seen = vec![];
-        // T3c (with T3 on): the non-split parts start lifting at this prime.
+        // T3c (with T3 on): the non-split parts start lifting at this prime
+        // (Option B, B1: divided by their learned factors).
         let freezing = self.freezing();
+        let factor = self.factor_mode();
         let mut pending: Vec<Option<PendingRest>> = Vec::new();
         self.known = states
             .iter()
@@ -2306,8 +2682,13 @@ impl<'a> SampledSource<'a> {
                 let (mut roots, rest) = split_with_rest(f, &denominator, &mut seen);
                 if rest.len() > 1 {
                     if freezing {
-                        *pending.last_mut().expect("pushed") =
-                            Some(PendingRest::new(f, roots, numerator.len() - 1, &rest));
+                        *pending.last_mut().expect("pushed") = Some(PendingRest::new_factored(
+                            f,
+                            roots,
+                            numerator.len() - 1,
+                            &rest,
+                            factor,
+                        ));
                     }
                     return None;
                 }
@@ -2330,8 +2711,28 @@ impl<'a> SampledSource<'a> {
         });
         // T3c: a non-split part may reconstruct from the first prime alone.
         self.rests = vec![None; self.known.len()];
+        self.learned = vec![false; self.known.len()];
         self.pending = pending;
         let pending_rests = self.pending.iter().flatten().count();
+        if factor.on() {
+            let learned: Vec<(bool, bool)> = self
+                .pending
+                .iter()
+                .flatten()
+                .map(PendingRest::learned)
+                .collect();
+            eprintln!(
+                "rustred sampled: learned denominator factors (B1{}): {} of {pending_rests} non-split parts \
+                 learned small factors at the first prime, {} of them completely",
+                if factor == FactorRestMode::Mutate {
+                    ", MUTATED"
+                } else {
+                    ""
+                },
+                learned.iter().filter(|l| l.0).count(),
+                learned.iter().filter(|l| l.0 && l.1).count(),
+            );
+        }
         let mut promoted = 0;
         for t in 0..self.pending.len() {
             if let Some(rest) = self.pending[t].as_ref().and_then(PendingRest::reconstruct) {
@@ -3133,6 +3534,18 @@ impl<'a> SampledSource<'a> {
             .enumerate()
             .map(|(index, state)| self.frozen_kind(index % terminals.max(1), state))
             .collect();
+        // B1: the outputs interpolated with a kept denominator holding learned
+        // factors (refuted when they end in Thiele).
+        let learned_at: Vec<bool> = frozen_at
+            .iter()
+            .enumerate()
+            .map(|(index, &kind)| {
+                let t = index % terminals.max(1);
+                kind != 0
+                    && self.learned.get(t).copied().unwrap_or(false)
+                    && self.rests.get(t).is_some_and(Option::is_some)
+            })
+            .collect();
         let needed = if freezing {
             let nodes = states
                 .iter()
@@ -3222,7 +3635,7 @@ impl<'a> SampledSource<'a> {
         // T3: frozen values refuted at a prime are not used again (from the
         // next call on, as a refuted kept denominator).
         if freezing {
-            self.freeze_report(primes, &states, &frozen_at, needed, s1_needed);
+            self.freeze_report(primes, &states, &frozen_at, &learned_at, needed, s1_needed);
         }
         // A prime needing more nodes than the first one sets the new need.
         let nodes = states.iter().map(Interpolation::nodes).max().unwrap_or(0);
@@ -3239,11 +3652,13 @@ impl<'a> SampledSource<'a> {
         primes: &[u64],
         states: &[Interpolation],
         frozen_at: &[u8],
+        learned_at: &[bool],
         needed: usize,
         s1_needed: usize,
     ) {
         let terminals = self.outputs().max(1);
         let (mut used, mut refuted) = (0, 0);
+        let (mut learned_used, mut learned_refuted) = (0, 0);
         for (index, state) in states.iter().enumerate() {
             let kind = frozen_at[index];
             if kind == 0 {
@@ -3259,6 +3674,13 @@ impl<'a> SampledSource<'a> {
             let denominator_refuted = matches!(state, Interpolation::FellBack(_));
             if numerator_refuted || denominator_refuted {
                 refuted += 1;
+            }
+            // B1: a kept denominator holding learned factors was used.
+            if learned_at[index] {
+                learned_used += 1;
+                if denominator_refuted {
+                    learned_refuted += 1;
+                }
             }
             if numerator_refuted {
                 if let Some(slot) = self.unfreezable.get_mut(t) {
@@ -3279,6 +3701,13 @@ impl<'a> SampledSource<'a> {
                     *slot = None;
                 }
             }
+        }
+        if self.factor_mode().on() {
+            self.factor_count(learned_used, learned_refuted);
+            eprintln!(
+                "rustred sampled: learned denominator factors (B1): kept denominators with learned factors \
+                 refuted at {learned_refuted} of {learned_used} output-primes"
+            );
         }
         // The frozen state of the call (first prime's view).
         let unfrozen: Vec<usize> = states
@@ -3485,8 +3914,10 @@ impl<'a> SampledSource<'a> {
         }
         // T3: a shard never lifts, so it learns nothing to freeze; it does not
         // lift non-split parts either (T3c): it draws S1's points, every point
-        // a freezing resume of the main job draws.
+        // a freezing resume of the main job draws (with Option B's learned
+        // factors too: they only lower the later primes' points).
         self.freeze_mode = Ok(FreezeMode::Off);
+        self.factor_rest = Ok(FactorRestMode::Off);
         let path = match &self.store {
             Some(store) => store
                 .lock()
@@ -3608,6 +4039,9 @@ impl<'a> ImageSource for SampledSource<'a> {
             return Err(error(refusal.clone()));
         }
         if let Err(refusal) = &self.freeze_mode {
+            return Err(error(refusal.clone()));
+        }
+        if let Err(refusal) = &self.factor_rest {
             return Err(error(refusal.clone()));
         }
         let mut images = Vec::with_capacity(primes.len());
@@ -4195,14 +4629,20 @@ mod tests {
         );
         assert_eq!(
             pending.rest_of(&f, &numerator, &denominator),
-            Some(vec![vec![7, 1], vec![5, f.get_prime() - 3], vec![11]])
+            Ok(vec![vec![7, 1], vec![5, f.get_prime() - 3], vec![11]])
         );
         // Another pattern (s2 once more) or a missing root: not absorbed.
         let other = poly_mul(&f, &denominator, &s2);
-        assert_eq!(pending.rest_of(&f, &numerator, &other), None);
+        assert_eq!(
+            pending.rest_of(&f, &numerator, &other),
+            Err(RestRefusal::Pattern)
+        );
         let (without, _) = field::quot_rem(&f, &denominator, &vec![f.neg(&c(2)), c(1)]);
         let without = poly_mul(&f, &without, &vec![c(9), c(1)]);
-        assert_eq!(pending.rest_of(&f, &numerator, &without), None);
+        assert_eq!(
+            pending.rest_of(&f, &numerator, &without),
+            Err(RestRefusal::Pattern)
+        );
         // A part with a large coefficient needs several primes.
         let big = Integer::from(3u64).pow(95) + Integer::from(7u64);
         let primes = super::super::lift::first_primes(1, false, 4);
@@ -4228,6 +4668,178 @@ mod tests {
             }
         }
         assert_eq!(lifted, Some(vec![(2, vec![Rational::from(big)])]));
+    }
+
+    /// A dense polynomial over Q modulo `f` (test helper).
+    fn b1_reduce(f: &Zp64, poly: &[Rational]) -> Poly {
+        reduce_rational_poly(f, poly).expect("no denominator divisible by the prime")
+    }
+
+    /// Option B (B1): the small irreducible factors of a non-split part are
+    /// learned from the first prime, alone or recombined (an irreducible
+    /// `x^2 - a` that splits modulo the prime); a large factor is left to the
+    /// CRT, which then lifts only the quotient; the lifted parts are the
+    /// whole `s_j`. A learned product that does not divide a later prime's
+    /// part refuses that image (`Factor`), and `mutate` makes every learned
+    /// product wrong.
+    #[test]
+    fn b1_small_denominator_factors_are_learned_from_the_first_prime() {
+        let primes = super::super::lift::first_primes(1, false, 4);
+        let f = Zp64::new(primes[0]);
+        let q = |v: i64| Rational::from(v);
+        // An `a` that is no square over Q but one modulo the first prime.
+        let half = (f.get_prime() - 1) / 2;
+        let a = (2..200i64)
+            .filter(|a| ((*a as f64).sqrt() as i64).pow(2) != *a)
+            .find(|a| f.is_one(&f.pow(&f.to_element(*a as u64), half)))
+            .expect("a quadratic residue");
+        let x2_a = vec![q(-a), q(0), q(1)]; // x^2 - a: two large modular roots
+        let x2_x_7 = vec![q(7), q(1), q(1)]; // x^2 + x + 7
+        let big = Integer::from(2u64).pow(70) + Integer::from(11u64);
+        let x_big = vec![Rational::from(big.clone()), q(1)]; // x + 2^70 + 11
+        let x2_3 = vec![q(3), q(0), q(1)]; // x^2 + 3, squared
+        let first = q_mul(&q_mul(&x2_x_7, &x2_a), &x_big);
+        let rest_over_q = q_mul(&first, &q_mul(&x2_3, &x2_3));
+        // The split modulo the first prime.
+        let part = b1_reduce(&f, &first);
+        let (k, quotient) = small_factors(&f, &part);
+        assert_eq!(
+            k,
+            q_mul(&x2_x_7, &x2_a),
+            "the small factors, x^2 - {a} recombined"
+        );
+        assert_eq!(quotient, b1_reduce(&f, &x_big));
+        // The parts: s_1 = (x^2 + x + 7)(x^2 - a)(x + big) with K_1 the first
+        // two, s_2 = x^2 + 3 known at once.
+        let pending = PendingRest::new_factored(
+            &f,
+            vec![],
+            0,
+            &b1_reduce(&f, &rest_over_q),
+            FactorRestMode::On,
+        );
+        assert_eq!(pending.known, vec![k.clone(), x2_3.clone()]);
+        assert_eq!(pending.rest_degree(), 5 + 2 * 2);
+        assert_eq!(pending.learned(), (true, false));
+        assert_eq!(
+            pending.reconstruct(),
+            None,
+            "a 71-bit coefficient is not within the margin"
+        );
+        // Later primes: divided by K_1, the quotient's coefficient lifted.
+        let mut lifted = None;
+        let mut absorbing = pending;
+        for &prime in &primes[1..] {
+            let g = Zp64::new(prime);
+            let rest = absorbing
+                .rest_of(&g, &vec![g.one()], &b1_reduce(&g, &rest_over_q))
+                .expect("K_1 divides its part");
+            assert_eq!(
+                rest,
+                vec![vec![field::to_u64(&g, &field::reduce(&g, &big))], vec![]]
+            );
+            lifted = absorbing.absorb(prime, &rest);
+            if lifted.is_some() {
+                break;
+            }
+        }
+        let lower = |poly: &[Rational]| poly[..poly.len() - 1].to_vec();
+        assert_eq!(lifted, Some(vec![(1, lower(&first)), (2, lower(&x2_3))]));
+        // A part that K_1 does not divide: refused as a factor, not as a
+        // pattern; a wrong pattern stays a pattern.
+        let g = Zp64::new(primes[1]);
+        let pending = PendingRest::new_factored(
+            &f,
+            vec![],
+            0,
+            &b1_reduce(&f, &rest_over_q),
+            FactorRestMode::On,
+        );
+        let other = q_mul(
+            &q_mul(&q_mul(&x2_x_7, &vec![q(-a - 1), q(0), q(1)]), &x_big),
+            &q_mul(&x2_3, &x2_3),
+        );
+        assert_eq!(
+            pending.rest_of(&g, &vec![g.one()], &b1_reduce(&g, &other)),
+            Err(RestRefusal::Factor)
+        );
+        assert_eq!(
+            pending.rest_of(&g, &vec![g.one(), g.one()], &b1_reduce(&g, &rest_over_q)),
+            Err(RestRefusal::Pattern)
+        );
+        // mutate: every learned product moved, so the true part is refused.
+        let mutated = PendingRest::new_factored(
+            &f,
+            vec![],
+            0,
+            &b1_reduce(&f, &rest_over_q),
+            FactorRestMode::Mutate,
+        );
+        assert_ne!(mutated.known[0], k);
+        assert_ne!(mutated.known[1], x2_3);
+        assert_eq!(
+            mutated.rest_of(&g, &vec![g.one()], &b1_reduce(&g, &rest_over_q)),
+            Err(RestRefusal::Factor)
+        );
+        // Off: nothing learned, the whole parts lift (as T3c).
+        let plain = PendingRest::new_factored(
+            &f,
+            vec![],
+            0,
+            &b1_reduce(&f, &rest_over_q),
+            FactorRestMode::Off,
+        );
+        assert_eq!(plain.learned(), (false, false));
+        assert_eq!(plain.known, vec![vec![q(1)], vec![q(1)]]);
+    }
+
+    /// Option B: `RUSTRED_SAMPLED_FACTOR_REST` is `0`, `1` or `mutate`, and
+    /// refused without T3 and S1.
+    #[test]
+    fn b_factor_rest_values_and_the_freeze_requirement() {
+        assert_eq!(FactorRestMode::parse(None), Ok(FactorRestMode::Off));
+        assert_eq!(FactorRestMode::parse(Some("")), Ok(FactorRestMode::Off));
+        assert_eq!(FactorRestMode::parse(Some("0")), Ok(FactorRestMode::Off));
+        assert_eq!(FactorRestMode::parse(Some("1")), Ok(FactorRestMode::On));
+        assert_eq!(
+            FactorRestMode::parse(Some("mutate")),
+            Ok(FactorRestMode::Mutate)
+        );
+        for bad in ["on", "2", " 1", "true"] {
+            assert!(FactorRestMode::parse(Some(bad)).is_err(), "{bad}");
+        }
+        let on = Ok(FactorRestMode::On);
+        let freeze = Ok(FreezeMode::On);
+        let known = Ok(KnownMode::On);
+        assert_eq!(FactorRestMode::with_freeze(on.clone(), &freeze, &known), on);
+        assert_eq!(
+            FactorRestMode::with_freeze(
+                Ok(FactorRestMode::Mutate),
+                &Ok(FreezeMode::Mutate),
+                &Ok(KnownMode::Mutate)
+            ),
+            Ok(FactorRestMode::Mutate)
+        );
+        assert_eq!(
+            FactorRestMode::with_freeze(
+                Ok(FactorRestMode::Off),
+                &Ok(FreezeMode::Off),
+                &Ok(KnownMode::Off)
+            ),
+            Ok(FactorRestMode::Off)
+        );
+        for (freeze, known) in [
+            (Ok(FreezeMode::Off), Ok(KnownMode::On)),
+            (Ok(FreezeMode::On), Ok(KnownMode::Off)),
+            (Err("bad".to_owned()), Ok(KnownMode::On)),
+        ] {
+            let refused = FactorRestMode::with_freeze(on.clone(), &freeze, &known).unwrap_err();
+            assert!(
+                refused.starts_with("RUSTRED_SAMPLED_FACTOR_REST needs"),
+                "{refused}"
+            );
+        }
+        assert!(FactorRestMode::with_freeze(Err("x".to_owned()), &freeze, &known).is_err());
     }
 
     #[test]
