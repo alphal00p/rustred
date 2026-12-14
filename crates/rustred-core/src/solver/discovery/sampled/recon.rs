@@ -475,7 +475,7 @@ fn univariate_box(mons: &[Vec<u16>]) -> bool {
 /// column of Y, ascending degree) or None, under the same contract: None iff V has rank < u (fewer than u distinct
 /// nodes) or some row is inconsistent. The u x u system on the first u distinct nodes is solved in Lagrange form,
 /// sum_i y_i w_i M(T) / (T - x_i), for all columns at once: `VandermondeMatrix` gives the weights w_i = 1 / M'(x_i)
-/// (`solve_transposed` of the last unit vector) and the master polynomial M = T^u - (interpolant of x^u) in O(u^2);
+/// (`transpose().solve` of the last unit vector) and the master polynomial M = T^u - (interpolant of x^u) in O(u^2);
 /// each quotient M(T) / (T - x_i) is then formed once and added, scaled, to every column: u^2 m multiply-adds, half
 /// the work of one `VandermondeMatrix::solve` per column. Every other row, a repeated node included, must then agree.
 /// Columns go in tiles of about 2^16 / u, so that one tile of every coefficient row (about 512 KiB) stays in a core's
@@ -517,7 +517,7 @@ fn solve_vandermonde_in_tiles(
     let vandermonde = VandermondeMatrix::new(f, &square).ok()?;
     let mut last = vec![f.zero(); u];
     last[u - 1] = f.one();
-    let weights = vandermonde.solve_transposed(&last).ok()?;
+    let weights = vandermonde.transpose().solve(&last).ok()?;
     let powers: Vec<E> = square.iter().map(|x| f.pow(x, u as u64)).collect();
     let interpolant = vandermonde.solve(&powers).ok()?;
     // rows[j][c]: coefficient j of column c

@@ -120,7 +120,7 @@ fn repeated_nodes_follow_the_rank_contract() {
     assert_eq!(dense(&f, &few, &y, u), None);
 }
 
-/// The weights come from `VandermondeMatrix::solve_transposed`, which has separate branches for a zero node (no
+/// The weights come from `VandermondeMatrix::transpose().solve`, which has separate branches for a zero node (no
 /// shift) and for geometric nodes (at least 32, x_i = a r^i): each must give the dense solution.
 #[test]
 fn zero_and_geometric_nodes_give_the_dense_solution() {
