@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use rayon::prelude::*;
 use symbolica::poly::factor::Factorize;
 
-use crate::algebra::CoefficientPolynomial;
+use crate::algebra::{CoefficientPolynomial, PlainText};
 
 use super::model::CandidateOwnerPrograms;
 
@@ -216,7 +216,7 @@ impl<const N: usize> CandidateOwnerPrograms<N> {
                             if class != "constant" {
                                 let ex = tally.examples.entry(class).or_default();
                                 if ex.len() < 3 || ex.last().is_some_and(|e| e.0 < count) {
-                                    ex.push((count, format!("{factor}")));
+                                    ex.push((count, factor.plain_text()));
                                     ex.sort_by_key(|e| std::cmp::Reverse(e.0));
                                     ex.truncate(3);
                                 }

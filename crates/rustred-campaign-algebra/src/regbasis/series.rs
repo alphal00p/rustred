@@ -321,11 +321,9 @@ pub fn parse_rf(text: &str) -> Result<RF, String> {
 }
 
 fn print_zp(p: &ZP) -> String {
-    let opts = PrintOptions {
-        hide_all_namespaces: true,
-        ..PrintOptions::new()
-    };
-    p.to_expression().printer(opts).to_string()
+    p.to_expression()
+        .printer(PrintOptions::file_no_namespace())
+        .to_string()
 }
 
 /// Text of a rational function of d (`num` or `(num)/(den)`; house syntax, parses back with [`parse_rf`]).

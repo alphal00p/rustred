@@ -214,11 +214,9 @@ fn variable_map(arity: usize) -> Result<Arc<Vec<PolyVariable>>, ValuationError> 
 }
 
 fn print_poly(p: &QPoly) -> String {
-    let opts = PrintOptions {
-        hide_all_namespaces: true,
-        ..PrintOptions::new()
-    };
-    p.to_expression().printer(opts).to_string()
+    p.to_expression()
+        .printer(PrintOptions::file_no_namespace())
+        .to_string()
 }
 
 /// The multiplicity of `(d - d0)` in `p` (variable index `dv`) and the coefficient of `t^m` after `d -> t + d0`
@@ -325,10 +323,7 @@ impl Coefficient {
                 })?;
             let extra = &rp.numerator.get_vars_ref()[vars.len()..];
             if !extra.is_empty() {
-                let opts = PrintOptions {
-                    hide_all_namespaces: true,
-                    ..PrintOptions::new()
-                };
+                let opts = PrintOptions::file_no_namespace();
                 let symbols = extra
                     .iter()
                     .map(|v| v.to_atom().printer(opts.clone()).to_string())

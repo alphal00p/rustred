@@ -72,6 +72,12 @@ pub struct CertifyOptions {
     pub eq_free: bool,
 }
 
+/// The text of the multiplier `D`, without the colours `Display` has in a
+/// terminal or with `SYMBOLICA_COLOR` set.
+fn multiplier_text(multiplier: &IndexedCoefficient) -> String {
+    multiplier.to_expression().plain_text()
+}
+
 impl Default for CertifyOptions {
     fn default() -> Self {
         Self {
@@ -886,11 +892,7 @@ impl Problem<'_> {
             outcome.weight_degree_n = dn;
             outcome.weight_degree_d = dd;
             outcome.variables = proposal.active_variables;
-            outcome.multiplier = if multiplier.raw().is_one() {
-                "1".to_owned()
-            } else {
-                multiplier.to_expression().to_string()
-            };
+            outcome.multiplier = multiplier_text(&multiplier);
             if !multiplier.raw().is_one() {
                 let d = self.variables.d;
                 for (factor, _) in multiplier.raw().numerator.factor() {
@@ -990,5 +992,37 @@ impl Problem<'_> {
                 })
                 .collect(),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::algebra::CoefficientContext;
+
+    /// A test's standard output is mostly no terminal, so the test runs itself
+    /// again with `SYMBOLICA_COLOR` set, which asks for the same colours.
+    #[test]
+    fn multiplier_text_has_no_colours() {
+        if std::env::var_os("SYMBOLICA_COLOR").is_none_or(|v| v != "1") {
+            let name = "propagator::scheme::certify::tests::multiplier_text_has_no_colours";
+            let run = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([name, "--exact"])
+                .env("SYMBOLICA_COLOR", "1")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&run.stdout);
+            assert!(run.status.success() && text.contains("1 passed"), "{text}");
+            return;
+        }
+        let base = CoefficientContext::new(["d"]);
+        let context = IndexedCoefficientContext::try_new(&base, "multiplier-text", 1).unwrap();
+        let parse = |text| {
+            context
+                .parse_expression_with_limits(text, ExactAlgebraLimits::default())
+                .unwrap()
+        };
+        assert_eq!(multiplier_text(&context.one()), "1");
+        assert_eq!(multiplier_text(&parse("3*d^2-12")), "-12+3*d^2");
     }
 }

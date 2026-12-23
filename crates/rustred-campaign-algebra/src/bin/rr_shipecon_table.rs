@@ -27,6 +27,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
 use std::path::PathBuf;
 use std::time::Instant;
+use symbolica::printer::legacy::{PrintOptions, PrintState};
 
 fn die(m: &str) -> ! {
     println!("{}", json!({"verdict": "ERROR", "error": m}));
@@ -146,7 +147,10 @@ fn measure(
         apply.insert(key_text(k), second);
         let bytes: usize = svc
             .iter()
-            .map(|(rk, c)| key_text(rk).len() + format!("{c}").len() + 12)
+            .map(|(rk, c)| {
+                let text = PrintOptions::file_no_namespace().format_value(c, PrintState::new());
+                key_text(rk).len() + text.len() + 12
+            })
             .sum();
         inst.insert(key_text(k), bytes as u64);
     }

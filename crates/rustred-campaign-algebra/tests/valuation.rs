@@ -5,6 +5,8 @@
 
 mod inputs;
 use rustred_campaign_algebra::licensed;
+use rustred_campaign_algebra::regbasis::series::{parse_rf, rf_text};
+use rustred_campaign_algebra::valuation::basis::{MasterMap, check_master_map};
 use rustred_campaign_algebra::valuation::{
     Coefficient, D0, Valuation, ValuationError, order_at_key, order_of_ratio, order_of_text,
 };
@@ -321,4 +323,47 @@ fn multi_index_locus_and_numerator_locus() {
         c.at_key(&[0, 0, 0, 5], &d4()).unwrap(),
         Valuation::Order(-2)
     );
+}
+
+/// The texts that go into records and are parsed again have no colours, wherever standard output goes. A test's standard
+/// output is mostly no terminal, so the test runs itself again with `SYMBOLICA_COLOR` set, which asks for the same colours.
+#[test]
+fn texts_have_no_colours() {
+    if !go() {
+        return;
+    }
+    if std::env::var_os("SYMBOLICA_COLOR").is_none_or(|v| v != "1") {
+        let run = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["texts_have_no_colours", "--exact"])
+            .env("SYMBOLICA_COLOR", "1")
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&run.stdout);
+        assert!(run.status.success() && text.contains("1 passed"), "{text}");
+        return;
+    }
+    let locus = Coefficient::parse("1/(d^2-n0^2)", 1)
+        .unwrap()
+        .generic(&d4())
+        .den_locus;
+    let map = MasterMap {
+        rows: vec!["T".into()],
+        cols: vec!["R".into()],
+        entries: vec![vec!["(d^2-3)/(d-1)".into()]],
+    };
+    let Err(ValuationError::NotRationalInD { symbols }) = Coefficient::parse("d+f(x^2-1)", 0) else {
+        panic!("f(x^2-1) is no index");
+    };
+    let mut texts = vec![
+        locus.polynomial,
+        rf_text(&parse_rf("(d^2-3)/(d-1)").unwrap()),
+        check_master_map(&map, &d4()).det.unwrap(),
+    ];
+    texts.extend(locus.factors.into_iter().map(|(f, _)| f));
+    texts.extend(symbols);
+    for text in &texts {
+        assert!(!text.contains('\u{1b}'), "{text:?}");
+    }
+    assert_eq!(texts[1], "(-3+d^2)/(-1+d)");
+    assert_eq!(texts[2], texts[1]);
 }

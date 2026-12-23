@@ -167,10 +167,7 @@ fn order_of(r: &RatFn, d0: &D0) -> Valuation {
 }
 
 fn print(r: &RatFn) -> String {
-    let opts = PrintOptions {
-        hide_all_namespaces: true,
-        ..PrintOptions::new()
-    };
+    let opts = PrintOptions::file_no_namespace();
     let n = r
         .numerator
         .to_expression()

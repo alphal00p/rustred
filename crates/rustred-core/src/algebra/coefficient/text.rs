@@ -9,6 +9,9 @@ use symbolica::printer::legacy::{PrintOptions, PrintState};
 /// reader: when standard output is a terminal it writes `d²` for `d^2`, and the
 /// parser reads `d²` as another symbol. Everything that is stored, hashed,
 /// compared or parsed again therefore uses this text.
+///
+/// It leaves out the modulus of coefficients in a prime field, which `Display`
+/// writes, so use it for integer and rational coefficients.
 pub trait PlainText {
     fn plain_text(&self) -> String;
 }
