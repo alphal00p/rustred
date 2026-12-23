@@ -68,6 +68,7 @@ use symbolica::try_parse;
 
 use crate::algebra::{
     Coefficient, CoefficientContext, ExactAlgebraError, ExactAlgebraLimits, IndexedAlgebraLimits,
+    PlainText,
 };
 use crate::family::IntegralKey;
 use crate::identity::ParametricIbpGenerator;
@@ -817,7 +818,7 @@ fn base_versions() -> [(&'static str, String); 3] {
 
 /// The text form of a coefficient (Symbolica's, in `d`).
 pub fn coefficient_text(value: &Coefficient) -> String {
-    value.to_string()
+    value.plain_text()
 }
 
 /// Parse a coefficient of the layer grammar (integers, `d`, `+ - * / ^ ( )`)

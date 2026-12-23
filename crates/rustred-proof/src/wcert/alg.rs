@@ -15,6 +15,13 @@ pub type Rf = RationalPolynomial<IntegerRing, u16>;
 pub type QPoly =
     MultivariatePolynomial<symbolica::domains::rational::RationalField, u16, GrevLexOrder>;
 
+/// The text of an exact value for records, the same wherever standard output goes (`Display` writes `d²` for `d^2` when
+/// it is a terminal).
+pub fn text(p: &impl symbolica::domains::SelfRing) -> String {
+    symbolica::printer::legacy::PrintOptions::file_no_namespace()
+        .format_value(p, symbolica::printer::legacy::PrintState::new())
+}
+
 /// The variables `d, n0, .., n(arity-1)`; index of `d` is 0, of slot `i` is `i + 1`.
 pub struct Vars {
     pub arity: usize,

@@ -28,7 +28,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::OrderedKernel;
-use crate::algebra::Coefficient;
+use crate::algebra::{Coefficient, PlainText};
 
 #[cfg(test)]
 thread_local! {
@@ -405,10 +405,10 @@ pub(crate) fn request_dir<K: OrderedKernel>(
         }
         hasher.update(&(bytes.len() as u64).to_le_bytes());
         hasher.update(&bytes);
-        hasher.update(value.to_string().as_bytes());
+        hasher.update(value.plain_text().as_bytes());
     }
     for c in conditions {
-        hasher.update(c.to_string().as_bytes());
+        hasher.update(c.plain_text().as_bytes());
     }
     // 12d2: a target selection (empty for a full run: the directory of a full
     // run is unchanged, so earlier full-run states stay reachable).

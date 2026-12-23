@@ -24,7 +24,7 @@ use super::driver::{
     parse_index_poly, vmhwm_kb,
 };
 use super::order::NodeOrder;
-use crate::algebra::{Coefficient, CoefficientPolynomial};
+use crate::algebra::{Coefficient, CoefficientPolynomial, PlainText};
 use crate::sector::{Mask, zero};
 use crate::solver::{
     Case, CaseIntersectionLimits, SearchOptions, SectorConfig, SectorSolver, SolverError,
@@ -2040,10 +2040,10 @@ fn solve_one<const N: usize>(ctx: &Ctx<'_, N>, key: &[i64]) -> Value {
             n_sub += 1;
         }
         if !coef.denominator.is_constant() {
-            poles.insert(coef.denominator.to_string());
+            poles.insert(coef.denominator.plain_text());
             final_dens.push(&pc.denominator);
         }
-        let c = coef.to_string();
+        let c = coef.plain_text();
         // every RHS term: key text, exact coefficient, top sector or a proper subsector (proved-zero sectors never appear)
         rhs.push(json!([ki.to_string(), c, if it { "top" } else { "sub" }]));
         rhs_canon.push(json!([k, c]));
@@ -2152,7 +2152,7 @@ pub(crate) fn denominator_census(dens: &[&CoefficientPolynomial], d0: i64) -> De
     let mut cache: BTreeMap<String, DenominatorCensus> = BTreeMap::new();
     let mut order: Option<usize> = Some(0);
     for den in dens {
-        let key = den.to_string();
+        let key = den.plain_text();
         let (fs, o) = cache.entry(key).or_insert_with(|| {
             let mut fs = Vec::new();
             let mut o = Some(0usize);
@@ -2170,7 +2170,7 @@ pub(crate) fn denominator_census(dens: &[&CoefficientPolynomial], d0: i64) -> De
                     (Some(acc), Some(false)) => Some(acc),
                     _ => None,
                 };
-                fs.push((f.to_string(), m));
+                fs.push((f.plain_text(), m));
             }
             (fs, o)
         });
@@ -2320,7 +2320,7 @@ fn raw_solve<const N: usize>(
         p,
         w,
         rows,
-        hidden: c.hidden_poles.iter().map(|p| p.to_string()).collect(),
+        hidden: c.hidden_poles.iter().map(|p| p.plain_text()).collect(),
         stats_rows: c.stats.rows,
         trace_rows: c.sources.len(),
     })

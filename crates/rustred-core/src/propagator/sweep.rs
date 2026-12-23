@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
-use crate::algebra::{Coefficient, CoefficientContext, ExactAlgebraLimits};
+use crate::algebra::{Coefficient, CoefficientContext, ExactAlgebraLimits, PlainText};
 use crate::family::{IntegralFamily, IntegralKey};
 use crate::reduction::{ReductionError, ReductionLimits};
 use crate::solver::SolverError;
@@ -459,7 +459,7 @@ impl SweepReportFile {
                     label: label.clone(),
                     coefficients: row
                         .iter()
-                        .map(|c| (c.numerator.to_string(), c.denominator.to_string()))
+                        .map(|c| (c.numerator.plain_text(), c.denominator.plain_text()))
                         .collect(),
                 })
                 .collect(),
@@ -593,7 +593,11 @@ impl SweepDemand {
 
 /// A coefficient as one text.
 pub(super) fn fraction(coefficient: &Coefficient) -> String {
-    format!("({})/({})", coefficient.numerator, coefficient.denominator)
+    format!(
+        "({})/({})",
+        coefficient.numerator.plain_text(),
+        coefficient.denominator.plain_text()
+    )
 }
 
 /// Write a file of a package, or find the same one there.

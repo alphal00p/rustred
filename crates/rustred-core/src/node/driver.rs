@@ -27,7 +27,7 @@ use serde::{Deserialize, Serialize};
 
 use super::order::{NodeOrder, SourceOrder};
 use super::screen::{LiftScreen, ScreenReport};
-use crate::algebra::CoefficientPolynomial;
+use crate::algebra::{CoefficientPolynomial, PlainText};
 use crate::family::IntegralFamily;
 use crate::input::{Compiler, Limits, LoweringLimits};
 use crate::sector::{Mask, zero};
@@ -1187,6 +1187,10 @@ fn strings<T: std::fmt::Display>(items: impl IntoIterator<Item = T>) -> String {
     format!("[{}]", parts.join(","))
 }
 
+fn texts<'a, T: PlainText + 'a>(items: impl IntoIterator<Item = &'a T>) -> String {
+    strings(items.into_iter().map(PlainText::plain_text))
+}
+
 fn mask_string(bits: &[bool]) -> String {
     bits.iter().map(|&b| if b { '1' } else { '0' }).collect()
 }
@@ -1469,7 +1473,7 @@ pub(crate) fn case_spec<const N: usize>(c: &Case<N>, n: usize) -> CaseSpec {
     let fixed = c.fixed()[..n].iter().map(|v| v.map(i64::from)).collect();
     let equations = match c {
         Case::Coordinate(_) => Vec::new(),
-        Case::Affine(a) => a.equations().iter().map(|e| e.to_string()).collect(),
+        Case::Affine(a) => a.equations().iter().map(|e| e.plain_text()).collect(),
     };
     CaseSpec { fixed, equations }
 }
@@ -1673,7 +1677,7 @@ fn write_rule<const N: usize>(
             format!(
                 "[{},{}]",
                 q(&t.integral.to_string()),
-                q(&t.coefficient.to_string())
+                q(&t.coefficient.plain_text())
             )
         })
         .collect();
@@ -1681,7 +1685,7 @@ fn write_rule<const N: usize>(
         .exceptions
         .branches
         .iter()
-        .map(|b| strings(b.iter()))
+        .map(|b| texts(b.iter()))
         .collect();
     let spec = case_spec(&c.case, n);
     let fixed: Vec<String> = spec
@@ -1701,7 +1705,7 @@ fn write_rule<const N: usize>(
     let witness_loci: Vec<String> = c
         .hidden_poles
         .iter()
-        .map(|p| p.to_string())
+        .map(|p| p.plain_text())
         .filter(|t| {
             t.as_bytes()
                 .windows(2)
@@ -1728,7 +1732,7 @@ fn write_rule<const N: usize>(
         .hidden_poles
         .iter()
         .filter(|p| {
-            let long = p.to_string().len() > 4000 && super::childjob::elide_witness_loci();
+            let long = p.plain_text().len() > 4000 && super::childjob::elide_witness_loci();
             if long {
                 witness_d_poles.push("elided".to_string());
             }
@@ -1739,7 +1743,7 @@ fn write_rule<const N: usize>(
     witness_d_poles.extend(
         crate::solver::exception::primitive_factors(&short)
             .iter()
-            .map(|f| f.to_string())
+            .map(|f| f.plain_text())
             .filter(|t| !has_index(t)),
     );
     witness_d_poles.sort();
@@ -1806,7 +1810,7 @@ fn write_cert_header<const N: usize>(
         q(SCHEMA),
         q(fam.name()),
         sources.rows().len(),
-        strings(sources.conditions().iter())
+        texts(sources.conditions().iter())
     )
     .expect("cert header");
     let contraction: Vec<usize> = (loops..loops + externals).rev().chain(0..loops).collect();
@@ -1818,7 +1822,7 @@ fn write_cert_header<const N: usize>(
                 format!(
                     "[{},{}]",
                     q(&t.integral.to_string()),
-                    q(&t.coefficient.to_string())
+                    q(&t.coefficient.plain_text())
                 )
             })
             .collect();
@@ -2333,7 +2337,7 @@ pub fn fixed_dot_line_momenta(fam: &IntegralFamily) -> Vec<Option<Vec<i64>>> {
     use crate::family::ScalarProductCoordinate;
     let l = fam.loop_count();
     let integer = |c: &crate::algebra::Coefficient| -> Option<i64> {
-        let s = c.to_string();
+        let s = c.plain_text();
         s.trim()
             .trim_start_matches('(')
             .trim_end_matches(')')
@@ -3126,7 +3130,7 @@ fn run<const N: usize>(
         fam.loop_count(),
         fam.external_count(),
         strings(fam.coefficient_context().parameter_names().iter()),
-        strings(fam.power_shifts().iter()),
+        texts(fam.power_shifts().iter()),
         q(&mask_string(&top[..n])),
         opts.order.to_json(),
         q(&opts.order.name),
@@ -3135,7 +3139,7 @@ fn run<const N: usize>(
         vec![false; n],
         strings([label.clone()].iter()),
         opts.numeric_depth,
-        strings(sources.conditions().iter()),
+        texts(sources.conditions().iter()),
         opts.guard_version(),
     )
     .map_err(|e| e.to_string())?;
@@ -3274,7 +3278,7 @@ fn run<const N: usize>(
     for (k, row) in derivation.rows.iter().enumerate() {
         let entries: Vec<String> = row
             .iter()
-            .map(|(m, p)| format!("[{m},{}]", q(&p.to_string())))
+            .map(|(m, p)| format!("[{m},{}]", q(&p.plain_text())))
             .collect();
         writeln!(
             cert,
@@ -3464,7 +3468,7 @@ fn run<const N: usize>(
             let conditions: Vec<String> = sources
                 .conditions()
                 .iter()
-                .map(ToString::to_string)
+                .map(PlainText::plain_text)
                 .collect();
             if header["family_source"] != presented
                 || header["order"] != order
@@ -4769,14 +4773,14 @@ fn run<const N: usize>(
                             deferred_regions += 1;
                             deferred_charts
                                 .push((d.chart.clone(), region_detail(index, bi, di, d, n)));
-                            writeln!(qlog, "{{\"type\":\"deferred_region\",\"rule\":{index},\"branch\":{bi},\"k\":{di},\"reason\":{},\"chart\":{},\"conjunction\":{}}}", q(&format!("{:?}", d.reason)), case_json(&d.chart, n), strings(d.conjunction.iter())).map_err(|e| e.to_string())?;
+                            writeln!(qlog, "{{\"type\":\"deferred_region\",\"rule\":{index},\"branch\":{bi},\"k\":{di},\"reason\":{},\"chart\":{},\"conjunction\":{}}}", q(&format!("{:?}", d.reason)), case_json(&d.chart, n), texts(d.conjunction.iter())).map_err(|e| e.to_string())?;
                         }
                         children.extend(r.cases);
                     }
                     Err(e) => {
                         deferred_branches += 1;
-                        deferred_charts.push((rc.clone(), serde_json::json!({"kind": "branch", "rule": index, "branch": bi, "polys": branch.iter().map(|p| p.to_string()).collect::<Vec<_>>(), "error": format!("{e:?}").chars().take(2000).collect::<String>()})));
-                        writeln!(qlog, "{{\"type\":\"deferred_branch\",\"rule\":{index},\"branch\":{bi},\"polys\":{},\"error\":{}}}", strings(branch.iter()), q(&format!("{e:?}").chars().take(4000).collect::<String>())).map_err(|e| e.to_string())?;
+                        deferred_charts.push((rc.clone(), serde_json::json!({"kind": "branch", "rule": index, "branch": bi, "polys": branch.iter().map(|p| p.plain_text()).collect::<Vec<_>>(), "error": format!("{e:?}").chars().take(2000).collect::<String>()})));
+                        writeln!(qlog, "{{\"type\":\"deferred_branch\",\"rule\":{index},\"branch\":{bi},\"polys\":{},\"error\":{}}}", texts(branch.iter()), q(&format!("{e:?}").chars().take(4000).collect::<String>())).map_err(|e| e.to_string())?;
                     }
                 }
             }
@@ -4790,7 +4794,7 @@ fn run<const N: usize>(
                     &spec,
                     branches
                         .iter()
-                        .map(|b| b.iter().map(|p| p.to_string()).collect())
+                        .map(|b| b.iter().map(|p| p.plain_text()).collect())
                         .collect(),
                 );
             }
@@ -5453,7 +5457,7 @@ fn run<const N: usize>(
             .exceptions
             .branches
             .iter()
-            .map(|b| strings(b.iter()))
+            .map(|b| texts(b.iter()))
             .collect();
         writeln!(
             qlog,
@@ -5521,10 +5525,10 @@ fn run<const N: usize>(
                 );
                 if !matches!(r, Forked::Done(..)) {
                     deferred_regions += 1;
-                    let detail = serde_json::json!({"kind": "region", "rule": index, "branch": bi, "reason": format!("AdmissionTimeout({secs} s)"), "conjunction": branch.iter().map(|p| p.to_string()).collect::<Vec<_>>(), "exclusions": [], "parent": case_spec(&rule.candidate.case, n)});
+                    let detail = serde_json::json!({"kind": "region", "rule": index, "branch": bi, "reason": format!("AdmissionTimeout({secs} s)"), "conjunction": branch.iter().map(|p| p.plain_text()).collect::<Vec<_>>(), "exclusions": [], "parent": case_spec(&rule.candidate.case, n)});
                     job_open(&mut qlog, "deferred", &rule.candidate.case, &detail, n)?;
                     deferred_charts.push((rule.candidate.case.clone(), detail));
-                    writeln!(qlog, "{{\"type\":\"deferred_region\",\"rule\":{index},\"branch\":{bi},\"reason\":\"AdmissionTimeout({secs} s)\",\"chart\":{},\"conjunction\":{}}}", case_json(&rule.candidate.case, n), strings(branch.iter())).map_err(|e| e.to_string())?;
+                    writeln!(qlog, "{{\"type\":\"deferred_region\",\"rule\":{index},\"branch\":{bi},\"reason\":\"AdmissionTimeout({secs} s)\",\"chart\":{},\"conjunction\":{}}}", case_json(&rule.candidate.case, n), texts(branch.iter())).map_err(|e| e.to_string())?;
                     continue;
                 }
             }
@@ -5550,7 +5554,7 @@ fn run<const N: usize>(
                         let detail = region_detail(index, bi, di, d, n);
                         job_open(&mut qlog, "deferred", &d.chart, &detail, n)?;
                         deferred_charts.push((d.chart.clone(), detail));
-                        writeln!(qlog, "{{\"type\":\"deferred_region\",\"rule\":{index},\"branch\":{bi},\"k\":{di},\"reason\":{},\"chart\":{},\"conjunction\":{}}}", q(&format!("{:?}", d.reason)), case_json(&d.chart, n), strings(d.conjunction.iter())).map_err(|e| e.to_string())?;
+                        writeln!(qlog, "{{\"type\":\"deferred_region\",\"rule\":{index},\"branch\":{bi},\"k\":{di},\"reason\":{},\"chart\":{},\"conjunction\":{}}}", q(&format!("{:?}", d.reason)), case_json(&d.chart, n), texts(d.conjunction.iter())).map_err(|e| e.to_string())?;
                     }
                     if r.cases.is_empty() && r.deferred.is_empty() {
                         discarded += 1;
@@ -5573,10 +5577,10 @@ fn run<const N: usize>(
                 }
                 Err(e) => {
                     deferred_branches += 1;
-                    let detail = serde_json::json!({"kind": "branch", "rule": index, "branch": bi, "polys": branch.iter().map(|p| p.to_string()).collect::<Vec<_>>(), "error": format!("{e:?}").chars().take(2000).collect::<String>()});
+                    let detail = serde_json::json!({"kind": "branch", "rule": index, "branch": bi, "polys": branch.iter().map(|p| p.plain_text()).collect::<Vec<_>>(), "error": format!("{e:?}").chars().take(2000).collect::<String>()});
                     job_open(&mut qlog, "deferred", &rule.candidate.case, &detail, n)?;
                     deferred_charts.push((rule.candidate.case.clone(), detail));
-                    writeln!(qlog, "{{\"type\":\"deferred_branch\",\"rule\":{index},\"branch\":{bi},\"polys\":{},\"error\":{}}}", strings(branch.iter()), q(&format!("{e:?}").chars().take(4000).collect::<String>())).map_err(|e| e.to_string())?;
+                    writeln!(qlog, "{{\"type\":\"deferred_branch\",\"rule\":{index},\"branch\":{bi},\"polys\":{},\"error\":{}}}", texts(branch.iter()), q(&format!("{e:?}").chars().take(4000).collect::<String>())).map_err(|e| e.to_string())?;
                 }
             }
         }
@@ -5612,7 +5616,7 @@ fn run<const N: usize>(
                 rule.exceptions
                     .branches
                     .iter()
-                    .map(|b| b.iter().map(|p| p.to_string()).collect())
+                    .map(|b| b.iter().map(|p| p.plain_text()).collect())
                     .collect(),
             );
         }
@@ -6539,11 +6543,12 @@ fn region_detail<const N: usize>(
     d: &crate::solver::DeferredRegion<N>,
     n: usize,
 ) -> serde_json::Value {
-    let polys = |ps: &[CoefficientPolynomial]| ps.iter().map(|p| p.to_string()).collect::<Vec<_>>();
+    let polys =
+        |ps: &[CoefficientPolynomial]| ps.iter().map(|p| p.plain_text()).collect::<Vec<_>>();
     let dependents: Vec<serde_json::Value> = d
         .dependents
         .iter()
-        .map(|g| serde_json::json!({"axis": g.axis, "numerator": g.numerator.to_string(), "denominator": g.denominator.to_string()}))
+        .map(|g| serde_json::json!({"axis": g.axis, "numerator": g.numerator.plain_text(), "denominator": g.denominator.plain_text()}))
         .collect();
     serde_json::json!({
         "kind": "region", "rule": rule, "branch": branch, "k": k, "reason": format!("{:?}", d.reason),

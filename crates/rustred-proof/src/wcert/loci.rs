@@ -147,7 +147,7 @@ pub struct Decision {
 }
 
 fn ptxt(p: &Poly) -> String {
-    jstr(&alg::short(p.to_string(), 300))
+    jstr(&alg::short(alg::text(p), 300))
 }
 
 /// Decide one canonical-frame factor (case substituted).
@@ -244,7 +244,7 @@ pub fn decide(vars: &Vars, dom: &Domain, f: &Poly) -> Decision {
                 .join(","),
             gens.iter().map(ptxt).collect::<Vec<_>>().join(","),
             g.iter()
-                .map(|p| jstr(&alg::short(p.to_string(), 300)))
+                .map(|p| jstr(&alg::short(alg::text(p), 300)))
                 .collect::<Vec<_>>()
                 .join(","),
             used.iter()

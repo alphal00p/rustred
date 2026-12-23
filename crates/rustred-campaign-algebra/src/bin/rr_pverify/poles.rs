@@ -16,6 +16,7 @@ use symbolica::domains::integer::Integer;
 use symbolica::domains::rational::Rational;
 use symbolica::poly::PolyVariable;
 use symbolica::poly::factor::Factorize;
+use symbolica::printer::legacy::{PrintOptions, PrintState};
 
 use crate::cover::{
     enum_simplex, lin_to_qpoly, qpoly_eval, qpoly_to_lin, qpoly_vars, total_degree,
@@ -25,6 +26,11 @@ use crate::expr::{Expr, QPoly, ZPoly, poly_vars, to_zpoly, zpoly_to_q};
 use crate::face::{Face, Region};
 use crate::table::{Rule, Table, for_each_line, parse_rule};
 use crate::{Args, die};
+
+/// The text of a divisor in the records, the same wherever standard output goes.
+fn divisor_text(z: &ZPoly) -> String {
+    PrintOptions::file_no_namespace().format_value(z, PrintState::new())
+}
 
 pub struct Ctx<'a> {
     #[allow(dead_code)]
@@ -320,7 +326,7 @@ pub fn run_with(
                     return Err(format!("rule {}: nested division in a divisor", rule.pos));
                 }
                 let z = to_zpoly(&dnode, n, &ctx.vars)?;
-                dens.entry(format!("{z}")).or_insert(z);
+                dens.entry(divisor_text(&z)).or_insert(z);
             }
         }
         let mut my_loci = 0usize;
@@ -600,7 +606,7 @@ pub fn cmd_samplepoles(mut a: Args) {
             let e = Expr::parse(text, n).map_err(|e| format!("rule {}: {e}", rule.pos))?;
             for dnode in e.divisors() {
                 let z = to_zpoly(&dnode, n, &ctx.vars)?;
-                dens.entry(format!("{z}")).or_insert_with(|| (z, vec![])).1.push(ti);
+                dens.entry(divisor_text(&z)).or_insert_with(|| (z, vec![])).1.push(ti);
             }
         }
         for (dtext, (d, terms)) in &dens {

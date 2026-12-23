@@ -10,7 +10,7 @@ pub(crate) mod thread_owned;
 pub use coefficient::{
     Coefficient, CoefficientContext, CoefficientContextError, CoefficientPolynomial,
     CoefficientPolynomialPart, ExactAlgebraError, ExactAlgebraLimits, ExactAlgebraOperation,
-    SYMBOLICA_COEFFICIENT_EXPONENT_LIMIT,
+    PlainText, SYMBOLICA_COEFFICIENT_EXPONENT_LIMIT,
 };
 pub(crate) use coefficient::{
     FactorizedCoefficient, coefficient_clone_owned_retained_byte_bound,

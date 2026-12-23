@@ -4,6 +4,7 @@
 //! the certificate's `source_row` line format (same `m`, `differentiated_loop`, `contraction_momentum` convention and
 //! the same integral / coefficient printing as `node::driver::write_cert_header`). The proof kernels parse these lines
 //! with the same affine-row parser they use for stored rows and compare both.
+use rustred::algebra::PlainText;
 use rustred::family::IntegralFamily;
 use rustred::node::driver::compile_family;
 use rustred::solver::SourceSystem;
@@ -26,7 +27,7 @@ fn lines<const N: usize>(fam: &IntegralFamily) -> Result<Vec<Vec<u8>>, String> {
                 format!(
                     "[{},{}]",
                     q(&t.integral.to_string()),
-                    q(&t.coefficient.to_string())
+                    q(&t.coefficient.plain_text())
                 )
             })
             .collect();

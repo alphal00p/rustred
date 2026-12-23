@@ -127,9 +127,9 @@ impl Ring for CheckedCoefficientField<'_> {
         self.context.one()
     }
 
-    fn nth(&self, value: Integer) -> Coefficient {
+    fn nth(&self, value: impl Into<Integer>) -> Coefficient {
         self.charge_counter(|stats| &mut stats.non_matrix_trait_calls);
-        self.contextual_integer(value)
+        self.contextual_integer(value.into())
     }
 
     fn pow(&self, base: &Coefficient, exponent: u64) -> Coefficient {

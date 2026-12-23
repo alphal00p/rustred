@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::{self, Write as _};
 use std::sync::Arc;
 
-use crate::algebra::Coefficient;
+use crate::algebra::{Coefficient, PlainText};
 use crate::family::{IntegralFamilyLimits, IntegralKey};
 use crate::persistence::{
     BinaryIoLimits, CoefficientId, LazyDecodedCoefficientTable, NativeFamilyRecord,
@@ -837,7 +837,7 @@ impl Decoded {
             .table
             .coefficient(id)
             .map_err(payload_error)?
-            .to_string())
+            .plain_text())
     }
 }
 

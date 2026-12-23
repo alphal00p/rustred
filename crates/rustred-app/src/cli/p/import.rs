@@ -95,6 +95,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use rustred::algebra::PlainText;
 use rustred::persistence::{
     BinaryIoLimits, BinarySection, CoefficientId, DecodedCoefficientTable, FACTORED_TABLE_VERSION,
     SectionTag, encode_factored_table, encode_program, encode_shared_table, inspect_program,
@@ -587,7 +588,7 @@ pub(super) fn run(arguments: Vec<OsString>) -> Result<(), CliError> {
             |terms: &[(Vec<i64>, rustred::algebra::Coefficient)]| -> Vec<serde_json::Value> {
                 terms
                     .iter()
-                    .map(|(key, value)| serde_json::json!([to_table(key), value.to_string()]))
+                    .map(|(key, value)| serde_json::json!([to_table(key), value.plain_text()]))
                     .collect()
             };
         let results: Vec<serde_json::Value> = replays
@@ -1183,7 +1184,7 @@ fn run_check(arguments: Vec<OsString>) -> Result<(), CliError> {
             |terms: &[(Vec<i64>, rustred::algebra::Coefficient)]| -> Vec<serde_json::Value> {
                 terms
                     .iter()
-                    .map(|(key, value)| serde_json::json!([to_table(key), value.to_string()]))
+                    .map(|(key, value)| serde_json::json!([to_table(key), value.plain_text()]))
                     .collect()
             };
         let results: Vec<serde_json::Value> = replays

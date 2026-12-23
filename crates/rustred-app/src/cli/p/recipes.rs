@@ -46,6 +46,7 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use rustred::algebra::PlainText;
 use rustred::propagator::custom::{
     custom_payload_boxed_node, custom_payload_recipe_keys, custom_payload_recipe_prefill,
     replay_custom_payload,
@@ -676,7 +677,7 @@ fn replay(arguments: Vec<OsString>) -> Result<(), CliError> {
     let terms = |terms: &[(Vec<i64>, rustred::algebra::Coefficient)]| -> Vec<serde_json::Value> {
         terms
             .iter()
-            .map(|(key, value)| serde_json::json!([to_table(key), value.to_string()]))
+            .map(|(key, value)| serde_json::json!([to_table(key), value.plain_text()]))
             .collect()
     };
     let results: Vec<serde_json::Value> = replays

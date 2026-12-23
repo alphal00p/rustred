@@ -34,6 +34,7 @@ use symbolica::poly::factor::Factorize;
 
 use crate::algebra::{
     ExactAlgebraLimits, IndexedAlgebraLimits, IndexedCoefficient, IndexedCoefficientContext,
+    PlainText,
 };
 use crate::identity::{IndexShift, ParametricIbpGenerator, RowId};
 use crate::solver::{
@@ -895,7 +896,7 @@ impl Problem<'_> {
                 for (factor, _) in multiplier.raw().numerator.factor() {
                     let d_free = (&factor).into_iter().all(|m| m.exponents[d] == 0);
                     if d_free && !factor.is_constant() {
-                        outcome.pole_layers.push(factor.to_string());
+                        outcome.pole_layers.push(factor.plain_text());
                     }
                 }
             }

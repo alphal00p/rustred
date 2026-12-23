@@ -40,7 +40,7 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::algebra::{Coefficient, CoefficientContext, ExactAlgebraLimits};
+use crate::algebra::{Coefficient, CoefficientContext, ExactAlgebraLimits, PlainText};
 use crate::family::IntegralKey;
 use crate::solver::tangent_sweep::{ExactRequest, SECTOR_STRUCTURE_VERSION};
 
@@ -312,8 +312,8 @@ fn coefficient(
 /// `(numerator, denominator)` of a coefficient.
 pub fn coefficient_texts(coefficient: &Coefficient) -> (String, String) {
     (
-        coefficient.numerator.to_string(),
-        coefficient.denominator.to_string(),
+        coefficient.numerator.plain_text(),
+        coefficient.denominator.plain_text(),
     )
 }
 

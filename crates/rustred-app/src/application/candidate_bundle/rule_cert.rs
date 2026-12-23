@@ -32,7 +32,7 @@
 use std::io::Write;
 use std::time::Instant;
 
-use rustred::algebra::{Coefficient, CoefficientPolynomial};
+use rustred::algebra::{Coefficient, CoefficientPolynomial, PlainText};
 use rustred::identity::ParametricIbpGenerator;
 use rustred::solver::{
     Integral, RuleCandidate, SectorConfig, SectorSolver, Term, extract_exceptions,
@@ -130,27 +130,27 @@ fn integral_json<const N: usize>(integral: &Integral<N>, arity: usize) -> Value 
 
 fn polynomial_factors(polynomial: &CoefficientPolynomial) -> Value {
     if polynomial.is_constant() {
-        return json!([[polynomial.to_string(), 1]]);
+        return json!([[polynomial.plain_text(), 1]]);
     }
     Value::Array(
         polynomial
             .factor()
             .into_iter()
-            .map(|(factor, power)| json!([factor.to_string(), power]))
+            .map(|(factor, power)| json!([factor.plain_text(), power]))
             .collect(),
     )
 }
 
 fn coefficient_json(value: &Coefficient) -> Value {
     json!({
-        "num": value.numerator.to_string(),
-        "den": value.denominator.to_string(),
+        "num": value.numerator.plain_text(),
+        "den": value.denominator.plain_text(),
         "den_factors": polynomial_factors(&value.denominator),
     })
 }
 
 fn branch_json(branch: &[CoefficientPolynomial]) -> Value {
-    Value::Array(branch.iter().map(|p| q(&p.to_string())).collect())
+    Value::Array(branch.iter().map(|p| q(&p.plain_text())).collect())
 }
 
 fn line(out: &mut impl Write, value: &Value) -> Result<(), AppError> {
@@ -237,7 +237,7 @@ fn certify<const N: usize>(
             "root": mask(&prepared.root),
             "permutation": bundle.permutation,
             "source_rows": sources.rows().len(),
-            "conditions": sources.conditions().iter().map(|c| c.to_string()).collect::<Vec<_>>(),
+            "conditions": sources.conditions().iter().map(|c| c.plain_text()).collect::<Vec<_>>(),
             "zero_sectors": prepared.zeros.iter().map(&mask).collect::<Vec<_>>(),
             "dot_axes": options.dot_axes,
             "statement": RULE_CERTIFICATE_STATEMENT,
@@ -251,7 +251,12 @@ fn certify<const N: usize>(
     for (m, row) in sources.rows().iter().enumerate() {
         let terms: Vec<Value> = row
             .iter()
-            .map(|t| json!([integral_json(&t.integral, arity), t.coefficient.to_string()]))
+            .map(|t| {
+                json!([
+                    integral_json(&t.integral, arity),
+                    t.coefficient.plain_text()
+                ])
+            })
             .collect();
         line(
             out,
@@ -484,7 +489,7 @@ fn certify<const N: usize>(
                     .map(|t| {
                         json!([
                             integral_json(&t.integral, arity),
-                            t.coefficient.to_string(),
+                            t.coefficient.plain_text(),
                             coefficient_json(&t.coefficient)
                         ])
                     })

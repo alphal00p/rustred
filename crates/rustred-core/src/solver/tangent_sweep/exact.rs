@@ -23,7 +23,7 @@ use crate::algebra::reconstruct::{
     BlackBox, PrimeBlackBox, ProbeFailure, ProbeLog, ProbeResult, RationalFunction,
     ReconstructionError, UnivariateOptions, reconstruct_univariate,
 };
-use crate::algebra::{Coefficient, ExactAlgebraLimits};
+use crate::algebra::{Coefficient, ExactAlgebraLimits, PlainText};
 use crate::family::{IntegralFamily, IntegralKey};
 
 use super::super::SolverError;
@@ -133,8 +133,8 @@ impl ExactRequest {
             put("sum");
             for (powers, coefficient) in sum {
                 put(&format!("{powers:?}"));
-                put(&coefficient.numerator.to_string());
-                put(&coefficient.denominator.to_string());
+                put(&coefficient.numerator.plain_text());
+                put(&coefficient.denominator.plain_text());
             }
         }
         Ok(hasher.finalize().to_hex().to_string())

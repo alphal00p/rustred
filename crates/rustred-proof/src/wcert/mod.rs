@@ -1241,7 +1241,7 @@ fn check(
         *counts.entry(d.verdict).or_default() += 1;
         lrecs.push(format!(
             "{{\"factor\":{},\"sources\":{},\"verdict\":{},\"argument\":{}}}",
-            jstr(&alg::short(f.poly.to_string(), 400)),
+            jstr(&alg::short(alg::text(&f.poly), 400)),
             jlist(&f.sources, |s| jstr(s)),
             jstr(d.verdict),
             d.argument
@@ -1669,7 +1669,7 @@ fn binding(
             }
             continue;
         }
-        let text = expected.to_string();
+        let text = alg::text(&expected);
         if text == rule.rhs[ci].1 {
             b.byte_equal += 1;
         }
@@ -1833,12 +1833,12 @@ pub mod factors {
             }
             for (f, _) in &raw {
                 if !ps.contains(f) {
-                    missing.push(alg::short(f.to_string(), 300));
+                    missing.push(alg::short(alg::text(f), 300));
                 }
             }
             for p in &ps {
                 if !raw.iter().any(|x| &x.0 == p) {
-                    extra.push(alg::short(p.to_string(), 300));
+                    extra.push(alg::short(alg::text(p), 300));
                 }
             }
             producer_polys = Some(ps);
@@ -1858,7 +1858,7 @@ pub mod factors {
             let q = alg::subst_poly_forms(&alg::subst_poly(p, &fixedv), &forms);
             if q.is_zero() {
                 // the factor vanishes on the whole case: kept as a zero factor, decided OPEN by loci::decide
-                vanishing.push(alg::short(p.to_string(), 300));
+                vanishing.push(alg::short(alg::text(p), 300));
                 for s in srcs {
                     add(canon, q.clone(), s);
                 }
