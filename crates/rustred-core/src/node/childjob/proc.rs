@@ -48,9 +48,11 @@ pub fn pid() -> i32 {
 /// leaves at once if the parent is already gone (the race between fork and prctl), and in job mode ignores
 /// SIGTERM / SIGINT / SIGHUP (a group signal must not kill it behind the parent's back; the parent kills its helpers
 /// itself). Only async-signal-safe calls. In legacy mode only the first two (the escaping-helper fix, ruling R-h).
+#[cfg(not(target_arch = "wasm32"))]
 pub fn after_fork_child(parent: i32) {
     // SAFETY: prctl / getppid / signal / _exit are async-signal-safe and act on this process only.
     unsafe {
+        #[cfg(target_os = "linux")]
         libc::prctl(
             libc::PR_SET_PDEATHSIG,
             libc::SIGKILL as libc::c_ulong,
@@ -98,6 +100,7 @@ pub fn unregister_helper(pid: i32) -> bool {
 /// Whether the helper `pid` has ended, WITHOUT reaping it (`waitid` with WNOWAIT): an ended helper stays a zombie,
 /// so its pid cannot be reused while it is still registered (audit-engjob m4). An error (e.g. the helper was reaped
 /// by [`kill_helpers`]) counts as ended.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn helper_ended(pid: i32) -> bool {
     // SAFETY: waitid fills the zeroed siginfo of our own child; no reaping (WNOWAIT).
     unsafe {

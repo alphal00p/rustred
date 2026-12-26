@@ -110,7 +110,10 @@ pub fn bundle_guard_version(policy: &str) -> (u32, &str) {
 }
 /// Structural allocation allowance of one payload's records (t162-export:
 /// 8 GiB; the program record of a full boxed 5L node exceeds 1 GiB).
-const MAX_RECORD_BYTES: usize = 1 << 33;
+const MAX_RECORD_BYTES: usize = match 1usize.checked_shl(33) {
+    Some(bytes) => bytes,
+    None => usize::MAX,
+};
 
 fn payload_error(detail: impl fmt::Display) -> PError {
     PError::MalformedLibrary(format!("custom payload: {detail}"))

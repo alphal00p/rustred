@@ -247,7 +247,7 @@ mod child {
     use super::NativeGuardTry;
     use std::time::{Duration, Instant};
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_arch = "wasm32")))]
     pub(super) fn finishes_within(
         timeout: Duration,
         work: impl FnOnce() -> bool,
@@ -313,7 +313,7 @@ mod child {
         }
     }
 
-    #[cfg(not(unix))]
+    #[cfg(any(not(unix), target_arch = "wasm32"))]
     pub(super) fn finishes_within(
         _timeout: Duration,
         _work: impl FnOnce() -> bool,

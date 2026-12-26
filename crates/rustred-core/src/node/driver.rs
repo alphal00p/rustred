@@ -2091,6 +2091,12 @@ pub enum Forked {
     Failed(String, f64),
 }
 
+#[cfg(target_arch = "wasm32")]
+pub fn forked<F: FnOnce() -> String>(_: &Path, _: &str, _: u64, _: F) -> Forked {
+    Forked::Failed("fork unavailable on WASM".into(), 0.0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 /// Run `f` in a forked child (its String result passed through a file in `dir`); kill it after `secs`.
 /// The caller must be single-threaded apart from idle helper threads (RAYON_NUM_THREADS=1 in campaign runs).
 pub fn forked<F: FnOnce() -> String>(dir: &Path, tag: &str, secs: u64, f: F) -> Forked {
