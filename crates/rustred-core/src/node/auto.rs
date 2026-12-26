@@ -164,8 +164,19 @@ struct Child {
     index: usize,
 }
 
+#[cfg(target_arch = "wasm32")]
+fn run_children(
+    jobs: Vec<Box<dyn FnOnce() + '_>>,
+    _: usize,
+    _: Option<u64>,
+) -> Vec<(Option<f64>, i32)> {
+    // Emscripten cannot fork. Report the same failure as a failed native fork.
+    vec![(None, -2); jobs.len()]
+}
+
 /// Run `jobs` (each writes its own result file) in forked children, at most `parallel` at once, each killed after
 /// `cap` seconds. Returns per job: Some(seconds) if it exited by itself, None on timeout.
+#[cfg(not(target_arch = "wasm32"))]
 fn run_children(
     jobs: Vec<Box<dyn FnOnce() + '_>>,
     parallel: usize,

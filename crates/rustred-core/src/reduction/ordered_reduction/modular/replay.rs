@@ -389,6 +389,7 @@ pub(super) fn filled<E: Copy>(n: usize, value: E) -> Vec<E> {
     if end > start {
         // SAFETY: the range lies inside the vector's own allocation; the
         // advice changes only the page size backing it.
+        #[cfg(target_os = "linux")]
         unsafe { libc::madvise(start as *mut libc::c_void, end - start, libc::MADV_HUGEPAGE) };
     }
     values.resize(n, value);

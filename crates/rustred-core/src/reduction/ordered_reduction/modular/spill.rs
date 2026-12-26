@@ -606,6 +606,7 @@ impl OpStore {
             return Err(storage("trace spill mmap failed"));
         }
         unsafe { libc::madvise(ptr, bytes, libc::MADV_SEQUENTIAL) };
+        #[cfg(not(target_vendor = "apple"))]
         if ops_io() == OpsIo::Stream {
             // the block readers read the file sequentially with pread
             unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_SEQUENTIAL) };
@@ -812,6 +813,9 @@ impl Readers {
 /// Option B: release the bytes `[from, to)` of a trace: the whole pages of
 /// the mapping (if any) and the file's page cache.
 pub(super) fn advise_dontneed(file: &File, map: Option<*const Op>, from: u64, to: u64) {
+    #[cfg(target_vendor = "apple")]
+    let _ = file;
+    #[cfg(not(target_vendor = "apple"))]
     use std::os::fd::AsRawFd;
     if to <= from {
         return;
@@ -832,6 +836,7 @@ pub(super) fn advise_dontneed(file: &File, map: Option<*const Op>, from: u64, to
             };
         }
     }
+    #[cfg(not(target_vendor = "apple"))]
     unsafe {
         libc::posix_fadvise(
             file.as_raw_fd(),
@@ -886,7 +891,9 @@ impl OpReader<'_> {
                 };
                 file.read_exact_at(bytes, op_bytes(from as u64))?;
                 // readahead of the next block while this one is replayed
+                #[cfg(not(target_vendor = "apple"))]
                 let next = (to + self.block).min(*len);
+                #[cfg(not(target_vendor = "apple"))]
                 if next > to {
                     unsafe {
                         libc::posix_fadvise(
